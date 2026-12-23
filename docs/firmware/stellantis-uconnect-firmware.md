@@ -35,7 +35,48 @@
 
 **Dealer-only** via DealerCONNECT → Uconnect Command Center → Dealer Software Downloads.
 
-No public download available. Owners must visit a Stellantis dealer for the update.
+Community-sourced firmware has been found on enthusiast forums:
+
+| Version | File | Source |
+|---------|------|--------|
+| T27.46 (MY22-23/24) | `UCONNECT_R1HIGH_T27.46_MY22-23DT_MY22-24HDCC.zip` (2.2 GB) | [5thgenrams.com](https://5thgenrams.com/community/threads/new-uconnect-firmware-31-42.63025/) |
+
+### UC5 Firmware Structure (T27.46 analyzed)
+
+| Item | Value |
+|------|-------|
+| Platform | Harman FCA DV2 (Qualcomm SA8155P) |
+| OS | Android 8.1.0 (Oreo) |
+| Build | `FCA-MY23.T27.46-PROD` |
+| Update scheme | A/B (seamless) |
+| Signing | S/MIME + RSA per-partition |
+| Encryption | AES with RSA-wrapped per-part keys |
+| Install time | ~800 seconds estimated |
+
+**Partitions:**
+
+| Payload | Type | Size | Description |
+|---------|------|------|-------------|
+| `payload.bin` | SOC/APP | 1.50 GB | Main Android system (boot, system, vendor) |
+| `resources_payload.bin` | RESOURCE | 751 MB | Maps, media, TTS resources |
+| `sam_payload.bin` | SAM | 1 MB | Secure Access Module firmware |
+| `peripherals_upd_pkg.zip` | PERIPHERALS | 13 MB | MCU/DSP/tuner peripheral firmware |
+
+**Key Android HALs (from vendor_manifest.xml):**
+- `android.hardware.broadcastradio` — FM/AM/DAB/SXM tuner
+- `android.hardware.bluetooth` — BT 5.0 (QCA6390)
+- `android.hardware.wifi` / `wifi.supplicant` — WiFi 6 (QCA6390)
+- `android.hardware.automotive.vehicle` — CAN bus vehicle interface
+- `android.hardware.automotive.evs` — surround view cameras
+- `android.hardware.gnss` — GPS/GLONASS
+- `android.hardware.camera.provider` — cabin camera
+- `vendor.harman.hardware.tuner` — Harman-specific tuner control
+- `vendor.harman.hardware.iap2` — Apple CarPlay (iAP2 protocol)
+- `vendor.harman.hardware.carentertainment` — media/entertainment manager
+- `vendor.harman.hardware.ClusterHal` — instrument cluster display
+- `vendor.harman.hardware.etcdsrc` — DSRC / V2X communications
+- `vendor.harman.fca.hardware.diagnostics` — OBD diagnostics
+- `vendor.harman.fca.hardware.tbm` — telematics (TBM) module
 
 ---
 
@@ -103,7 +144,7 @@ For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Dest
 
 | Generation | Latest Version | Public Download? | How to Get |
 |------------|---------------|------------------|------------|
-| UC5 (UBD/UBL/UBN/UBQ/UQX) | U33.43 | No | Dealer (DealerCONNECT) or OTA |
+| UC5 (UBD/UBL/UBN/UBQ/UQX) | U33.43 | Community | Dealer (DealerCONNECT), OTA, or community forums |
 | UC4 (UAG/UAS/UAQ/etc.) | 23.04.17.01 | No | Dealer (DealerCONNECT) |
 | UC3C (VP3/VP4/VPR4) | 40.01.01 | No | Dealer or aftermarket |
 | UC3 (VP2/RE2/RB5) | Varies | No | Dealer |
