@@ -19,6 +19,7 @@
 #define TYPE_PALMAS       "sync3-palmas"
 #define TYPE_SYNC3_CPLD   "sync3-cpld"
 #define TYPE_SYNC3_DISPLAY "sync3-display"
+#define TYPE_SYNC3_TOUCH "sync3-touch"
 #define TYPE_SYNC3_VMCU   "chardev-sync3-vmcu"
 
 #define OMAP5_REGS_BASE   0x40000000u

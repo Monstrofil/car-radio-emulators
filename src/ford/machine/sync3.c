@@ -198,7 +198,7 @@ static DeviceState *sync3_i2c_slave(DeviceState *controller, const char *type,
 }
 
 /*
- * CPLD on I2C4; serializer and display module on I2C3. The serializer's INTB
+ * CPLD on I2C4; serializer, display module and touch controller on I2C3. The serializer's INTB
  * is GPIO8_0: disp_rsrmgr makes it level sensitive, active low, and attaches
  * to interrupt 1224 = 1000 + 7 * 32.
  */
@@ -207,6 +207,7 @@ static void sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
 {
     DeviceState *cpld = sync3_i2c_slave(i2c[3], TYPE_SYNC3_CPLD, 0x18);
     DeviceState *display = sync3_i2c_slave(i2c[2], TYPE_SYNC3_DISPLAY, 0x14);
+    DeviceState *touch = sync3_i2c_slave(i2c[2], TYPE_SYNC3_TOUCH, 0x4b);
 
     qdev_connect_gpio_out_named(cpld, "display-power", 0,
                                 qdev_get_gpio_in_named(display, "power", 0));
@@ -214,6 +215,10 @@ static void sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
                                 qdev_get_gpio_in_named(display, "pclk", 0));
     qdev_connect_gpio_out_named(display, "intb", 0,
                                 qdev_get_gpio_in(gpio8, 0));
+    qdev_connect_gpio_out_named(display, "touch-power", 0,
+                                qdev_get_gpio_in_named(touch, "power", 0));
+    qdev_connect_gpio_out_named(touch, "chg", 0,
+                                qdev_get_gpio_in_named(display, "touch-chg", 0));
 }
 
 static void sync3_init(MachineState *machine)
