@@ -100,7 +100,7 @@
 #define TRANSFER_STATUS         0x100
 
 #define SYNC_OBJECT_SIZE      24
-#define MAX_WAITING           16        /* contexts with a command held back */
+#define MAX_KICKED            16        /* contexts with kicks to answer */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rSgxState, VP4R_SGX)
 
@@ -112,8 +112,8 @@ struct Vp4rSgxState {
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
     uint32_t client_pd;                 /* of the command being run */
-    /* hardware contexts whose next command waits for a sync object */
-    uint32_t waiting[MAX_WAITING], waiting_kick[MAX_WAITING];
+    /* client contexts, their kind of kick, and how many are not answered */
+    uint32_t kicked[MAX_KICKED], kick_kind[MAX_KICKED], kicks[MAX_KICKED];
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
@@ -492,23 +492,27 @@ static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
 }
 
 /*
- * Work through the commands a client has queued in the circular buffer of a
- * hardware render or transfer context. False if the next one has to wait.
+ * Answer the kicks of a hardware render or transfer context from the circular
+ * buffer its client queues commands in, one command each. A command is in the
+ * buffer before what it reads is: the client writes a texture's data to its
+ * staging buffer after moving the write offset, and then kicks. So one without
+ * a kick of its own is left alone.
  */
-static bool sgx_client_queue(Vp4rSgxState *s, uint32_t context, uint32_t kick,
-                             bool *worked)
+static void sgx_client_queue(Vp4rSgxState *s, int slot, bool *worked)
 {
+    uint32_t context = s->kicked[slot];
+    bool transfer = s->kick_kind[slot] == KICK_TRANSFER;
     uint32_t base = sgx_ldl(s, context + CONTEXT_CCB);
     uint32_t ctl = sgx_ldl(s, context + CONTEXT_CCB_CTL);
     uint32_t write = sgx_ldl(s, ctl), read = sgx_ldl(s, ctl + 4);
 
     s->client_pd = sgx_ldl(s, context + CONTEXT_PD) & ~0xfffu;
-    for (int n = 0; read != write && n < 256; n++) {
-        uint32_t size = kick == KICK_TRANSFER ? sgx_transfer(s, base + read)
-                                              : sgx_render(s, base + read);
+    while (s->kicks[slot] && read != write) {
+        uint32_t size = transfer ? sgx_transfer(s, base + read)
+                                 : sgx_render(s, base + read);
 
         if (!size) {
-            return false;
+            return;                     /* it has to wait for another */
         }
         if (size > 0x1000) {
             qemu_log_mask(LOG_GUEST_ERROR, "sgx: bad command size 0x%x\n",
@@ -518,52 +522,49 @@ static bool sgx_client_queue(Vp4rSgxState *s, uint32_t context, uint32_t kick,
             read = (read + size) & (CLIENT_CCB_SIZE - 1);
         }
         sgx_stl(s, ctl + 4, read);
+        s->kicks[slot]--;
         *worked = true;
     }
-    return true;
+    if (s->kicks[slot]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sgx: context 0x%08x: %u kicks without "
+                      "a command\n", context, s->kicks[slot]);
+        s->kicks[slot] = 0;
+    }
 }
 
-/* Keep a context whose command waits, or forget one that no longer does. */
-static void sgx_set_waiting(Vp4rSgxState *s, uint32_t context, uint32_t kick,
-                            bool waits)
+static void sgx_kick(Vp4rSgxState *s, uint32_t context, uint32_t kind,
+                     bool *worked)
 {
     int slot = -1;
 
-    for (int i = 0; i < MAX_WAITING; i++) {
-        if (s->waiting[i] == context) {
+    for (int i = 0; i < MAX_KICKED; i++) {
+        if (s->kicks[i] && s->kicked[i] == context) {
             slot = i;
             break;
         }
-        if (!s->waiting[i] && slot < 0) {
+        if (!s->kicks[i] && slot < 0) {
             slot = i;
         }
     }
     if (slot < 0) {
         qemu_log_mask(LOG_UNIMP, "sgx: too many waiting contexts\n");
-    } else if (waits) {
-        if (s->waiting[slot] != context) {
-            qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
-        }
-        s->waiting[slot] = context;
-        s->waiting_kick[slot] = kick;
-    } else if (s->waiting[slot] == context) {
-        s->waiting[slot] = 0;
+        return;
     }
-}
-
-static void sgx_run_context(Vp4rSgxState *s, uint32_t context, uint32_t kick,
-                            bool *worked)
-{
-    sgx_set_waiting(s, context, kick,
-                    !sgx_client_queue(s, context, kick, worked));
+    s->kicked[slot] = context;
+    s->kick_kind[slot] = kind;
+    s->kicks[slot]++;
+    sgx_client_queue(s, slot, worked);
+    if (s->kicks[slot]) {
+        qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
+    }
 }
 
 /* The driver kicks again (PROCESS_QUEUES) when the CPU has finished with one */
 static void sgx_retry_waiting(Vp4rSgxState *s, bool *worked)
 {
-    for (int i = 0; i < MAX_WAITING; i++) {
-        if (s->waiting[i]) {
-            sgx_run_context(s, s->waiting[i], s->waiting_kick[i], worked);
+    for (int i = 0; i < MAX_KICKED; i++) {
+        if (s->kicks[i]) {
+            sgx_client_queue(s, i, worked);
         }
     }
 }
@@ -585,7 +586,7 @@ static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
         break;
     case KICK_TRANSFER:
     case KICK_TA:
-        sgx_run_context(s, cmd[3], cmd[0], worked);
+        sgx_kick(s, cmd[3], cmd[0], worked);
         break;
     case KICK_CLEANUP:
         /* nothing is ever in use here; the driver polls for this */
@@ -696,8 +697,9 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32(ccb_ctl, Vp4rSgxState),
         VMSTATE_UINT32(edm_tasks, Vp4rSgxState),
         VMSTATE_UINT32(captures, Vp4rSgxState),
-        VMSTATE_UINT32_ARRAY(waiting, Vp4rSgxState, MAX_WAITING),
-        VMSTATE_UINT32_ARRAY(waiting_kick, Vp4rSgxState, MAX_WAITING),
+        VMSTATE_UINT32_ARRAY(kicked, Vp4rSgxState, MAX_KICKED),
+        VMSTATE_UINT32_ARRAY(kick_kind, Vp4rSgxState, MAX_KICKED),
+        VMSTATE_UINT32_ARRAY(kicks, Vp4rSgxState, MAX_KICKED),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -708,7 +710,7 @@ static void sgx_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->pd = s->ccb = 0;
-    memset(s->waiting, 0, sizeof(s->waiting));
+    memset(s->kicks, 0, sizeof(s->kicks));
     qemu_set_irq(s->irq, 0);
 }
 
