@@ -45,7 +45,12 @@ args=(
     -M "sync3,variant=${VARIANT:-3}"
     -drive "$drive"
     -display "$display"
-    -serial "file:$LOGS/console.log"
+    -serial "file:$LOGS/console.log"        # UART3: loader and boot messages
+    -serial "file:$LOGS/uart1.log"
+    -serial "file:$LOGS/console2.log"       # UART2: /dev/console later on
+    -serial "file:$LOGS/uart4.log"
+    -serial "file:$LOGS/uart5.log"          # Bluetooth HCI
+    -serial "file:$LOGS/uart6.log"
     -monitor "unix:$LOGS/monitor.sock,server=on,wait=off"
 )
 if [ "${TRACE:-0}" = 1 ]; then
@@ -56,5 +61,5 @@ if [ "${GDB:-0}" = 1 ]; then
     echo "GDB: waiting on 127.0.0.1:${GDB_PORT:-1234}"
 fi
 
-echo "console: $LOGS/console.log"
+echo "console: $LOGS/console.log, then $LOGS/console2.log"
 exec "$QEMU" "${args[@]}" "$@"
