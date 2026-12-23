@@ -2,6 +2,9 @@
 
 Harman-manufactured 8.4-inch units that replaced the Delphi RE2/RB5. Same i.MX53 SoC across all three; VP3 lacks nav, VP4 has nav, VPR4 is the EU/ROW variant of VP4.
 
+> A VP4 firmware (18.45.01 NA) runs in QEMU: [src/uconnect-vp4](../../src/uconnect-vp4/README.md). It is built for a
+> TI OMAP3730 board with a 640x480 screen and a Marvell 88W8688, which differs from the tables below.
+
 ## VP3 (RA3) — 8.4-inch, No Navigation
 
 | Spec | Value |

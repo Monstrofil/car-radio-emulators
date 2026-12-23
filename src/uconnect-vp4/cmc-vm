@@ -1,0 +1,88 @@
+#!/bin/bash
+# Run the Harman VP4 (CMC) radio firmware in QEMU.
+#
+#   cmc-vm create UPDATE_DIR [mkemmc options]   make NAND, eMMC and FRAM images from an unpacked
+#                                               update (the folder with installer/ primary/ secondary/)
+#   cmc-vm run [-n] [qemu options]              start; -n discards all changes at exit
+#   cmc-vm shot FILE.png                        save the picture of the running radio
+#   cmc-vm touch X Y                            touch the 640x480 screen for a moment
+#   cmc-vm key-off | key-on                     ignition
+#   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
+#   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
+#
+# CMC_VM       folder of the images     (emu/uconnect-vp4/vm)
+# CMC_QEMU     qemu-system-arm          (what build.sh made, else emu/uconnect-vp4/vm/native/qemu)
+# QNX_SDK, QNX_LIBS   for create: QNX SDK and 32-bit libraries for its mkqnx6fsimg
+# CMC_DISPLAY  QEMU display             (a window; without a desktop vnc=127.0.0.1:5, port 5905)
+# CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
+set -e
+here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
+vm=${CMC_VM:-$root/emu/uconnect-vp4/vm}
+qemu=$root/emu/uconnect-vp4/vm/qemu/build/qemu-system-arm
+[ -x "$qemu" ] || qemu=$root/emu/uconnect-vp4/vm/native/qemu
+qemu=${CMC_QEMU:-$qemu}
+sock=${XDG_RUNTIME_DIR:-/tmp}/cmc-vm        # sockets do not work on a Windows drive
+
+talk() {        # talk SOCKET LINE [prompt]
+    python3 -I - "$@" <<'P'
+import re, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+def answer():
+    b = b""
+    while not b.endswith(b"(qemu) "):
+        d = s.recv(65536)
+        if not d: break
+        b += d
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", b.decode(errors="replace")).replace("\r", "")
+if len(sys.argv) > 3:
+    answer()
+s.sendall(sys.argv[2].encode() + b"\n")
+if len(sys.argv) > 3:
+    print(answer().partition("\n")[2].replace("(qemu) ", "").rstrip())
+P
+}
+monitor() { talk "$sock.mon" "$1" prompt; }
+
+cmd=${1:-help}; shift || true
+case $cmd in
+create)
+    up=$(cd "$1" && pwd); shift; mkdir -p "$vm"
+    ifs=$up/primary/usr/share/IFS
+    cp "$ifs/nand-ipl-omap3730cmc.bin" "$vm/ipl.bin"
+    python3 "$here/mknand.py" --ipl "$ifs/nand-ipl-omap3730cmc.bin" --ifs "$ifs/ifs-cmc.bin" \
+        --postinstall "$up/primary/etc/system_etfs_postinstall.txt" "$vm/nand.img"
+    python3 "$here/mkemmc.py" --update "$up" --sdk "${QNX_SDK:?set QNX_SDK}" \
+        --host-libs "${QNX_LIBS:?set QNX_LIBS}" "$@" "$vm/emmc.qcow2"
+    [ -f "$vm/fram.img" ] || python3 "$here/mkfram.py" "$vm/fram.img"
+    ls -la "$vm"/*.img "$vm"/*.qcow2 ;;
+run)
+    snap=; [ "$1" = -n ] && { snap=,snapshot=on; shift; }
+    if [ -z "$CMC_DISPLAY" ]; then
+        CMC_DISPLAY=vnc=127.0.0.1:5
+        [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
+    fi
+    echo "screen: $CMC_DISPLAY   console: this terminal, Ctrl-A X quits" >&2
+    exec "$qemu" -M harman-cmc -bios "$vm/ipl.bin" \
+        -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
+        -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
+        -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
+        -name "Uconnect VP4" -display "$CMC_DISPLAY" -serial mon:stdio -parallel none \
+        -monitor unix:"$sock.mon",server=on,wait=off \
+        -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
+        -accel tcg,tb-size=256 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" "$@" ;;
+shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
+touch)
+    python3 -I - "$sock.ioc" "$1" "$2" <<'P'
+import socket, struct, sys, time
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); x, y = map(int, sys.argv[2:])
+raw = struct.pack("<HH", 0x40 + x * 0xf58 // 639, 0x80 + y * 0xee0 // 479)
+s.sendall(b"3 01" + raw.hex().encode() + b"\n"); time.sleep(0.15)
+s.sendall(b"3 0100000000\n"); time.sleep(0.1)
+P
+    ;;
+key-on) talk "$sock.ioc" "2 0201000300000300000004" ;;
+key-off) talk "$sock.ioc" "2 0201000100000300000001" ;;
+ipc) talk "$sock.ioc" "$1" ;;
+monitor) monitor "$1" ;;
+*) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+esac

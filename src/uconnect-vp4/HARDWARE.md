@@ -1,0 +1,86 @@
+# Emulated hardware
+
+What the QEMU machine `harman-cmc` implements of the Harman CMC board (Uconnect VP4), as of 2026-12-23
+with firmware 18.45.01 NA. Part names of the real board come from the firmware (`gpio.conf`, `boot.sh`,
+driver command lines), not from a board inspection.
+
+- **Tested**: seen working in the running radio.
+- **Used**: the firmware boots and runs on it, but it was not tested by itself.
+- **Written, not tested**: code exists; nothing exercised it.
+- **Stub**: registers can be read and written, nothing happens.
+- **Missing**: no answer, as if the chip was not fitted.
+
+## Implemented
+
+| Hardware | State | Notes |
+|---|---|---|
+| CPU: OMAP3730, Cortex-A8 | Tested | QEMU's own core. Not cycle accurate |
+| RAM | Tested | 512 MiB set in the model; the size on the real board is not recovered |
+| Boot ROM | Tested | small stand-in that starts the IPL in SRAM; no boot device search |
+| Interrupt controller, 11 timers | Tested | |
+| Clocks and power (PRCM) | Used | enough for the drivers; no real power saving |
+| System DMA | Tested | descriptor lists are not done |
+| UART3, console | Tested | both directions |
+| UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
+| GPIO, 6 banks | Used | the V850 lines are wired; resets and LEDs go nowhere |
+| I2C, 3 buses | Tested | only the FRAM and the voltage chip answer |
+| SPI, 4 controllers | Tested | only SPI3 (V850) has a device |
+| NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
+| eMMC, 16 GiB | Tested | |
+| SD card slot | Written, not tested | `-drive if=sd,index=1` |
+| FRAM, 8 KiB | Tested | filled with an invented identity by `mkfram.py` |
+| Core voltage chip | Used | stores its registers only |
+| LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. No brightness or backlight |
+| SGX530 graphics, 2D | in part | copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
+| Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
+| USB host (EHCI) | Tested | a USB stick, hot plugged. High-speed devices only were tried |
+| V850 controller ("IOC") | in part | see below |
+
+### V850 messages
+
+The V850 connects the radio to the car. The link itself works on all channels; the content is implemented
+only for these:
+
+| Channel | Use | State |
+|---|---|---|
+| 0, 1 | flow control, watchdog | Tested |
+| 2 | ignition, power mode, anti-theft state | Tested (`key-on`, `key-off`) |
+| 3 | touch | Tested |
+| 4 boot mode and reset, 5 GPS and dead reckoning, 6 CAN, 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+
+Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
+
+## Not implemented
+
+| Hardware | State | What you see |
+|---|---|---|
+| CAN and vehicle data: speed, temperatures, climate, steering wheel and faceplate buttons, camera trigger | Missing | temperatures `--`, climate off; buttons do nothing |
+| Vehicle configuration in FRAM | blank | the radio does not know the car model or its options |
+| Audio output and microphone (McBSP) | Stub | no sound |
+| Sigma DSP and amplifier | Missing | tone and volume have no effect |
+| C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
+| AM/FM tuner (Silicon Labs) | Missing | the tuner screen works, no stations; presets are not stored |
+| HD Radio / second DAB receiver | Missing | |
+| SiriusXM / DAB receiver | Missing | the menus open, no channels |
+| Bluetooth and Wi-Fi (Marvell 8688) | Missing | phone page stays at "Hands-Free System Loading" |
+| Cellular modem | Missing | no online services |
+| GPS receiver, gyro | Missing | no position |
+| Rear camera and video input | Missing | |
+| Apple authentication chip | Missing | iPhone and iPod functions cannot work |
+| SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log` with `CMC_LOG=unimp`, not drawn: 3D maps would stay blank |
+| USB OTG port, device mode | Stub | always shows an empty port |
+| Network | Missing | no interface but loopback. USB network adapters were not tried |
+| Date and time after power off | Missing | the clock starts at 12:00 at each start |
+| Other I2C chips | Missing | the firmware asks at 0x62 and 0x63 all the time (probably the Silicon Labs tuners), rarely at 0x21 and 0x17 (not identified) |
+| OMAP watchdog | Stub | a hung system is not reset |
+| Reset by software | Written, not tested | |
+| Reset by the V850, deep sleep | Missing | |
+
+## What this means for modifications
+
+- **Good to test here:** HMI screens and themes, Lua and native services, boot scripts, settings and
+  databases, files on USB.
+- **Needs the real radio:** anything with sound, reception, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
+  timing or speed, and installing an update.
+
+Open work, with unfinished drafts for sound, 2D modes, Wi-Fi and Bluetooth: `TODO.md`.

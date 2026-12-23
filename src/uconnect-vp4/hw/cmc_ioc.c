@@ -1,0 +1,343 @@
+/*
+ * The V850 companion controller ("IOC") of the Harman CMC board, seen from the SPI link that
+ * dev-ipc drives. It owns ignition, buttons, CAN and power in the real unit; here it runs the link
+ * and leaves the message contents to the host.
+ *
+ * Link, recovered from dev-ipc 6.5.0 (byte wide SPI, two GPIO lines, falling edges):
+ *   5e              start of communication
+ *   a2 N            the host announces N bytes          -> ACK
+ *   ch data...      those N bytes                       -> ACK
+ *   (REQ)           the IOC has a message
+ *   a1 00           the host asks for it                -> ACK
+ *   <- a1 N         size, 0 for none                    -> ACK
+ *   <- ch data...   those N bytes                       -> ACK
+ * Channel 0 is flow control: version, channel count, then per channel bit 7 = may send and the
+ * number of clients. Channel 1 is the watchdog and has no data.
+ *
+ * Channel 2 is the power state, in the order of onoff/main.lua: interface version (2), wake-up
+ * reason (1 CAN), battery connect (0 normal), ignition (0 lock 1 off 2 accessory 3 on 4 start),
+ * shutdown request, immediate shutdown request, anti-theft state (3 unlocked), anti-theft counter,
+ * voltage event, lock time, power mode (1 standby 4 full operation). It is sent when the radio
+ * opens or writes the channel, by default with the ignition on. A channel 2 message from the host
+ * replaces it.
+ *
+ * Channel 3 is the touch panel, 01 and the raw x and y as 16 bit numbers, both 0 when released
+ * (libmtouch-cmc.so). The display's pointer drives it.
+ *
+ * chardev: text, one message per line, "<channel> <hex bytes>". Lines starting with ">" are what
+ * the radio sent; a line without it, written by the host, is delivered to the radio.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "chardev/char-fe.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
+#include "hw/ssi/ssi.h"
+#include "ui/console.h"
+#include "ui/input.h"
+#include "omap3.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(CmcIoc, CMC_IOC)
+
+#define QUEUE 64
+#define ACK_NS 20000
+#define REQ_NS 100000
+
+typedef struct { uint8_t len, d[255]; } IocMsg;         /* len counts channel and data */
+
+struct CmcIoc {
+    SSIPeripheral parent;
+    CharBackend chr;
+    qemu_irq req, ack;                                  /* active low */
+    QEMUTimer *ack_timer, *req_timer;
+    enum { IDLE, TX_LEN, TX_DATA, RX_ZERO, RX_LEN, RX_DATA } state;
+    bool up;
+    uint32_t pos, need;
+    uint8_t buf[256];
+    IocMsg q[QUEUE];
+    uint32_t head, tail;
+    char line[1024];
+    uint32_t line_len;
+    uint8_t power[12];                                  /* channel and message */
+    uint8_t last[256];                                  /* latest channel 2 message of the radio */
+    uint32_t last_len;
+    int x, y;                                           /* pointer, 0..INPUT_EVENT_ABS_MAX */
+    bool down, sent_down;
+    uint8_t clients;                                    /* flow control byte of channel 2 */
+};
+
+static const uint8_t power_on[12] = { 2, 2, 1, 0, 3, 0, 0, 3, 0, 0, 0, 4 };
+
+static void ioc_kick(CmcIoc *s)
+{
+    if (s->up && s->head != s->tail && !timer_pending(s->req_timer)) {
+        timer_mod(s->req_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REQ_NS);
+    }
+}
+
+static void ioc_req(void *opaque)
+{
+    CmcIoc *s = opaque;
+    if (s->state != IDLE) {
+        ioc_kick(s);
+        return;
+    }
+    qemu_irq_raise(s->req);
+    qemu_irq_lower(s->req);
+}
+
+static void ioc_ack(void *opaque)
+{
+    CmcIoc *s = opaque;
+    qemu_irq_raise(s->ack);
+    qemu_irq_lower(s->ack);
+}
+
+static void ioc_send(CmcIoc *s, const uint8_t *d, int len)
+{
+    if (s->tail - s->head == QUEUE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "cmc-ioc: the radio does not collect its messages\n");
+        return;
+    }
+    s->q[s->tail % QUEUE].len = len;
+    memcpy(s->q[s->tail % QUEUE].d, d, len);
+    s->tail++;
+    ioc_kick(s);
+}
+
+static void ioc_message(CmcIoc *s)
+{
+    g_autoptr(GString) t = g_string_new(NULL);
+    uint8_t clients;
+
+    switch (s->buf[0]) {
+    case 0:
+        /* flow control: same channels, everything may be sent, one client each */
+        clients = s->need > 5 ? s->buf[5] : 0;
+        for (int i = 3; i < s->need; i++) {
+            s->buf[i] = 0x81;
+        }
+        s->up = true;
+        ioc_send(s, s->buf, s->need);
+        if (clients != s->clients) {
+            s->clients = clients;
+            qemu_log_mask(LOG_UNIMP, "ioc channel 2 flow control %02x\n", s->clients);
+            ioc_send(s, s->power, sizeof(s->power));
+        }
+        return;
+    case 1:
+        ioc_send(s, s->buf, 1);
+        return;
+    }
+    if (s->buf[0] == 2 && (s->need != s->last_len || memcmp(s->last, s->buf, s->need))) {
+        /* the radio repeats its state twice a second; answer when it says something new */
+        s->last_len = s->need;
+        memcpy(s->last, s->buf, s->need);
+        ioc_send(s, s->power, sizeof(s->power));
+    }
+    g_string_printf(t, "> %u", s->buf[0]);
+    for (int i = 1; i < s->need; i++) {
+        g_string_append_printf(t, "%s%02x", i == 1 ? " " : "", s->buf[i]);
+    }
+    g_string_append_c(t, '\n');
+    qemu_log_mask(LOG_UNIMP, "ioc %s", t->str);
+    qemu_chr_fe_write_all(&s->chr, (uint8_t *)t->str, t->len);
+}
+
+static uint32_t ioc_transfer(SSIPeripheral *p, uint32_t v)
+{
+    CmcIoc *s = CMC_IOC(p);
+    IocMsg *m = &s->q[s->head % QUEUE];
+    uint8_t r = 0;
+    bool ack = false;
+
+    switch (s->state) {
+    case IDLE:
+        if (v == 0x5e) {
+            s->up = false;
+            s->head = s->tail = 0;
+        } else if (v == 0xa2) {
+            s->state = TX_LEN;
+        } else if (v == 0xa1) {
+            s->state = RX_ZERO;
+        }
+        break;
+    case TX_LEN:
+        s->need = v;
+        s->pos = 0;
+        s->state = v ? TX_DATA : IDLE;
+        ack = true;
+        break;
+    case TX_DATA:
+        s->buf[s->pos++] = v;
+        if (s->pos == s->need) {
+            s->state = IDLE;
+            ack = true;
+            ioc_message(s);
+        }
+        break;
+    case RX_ZERO:
+        s->state = RX_LEN;
+        s->pos = 0;
+        ack = true;
+        break;
+    case RX_LEN:
+        s->need = s->head == s->tail ? 0 : m->len;
+        r = s->pos ? s->need : 0xa1;
+        if (s->pos++) {
+            s->pos = 0;
+            s->state = s->need ? RX_DATA : IDLE;
+            ack = true;
+        }
+        break;
+    case RX_DATA:
+        r = m->d[s->pos++];
+        if (s->pos == s->need) {
+            s->state = IDLE;
+            s->head++;
+            ack = true;
+            ioc_kick(s);
+        }
+        break;
+    }
+    if (ack) {
+        timer_mod(s->ack_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ACK_NS);
+    }
+    return r;
+}
+
+static int ioc_can_receive(void *opaque)
+{
+    return 256;
+}
+
+static void ioc_receive(void *opaque, const uint8_t *b, int n)
+{
+    CmcIoc *s = opaque;
+
+    for (; n--; b++) {
+        if (*b != '\n') {
+            if (s->line_len < sizeof(s->line) - 1) {
+                s->line[s->line_len++] = *b;
+            }
+            continue;
+        }
+        char *p = s->line;
+        uint8_t d[255];
+        int len = 1;
+        s->line[s->line_len] = 0;
+        s->line_len = 0;
+        if (!g_ascii_isdigit(*p)) {
+            continue;
+        }
+        d[0] = strtoul(p, &p, 10);
+        while (len < sizeof(d)) {
+            while (*p == ' ') {
+                p++;
+            }
+            if (!g_ascii_isxdigit(p[0]) || !g_ascii_isxdigit(p[1])) {
+                break;
+            }
+            d[len++] = g_ascii_xdigit_value(p[0]) << 4 | g_ascii_xdigit_value(p[1]);
+            p += 2;
+        }
+        if (d[0] == 2 && len == sizeof(s->power)) {
+            memcpy(s->power, d, len);
+        }
+        if (d[0] > 1) {
+            ioc_send(s, d, len);
+        }
+    }
+}
+
+/* the range that the driver maps to the 640x480 screen when it has no calibration */
+#define TOUCH(v, lo, hi) ((lo) + (v) * ((hi) - (lo)) / INPUT_EVENT_ABS_MAX)
+
+static void ioc_pointer(DeviceState *dev, QemuConsole *con, InputEvent *evt)
+{
+    CmcIoc *s = CMC_IOC(dev);
+    if (evt->type == INPUT_EVENT_KIND_ABS) {
+        InputMoveEvent *m = evt->u.abs.data;
+        *(m->axis == INPUT_AXIS_X ? &s->x : &s->y) = m->value;
+    } else if (evt->u.btn.data->button == INPUT_BUTTON_LEFT) {
+        s->down = evt->u.btn.data->down;
+    }
+}
+
+static void ioc_pointer_sync(DeviceState *dev)
+{
+    CmcIoc *s = CMC_IOC(dev);
+    uint8_t m[6] = { 3, 1 };
+
+    if (!s->up || (!s->down && !s->sent_down) ||
+        (s->down && s->sent_down && s->tail - s->head > 4)) {
+        return;                                         /* nothing to say, or moving too fast */
+    }
+    if (s->down) {
+        stw_le_p(m + 2, TOUCH(s->x, 0x40, 0xf98));
+        stw_le_p(m + 4, TOUCH(s->y, 0x80, 0xf60));
+    }
+    s->sent_down = s->down;
+    ioc_send(s, m, sizeof(m));
+}
+
+static const QemuInputHandler ioc_touch = {
+    .name = "CMC touch panel",
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .event = ioc_pointer,
+    .sync = ioc_pointer_sync,
+};
+
+static void ioc_realize(SSIPeripheral *p, Error **errp)
+{
+    CmcIoc *s = CMC_IOC(p);
+
+    s->ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_ack, s);
+    s->req_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_req, s);
+    qdev_init_gpio_out_named(DEVICE(s), &s->req, "req", 1);
+    qdev_init_gpio_out_named(DEVICE(s), &s->ack, "ack", 1);
+    qemu_chr_fe_set_handlers(&s->chr, ioc_can_receive, ioc_receive, NULL, NULL, s, NULL, true);
+    qemu_input_handler_register(DEVICE(s), &ioc_touch);
+}
+
+static void ioc_reset(DeviceState *dev)
+{
+    CmcIoc *s = CMC_IOC(dev);
+    s->state = IDLE;
+    s->up = false;
+    s->head = s->tail = 0;
+    s->clients = 0;
+    s->last_len = 0;
+    s->down = s->sent_down = false;
+    memcpy(s->power, power_on, sizeof(s->power));
+    timer_del(s->ack_timer);
+    timer_del(s->req_timer);
+}
+
+static const Property ioc_props[] = {
+    DEFINE_PROP_CHR("chardev", CmcIoc, chr),
+};
+
+static void ioc_class_init(ObjectClass *oc, void *data)
+{
+    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(oc);
+    k->realize = ioc_realize;
+    k->transfer = ioc_transfer;
+    k->cs_polarity = SSI_CS_NONE;
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), ioc_reset);
+    device_class_set_props(DEVICE_CLASS(oc), ioc_props);
+}
+
+static const TypeInfo ioc_types[] = {
+    {
+        .name = TYPE_CMC_IOC, .parent = TYPE_SSI_PERIPHERAL,
+        .instance_size = sizeof(CmcIoc), .class_init = ioc_class_init,
+    },
+};
+DEFINE_TYPES(ioc_types)

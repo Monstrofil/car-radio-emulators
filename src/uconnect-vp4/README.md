@@ -1,0 +1,100 @@
+# The Harman VP4 (CMC board) radio in QEMU
+
+A QEMU 10.0 machine, `harman-cmc`, that boots the unmodified VP4 firmware (tested with 18.45.01 NA):
+IPL from NAND, QNX 6.5, all services, and the Uconnect HMI with a working touch screen.
+
+## Run it
+
+```
+cd src/uconnect-vp4
+./cmc-vm run            # the terminal is the radio's serial console; Ctrl-A X quits
+```
+
+The radio's screen opens in a window (WSLg or a Linux desktop; it may be resized). The mouse is the finger.
+Closing the window switches the radio off hard. For VNC instead, set `CMC_DISPLAY=vnc=127.0.0.1:5` (port 5905).
+The splash comes after half a minute, the HMI in about two minutes on a busy PC.
+Settings are kept if you do `key-off` and wait half a minute before quitting; `run -n` throws all changes away. From another terminal:
+
+```
+./cmc-vm shot radio.png       ./cmc-vm touch 230 435
+./cmc-vm key-off              ./cmc-vm key-on
+./cmc-vm monitor 'drive_add 0 if=none,id=stick,format=raw,file=/path/usb.img'
+./cmc-vm monitor 'device_add usb-storage,id=u1,drive=stick'      # USB stick: /fs/usb0
+```
+
+The images (`nand.img`, `emmc.qcow2`, `fram.img`), QEMU and everything else made from the firmware are in
+`emu/uconnect-vp4/`, outside git: this repository holds no firmware. You need your own update package,
+unpacked, and a QNX SDK (for `mkqnx6fsimg`). To make the images, with a fresh radio state:
+
+```
+E=../../emu/uconnect-vp4
+export QNX_SDK=$E/qnx/qnx660-sdk QNX_LIBS=$E/qnx/qnx-host-libs
+rm -f $E/vm/fram.img
+./cmc-vm create $E/update        # the folder with installer/ primary/ secondary/
+```
+
+After a change in `hw/`, `./build.sh` builds QEMU (it lists the packages it needs).
+
+## Try a modification
+
+Make a folder that mirrors the card and pass it with `--overlay`; it adds to or replaces the stock files:
+
+```
+mymod/mmc0/app/share/hmi_rov/...      -> /fs/mmc0/app/share/hmi_rov/...   (mmc0 = apps, HMI; mmc1 = xlets)
+CMC_VM=../../emu/uconnect-vp4/vm-mod ./cmc-vm create UPDATE_DIR --no-speech --overlay mymod
+CMC_VM=../../emu/uconnect-vp4/vm-mod ./cmc-vm run
+```
+
+**Root shell:** `--overlay examples/debug-shell` gives a `cmc#` prompt on the console. It uses a developer
+hook of the stock `boot.sh` (`/fs/mmc0/debugAudioPAL`). The shell shares the console with boot messages.
+Keep such a machine in its own folder, for example `CMC_VM=../../emu/uconnect-vp4/vm-debug`.
+`sloginfo -w >/tmp/log` in it shows what the services and the HMI (`flqnx`) do. Many usual tools
+(`sed`, `head`, `wc`) are not on the radio.
+
+Files in the IFS (`/bin`, `/usr/bin`, `/etc`, `boot.sh`) are in `ifs-cmc.bin` on NAND, not on the card.
+An overlay cannot change them: rebuild the IFS and pass it to `mknand.py --ifs`. Not tried yet.
+
+A change that works here is not proof that it is safe on the car's radio. Nothing here tests the
+update package signature, the V850 or the real NAND.
+
+## What is emulated
+
+The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
+
+| Part | State |
+|---|---|
+| OMAP3730 CPU, interrupts, timers, DMA, clocks, GPIO, I2C, UART | works |
+| NAND with ECC, ETFS on it | works; `mknand.py` formats ETFS and makes the installer's folders |
+| eMMC, 4 partitions | works |
+| FRAM | works; `mkfram.py` writes an invented product id, serial and part number |
+| Display, SGX530 2D | works, by recognising the driver's 2D programs. 3D is not emulated |
+| Touch | works (mouse, `cmc-vm touch`) |
+| V850 | ignition (key-off can take more than 15 s to blank the screen), power mode, touch. Everything else through `cmc-vm ipc 'CHANNEL HEX'`; the radio's messages are in `ioc.log` |
+| USB host | works: stick mounted and indexed by the media engine |
+| Serial console | works both ways |
+| CAN / vehicle data | none: temperatures show `--`, climate is off, the vehicle configuration is blank |
+| Audio, DSP, tuner, SiriusXM, HD | no sound, no reception; the screens work, but holding a preset did not store it |
+| Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
+
+Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
+
+## Speed
+
+Emulation of the CPU sets the pace; other work on the PC slows it down directly. `qemu.log` holds only errors by
+default: `CMC_LOG=unimp,guest_errors` is for work on `hw/` and slows the radio. `apply.sh` also patches QEMU's
+SD card (`sd-read-ahead.patch`): 64 KiB host reads instead of 512 bytes. The radio never becomes quite idle,
+because the firmware keeps asking for the tuner that is not there. Under WSL keep the images on a Linux drive,
+not on a Windows one.
+
+Open work and unfinished drafts: `TODO.md`. What is emulated: `HARDWARE.md`.
+
+## Facts found on the way
+
+- In firmware 18.45.01 the board is a TI OMAP3730 (Cortex-A8, SGX530) with a 640x480 screen and a Marvell 88W8688 for
+  Wi-Fi and Bluetooth. `docs/uconnect/vp3-vp4-vpr4-harman.md` names other parts (i.MX53, 800x480, BCM4330);
+  that was not reconciled.
+- Blank FRAM gives an endless "Loading...": without a `productid` `variant export` prints nothing, and
+  `hmiGateway` (HMI to D-Bus bridge) dies in `strlen(getenv(...))`.
+- FRAM fields (`fram.conf`) are followed by a CRC-16/CCITT-FALSE, little endian.
+- `/usr/var` is a link into ETFS. If `/fs/etfs/usr/var` is missing, `qdb` does not start and nothing is saved.
+- The ETFS format is in `mknand.py`, the V850 messages at the top of `hw/cmc_ioc.c`.

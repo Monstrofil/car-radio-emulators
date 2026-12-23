@@ -1,0 +1,1108 @@
+/*
+ * OMAP3730 data movers: SDMA, HSMMC, I2C and McSPI.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/main-loop.h"
+#include "qapi/error.h"
+#include "exec/address-spaces.h"
+#include "hw/i2c/i2c.h"
+#include "hw/sd/sd.h"
+#include "hw/ssi/ssi.h"
+#include "omap3.h"
+
+/* ------------------------------------------------------------------ SDMA */
+
+#define SDMA_CHANNELS 32
+
+typedef struct SdmaChan {
+    uint32_t ccr, clnk, cicr, csr, csdp, cen, cfn, cssa, cdsa;
+    int32_t csei, csfi, cdei, cdfi;
+    uint32_t color, cdp, cndp;
+    /* running transfer */
+    uint32_t src, dst, elem, frame;
+} SdmaChan;
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sdma, OMAP3_SDMA)
+struct Omap3Sdma {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    qemu_irq irq[4];
+    QEMUBH *bh;
+    uint32_t irqstatus[4], irqenable[4], sysconfig, gcr;
+    SdmaChan ch[SDMA_CHANNELS];
+    bool drq[OMAP3_NUM_DREQ];
+    bool running, rescan;
+};
+
+static void sdma_kick(Omap3Sdma *s);
+
+static void sdma_irq(Omap3Sdma *s)
+{
+    for (int i = 0; i < 4; i++) {
+        qemu_set_irq(s->irq[i], !!(s->irqstatus[i] & s->irqenable[i]));
+    }
+}
+
+static void sdma_event(Omap3Sdma *s, int n, uint32_t ev)
+{
+    SdmaChan *c = &s->ch[n];
+    c->csr |= ev;
+    if (ev & c->cicr) {
+        for (int i = 0; i < 4; i++) {
+            s->irqstatus[i] |= 1u << n;
+        }
+        sdma_irq(s);
+    }
+}
+
+static int sdma_sync(const SdmaChan *c)
+{
+    return (c->ccr & 0x1f) | ((c->ccr >> 14) & 0x60);
+}
+
+static void sdma_enable(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+    c->src = c->cssa;
+    c->dst = c->cdsa;
+    c->elem = c->frame = 0;
+    c->ccr |= 1 << 7;
+}
+
+/* Step an address after one element; mode: 0 const, 1 post-inc, 2 single, 3 double index */
+static uint32_t sdma_step(uint32_t a, int mode, int es, int32_t ei, int32_t fi, bool eof)
+{
+    switch (mode) {
+    case 1: return a + es;
+    case 2: return a + es + ei - 1;
+    case 3: return a + es + (eof ? fi : ei) - 1;
+    }
+    return a;
+}
+
+/*
+ * Linked list mode (OMAP36xx): load the next type 1 descriptor. Words: next, CEN, source,
+ * destination, CICR:CFN, CSEI:CDEI, CDFI, CSFI, -, CSDP, CLNK, CCR.
+ */
+static bool sdma_next_descriptor(Omap3Sdma *s, SdmaChan *c)
+{
+    uint32_t d[8];
+
+    if (((c->cdp >> 8) & 3) != 1 || c->cndp >= 0xfffffffc || !c->cndp) {
+        return false;
+    }
+    if (((c->cdp >> 4) & 7) != 1) {
+        qemu_log_mask(LOG_UNIMP, "omap3-sdma: descriptor type %d\n", (c->cdp >> 4) & 7);
+        return false;
+    }
+    cpu_physical_memory_read(c->cndp, d, sizeof(d));
+    for (int i = 0; i < 8; i++) {
+        d[i] = le32_to_cpu(d[i]);
+    }
+    c->cndp = d[0];
+    c->cen = d[1] & 0xffffff;
+    c->cssa = c->src = d[2];
+    c->cdsa = c->dst = d[3];
+    c->cfn = d[4] & 0xffff;
+    c->cicr = d[4] >> 16;
+    c->csei = (int16_t)(d[5] >> 16);
+    c->cdei = (int16_t)d[5];
+    c->cdfi = d[6];
+    c->csfi = d[7];
+    c->elem = c->frame = 0;
+    return true;
+}
+
+static void sdma_finish(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+    if (((c->cdp >> 8) & 3) == 1) {
+        if (sdma_next_descriptor(s, c)) {
+            sdma_event(s, n, 1 << 5);
+            return;
+        }
+        sdma_event(s, n, 1 << 14);      /* end of super block */
+    }
+    c->ccr &= ~((1 << 7) | (1 << 9) | (1 << 10));
+    sdma_event(s, n, 1 << 5);           /* end of block */
+    if (c->clnk & (1 << 15)) {
+        sdma_enable(s, c->clnk & 0x1f);
+        qemu_bh_schedule(s->bh);        /* a chain may be endless: let the guest run */
+    }
+}
+
+/* Move up to count elements. Returns false when the block is complete. */
+static bool sdma_move(Omap3Sdma *s, int n, uint32_t count)
+{
+    SdmaChan *c = &s->ch[n];
+    int es = 1 << MIN(c->csdp & 3, 2);
+    int sm = (c->ccr >> 12) & 3, dm = (c->ccr >> 14) & 3;
+    uint8_t buf[4096];
+
+    while (count) {
+        uint32_t run = 1;
+
+        if (!c->cen || !c->cfn) {
+            sdma_finish(s, n);
+            return false;
+        }
+        run = MIN(count, c->cen - c->elem);
+        if (sm == 1 && dm == 1) {               /* plain memory copy */
+            run = MIN(run, sizeof(buf) / es);
+            cpu_physical_memory_read(c->src, buf, run * es);
+            cpu_physical_memory_write(c->dst, buf, run * es);
+            c->src += run * es;
+            c->dst += run * es;
+            c->elem += run;
+        } else if (sm == 0 && dm == 1 && !(c->ccr & (1 << 16))) {   /* FIFO to memory */
+            run = MIN(run, sizeof(buf) / es);
+            for (uint32_t i = 0; i < run; i++) {
+                cpu_physical_memory_read(c->src, buf + i * es, es);
+            }
+            cpu_physical_memory_write(c->dst, buf, run * es);
+            c->dst += run * es;
+            c->elem += run;
+        } else {
+            for (uint32_t i = 0; i < run; i++) {
+                bool eof = c->elem + 1 == c->cen;
+                if (c->ccr & (1 << 16)) {
+                    memcpy(buf, &c->color, 4);
+                } else {
+                    cpu_physical_memory_read(c->src, buf, es);
+                }
+                cpu_physical_memory_write(c->dst, buf, es);
+                c->src = sdma_step(c->src, sm, es, c->csei, c->csfi, eof);
+                c->dst = sdma_step(c->dst, dm, es, c->cdei, c->cdfi, eof);
+                c->elem++;
+            }
+        }
+        count -= run;
+        if (c->elem == c->cen) {
+            c->elem = 0;
+            c->frame++;
+            sdma_event(s, n, 1 << 3);           /* end of frame */
+            if (c->frame == c->cfn) {
+                sdma_finish(s, n);
+                return c->ccr & (1 << 7);       /* still on: next descriptor */
+            }
+        }
+    }
+    return true;
+}
+
+static void sdma_channel(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+    int sync = sdma_sync(c);
+    int fs = extract32(c->ccr, 5, 1), bs = extract32(c->ccr, 18, 1);
+    uint32_t unit = 1;
+
+    if (!(c->ccr & (1 << 7))) {
+        return;
+    }
+    if (!sync) {
+        sdma_move(s, n, UINT32_MAX);
+        return;
+    }
+    if (fs && bs) {             /* packet: size held by the frame index of the peripheral side */
+        unit = (extract32(c->ccr, 24, 1) ? c->csfi : c->cdfi) & 0xffff;
+    } else if (fs) {
+        unit = c->cen;
+    } else if (bs) {
+        unit = c->cen * c->cfn;
+    }
+    /* The peripheral drops its request once it has no data (or room) left. */
+    while (sync < OMAP3_NUM_DREQ && s->drq[sync]) {
+        if (!sdma_move(s, n, MAX(unit, 1))) {
+            break;
+        }
+    }
+}
+
+/*
+ * Transfers run inside the register access that starts them, not in the main loop: drivers wait
+ * for every NAND page, and a busy host wakes the main loop late.
+ */
+static void sdma_kick(Omap3Sdma *s)
+{
+    s->rescan = true;
+    if (s->running) {
+        return;
+    }
+    s->running = true;
+    while (s->rescan) {
+        s->rescan = false;
+        for (int n = 0; n < SDMA_CHANNELS; n++) {
+            sdma_channel(s, n);
+        }
+    }
+    s->running = false;
+}
+
+static void sdma_bh(void *opaque)
+{
+    sdma_kick(opaque);
+}
+
+static void sdma_request(void *opaque, int n, int level)
+{
+    Omap3Sdma *s = opaque;
+    bool rise = level && !s->drq[n];
+    s->drq[n] = level;
+    if (rise) {
+        sdma_kick(s);
+    }
+}
+
+static uint64_t sdma_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3Sdma *s = opaque;
+    SdmaChan *c;
+
+    if (a >= 0x80 && a < 0x80 + 0x60 * SDMA_CHANNELS) {
+        c = &s->ch[(a - 0x80) / 0x60];
+        switch ((a - 0x80) % 0x60) {
+        case 0x00: return c->ccr;
+        case 0x04: return c->clnk;
+        case 0x08: return c->cicr;
+        case 0x0c: return c->csr;
+        case 0x10: return c->csdp;
+        case 0x14: return c->cen;
+        case 0x18: return c->cfn;
+        case 0x1c: return c->cssa;
+        case 0x20: return c->cdsa;
+        case 0x24: return c->csei;
+        case 0x28: return c->csfi;
+        case 0x2c: return c->cdei;
+        case 0x30: return c->cdfi;
+        case 0x34: return c->src;
+        case 0x38: return c->dst;
+        case 0x3c: return c->elem;
+        case 0x40: return c->frame;
+        case 0x44: return c->color;
+        case 0x50: return c->cdp;
+        case 0x54: return c->cndp;
+        }
+        return 0;
+    }
+    switch (a) {
+    case 0x00: return 0x50;
+    case 0x08 ... 0x14: return s->irqstatus[(a - 8) / 4];
+    case 0x18 ... 0x24: return s->irqenable[(a - 0x18) / 4];
+    case 0x28: return 1;
+    case 0x2c: return s->sysconfig;
+    case 0x64: return 0x001c0000;               /* with linked list descriptors */
+    case 0x6c: return 0x1ff;
+    case 0x70: return 0xf3;
+    case 0x74: return 0x5fff;
+    case 0x78: return s->gcr;
+    }
+    return 0;
+}
+
+static void sdma_reset(DeviceState *dev)
+{
+    Omap3Sdma *s = OMAP3_SDMA(dev);
+    memset(s->ch, 0, sizeof(s->ch));
+    memset(s->irqstatus, 0, sizeof(s->irqstatus));
+    memset(s->irqenable, 0, sizeof(s->irqenable));
+    s->sysconfig = 0;
+    s->gcr = 0x10010;
+    sdma_irq(s);
+}
+
+static void sdma_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3Sdma *s = opaque;
+    SdmaChan *c;
+    int n;
+
+    if (a >= 0x80 && a < 0x80 + 0x60 * SDMA_CHANNELS) {
+        n = (a - 0x80) / 0x60;
+        c = &s->ch[n];
+        switch ((a - 0x80) % 0x60) {
+        case 0x00: {
+            bool was = c->ccr & (1 << 7);
+            c->ccr = v & ~((1 << 9) | (1 << 10));
+            if ((v & (1 << 7)) && !was) {
+                sdma_enable(s, n);
+                sdma_kick(s);
+            }
+            break;
+        }
+        case 0x04: c->clnk = v; break;
+        case 0x08: c->cicr = v; break;
+        case 0x0c: c->csr &= ~v; break;
+        case 0x10: c->csdp = v; break;
+        case 0x14: c->cen = v & 0xffffff; break;
+        case 0x18: c->cfn = v & 0xffff; break;
+        case 0x1c: c->cssa = v; break;
+        case 0x20: c->cdsa = v; break;
+        case 0x24: c->csei = (int16_t)v; break;
+        case 0x28: c->csfi = v; break;
+        case 0x2c: c->cdei = (int16_t)v; break;
+        case 0x30: c->cdfi = v; break;
+        case 0x44: c->color = v & 0xffffff; break;
+        case 0x50: c->cdp = v; break;
+        case 0x54: c->cndp = v; break;
+        }
+        return;
+    }
+    switch (a) {
+    case 0x08 ... 0x14: s->irqstatus[(a - 8) / 4] &= ~v; break;
+    case 0x18 ... 0x24: s->irqenable[(a - 0x18) / 4] = v; break;
+    case 0x2c:
+        if (v & 2) {
+            sdma_reset(DEVICE(s));
+        }
+        s->sysconfig = v & ~2;
+        break;
+    case 0x78: s->gcr = v; break;
+    }
+    sdma_irq(s);
+}
+
+static const MemoryRegionOps sdma_ops = {
+    .read = sdma_read, .write = sdma_write, .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void sdma_init(Object *obj)
+{
+    Omap3Sdma *s = OMAP3_SDMA(obj);
+    memory_region_init_io(&s->mmio, obj, &sdma_ops, s, TYPE_OMAP3_SDMA, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+    for (int i = 0; i < 4; i++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+    }
+    qdev_init_gpio_in(DEVICE(obj), sdma_request, OMAP3_NUM_DREQ);
+    s->bh = qemu_bh_new(sdma_bh, s);
+}
+
+static void sdma_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), sdma_reset);
+}
+
+/* ----------------------------------------------------------------- HSMMC */
+
+#define MMC_CC   (1 << 0)
+#define MMC_TC   (1 << 1)
+#define MMC_BWR  (1 << 4)
+#define MMC_BRR  (1 << 5)
+#define MMC_ERRI (1 << 15)
+#define MMC_CTO  (1 << 16)
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3Hsmmc, OMAP3_HSMMC)
+struct Omap3Hsmmc {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    SDBus bus;
+    qemu_irq irq, dma_tx, dma_rx;
+    QEMUTimer *cmd_timer;
+    uint32_t sysconfig, csre, con, pwcnt, blk, arg, cmd, rsp[4], hctl, sysctl;
+    uint32_t stat, ie, ise, ac12, capa;
+    uint8_t buf[2048];
+    uint32_t pos, len, blocks;
+    bool reading, writing;
+};
+
+static void mmc_update(Omap3Hsmmc *s)
+{
+    /* A request can run the whole transfer before it returns, so the interrupt comes last. */
+    qemu_set_irq(s->dma_rx, s->reading && (s->cmd & 1));
+    qemu_set_irq(s->dma_tx, s->writing && (s->cmd & 1));
+    qemu_set_irq(s->irq, !!(s->stat & s->ise));
+}
+
+static void mmc_set(Omap3Hsmmc *s, uint32_t bits)
+{
+    s->stat |= bits & s->ie;
+}
+
+static void mmc_auto_stop(Omap3Hsmmc *s)
+{
+    if (s->cmd & 4) {                           /* automatic CMD12 */
+        SDRequest rq = { .cmd = 12 };
+        uint8_t r[16];
+        sdbus_do_command(&s->bus, &rq, r, sizeof(r));
+        s->rsp[3] = ldl_be_p(r);
+    }
+}
+
+static void mmc_fill(Omap3Hsmmc *s)
+{
+    sdbus_read_data(&s->bus, s->buf, s->len);
+    s->pos = 0;
+    mmc_set(s, MMC_BRR);
+}
+
+static void mmc_block_done(Omap3Hsmmc *s)
+{
+    bool more = (s->cmd & (1 << 5)) && (!(s->cmd & 2) || --s->blocks);
+
+    s->pos = 0;
+    if (more) {
+        if (s->reading) {
+            mmc_fill(s);
+        } else {
+            mmc_set(s, MMC_BWR);
+        }
+        return;
+    }
+    s->reading = s->writing = false;
+    mmc_auto_stop(s);
+    mmc_set(s, MMC_TC);
+}
+
+static void mmc_command(Omap3Hsmmc *s)
+{
+    SDRequest rq = { .cmd = extract32(s->cmd, 24, 6), .arg = s->arg };
+    uint8_t r[16] = { 0 };
+    int type = extract32(s->cmd, 16, 2);
+    size_t n;
+
+    if (s->con & 2) {                           /* INIT stream: 80 clocks, no command */
+        mmc_set(s, MMC_CC);
+        return;
+    }
+    if (rq.cmd == 1 && (rq.arg & 0x80)) {
+        rq.arg |= 0x00ff8000;                   /* QEMU's card knows no 1.8 V supply bit */
+    }
+    n = sdbus_do_command(&s->bus, &rq, r, sizeof(r));
+    if (rq.cmd == 1 && n) {
+        r[3] |= 0x80;
+    }
+    qemu_log_mask(LOG_UNIMP, "hsmmc: CMD%d arg %08x cmd %08x -> %zu %08x blk %08x\n",
+                  rq.cmd, rq.arg, s->cmd, n, ldl_be_p(r), s->blk);
+    if (type && !n) {
+        s->stat |= MMC_CTO & s->ie;
+        return;
+    }
+    if (n == 16) {
+        for (int i = 0; i < 4; i++) {
+            s->rsp[3 - i] = ldl_be_p(r + 4 * i);
+        }
+    } else if (n) {
+        s->rsp[0] = ldl_be_p(r);
+    }
+    mmc_set(s, MMC_CC);
+    if (s->cmd & (1 << 21)) {                   /* data present */
+        s->len = MIN(s->blk & 0x7ff, sizeof(s->buf));
+        s->blocks = s->blk >> 16;
+        s->pos = 0;
+        s->reading = s->cmd & 0x10;
+        s->writing = !s->reading;
+        if (s->reading) {
+            mmc_fill(s);
+        } else {
+            mmc_set(s, MMC_BWR);
+        }
+    } else if (type == 3) {
+        mmc_set(s, MMC_TC);                     /* busy finished */
+    }
+}
+
+/*
+ * Commands take their time on the bus. The QNX driver records that it is waiting only after it has
+ * written CMD, and drops an interrupt that arrives earlier.
+ */
+static void mmc_start(Omap3Hsmmc *s)
+{
+    int div = MAX(extract32(s->sysctl, 6, 10), 1);
+    int clocks = 48 + 8 + (extract32(s->cmd, 16, 2) == 1 ? 136 : 48);
+
+    timer_mod(s->cmd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              muldiv64(clocks * div, NANOSECONDS_PER_SECOND, 96000000));
+}
+
+static void mmc_timer(void *opaque)
+{
+    Omap3Hsmmc *s = opaque;
+    mmc_command(s);
+    mmc_update(s);
+}
+
+static uint64_t mmc_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3Hsmmc *s = opaque;
+    uint32_t v = 0;
+
+    switch (a) {
+    case 0x10: return s->sysconfig;
+    case 0x14: return 1;
+    case 0x24: return s->csre;
+    case 0x2c: return s->con;
+    case 0x30: return s->pwcnt;
+    case 0x104: return s->blk;
+    case 0x108: return s->arg;
+    case 0x10c: return s->cmd;
+    case 0x110 ... 0x11c: return s->rsp[(a - 0x110) / 4];
+    case 0x120:
+        if (s->reading) {
+            memcpy(&v, s->buf + s->pos, MIN(4, s->len - s->pos));
+            s->pos += 4;
+            if (s->pos >= s->len) {
+                mmc_block_done(s);
+            }
+            mmc_update(s);
+        }
+        return le32_to_cpu(v);
+    case 0x124:
+        return (s->reading ? 0x200 | (1 << 11) | 4 : 0) |
+               (s->writing ? 0x100 | (1 << 10) | 4 : 0) |
+               (timer_pending(s->cmd_timer) ? 1 : 0) | 0x01f70000;
+    case 0x128: return s->hctl;
+    case 0x12c: return s->sysctl | ((s->sysctl & 1) << 1);
+    case 0x130: return s->stat | (s->stat >> 16 ? MMC_ERRI : 0);
+    case 0x134: return s->ie;
+    case 0x138: return s->ise;
+    case 0x13c: return s->ac12;
+    case 0x140: return s->capa;
+    case 0x1fc: return 0x26010000;
+    }
+    return 0;
+}
+
+static void mmc_reset(DeviceState *dev)
+{
+    Omap3Hsmmc *s = OMAP3_HSMMC(dev);
+    s->sysconfig = s->csre = s->con = s->pwcnt = s->blk = s->arg = s->cmd = 0;
+    s->hctl = s->sysctl = s->stat = s->ie = s->ise = s->ac12 = 0;
+    s->capa = 0x06e10080;
+    timer_del(s->cmd_timer);
+    s->reading = s->writing = false;
+    mmc_update(s);
+}
+
+static void mmc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3Hsmmc *s = opaque;
+    uint32_t w = cpu_to_le32(v);
+
+    switch (a) {
+    case 0x10:
+        if (v & 2) {
+            mmc_reset(DEVICE(s));
+        }
+        s->sysconfig = v & ~2;
+        break;
+    case 0x24: s->csre = v; break;
+    case 0x2c: s->con = v; break;
+    case 0x30: s->pwcnt = v; break;
+    case 0x104: s->blk = v; break;
+    case 0x108: s->arg = v; break;
+    case 0x10c: s->cmd = v; mmc_start(s); break;
+    case 0x120:
+        if (s->writing) {
+            memcpy(s->buf + s->pos, &w, MIN(4, s->len - s->pos));
+            s->pos += 4;
+            if (s->pos >= s->len) {
+                sdbus_write_data(&s->bus, s->buf, s->len);
+                mmc_block_done(s);
+            }
+        }
+        break;
+    case 0x128: s->hctl = v; break;
+    case 0x12c:
+        if (v & (7 << 24)) {
+            s->reading = s->writing = false;
+            timer_del(s->cmd_timer);
+            if (v & (1 << 24)) {
+                s->stat = 0;
+            }
+        }
+        s->sysctl = v & ~(7 << 24);
+        break;
+    case 0x130: s->stat &= ~v; break;
+    case 0x134: s->ie = v; break;
+    case 0x138: s->ise = v; break;
+    case 0x140: s->capa |= v & (7 << 24); break;
+    }
+    mmc_update(s);
+}
+
+static const MemoryRegionOps mmc_ops = {
+    .read = mmc_read, .write = mmc_write, .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void mmc_init(Object *obj)
+{
+    Omap3Hsmmc *s = OMAP3_HSMMC(obj);
+    s->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmc_timer, s);
+    memory_region_init_io(&s->mmio, obj, &mmc_ops, s, TYPE_OMAP3_HSMMC, 0x1000);
+    s->mmio.disable_reentrancy_guard = true;    /* SDMA reads the data register back */
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->dma_tx, "dma-tx", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->dma_rx, "dma-rx", 1);
+    qbus_init(&s->bus, sizeof(s->bus), TYPE_SD_BUS, DEVICE(obj), "sd-bus");
+}
+
+static void mmc_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), mmc_reset);
+}
+
+/* ------------------------------------------------------------------- I2C */
+
+#define I2C_AL   (1 << 0)
+#define I2C_NACK (1 << 1)
+#define I2C_ARDY (1 << 2)
+#define I2C_RRDY (1 << 3)
+#define I2C_XRDY (1 << 4)
+#define I2C_BF   (1 << 8)
+#define I2C_BB   (1 << 12)
+#define I2C_RDR  (1 << 13)
+#define I2C_XDR  (1 << 14)
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3I2c, OMAP3_I2C)
+struct Omap3I2c {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    I2CBus *bus;
+    qemu_irq irq;
+    uint16_t ie, stat, we, buf, cnt, sysc, con, oa, sa, psc, scll, sclh, systest;
+    uint32_t left;
+    bool active, recv;
+};
+
+static void i2c_irq(Omap3I2c *s)
+{
+    qemu_set_irq(s->irq, !!(s->stat & s->ie));
+}
+
+static void i2c_ready(Omap3I2c *s)
+{
+    uint32_t thr = (s->recv ? (s->buf >> 8) & 0x3f : s->buf & 0x3f) + 1;
+
+    if (!s->active) {
+        return;
+    }
+    if (s->left) {
+        /* Tail smaller than the threshold: signalled through the "draining" bits. */
+        bool tail = thr > 1 && s->left < thr;
+        s->stat |= s->recv ? (tail ? I2C_RDR : I2C_RRDY) : (tail ? I2C_XDR : I2C_XRDY);
+        return;
+    }
+    s->stat |= I2C_ARDY;
+    if (s->con & 2) {                           /* STP */
+        i2c_end_transfer(s->bus);
+        s->active = false;
+        s->stat |= I2C_BF;
+        s->stat &= ~I2C_BB;
+        s->con &= ~(0x403);                     /* back to slave mode, as the hardware does */
+    }
+}
+
+static void i2c_start_xfer(Omap3I2c *s)
+{
+    s->recv = !(s->con & 0x200);
+    s->left = s->cnt;
+    s->con &= ~1;
+    if (i2c_start_transfer(s->bus, s->sa & 0x7f, s->recv)) {
+        qemu_log_mask(LOG_UNIMP, "omap3-i2c %s: no device at %02x\n",
+                      DEVICE(s)->id ?: "", s->sa);
+        s->active = false;
+        s->stat |= I2C_NACK;
+        if (s->con & 2) {
+            s->con &= ~0x402;
+        }
+        return;
+    }
+    s->active = true;
+    s->stat |= I2C_BB;
+    i2c_ready(s);
+}
+
+static uint64_t i2c_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3I2c *s = opaque;
+    uint16_t v;
+
+    switch (a) {
+    case 0x00: return 0x40;
+    case 0x04: return s->ie;
+    case 0x08: return s->stat;
+    case 0x0c: return s->we;
+    case 0x10: return 1;
+    case 0x14: return s->buf;
+    case 0x18: return s->active ? s->left : s->cnt;
+    case 0x1c:
+        if (!s->active || !s->recv || !s->left) {
+            return 0;
+        }
+        v = i2c_recv(s->bus);
+        s->left--;
+        if (!s->left) {
+            i2c_nack(s->bus);
+            s->stat &= ~(I2C_RRDY | I2C_RDR);
+            i2c_ready(s);
+            i2c_irq(s);
+        }
+        return v;
+    case 0x20: return s->sysc;
+    case 0x24: return s->con;
+    case 0x28: return s->oa;
+    case 0x2c: return s->sa;
+    case 0x30: return s->psc;
+    case 0x34: return s->scll;
+    case 0x38: return s->sclh;
+    case 0x3c: return s->systest;
+    case 0x40: {                                /* BUFSTAT */
+        uint32_t n = MIN(s->left, 8);
+        return s->active ? (s->recv ? n << 8 : n) | 0x0 : 0;
+    }
+    }
+    return 0;
+}
+
+static void i2c_reset(DeviceState *dev)
+{
+    Omap3I2c *s = OMAP3_I2C(dev);
+    if (s->active) {
+        i2c_end_transfer(s->bus);
+    }
+    s->ie = s->stat = s->we = s->buf = s->cnt = s->sysc = s->con = 0;
+    s->oa = s->sa = s->psc = s->scll = s->sclh = s->systest = 0;
+    s->active = false;
+    i2c_irq(s);
+}
+
+static void i2c_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3I2c *s = opaque;
+
+    switch (a) {
+    case 0x04: s->ie = v; break;
+    case 0x08:
+        s->stat &= ~(v & ~I2C_BB);
+        if (s->left && (v & (I2C_RRDY | I2C_XRDY | I2C_RDR | I2C_XDR))) {
+            i2c_ready(s);
+        }
+        break;
+    case 0x0c: s->we = v; break;
+    case 0x14: s->buf = v; break;
+    case 0x18: s->cnt = v; break;
+    case 0x1c:
+        if (s->active && !s->recv && s->left) {
+            s->left--;
+            if (i2c_send(s->bus, v)) {
+                s->stat |= I2C_NACK;
+            }
+            if (!s->left) {
+                s->stat &= ~(I2C_XRDY | I2C_XDR);
+                i2c_ready(s);
+            }
+        }
+        break;
+    case 0x20:
+        if (v & 2) {
+            i2c_reset(DEVICE(s));
+        }
+        s->sysc = v & ~2;
+        break;
+    case 0x24:
+        if (!(v & 0x8000)) {
+            i2c_reset(DEVICE(s));
+            s->con = v;
+            break;
+        }
+        s->con = v;
+        if ((v & 0x401) == 0x401) {
+            i2c_start_xfer(s);
+        } else if ((v & 0x402) == 0x402 && s->active) {
+            i2c_ready(s);
+        }
+        break;
+    case 0x28: s->oa = v; break;
+    case 0x2c: s->sa = v; break;
+    case 0x30: s->psc = v; break;
+    case 0x34: s->scll = v; break;
+    case 0x38: s->sclh = v; break;
+    case 0x3c: s->systest = v; break;
+    }
+    i2c_irq(s);
+}
+
+static const MemoryRegionOps i2c_ops = {
+    .read = i2c_read, .write = i2c_write, .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void i2c_init(Object *obj)
+{
+    Omap3I2c *s = OMAP3_I2C(obj);
+    memory_region_init_io(&s->mmio, obj, &i2c_ops, s, TYPE_OMAP3_I2C, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->bus = i2c_init_bus(DEVICE(obj), "i2c");
+}
+
+static void i2c_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), i2c_reset);
+}
+
+/* ------------------------------------------- I2C chip with plain registers */
+
+OBJECT_DECLARE_SIMPLE_TYPE(CmcI2cRegs, CMC_I2C_REGS)
+struct CmcI2cRegs {
+    I2CSlave parent_obj;
+    uint8_t regs[256], ptr;
+    bool have_ptr;
+};
+
+static int regs_event(I2CSlave *i, enum i2c_event ev)
+{
+    CmcI2cRegs *s = CMC_I2C_REGS(i);
+    if (ev == I2C_START_SEND) {
+        s->have_ptr = false;
+    }
+    return 0;
+}
+
+static int regs_send(I2CSlave *i, uint8_t v)
+{
+    CmcI2cRegs *s = CMC_I2C_REGS(i);
+    if (!s->have_ptr) {
+        s->ptr = v;
+        s->have_ptr = true;
+    } else {
+        s->regs[s->ptr++] = v;
+    }
+    return 0;
+}
+
+static uint8_t regs_recv(I2CSlave *i)
+{
+    CmcI2cRegs *s = CMC_I2C_REGS(i);
+    return s->regs[s->ptr++];
+}
+
+static void regs_class_init(ObjectClass *oc, void *data)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+    k->event = regs_event;
+    k->send = regs_send;
+    k->recv = regs_recv;
+}
+
+/* ----------------------------------------------------------------- McSPI */
+
+typedef struct SpiChan {
+    uint32_t conf, ctrl;
+    uint32_t rx[64], rd, n;     /* receive FIFO; one word deep unless FFER is set */
+    uint32_t moved;             /* words since enable, for the FIFO word count */
+} SpiChan;
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3Mcspi, OMAP3_MCSPI)
+struct Omap3Mcspi {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    SSIBus *bus;
+    qemu_irq irq, drq_tx[4], drq_rx[4], cs[4];
+    uint32_t sysconfig, irqstatus, irqenable, wken, syst, modul, xfer;
+    SpiChan ch[4];
+};
+
+static uint32_t spi_depth(const SpiChan *c)
+{
+    return (c->conf & (1 << 28)) ? 64 : 1;
+}
+
+static bool spi_tx_ready(const SpiChan *c)
+{
+    int trm = extract32(c->conf, 12, 2);
+    return (c->ctrl & 1) && trm != 1 && (c->n < spi_depth(c) || trm == 2);
+}
+
+static bool spi_rx_ready(const Omap3Mcspi *s, const SpiChan *c)
+{
+    uint32_t level = (c->conf & (1 << 28)) ? ((s->xfer >> 8) & 0x3f) + 1 : 1;
+    return (c->ctrl & 1) && extract32(c->conf, 12, 2) != 2 && c->n >= level;
+}
+
+static void spi_update(Omap3Mcspi *s)
+{
+    for (int i = 0; i < 4; i++) {
+        SpiChan *c = &s->ch[i];
+        s->irqstatus |= (spi_tx_ready(c) ? 1u : 0) << (4 * i);
+        s->irqstatus |= (spi_rx_ready(s, c) ? 4u : 0) << (4 * i);
+        /* each request may move data, so evaluate them one after the other */
+        qemu_set_irq(s->drq_rx[i], spi_rx_ready(s, c) && (c->conf & (1 << 15)));
+        qemu_set_irq(s->drq_tx[i], spi_tx_ready(c) && (c->conf & (1 << 14)));
+        qemu_set_irq(s->drq_rx[i], spi_rx_ready(s, c) && (c->conf & (1 << 15)));
+    }
+    qemu_set_irq(s->irq, !!(s->irqstatus & s->irqenable));
+}
+
+static void spi_shift(Omap3Mcspi *s, int n, uint32_t v)
+{
+    SpiChan *c = &s->ch[n];
+    int bits = extract32(c->conf, 7, 5) + 1;
+    uint32_t r = 0;
+
+    for (int left = QEMU_ALIGN_UP(bits, 8); left > 0; left -= 8) {
+        r = (r << 8) | (ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff);
+    }
+    if (extract32(c->conf, 12, 2) != 2) {
+        if (c->n < 64) {
+            c->rx[(c->rd + c->n++) % 64] = r;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "omap3-mcspi: receive overflow\n");
+        }
+    }
+    c->moved++;
+    if ((s->xfer >> 16) && c->moved == (s->xfer >> 16)) {
+        s->irqstatus |= 1 << 17;                /* EOW */
+    }
+}
+
+static uint64_t spi_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3Mcspi *s = opaque;
+
+    if (a >= 0x2c && a < 0x2c + 0x14 * 4) {
+        int n = (a - 0x2c) / 0x14;
+        SpiChan *c = &s->ch[n];
+        uint32_t v;
+        switch ((a - 0x2c) % 0x14) {
+        case 0x00: return c->conf;
+        case 0x04: return (c->n ? 1 : 0) | 2 | 4 | 8;
+        case 0x08: return c->ctrl;
+        case 0x10:
+            v = c->rx[c->rd % 64];
+            if (c->n) {
+                c->rd++;
+                c->n--;
+            }
+            if ((c->ctrl & 1) && extract32(c->conf, 12, 2) == 1) {
+                spi_shift(s, n, 0);             /* receive only: next word */
+            }
+            spi_update(s);
+            return v;
+        }
+        return 0;
+    }
+    switch (a) {
+    case 0x00: return 0x21;
+    case 0x10: return s->sysconfig;
+    case 0x14: return 1;
+    case 0x18: return s->irqstatus;
+    case 0x1c: return s->irqenable;
+    case 0x20: return s->wken;
+    case 0x24: return s->syst;
+    case 0x28: return s->modul;
+    case 0x7c: return s->xfer;
+    }
+    return 0;
+}
+
+static void spi_reset(DeviceState *dev)
+{
+    Omap3Mcspi *s = OMAP3_MCSPI(dev);
+    s->irqstatus = s->irqenable = s->wken = s->syst = s->xfer = 0;
+    s->sysconfig = 0x15;
+    s->modul = 4;
+    memset(s->ch, 0, sizeof(s->ch));
+    for (int i = 0; i < 4; i++) {
+        s->ch[i].conf = 0x00060000;
+        qemu_set_irq(s->cs[i], 1);
+    }
+    spi_update(s);
+}
+
+static void spi_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3Mcspi *s = opaque;
+
+    if (a >= 0x2c && a < 0x2c + 0x14 * 4) {
+        int n = (a - 0x2c) / 0x14;
+        SpiChan *c = &s->ch[n];
+        switch ((a - 0x2c) % 0x14) {
+        case 0x00:
+            if ((c->conf ^ v) & (1 << 20)) {    /* FORCE drives the chip select */
+                qemu_set_irq(s->cs[n], !(v & (1 << 20)));
+            }
+            c->conf = v;
+            break;
+        case 0x08:
+            if ((v & 1) && !(c->ctrl & 1)) {
+                c->moved = 0;
+                c->n = 0;
+                c->ctrl = v;
+                if (extract32(c->conf, 12, 2) == 1) {
+                    spi_shift(s, n, 0);
+                }
+            }
+            c->ctrl = v;
+            break;
+        case 0x0c:
+            if (c->ctrl & 1) {
+                spi_shift(s, n, v);
+            }
+            break;
+        }
+    } else {
+        switch (a) {
+        case 0x10:
+            if (v & 2) {
+                spi_reset(DEVICE(s));
+            }
+            s->sysconfig = v & ~2;
+            break;
+        case 0x18: s->irqstatus &= ~v; break;
+        case 0x1c: s->irqenable = v; break;
+        case 0x20: s->wken = v; break;
+        case 0x24: s->syst = v; break;
+        case 0x28: s->modul = v; break;
+        case 0x7c: s->xfer = v; break;
+        }
+    }
+    spi_update(s);
+}
+
+static const MemoryRegionOps spi_ops = {
+    .read = spi_read, .write = spi_write, .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void spi_init(Object *obj)
+{
+    Omap3Mcspi *s = OMAP3_MCSPI(obj);
+    memory_region_init_io(&s->mmio, obj, &spi_ops, s, TYPE_OMAP3_MCSPI, 0x1000);
+    s->mmio.disable_reentrancy_guard = true;    /* SDMA reads the data register back */
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), s->drq_tx, "dma-tx", 4);
+    qdev_init_gpio_out_named(DEVICE(obj), s->drq_rx, "dma-rx", 4);
+    qdev_init_gpio_out_named(DEVICE(obj), s->cs, "cs", 4);
+    s->bus = ssi_create_bus(DEVICE(obj), "spi");
+}
+
+static void spi_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), spi_reset);
+}
+
+static const TypeInfo omap3_io_types[] = {
+    { .name = TYPE_CMC_I2C_REGS, .parent = TYPE_I2C_SLAVE,
+      .instance_size = sizeof(CmcI2cRegs), .class_init = regs_class_init },
+    { .name = TYPE_OMAP3_SDMA, .parent = TYPE_SYS_BUS_DEVICE,
+      .instance_size = sizeof(Omap3Sdma), .instance_init = sdma_init,
+      .class_init = sdma_class_init },
+    { .name = TYPE_OMAP3_HSMMC, .parent = TYPE_SYS_BUS_DEVICE,
+      .instance_size = sizeof(Omap3Hsmmc), .instance_init = mmc_init,
+      .class_init = mmc_class_init },
+    { .name = TYPE_OMAP3_I2C, .parent = TYPE_SYS_BUS_DEVICE,
+      .instance_size = sizeof(Omap3I2c), .instance_init = i2c_init,
+      .class_init = i2c_class_init },
+    { .name = TYPE_OMAP3_MCSPI, .parent = TYPE_SYS_BUS_DEVICE,
+      .instance_size = sizeof(Omap3Mcspi), .instance_init = spi_init,
+      .class_init = spi_class_init },
+};
+DEFINE_TYPES(omap3_io_types)

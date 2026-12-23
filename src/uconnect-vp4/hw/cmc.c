@@ -1,0 +1,316 @@
+/*
+ * Harman CMC board (Uconnect VP4 head unit): OMAP3730, 512 MiB RAM, raw NAND, eMMC, FRAM.
+ *
+ *   -bios nand-ipl-omap3730cmc.bin   start like the boot ROM: IPL in SRAM, system from NAND
+ *   -kernel ifs-cmc.bin              skip the IPL: primary system image straight into RAM
+ *   -drive if=mtd,index=0            NAND, 2048 blocks x 64 pages x (2048 + 64) bytes
+ *   -drive if=mtd,index=1            FRAM, 8 KiB
+ *   -drive if=sd,index=0             eMMC (MMC2); index=1 is a card on MMC1
+ *   -serial                          1st: UART3 (console), then UART1, UART2, UART4
+ *   -chardev ...,id=ioc              messages of the V850 companion controller, see cmc_ioc.c
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qemu/datadir.h"
+#include "qapi/error.h"
+#include "exec/address-spaces.h"
+#include "hw/arm/boot.h"
+#include "hw/boards.h"
+#include "hw/i2c/i2c.h"
+#include "hw/loader.h"
+#include "hw/qdev-properties.h"
+#include "hw/sd/sd.h"
+#include "hw/ssi/ssi.h"
+#include "hw/usb/hcd-ehci.h"
+#include "chardev/char.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/system.h"
+#include "target/arm/cpu.h"
+#include "target/arm/cpu-qom.h"
+#include "omap3.h"
+
+#define ROM_BASE  0x40000000
+#define SRAM_BASE 0x40200000
+#define RAM_BASE  0x80000000
+#define IFS_LOAD  0x80100000
+
+static DeviceState *intc;
+
+static qemu_irq irqn(int n)
+{
+    return qdev_get_gpio_in(intc, n);
+}
+
+static DeviceState *add(const char *type, hwaddr base, int irq)
+{
+    DeviceState *d = qdev_new(type);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, base);
+    if (irq >= 0) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(irq));
+    }
+    return d;
+}
+
+static void stub(const char *name, hwaddr base, uint32_t size, uint32_t sysstatus, bool quiet)
+{
+    DeviceState *d = qdev_new(TYPE_OMAP3_STUB);
+    qdev_prop_set_string(d, "name", name);
+    qdev_prop_set_uint32(d, "size", size);
+    qdev_prop_set_uint32(d, "sysstatus", sysstatus);
+    qdev_prop_set_bit(d, "quiet", quiet);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d), 0, base, -10);
+}
+
+static void poke(hwaddr a, uint32_t v)
+{
+    address_space_stl(&address_space_memory, a, v, MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void cmc_reset(void *opaque)
+{
+    cpu_reset(CPU(opaque));
+    cpu_set_pc(CPU(opaque), ROM_BASE + 0x40);
+    /* System control: general purpose OMAP3730, 1 GHz, SDRC as the IPL would leave it */
+    poke(0x480022f0, 0x0000030f);
+    poke(0x4800244c, 0x00000e00);
+    poke(0x4830a204, 0x2b89102f);
+    poke(0x6d000014, 1);
+    poke(0x6d000060, 4);
+    poke(0x6d000068, 4);
+    poke(0x6d000040, 2);
+    poke(0x6d000080, 0x02000000 | (128 << 8) | 0x99);
+    poke(0x6d0000b0, 0x02000000 | (128 << 8) | 0x99);
+}
+
+static void cmc_init(MachineState *m)
+{
+    static const struct { hwaddr base; int irq; } timers[] = {
+        { 0x48318000, 37 }, { 0x49032000, 38 }, { 0x49034000, 39 }, { 0x49036000, 40 },
+        { 0x49038000, 41 }, { 0x4903a000, 42 }, { 0x4903c000, 43 }, { 0x4903e000, 44 },
+        { 0x49040000, 45 }, { 0x48086000, 46 }, { 0x48088000, 47 },
+    };
+    static const struct { hwaddr base; int irq, serial; } uarts[] = {
+        { 0x49020000, 74, 0 }, { 0x4806a000, 72, 1 }, { 0x4806c000, 73, 2 },
+        { 0x49042000, 80, 3 },
+    };
+    static const struct { hwaddr base; int irq; } gpios[] = {
+        { 0x48310000, 29 }, { 0x49050000, 30 }, { 0x49052000, 31 },
+        { 0x49054000, 32 }, { 0x49056000, 33 }, { 0x49058000, 34 },
+    };
+    static const struct { hwaddr base; int irq; } i2cs[] = {
+        { 0x48070000, 56 }, { 0x48072000, 57 }, { 0x48060000, 61 },
+    };
+    static const struct { hwaddr base; int irq, tx, rx; } mmcs[] = {
+        { 0x4809c000, 83, 61, 62 }, { 0x480b4000, 86, 47, 48 }, { 0x480ad000, 94, 77, 78 },
+    };
+    static const struct { hwaddr base; int irq, chans, tx[4]; } spis[] = {
+        { 0x48098000, 65, 4, { 35, 37, 39, 41 } }, { 0x4809a000, 66, 2, { 43, 45 } },
+        { 0x480b8000, 91, 2, { 15, 23 } }, { 0x480ba000, 48, 1, { 70 } },
+    };
+    uint32_t rom[] = {
+        [0x00 / 4] = 0xe1b0f00e,        /* movs pc, lr */
+        [0x04 / 4] = 0xe1b0f00e,
+        [0x08 / 4] = 0xe1b0f00e,        /* secure monitor call: accepted, nothing to do */
+        [0x40 / 4] = 0xe59f001c,        /* ldr r0, =ROM_BASE */
+        [0x44 / 4] = 0xee0c0f30,        /* mcr MVBAR */
+        [0x48 / 4] = 0xe59f0018,        /* ldr r0, =0x3fff */
+        [0x4c / 4] = 0xee010f51,        /* mcr NSACR */
+        [0x50 / 4] = 0xe3a00031,        /* mov r0, #(NS | FW | AW) */
+        [0x54 / 4] = 0xee010f11,        /* mcr SCR */
+        [0x58 / 4] = 0xf57ff06f,        /* isb */
+        [0x5c / 4] = 0xe59fd00c,        /* ldr sp, =ROM stack */
+        [0x60 / 4] = 0xe59ff004,        /* ldr pc, [entry] */
+        [0x64 / 4] = ROM_BASE,
+        [0x68 / 4] = 0x3fff,
+        [0x6c / 4] = IFS_LOAD,
+        [0x70 / 4] = SRAM_BASE + 0xfcb0,
+    };
+    MemoryRegion *sys = get_system_memory();
+    MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1);
+    DeviceState *prcm, *sdma, *gpmc, *d, *mmc[3], *i2c[3], *spi[4], *gpio[6];
+    BlockBackend *blk;
+    DriveInfo *di;
+    Object *cpu;
+    int i, k;
+
+    cpu = object_new(m->cpu_type);
+    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+
+    memory_region_add_subregion(sys, RAM_BASE, m->ram);
+    memory_region_init_ram(sram, NULL, "omap3.sram", 64 * KiB, &error_fatal);
+    memory_region_add_subregion(sys, SRAM_BASE, sram);
+    memory_region_init_rom(romr, NULL, "omap3.rom", 128 * KiB, &error_fatal);
+    memory_region_add_subregion(sys, ROM_BASE, romr);
+
+    /* Anything not modelled below: registers that keep what is written. */
+    stub("l4-core", 0x48000000, 0x300000, ~0u, false);
+    stub("l4-wkup", 0x48300000, 0x100000, ~0u, false);
+    stub("l4-per", 0x49000000, 0x100000, ~0u, false);
+    stub("iva2", 0x5c000000, 0x2000000, ~0u, false);
+    stub("l3", 0x68000000, 0x1000000, ~0u, true);
+    stub("sms", 0x6c000000, 0x10000, 0x14, true);
+    stub("sdrc", 0x6d000000, 0x10000, 0x14, true);
+    stub("scm", 0x48002000, 0x1000, ~0u, true);
+
+    intc = qdev_new(TYPE_OMAP3_INTC);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(intc), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(intc), 0, 0x48200000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(intc), 0, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ));
+    sysbus_connect_irq(SYS_BUS_DEVICE(intc), 1, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_FIQ));
+
+    prcm = add(TYPE_OMAP3_PRCM, 0x48004000, -1);
+    sysbus_mmio_map(SYS_BUS_DEVICE(prcm), 1, 0x48306000);
+
+    for (i = 0; i < ARRAY_SIZE(timers); i++) {
+        d = qdev_new(TYPE_OMAP3_TIMER);
+        qdev_prop_set_uint32(d, "index", i + 1);
+        object_property_set_link(OBJECT(d), "prcm", OBJECT(prcm), &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, timers[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(timers[i].irq));
+    }
+    for (i = 0; i < ARRAY_SIZE(uarts); i++) {
+        d = qdev_new(TYPE_OMAP3_UART);
+        if (serial_hd(uarts[i].serial)) {
+            qdev_prop_set_chr(d, "chardev", serial_hd(uarts[i].serial));
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, uarts[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(uarts[i].irq));
+    }
+    for (i = 0; i < ARRAY_SIZE(gpios); i++) {
+        gpio[i] = add(TYPE_OMAP3_GPIO, gpios[i].base, gpios[i].irq);
+    }
+
+    sdma = add(TYPE_OMAP3_SDMA, 0x48056000, 12);
+    for (i = 1; i < 4; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(sdma), i, irqn(12 + i));
+    }
+
+    for (i = 0; i < ARRAY_SIZE(i2cs); i++) {
+        i2c[i] = add(TYPE_OMAP3_I2C, i2cs[i].base, i2cs[i].irq);
+    }
+    for (i = 0; i < ARRAY_SIZE(spis); i++) {
+        d = spi[i] = add(TYPE_OMAP3_MCSPI, spis[i].base, spis[i].irq);
+        for (k = 0; k < spis[i].chans; k++) {
+            qdev_connect_gpio_out_named(d, "dma-tx", k, qdev_get_gpio_in(sdma, spis[i].tx[k]));
+            qdev_connect_gpio_out_named(d, "dma-rx", k, qdev_get_gpio_in(sdma, spis[i].tx[k] + 1));
+        }
+    }
+
+    d = qdev_new(TYPE_CMC_IOC);
+    if (qemu_chr_find("ioc")) {
+        qdev_prop_set_chr(d, "chardev", qemu_chr_find("ioc"));
+    }
+    ssi_realize_and_unref(d, (SSIBus *)qdev_get_child_bus(spi[2], "spi"), &error_fatal);
+    qdev_connect_gpio_out_named(d, "req", 0, qdev_get_gpio_in(gpio[3], 11));    /* GPIO 107 */
+    qdev_connect_gpio_out_named(d, "ack", 0, qdev_get_gpio_in(gpio[5], 3));     /* GPIO 163 */
+
+    for (i = 0; i < ARRAY_SIZE(mmcs); i++) {
+        mmc[i] = qdev_new(TYPE_OMAP3_HSMMC);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(mmc[i]), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(mmc[i]), 0, mmcs[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(mmc[i]), 0, irqn(mmcs[i].irq));
+        qdev_connect_gpio_out_named(mmc[i], "dma-tx", 0, qdev_get_gpio_in(sdma, mmcs[i].tx));
+        qdev_connect_gpio_out_named(mmc[i], "dma-rx", 0, qdev_get_gpio_in(sdma, mmcs[i].rx));
+    }
+    di = drive_get(IF_SD, 0, 0);
+    if (di) {
+        d = qdev_new(TYPE_EMMC);
+        qdev_prop_set_drive_err(d, "drive", blk_by_legacy_dinfo(di), &error_fatal);
+        qdev_realize_and_unref(d, qdev_get_child_bus(mmc[1], "sd-bus"), &error_fatal);
+    }
+    di = drive_get(IF_SD, 0, 1);
+    if (di) {
+        d = qdev_new(TYPE_SD_CARD);
+        qdev_prop_set_drive_err(d, "drive", blk_by_legacy_dinfo(di), &error_fatal);
+        qdev_realize_and_unref(d, qdev_get_child_bus(mmc[0], "sd-bus"), &error_fatal);
+    }
+
+    gpmc = qdev_new(TYPE_OMAP3_GPMC);
+    di = drive_get(IF_MTD, 0, 0);
+    if (di) {
+        qdev_prop_set_drive_err(gpmc, "drive", blk_by_legacy_dinfo(di), &error_fatal);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gpmc), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gpmc), 0, 0x6e000000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(gpmc), 0, irqn(20));
+    qdev_connect_gpio_out_named(gpmc, "dma", 0, qdev_get_gpio_in(sdma, 4));
+
+    /* FRAM on I2C2 */
+    d = DEVICE(i2c_slave_new("at24c-eeprom", 0x50));
+    qdev_prop_set_uint32(d, "rom-size", 8 * KiB);
+    qdev_prop_set_uint8(d, "address-size", 2);
+    di = drive_get(IF_MTD, 0, 1);
+    if (di) {
+        blk = blk_by_legacy_dinfo(di);
+        qdev_prop_set_drive_err(d, "drive", blk, &error_fatal);
+    }
+    i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")),
+                                &error_fatal);
+
+    /* power management chip: the IPL writes and reads back core voltage settings */
+    i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
+
+    add(TYPE_OMAP3_SGX, 0x50000000, 21);
+    add(TYPE_OMAP3_DSS, 0x48050000, 25);
+    d = qdev_new(TYPE_EXYNOS4210_EHCI);         /* same register layout as OMAP3 */
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48064800);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(77));
+    d = add(TYPE_OMAP3_USB, 0x480ab000, -1);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 1, 0x48064000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 2, 0x48062000);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d), 3, 0x480648a0, 1);
+
+    if (m->firmware) {
+        g_autofree char *buf = NULL;
+        gsize len;
+        g_autofree char *fn = qemu_find_file(QEMU_FILE_TYPE_BIOS, m->firmware);
+        if (!fn || !g_file_get_contents(fn, &buf, &len, NULL) || len < 16 || len > 64 * KiB) {
+            error_report("cannot load IPL %s", m->firmware);
+            exit(1);
+        }
+        /* TI header: size, load address */
+        rom[0x6c / 4] = ldl_le_p(buf + 4);
+        rom_add_blob_fixed("ipl", buf + 8, len - 8, rom[0x6c / 4]);
+    } else if (m->kernel_filename) {
+        g_autofree char *buf = NULL;
+        gsize len;
+        uint32_t stored;
+        if (!g_file_get_contents(m->kernel_filename, &buf, &len, NULL) || len < 0x108 ||
+            ldl_le_p(buf + 8) != 0x00ff7eeb) {
+            error_report("%s is not a QNX startup image", m->kernel_filename);
+            exit(1);
+        }
+        stored = 8 + ldl_le_p(buf + 8 + 0x24);
+        rom_add_blob_fixed("ifs", buf, MIN(stored, len), IFS_LOAD);
+    } else {
+        error_report("cmc: give -bios <NAND IPL> or -kernel <ifs-cmc.bin>");
+        exit(1);
+    }
+    rom_add_blob_fixed("bootrom", rom, sizeof(rom), ROM_BASE);
+    qemu_register_reset(cmc_reset, ARM_CPU(cpu));
+}
+
+static void cmc_machine_init(MachineClass *mc)
+{
+    static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
+    mc->desc = "Harman CMC, Uconnect VP4 (OMAP3730)";
+    mc->init = cmc_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
+    mc->valid_cpu_types = cpus;
+    mc->default_ram_size = 512 * MiB;
+    mc->default_ram_id = "cmc.ram";
+    mc->block_default_type = IF_SD;
+    mc->max_cpus = 1;
+}
+
+DEFINE_MACHINE("harman-cmc", cmc_machine_init)

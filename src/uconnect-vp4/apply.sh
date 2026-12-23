@@ -1,0 +1,23 @@
+#!/bin/sh
+# Add the harman-cmc machine to a QEMU source tree. usage: apply.sh QEMU_SRC (safe to repeat)
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$1/hw/arm/cmc"
+for f in "$here"/hw/*; do
+    cmp -s "$f" "$1/hw/arm/cmc/$(basename "$f")" || cp "$f" "$1/hw/arm/cmc/"
+done
+grep -q HARMAN_CMC "$1/hw/arm/Kconfig" || cat >> "$1/hw/arm/Kconfig" <<'EOF'
+
+config HARMAN_CMC
+    bool
+    default y
+    depends on TCG && ARM
+    select AT24C
+    select I2C
+    select SD
+    select SSI
+    select USB_EHCI_SYSBUS
+EOF
+grep -q "subdir('cmc')" "$1/hw/arm/meson.build" || echo "subdir('cmc')" >> "$1/hw/arm/meson.build"
+# faster card reads: host requests of 64 KiB, no drive check for every byte
+grep -q SD_READ_AHEAD "$1/hw/sd/sd.c" || patch -d "$1" -p1 < "$here/sd-read-ahead.patch"

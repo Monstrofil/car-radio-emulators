@@ -1,0 +1,252 @@
+/*
+ * OMAP3730 display subsystem: DISPC with the graphics and two video pipelines on the LCD output.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "exec/address-spaces.h"
+#include "ui/console.h"
+#include "ui/pixel_ops.h"
+#include "omap3.h"
+
+#define R(off) (s->regs[(0x400 + (off)) / 4])
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3Dss, OMAP3_DSS)
+struct Omap3Dss {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    QemuConsole *con;
+    QEMUTimer *vsync;
+    qemu_irq irq;
+    uint32_t regs[0x1000 / 4];
+    uint32_t live[0x400 / 4];           /* DISPC registers latched by GOLCD */
+};
+
+static void dss_irq(Omap3Dss *s)
+{
+    qemu_set_irq(s->irq, !!(R(0x18) & R(0x1c)));
+}
+
+static void dss_vsync(void *opaque)
+{
+    Omap3Dss *s = opaque;
+    if (R(0x40) & 1) {
+        R(0x18) |= 1 << 1;
+        if (R(0x40) & (1 << 5)) {
+            memcpy(s->live, &R(0), sizeof(s->live));
+            R(0x40) &= ~(1 << 5);
+        }
+        dss_irq(s);
+    }
+    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+}
+
+static uint64_t dss_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3Dss *s = opaque;
+    switch (a) {
+    case 0x000: return 0x20;
+    case 0x014: case 0x414: case 0x814: return 1;
+    case 0x400: return 0x30;
+    case 0x45c: return R(0x7c) >> 17;            /* line status: middle of the panel */
+    }
+    return s->regs[a / 4];
+}
+
+static void dss_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3Dss *s = opaque;
+    switch (a) {
+    case 0x418:
+        s->regs[a / 4] &= ~v;
+        break;
+    case 0x440:
+        if (!(v & 1) && (R(0x40) & 1)) {
+            R(0x18) |= 1;                        /* FRAMEDONE */
+        }
+        if (v & (1 << 6)) {                      /* no digital output: GODIGITAL completes */
+            v &= ~(1 << 6);
+        }
+        s->regs[a / 4] = v;
+        break;
+    case 0x010:
+    case 0x410:
+        s->regs[a / 4] = v & ~2;
+        break;
+    case 0xc08:                                  /* VENC_F_CONTROL: reset clears itself */
+        s->regs[a / 4] = v & ~(1 << 8);
+        break;
+    default:
+        s->regs[a / 4] = v;
+    }
+    dss_irq(s);
+}
+
+static const MemoryRegionOps dss_ops = {
+    .read = dss_read, .write = dss_write, .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static int fmt_bytes(int f)
+{
+    return f >= 0xc || f == 8 ? 4 : f == 9 ? 3 : f <= 3 ? 1 : 2;
+}
+
+static uint32_t yuv(int y, int u, int v)
+{
+    int c = 298 * (y - 16), r, g, b;
+    u -= 128;
+    v -= 128;
+    r = (c + 409 * v + 128) >> 8;
+    g = (c - 100 * u - 208 * v + 128) >> 8;
+    b = (c + 516 * u + 128) >> 8;
+    return 0xff000000 | MIN(MAX(r, 0), 255) << 16 | MIN(MAX(g, 0), 255) << 8 | MIN(MAX(b, 0), 255);
+}
+
+static uint32_t fetch(const uint8_t *line, int x, int f)
+{
+    const uint8_t *p = line + (hwaddr)x * fmt_bytes(f);
+    uint32_t v;
+    switch (f) {
+    case 4:                                     /* RGB12 */
+    case 5:                                     /* ARGB4444 */
+        v = lduw_le_p(p);
+        return (f == 4 ? 0xff000000 : ((v >> 12) * 0x11u) << 24) |
+               (((v >> 8) & 15) * 0x11) << 16 | (((v >> 4) & 15) * 0x11) << 8 | (v & 15) * 0x11;
+    case 6:
+        v = lduw_le_p(p);
+        return 0xff000000 | ((v >> 11) * 255 / 31) << 16 | (((v >> 5) & 63) * 255 / 63) << 8 |
+               ((v & 31) * 255 / 31);
+    case 8: return 0xff000000 | ldl_le_p(p);
+    case 9: return 0xff000000 | p[2] << 16 | p[1] << 8 | p[0];
+    case 10:                                    /* YUYV */
+        p = line + (x & ~1) * 2;
+        return yuv(p[(x & 1) * 2], p[1], p[3]);
+    case 11:                                    /* UYVY */
+        p = line + (x & ~1) * 2;
+        return yuv(p[(x & 1) * 2 + 1], p[0], p[2]);
+    case 12: return ldl_le_p(p);
+    case 13: v = ldl_le_p(p); return v >> 8 | v << 24;
+    case 14: v = ldl_le_p(p); return v >> 8 | 0xff000000;
+    }
+    return 0xff000000;
+}
+
+static void draw_layer(Omap3Dss *s, uint32_t *fb, int w, int h, uint32_t base, uint32_t pos,
+                       uint32_t size, uint32_t pic, int fmt, int32_t rowinc, int32_t pixinc,
+                       bool blend, uint32_t galpha)
+{
+    int dw = (size & 0x7ff) + 1, dh = ((size >> 16) & 0x7ff) + 1;
+    int sw = (pic & 0x7ff) + 1, sh = ((pic >> 16) & 0x7ff) + 1;
+    int x0 = pos & 0x7ff, y0 = (pos >> 16) & 0x7ff;
+    int bpp = fmt_bytes(fmt);
+    int64_t pitch = (int64_t)sw * bpp + rowinc - 1;
+    g_autofree uint8_t *line = g_malloc0(sw * bpp + 8);
+
+    if (pixinc != 1) {
+        qemu_log_mask(LOG_UNIMP, "omap3-dss: pixel increment %d\n", pixinc);
+    }
+    for (int y = 0; y < dh && y0 + y < h; y++) {
+        cpu_physical_memory_read(base + pitch * (y * sh / dh), line, sw * bpp);
+        for (int x = 0; x < dw && x0 + x < w; x++) {
+            uint32_t v = fetch(line, x * sw / dw, fmt);
+            uint32_t *d = &fb[(y0 + y) * w + x0 + x];
+            uint32_t al = blend ? (v >> 24) * galpha / 255 : 255;
+            if (al == 255) {
+                *d = v & 0xffffff;
+            } else if (al) {
+                uint32_t rb = ((v & 0xff00ff) * al + (*d & 0xff00ff) * (255 - al)) >> 8;
+                uint32_t g = ((v & 0xff00) * al + (*d & 0xff00) * (255 - al)) >> 8;
+                *d = (rb & 0xff00ff) | (g & 0xff00);
+            }
+        }
+    }
+}
+
+static void dss_update(void *opaque)
+{
+    Omap3Dss *s = opaque;
+#define L(off) (s->live[(off) / 4])
+    int w = (L(0x7c) & 0x7ff) + 1, h = ((L(0x7c) >> 16) & 0x7ff) + 1;
+    DisplaySurface *surf;
+    g_autofree uint32_t *fb = NULL;
+    bool blend = L(0x44) & (1 << 18);
+
+    if (!(R(0x40) & 1) || w < 16 || h < 16) {
+        w = 800;
+        h = 480;
+    }
+    surf = qemu_console_surface(s->con);
+    if (surface_width(surf) != w || surface_height(surf) != h) {
+        qemu_console_resize(s->con, w, h);
+        surf = qemu_console_surface(s->con);
+    }
+    fb = g_new(uint32_t, w * h);
+    for (int i = 0; i < w * h; i++) {
+        fb[i] = L(0x4c) & 0xffffff;
+    }
+    if (R(0x40) & 1) {
+        uint32_t at = L(0xa0);
+        uint32_t ga = L(0x74);
+        if (at & 1) {
+            draw_layer(s, fb, w, h, L(0x80), L(0x88), L(0x8c), L(0x8c), (at >> 1) & 15,
+                       L(0xac), L(0xb0), blend, ga & 0xff ?: 255);
+        }
+        for (int i = 0; i < 2; i++) {
+            uint32_t o = 0xbc + 0x90 * i;
+            at = L(o + 0x10);
+            if (at & 1) {
+                draw_layer(s, fb, w, h, L(o), L(o + 8), L(o + 0xc), L(o + 0x28), (at >> 1) & 15,
+                           L(o + 0x1c), L(o + 0x20), blend && i, i ? (ga >> 16) & 0xff : 255);
+            }
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        memcpy(surface_data(surf) + y * surface_stride(surf), fb + y * w, w * 4);
+    }
+    dpy_gfx_update_full(s->con);
+}
+
+static const GraphicHwOps dss_gfx = { .gfx_update = dss_update };
+
+static void dss_reset(DeviceState *dev)
+{
+    Omap3Dss *s = OMAP3_DSS(dev);
+    memset(s->regs, 0, sizeof(s->regs));
+    memset(s->live, 0, sizeof(s->live));
+    R(0x74) = 0x00ff00ff;
+    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+}
+
+static void dss_realize(DeviceState *dev, Error **errp)
+{
+    Omap3Dss *s = OMAP3_DSS(dev);
+    s->con = graphic_console_init(dev, 0, &dss_gfx, s);
+    /* the radio draws no pointer: show one, or viewers that hide their own leave nothing to aim with */
+    dpy_cursor_define(s->con, cursor_builtin_left_ptr());
+    dpy_mouse_set(s->con, 0, 0, true);
+    s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, dss_vsync, s);
+}
+
+static void dss_init(Object *obj)
+{
+    Omap3Dss *s = OMAP3_DSS(obj);
+    memory_region_init_io(&s->mmio, obj, &dss_ops, s, TYPE_OMAP3_DSS, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+}
+
+static void dss_class_init(ObjectClass *oc, void *data)
+{
+    DEVICE_CLASS(oc)->realize = dss_realize;
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), dss_reset);
+}
+
+static const TypeInfo omap3_dss_types[] = {
+    { .name = TYPE_OMAP3_DSS, .parent = TYPE_SYS_BUS_DEVICE,
+      .instance_size = sizeof(Omap3Dss), .instance_init = dss_init,
+      .class_init = dss_class_init },
+};
+DEFINE_TYPES(omap3_dss_types)
