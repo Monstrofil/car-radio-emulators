@@ -90,9 +90,11 @@ typedef struct {
  *
  * In the captures an iterator word has the format in bits 29:28 (0 F32, but U8
  * for the colours; 1 C10; 2 F16), the slot in 15:12 (15: none), and in 3:0 the
- * slot of the texture coordinate (15: none). A texel is F16x4 if the fourth
- * texture word is 0xe0002000 and U8x4 if it is 0x00002000; which of the three
- * bits decides is not known. The iterated value comes first, then the texel.
+ * slot of the texture coordinate (15: none). Of these only C10, F16 and the U8
+ * colour are captured; F32 is from Vita3K. The iterated value comes first, then
+ * the texel. The PDS program's DOUTI word (0x7040c..) has their registers minus
+ * one in bits 5:4 and 7:6; its DOUTT word (0x70410..) says in bits 5:4 whether
+ * the texel is as in the texture (0) or F16x4 (2).
  */
 typedef struct {
     uint8_t slot;           /* the varying, or the texture coordinate */
@@ -134,14 +136,23 @@ typedef struct {
     unsigned inputs;
     UsseInput input[USSE_MAX_INPUTS];
     UssePixel pixel;
+    /*
+     * Fragment modules ask for early depth and stencil tests, since a store to
+     * the pixel happens even if a later test fails. But then a fragment that
+     * the program discards has already written depth and stencil. This leaves
+     * the tests to the end: right only for draws whose tests always pass.
+     */
+    bool late_tests;
 } UsseConfig;
 
 /*
  * The fixed interface of a module, entry point "main":
  *
- * set 0 binding 0  readonly buffer { uint sa[]; }  secondary attributes
+ * set 0 binding 0  readonly buffer { uint sa[]; }  vertex: secondary attributes
  * set 0 binding 1  readonly buffer { uint pa[]; }  vertex: vertex i has its
  *                  words at i * primary_words, i = gl_VertexIndex
+ * set 0 binding 2  readonly buffer { uint sa[]; }  fragment: its secondary
+ *                  attributes, which are others than the vertex program's
  * set 1 binding u  sampler2D of unit u, see UsseTexture
  * set 2 binding 0  the pixel, see UssePixel
  * push constants   vertex: { vec4 scale; vec4 offset; }
@@ -151,6 +162,9 @@ typedef struct {
  * and for programs that emit pixels instead of clip coordinates.
  */
 #define USSE_SET_REGISTERS  0
+#define USSE_BINDING_VERTEX_SECONDARY   0
+#define USSE_BINDING_VERTEX_PRIMARY     1
+#define USSE_BINDING_FRAGMENT_SECONDARY 2
 #define USSE_SET_TEXTURES   1
 #define USSE_SET_PIXEL      2
 
@@ -158,7 +172,7 @@ typedef struct {
 typedef struct {
     uint8_t unit;
     UsseBank bank;          /* USSE_SECONDARY_ATTR or USSE_PRIMARY */
-    uint8_t reg;            /* first of four registers */
+    uint16_t reg;           /* first of four registers */
 } UsseTexture;
 
 typedef struct {
@@ -197,6 +211,12 @@ bool usse_translate(const UsseConfig *config, uint32_t **words, size_t *count,
 bool usse_run_secondary(uint32_t address, uint32_t code_base, UsseRead read,
                         void *opaque, uint32_t *sa, unsigned words,
                         UsseError *error);
+
+/* Run a vertex program for one vertex, for its output registers. */
+bool usse_run_vertex(uint32_t address, uint32_t code_base, UsseRead read,
+                     void *opaque, uint32_t *pa, unsigned pa_words,
+                     uint32_t *sa, unsigned sa_words,
+                     uint32_t out[USSE_MAX_REGS], UsseError *error);
 
 /*
  * What a pixel event program tells the pixel back end: six words (format,

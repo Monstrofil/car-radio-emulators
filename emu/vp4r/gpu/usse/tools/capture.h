@@ -51,4 +51,22 @@ typedef void CaptureFn(void *opaque, const Capture *c, const CaptureProgram *p);
 /* Call "fn" for each program that the captured command starts. */
 bool capture_programs(const Capture *c, CaptureFn *fn, void *opaque);
 
+/*
+ * Load the constants that the PDS data at "data" asks for into sa, and run
+ * their program. False: something is not mapped or not known.
+ */
+bool capture_constants(const Capture *c, uint32_t data, uint32_t base,
+                       uint32_t *sa, unsigned words, UsseError *error);
+
+/* The primary attributes of a vertex; returns how many words, 0: not mapped */
+unsigned capture_vertex(const Capture *c, uint32_t data, unsigned index,
+                        uint32_t pa[USSE_MAX_REGS]);
+
+/* What the fragment data loads into primary attributes */
+unsigned capture_inputs(const Capture *c, uint32_t data,
+                        UsseInput input[USSE_MAX_INPUTS]);
+
+/* UsseRead on the client's memory; opaque is a CaptureSpace */
+bool capture_code(void *opaque, uint32_t address, uint32_t *word);
+
 #endif

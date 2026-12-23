@@ -172,6 +172,12 @@ typedef struct {
 /* Decode one instruction, but not what depends on the ones before it (moe). */
 bool usse_decode(uint32_t address, uint64_t code, Insn *insn, char reason[160]);
 
+/*
+ * Is the meaning of a decoded instruction known, and done in the interpreter
+ * and the translator?
+ */
+bool usse_supported(const Insn *insn, char reason[160]);
+
 /* The registers added to an operand in iteration i */
 int usse_step(const Insn *insn, const Operand *o, unsigned i);
 
@@ -192,12 +198,61 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
                void *opaque, Program *program, UsseError *error);
 void usse_unload(Program *program);
 
-/* the constants of the special bank, by channel */
+/*
+ * The constants of the special bank: raw words of channel x and y. As F16 the
+ * channels are the halves of x, then those of y.
+ */
 extern const uint32_t usse_f32_constant[2][64];
-extern const uint32_t usse_f16_constant[2][64];
+
+/*
+ * The interpreter: the reference for the translator. Registers are raw words.
+ */
+typedef struct Cpu Cpu;
+struct Cpu {
+    uint32_t r[USSE_MAX_REGS], o[USSE_MAX_REGS], i[3][4];
+    uint32_t *pa, *sa;      /* a secondary program has its registers in pa */
+    unsigned pa_words, sa_words;
+    uint32_t idx[2];
+    bool p[4];
+    bool killed;
+    int emitted;            /* target of the last EMIT, or -1 */
+    uint32_t emit[6], emit_flags;
+    /* texture whose state is at secondary attribute "state"; lod: 0 none,
+     * 1 bias, 2 level */
+    bool (*sample)(Cpu *cpu, int state, const float at[2], int lod,
+                   float level, float texel[4]);
+    void *opaque;
+};
+bool usse_run(const Program *program, Cpu *cpu, UsseError *error);
 
 uint32_t usse_field(uint64_t code, const char *bits, char letter);
 extern const char *const usse_format_bits[FMT_COUNT];
 extern const char *const usse_format_name[FMT_COUNT];
+
+/*
+ * What a vertex or fragment program uses. False if it uses anything that is
+ * not supported, or registers out of range.
+ */
+bool usse_reflect(const Program *program, UsseReflection *reflection,
+                  UsseError *error);
+
+/*
+ * The translator. As "test" it makes a compute shader that starts with, and
+ * leaves behind, the whole register state, for comparison with usse_run:
+ * set 0 binding 1 is then buffer { State state[]; }, indexed by
+ * gl_GlobalInvocationID.x.
+ */
+#define STATE_R         0       /* word offsets in a state */
+#define STATE_O         128
+#define STATE_PA        256
+#define STATE_I         384
+#define STATE_IDX       396
+#define STATE_P         398
+#define STATE_KILLED    402
+#define STATE_WORDS     512
+#define STATE_GROUP     64      /* invocations in a work group */
+bool usse_emit(const UsseConfig *config, const Program *program, bool test,
+               uint32_t **words, size_t *count, UsseReflection *reflection,
+               UsseError *error);
 
 #endif
