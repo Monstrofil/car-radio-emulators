@@ -26,7 +26,7 @@ usage() {
 usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
        vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--dump NAME]
                    [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
-                   [--fresh-secrets] [--resume [--settle SECONDS]] [-- QEMU ARGS]
+                   [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
                                       boot to the system manager, then discard
        vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
@@ -34,8 +34,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                                       /tmp (sockets), /work (logs) and /src (QEMU)
        vp4r-vm reset [--dump NAME]    forget what the guest wrote
        vp4r-vm fresh-secrets [--dump NAME]
-                                      remove old VM keys and disk overlay so
-                                      services start from scratch on next boot
+                                      the same, and also forget the VM's keys and
+                                      snapshots; refused while this VM runs
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
 Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
 USAGE
@@ -162,15 +162,10 @@ case "$command" in
     test) enter python3 /vm/guest/boot.py --test "$@" ;;
     exec) enter "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
-    reset) rm -f "$disks/state.qcow2" ;;
     fresh-secrets)
-        for f in "$disks/secure.key" "$disks/state.qcow2"; do
-            [ -f "$f" ] && rm -f "$f" && echo "removed $(basename "$f")" >&2
-        done
-        for d in "$disks/snapshot" "$disks/snapshot-shell"; do
-            [ -d "$d" ] && rm -rf "$d" && echo "removed $(basename "$d")" >&2
-        done
-        ;;
+        [ $# -eq 0 ] || usage
+        enter python3 /vm/guest/boot.py --fresh-secrets ;;
+    reset) rm -f "$disks/state.qcow2" ;;
     -h|--help) usage 0 ;;
     *) usage ;;
 esac
