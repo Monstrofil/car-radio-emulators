@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
 #include "hw/i2c/i2c.h"
+#include "hw/qdev-properties.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/ssi.h"
 #include "omap3.h"
@@ -16,6 +19,12 @@
 /* ------------------------------------------------------------------ SDMA */
 
 #define SDMA_CHANNELS 32
+/*
+ * Elements one channel moves before the guest runs again. An endless ring on a request line that
+ * stays high would otherwise hang the machine. Far above any storage or audio transfer, which
+ * therefore still finish inside the register access that starts them.
+ */
+#define SDMA_BUDGET   (256 * KiB)
 
 typedef struct SdmaChan {
     uint32_t ccr, clnk, cicr, csr, csdp, cen, cfn, cssa, cdsa;
@@ -23,6 +32,8 @@ typedef struct SdmaChan {
     uint32_t color, cdp, cndp;
     /* running transfer */
     uint32_t src, dst, elem, frame;
+    uint32_t todo;              /* elements left of the accepted request */
+    uint32_t budget;            /* elements it may still move in this pass */
 } SdmaChan;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sdma, OMAP3_SDMA)
@@ -35,6 +46,7 @@ struct Omap3Sdma {
     SdmaChan ch[SDMA_CHANNELS];
     bool drq[OMAP3_NUM_DREQ];
     bool running, rescan;
+    uint64_t continued;         /* passes that ran out of budget */
 };
 
 static void sdma_kick(Omap3Sdma *s);
@@ -69,6 +81,7 @@ static void sdma_enable(Omap3Sdma *s, int n)
     c->src = c->cssa;
     c->dst = c->cdsa;
     c->elem = c->frame = 0;
+    c->todo = 0;
     c->ccr |= 1 << 7;
 }
 
@@ -113,6 +126,9 @@ static bool sdma_next_descriptor(Omap3Sdma *s, SdmaChan *c)
     c->cdfi = d[6];
     c->csfi = d[7];
     c->elem = c->frame = 0;
+    if (sdma_sync(c)) {
+        c->todo = 0;            /* the next block waits for its own request */
+    }
     return true;
 }
 
@@ -134,22 +150,23 @@ static void sdma_finish(Omap3Sdma *s, int n)
     }
 }
 
-/* Move up to count elements. Returns false when the block is complete. */
-static bool sdma_move(Omap3Sdma *s, int n, uint32_t count)
+/* Move up to count elements, but not beyond the end of the block. Returns how many. */
+static uint32_t sdma_move(Omap3Sdma *s, int n, uint32_t count)
 {
     SdmaChan *c = &s->ch[n];
+    uint32_t left = count;
     int es = 1 << MIN(c->csdp & 3, 2);
     int sm = (c->ccr >> 12) & 3, dm = (c->ccr >> 14) & 3;
     uint8_t buf[4096];
 
-    while (count) {
+    while (left) {
         uint32_t run = 1;
 
         if (!c->cen || !c->cfn) {
             sdma_finish(s, n);
-            return false;
+            break;
         }
-        run = MIN(count, c->cen - c->elem);
+        run = MIN(left, c->cen - c->elem);
         if (sm == 1 && dm == 1) {               /* plain memory copy */
             run = MIN(run, sizeof(buf) / es);
             cpu_physical_memory_read(c->src, buf, run * es);
@@ -179,18 +196,24 @@ static bool sdma_move(Omap3Sdma *s, int n, uint32_t count)
                 c->elem++;
             }
         }
-        count -= run;
+        left -= run;
         if (c->elem == c->cen) {
             c->elem = 0;
             c->frame++;
             sdma_event(s, n, 1 << 3);           /* end of frame */
             if (c->frame == c->cfn) {
                 sdma_finish(s, n);
-                return c->ccr & (1 << 7);       /* still on: next descriptor */
+                break;
             }
         }
     }
-    return true;
+    return count - left;
+}
+
+static bool sdma_requested(const Omap3Sdma *s, const SdmaChan *c)
+{
+    int sync = sdma_sync(c);
+    return c->todo || !sync || (sync < OMAP3_NUM_DREQ && s->drq[sync]);
 }
 
 static void sdma_channel(Omap3Sdma *s, int n)
@@ -200,14 +223,9 @@ static void sdma_channel(Omap3Sdma *s, int n)
     int fs = extract32(c->ccr, 5, 1), bs = extract32(c->ccr, 18, 1);
     uint32_t unit = 1;
 
-    if (!(c->ccr & (1 << 7))) {
-        return;
-    }
     if (!sync) {
-        sdma_move(s, n, UINT32_MAX);
-        return;
-    }
-    if (fs && bs) {             /* packet: size held by the frame index of the peripheral side */
+        unit = UINT32_MAX;
+    } else if (fs && bs) {      /* packet: size held by the frame index of the peripheral side */
         unit = (extract32(c->ccr, 24, 1) ? c->csfi : c->cdfi) & 0xffff;
     } else if (fs) {
         unit = c->cen;
@@ -215,9 +233,22 @@ static void sdma_channel(Omap3Sdma *s, int n)
         unit = c->cen * c->cfn;
     }
     /* The peripheral drops its request once it has no data (or room) left. */
-    while (sync < OMAP3_NUM_DREQ && s->drq[sync]) {
-        if (!sdma_move(s, n, MAX(unit, 1))) {
-            break;
+    while ((c->ccr & (1 << 7)) && sdma_requested(s, c)) {
+        uint32_t moved;
+
+        if (!c->budget) {
+            s->continued++;
+            qemu_bh_schedule(s->bh);
+            return;
+        }
+        if (!c->todo) {
+            c->todo = MAX(unit, 1);
+        }
+        moved = sdma_move(s, n, MIN(c->todo, c->budget));
+        c->todo -= MIN(c->todo, moved);
+        c->budget -= MIN(c->budget, MAX(moved, 1));
+        if (!sync && !c->todo) {
+            return;                     /* done, or restarted by a link: sdma_finish() asked for the rest */
         }
     }
 }
@@ -233,6 +264,9 @@ static void sdma_kick(Omap3Sdma *s)
         return;
     }
     s->running = true;
+    for (int n = 0; n < SDMA_CHANNELS; n++) {
+        s->ch[n].budget = SDMA_BUDGET;
+    }
     while (s->rescan) {
         s->rescan = false;
         for (int n = 0; n < SDMA_CHANNELS; n++) {
@@ -379,6 +413,7 @@ static void sdma_init(Object *obj)
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
     }
     qdev_init_gpio_in(DEVICE(obj), sdma_request, OMAP3_NUM_DREQ);
+    object_property_add_uint64_ptr(obj, "continued", &s->continued, OBJ_PROP_FLAG_READ);
     s->bh = qemu_bh_new(sdma_bh, s);
 }
 
@@ -669,6 +704,7 @@ struct Omap3I2c {
     uint16_t ie, stat, we, buf, cnt, sysc, con, oa, sa, psc, scll, sclh, systest;
     uint32_t left;
     bool active, recv;
+    DECLARE_BITMAP(absent, 128);                /* addresses already reported */
 };
 
 static void i2c_irq(Omap3I2c *s)
@@ -705,8 +741,10 @@ static void i2c_start_xfer(Omap3I2c *s)
     s->left = s->cnt;
     s->con &= ~1;
     if (i2c_start_transfer(s->bus, s->sa & 0x7f, s->recv)) {
-        qemu_log_mask(LOG_TRACE, "omap3-i2c %s: no device at %02x\n",
-                      DEVICE(s)->id ?: "", s->sa);
+        /* once each: dev-tuner asks for its missing chip hundreds of times a second */
+        if (qemu_loglevel_mask(LOG_UNIMP) && !test_and_set_bit(s->sa & 0x7f, s->absent)) {
+            qemu_log("omap3-i2c %08x: no device at %02x\n", (unsigned)s->mmio.addr, s->sa & 0x7f);
+        }
         s->active = false;
         s->stat |= I2C_NACK;
         if (s->con & 2) {
@@ -907,6 +945,8 @@ struct Omap3Mcspi {
     qemu_irq irq, drq_tx[4], drq_rx[4], cs[4];
     uint32_t sysconfig, irqstatus, irqenable, wken, syst, modul, xfer;
     SpiChan ch[4];
+    uint32_t devices;           /* property: chip selects with a device on the bus, one bit each */
+    uint32_t reported;
 };
 
 static uint32_t spi_depth(const SpiChan *c)
@@ -944,11 +984,16 @@ static void spi_shift(Omap3Mcspi *s, int n, uint32_t v)
 {
     SpiChan *c = &s->ch[n];
     int bits = extract32(c->conf, 7, 5) + 1;
+    bool present = s->devices & (1u << n);
     uint32_t r = 0;
 
+    if (!present && qemu_loglevel_mask(LOG_UNIMP) && !(s->reported & (1u << n))) {
+        s->reported |= 1u << n;
+        qemu_log("omap3-mcspi %08x: no model of the device on chip select %d, writes are dropped "
+                 "and reads give 0 (real values unknown)\n", (unsigned)s->mmio.addr, n);
+    }
     for (int left = QEMU_ALIGN_UP(bits, 8); left > 0; left -= 8) {
-        /* only chip select 0 has a device; SPI3's other one is the Sigma DSP, which reads 0 */
-        r = (r << 8) | (n ? 0 : ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff);
+        r = (r << 8) | (present ? ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff : 0);
     }
     if (extract32(c->conf, 12, 2) != 2) {
         if (c->n < 64) {
@@ -1085,9 +1130,14 @@ static void spi_init(Object *obj)
     s->bus = ssi_create_bus(DEVICE(obj), "spi");
 }
 
+static const Property spi_props[] = {
+    DEFINE_PROP_UINT32("devices", Omap3Mcspi, devices, 0),
+};
+
 static void spi_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), spi_reset);
+    device_class_set_props(DEVICE_CLASS(oc), spi_props);
 }
 
 static const TypeInfo omap3_io_types[] = {

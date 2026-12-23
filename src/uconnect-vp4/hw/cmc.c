@@ -204,7 +204,12 @@ static void cmc_init(MachineState *m)
         i2c[i] = add(TYPE_OMAP3_I2C, i2cs[i].base, i2cs[i].irq);
     }
     for (i = 0; i < ARRAY_SIZE(spis); i++) {
-        d = spi[i] = add(TYPE_OMAP3_MCSPI, spis[i].base, spis[i].irq);
+        d = spi[i] = qdev_new(TYPE_OMAP3_MCSPI);
+        /* SPI3: the V850 on chip select 0. The Sigma audio DSP on 1 (audioCtrlSvc) has no model */
+        qdev_prop_set_uint32(d, "devices", i == 2 ? 1 : 0);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, spis[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(spis[i].irq));
         for (k = 0; k < spis[i].chans; k++) {
             qdev_connect_gpio_out_named(d, "dma-tx", k, qdev_get_gpio_in(sdma, spis[i].tx[k]));
             qdev_connect_gpio_out_named(d, "dma-rx", k, qdev_get_gpio_in(sdma, spis[i].tx[k] + 1));

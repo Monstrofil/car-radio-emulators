@@ -406,7 +406,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
         (fabsf(fabsf(uv[1][0] - uv[0][0]) * im.w - w) > 0.01f ||
          fabsf(fabsf(uv[2][1] - uv[0][1]) * im.h - h) > 0.01f) && uv[1][1] == uv[0][1];
     int bx0 = MAX(x0, cx0), bx1 = MIN(x1, cx1), by0 = MAX(y0, cy0), by1 = MIN(y1, cy1);
-    qemu_log_mask(LOG_TRACE, "sgx: op %d rop %02x src %08x %dx%d fmt %x -> %08x fmt %x "
+    qemu_log_mask(LOG_UNIMP, "sgx: op %d rop %02x src %08x %dx%d fmt %x -> %08x fmt %x "
                   "stride %d (%d,%d)-(%d,%d) alpha %02x\n", op, rop, prim[9] & ~3, im.w, im.h,
                   im.fmt, dst, fmt, stride, bx0, by0, bx1, by1, ga);
     if (bx1 <= bx0) {
