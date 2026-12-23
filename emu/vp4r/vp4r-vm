@@ -10,8 +10,8 @@ qemu_version=10.0.16
 bumble_version=0.0.235          # virtual Bluetooth, the last for Python 3.10
 qemu_sha256=6b7fb4f4b68a5c499daf711ef5f73e6a0577f050ab95d49377459e67bbb41812
 packages="bubblewrap ninja-build flex bison m4 libfl-dev libfl2 python3-tomli
-    libpixman-1-dev libpixman-1-0 libslirp-dev libslirp0 libpng-dev libpng16-16
-    libfdt-dev libfdt1 zlib1g-dev"
+    libpixman-1-dev libpixman-1-0 libslirp-dev libslirp0 libpng-dev
+    libfdt-dev libfdt1 zlib1g-dev python3-pip-whl"
 
 # VP4R_VM_NAME keeps parallel work apart: own QEMU build, disks and logs
 name=${VP4R_VM_NAME:-default}
@@ -52,7 +52,7 @@ sandbox() {
         --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --dev /dev --tmpfs /tmp \
         --ro-bind "$root" "$root" --bind "$tree" /src \
         --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
-        --setenv PKG_CONFIG_PATH "$libs/pkgconfig" \
+        --setenv PKG_CONFIG_PATH "$libs/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig" \
         --setenv M4 "$root/usr/bin/m4" --setenv BISON_PKGDATADIR "$root/usr/share/bison" \
         --setenv PYTHONPATH "$root/usr/lib/python3/dist-packages" \
         --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
@@ -60,9 +60,11 @@ sandbox() {
 
 prepare_tools() {
     [ -f "$root/.complete" ] && return
-    rm -rf "$root"; mkdir -p "$home/debs" "$root"
+    rm -rf "$root" "$home/debs"; mkdir -p "$home/debs" "$root"
+    png=libpng16-16t64                          # its name since Ubuntu 24.04
+    apt-cache show $png >/dev/null 2>&1 || png=libpng16-16
     # shellcheck disable=SC2086
-    (cd "$home/debs" && apt-get download $packages)
+    (cd "$home/debs" && apt-get download $packages $png)
     for deb in "$home"/debs/*.deb; do dpkg -x "$deb" "$root"; done
     sed -i "s#^prefix=/usr#prefix=$root/usr#; s#=/usr/#=$root/usr/#" \
         "$root"/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc
@@ -76,7 +78,7 @@ prepare_base() {
     echo "$qemu_sha256  $archive" | sha256sum -c -
     rm -rf "$base"; mkdir -p "$base/build"
     # the firmware sources in roms/ are half of the tree and not used
-    tar xf "$archive" -C "$base" --strip-components=1 --exclude='qemu-*/roms/*/*'
+    tar xf "$archive" --no-same-owner -C "$base" --strip-components=1 --exclude='qemu-*/roms/*/*'
     sandbox "$base" --chdir /src/build -- ../configure --target-list=arm-softmmu \
         --enable-slirp --enable-vnc --enable-fdt=system --enable-png --disable-docs \
         --disable-werror --disable-user --disable-containers --extra-cflags="-I$root/usr/include" \
@@ -87,8 +89,10 @@ prepare_base() {
 
 prepare_bt() {
     [ "$(cat "$bt/.complete" 2>/dev/null)" = "$bumble_version" ] && return
-    rm -rf "$bt"; python3 -m venv "$bt"
-    "$bt/bin/pip" install --quiet --no-cache-dir "bumble==$bumble_version"
+    # pip from the sysroot: python3-venv need not be installed
+    rm -rf "$bt"; python3 -m venv --without-pip "$bt"
+    pip=$(ls "$root"/usr/share/python-wheels/pip-*.whl)
+    "$bt/bin/python3" "$pip/pip" install --quiet --no-cache-dir "bumble==$bumble_version"
     echo "$bumble_version" > "$bt/.complete"
 }
 
