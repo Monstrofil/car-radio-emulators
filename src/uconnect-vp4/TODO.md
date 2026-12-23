@@ -12,11 +12,23 @@ middle and **not reviewed**. They were copied while the speed changes were being
 `BRIEF.md` there has the working rules.
 
 ### Sound output: merged (`hw/omap3_mcbsp.c`)
-- Merged into `hw/`: all five McBSP ports, McBSP2 drives QEMU audio output. `cmc-vm` auto-detects
-  PulseAudio, falls back to WAV, or `CMC_AUDIO=none` to disable. Boot works with and without audio.
-- Tested: `tones 0,0 2 10 440 880` (QNX ARM binary on USB) → WAV output, 440 Hz / 880 Hz, correct peak, no dropouts.
-- The Sigma DSP is not emulated, so volume, tone and balance are not expected to work.
-- Left: Bluetooth McBSP4/5; microphone delivers silence; real-time PulseAudio/SDL playback not tried yet.
+- All five McBSP ports; McBSP2 drives a QEMU audio backend (`CMC_AUDIO` in `cmc-vm`).
+- Tested by content: a 40 s track on a USB stick, chosen by touch in the stock player, recorded as WAV. At 48 kHz
+  each sample is the source's, but for 40 ms of fading in and out by the player. A 44.1 kHz track runs 0.085 % slow,
+  because the radio's mixer takes 705 frames, not 705.6, for each 16 ms.
+- Holes of 16 to 460 ms in the last 0.64 s of `tones` are not the model's: `underruns` and `late` stay 0, and the zeros
+  are in the radio's memory. `snd_pcm_plugin_flush` makes io-audio blank fragments that are still to be played (it
+  seems to test the "filled" flag of the wrong fragment; computing that gives the measured holes). The player is not affected.
+- After a stall of the PC the model makes up 4 ms and holds the sound up for the rest (`late` counts those frames). With
+  16 ms, a DMA interrupt could get lost and the rest of the track was damaged. A run with 18 provoked stalls is now
+  clean. No sample is lost in the WAV; live sound may break up.
+- **Open: the first play after a boot can stumble.** In 2 of 10 boots the player ran dry within the first 1.2 s and part of the
+  DMA ring was heard twice; once the track then ran 0.67 s late and lost its last 0.64 s. 14 restarts of the
+  track in one boot were clean. For 2 to 3 s after the touch the emulated CPU is at 95-99 % and hardly waits for the PC (seen in
+  four clean boots), so a too slow CPU is the likely cause; the two bad boots were not measured.
+- Seen once with the 16 ms version: 26 ms of silence with 1254 `underruns` while a track was repeated. Not explained, not seen again.
+- The Sigma DSP is not emulated (SPI3, chip select 1), so volume, tone and balance do nothing.
+- Left: live playback (PulseAudio, SDL, ALSA) was never heard; Bluetooth McBSP4/5; the microphone records silence.
 - Tools: `drafts/audio/test/an.py` (frequency, level, gaps of a WAV), `drafts/audio/test/tones.c` (tone per voice, in the radio).
 
 ### 2D graphics modes: mostly done (`sgx2d/`, `hw/omap3_sgx.c`, `hw/omap3_dss.c`)
@@ -45,11 +57,17 @@ middle and **not reviewed**. They were copied while the speed changes were being
 
 ## Speed and memory
 
-Done: timer clock, card read-ahead, less logging, faster interrupt lookup (menu after 74 s instead of 100 s, one run of each,
+Done before: timer clock, card read-ahead, less logging, faster interrupt lookup (menu after 74 s instead of 100 s, one run of each,
 side by side on a busy PC).
 
-- After start-up a full CPU core stays busy. The largest known part is `dev-tuner` asking for the missing tuner
-  at I2C 0x62: try a simple stand-in. `ReadDisturbService` also costs time.
+- `idle-branch.patch`: the QNX kernel idles in a branch to itself, without WFI. QEMU now sleeps there.
+- The card had 16 GiB instead of 15007 MiB, and `antiReadDisturbService` read it without a pause. Fixed in `mkemmc.py`.
+- `dev-tuner`, asking for the missing tuner, costs only about 0.5 % of the CPU.
+- Measured on the busy work server, two boots each, before and after these two: the last service starts after 57 and
+  55 s before, 58 and 60 s after, so booting is not faster. The CPU thread at rest took 97-99 % of a core before and takes
+  25-30 % after. That state comes about 200 s after the start; until then the firmware still starts services.
+- What is left at rest: about 1750 interrupts and 3900 system calls a second. The programs in
+  the radio use about 3 % of the time. Booting is limited by the emulation of the CPU, 80-100 % for the first 40 s.
 - Memory is about 630 MB. The firmware's start code also accepts 256 MB and 128 MB of RAM; the model would have to report that
   in its SDRC registers, not only pass `-m`. How much the real radio has is not recovered. A smaller `tb-size`
   (128) saved about 235 MB in one test; its cost in speed is unknown.
@@ -59,7 +77,7 @@ side by side on a busy PC).
 ## Not started
 
 - Clicking in the SDL window is not confirmed by a test (VNC and `cmc-vm touch` are).
-- Vehicle data: CAN on V850 channel 6, buttons, climate, vehicle configuration in FRAM.
+- Vehicle data: CAN on V850 channel 6, buttons, climate, the rest of the vehicle configuration in FRAM.
 - Tuner, satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
 - 3D graphics (OpenGL ES), needed for maps.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.

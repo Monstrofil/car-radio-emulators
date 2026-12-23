@@ -19,19 +19,20 @@ driver command lines), not from a board inspection.
 | Boot ROM | Tested | small stand-in that starts the IPL in SRAM; no boot device search |
 | Interrupt controller, 11 timers | Tested | |
 | Clocks and power (PRCM) | Used | enough for the drivers; no real power saving |
-| System DMA | Tested | descriptor lists are not done |
+| System DMA | Tested | of the descriptor lists only type 1 is done |
 | UART3, console | Tested | both directions |
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
 | GPIO, 6 banks | Used | the V850 lines are wired; resets and LEDs go nowhere |
 | I2C, 3 buses | Tested | only the FRAM and the voltage chip answer |
 | SPI, 4 controllers | Tested | only SPI3 (V850) has a device |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
-| eMMC, 16 GiB | Tested | |
+| eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. It is QEMU's SD card, not an eMMC model |
 | SD card slot | Written, not tested | `-drive if=sd,index=1` |
 | FRAM, 8 KiB | Tested | filled with an invented identity by `mkfram.py` |
 | Core voltage chip | Used | stores its registers only |
 | LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. No brightness or backlight |
 | SGX530 graphics, 2D | in part | copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
+| Sound output (McBSP2, DMA) | Tested | 48 kHz stereo. Only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
 | Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
 | USB host (EHCI) | Tested | a USB stick, hot plugged. High-speed devices only were tried |
 | V850 controller ("IOC") | in part | see below |
@@ -55,9 +56,9 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 | Hardware | State | What you see |
 |---|---|---|
 | CAN and vehicle data: speed, temperatures, climate, steering wheel and faceplate buttons, camera trigger | Missing | temperatures `--`, climate off; buttons do nothing |
-| Vehicle configuration in FRAM | blank | the radio does not know the car model or its options |
-| Audio output and microphone (McBSP) | Working | stereo 48 kHz output via any QEMU backend; mic is silent |
-| Sigma DSP and amplifier | Missing | tone and volume have no effect |
+| Vehicle configuration in FRAM | in part | `mkfram.py` stores the sockets (USB, SD, AUX) and the default car line; the rest is the firmware's defaults |
+| Microphone, Bluetooth voice (McBSP) | Stub | the ports exist; they record silence |
+| Sigma DSP and amplifier | Missing | on SPI3, chip select 1. Writes are dropped and reads give 0; the real values are unknown. Tone and volume have no effect |
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
 | AM/FM tuner (Silicon Labs) | Missing | the tuner screen works, no stations; presets are not stored |
 | HD Radio / second DAB receiver | Missing | |
@@ -71,7 +72,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 | USB OTG port, device mode | Stub | always shows an empty port |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | Date and time after power off | Missing | the clock starts at 12:00 at each start |
-| Other I2C chips | Missing | the firmware asks at 0x62 and 0x63 all the time (probably the Silicon Labs tuners), rarely at 0x21 and 0x17 (not identified) |
+| Other I2C chips | Missing | `dev-tuner` asks for the main tuner (Si4761, 0x62) about 300 times a second and for the second one (Si4769, 0x63); this costs about 0.5 % of the CPU. 0x21 and 0x17 are asked rarely and not identified |
 | OMAP watchdog | Stub | a hung system is not reset |
 | Reset by software | Written, not tested | |
 | Reset by the V850, deep sleep | Missing | |

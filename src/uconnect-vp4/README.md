@@ -66,14 +66,15 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | OMAP3730 CPU, interrupts, timers, DMA, clocks, GPIO, I2C, UART | works |
 | NAND with ECC, ETFS on it | works; `mknand.py` formats ETFS and makes the installer's folders |
 | eMMC, 4 partitions | works |
-| FRAM | works; `mkfram.py` writes an invented product id, serial and part number |
+| FRAM | works; `mkfram.py` writes an invented product id, serial and part number, and the sockets of the car |
 | Display, SGX530 2D | works, by recognising the driver's 2D programs. 3D is not emulated |
 | Touch | works (mouse, `cmc-vm touch`) |
 | V850 | ignition (key-off can take more than 15 s to blank the screen), power mode, touch. Everything else through `cmc-vm ipc 'CHANNEL HEX'`; the radio's messages are in `ioc.log` |
 | USB host | works: stick mounted and indexed by the media engine |
 | Serial console | works both ways |
-| CAN / vehicle data | none: temperatures show `--`, climate is off, the vehicle configuration is blank |
-| Audio, DSP, tuner, SiriusXM, HD | no sound, no reception; the screens work, but holding a preset did not store it |
+| CAN / vehicle data | none: temperatures show `--`, climate is off. `mkfram.py --ports` sets the USB, SD and AUX sockets; the rest of the vehicle configuration has the firmware's defaults |
+| Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone, and the sound DSP is not emulated: volume and tone do nothing |
+| Tuner, SiriusXM, HD | no reception; the screens work, but holding a preset did not store it |
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
 
 Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
@@ -82,8 +83,10 @@ Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other 
 
 Emulation of the CPU sets the pace; other work on the PC slows it down directly. `qemu.log` holds only errors by
 default: `CMC_LOG=unimp,guest_errors` is for work on `hw/` and slows the radio. `apply.sh` also patches QEMU's
-SD card (`sd-read-ahead.patch`): 64 KiB host reads instead of 512 bytes. The radio never becomes quite idle,
-because the firmware keeps asking for the tuner that is not there. Under WSL keep the images on a Linux drive,
+SD card (`sd-read-ahead.patch`): 64 KiB host reads instead of 512 bytes, and makes the CPU sleep in the QNX
+kernel's idle loop (`idle-branch.patch`), which otherwise keeps a host CPU at 100 %. Older images
+have a card of 16 GiB (`qemu-img info`), larger than the real one; the firmware's `antiReadDisturbService` then reads
+it without a pause. Make them again with `cmc-vm create`. Under WSL keep the images on a Linux drive,
 not on a Windows one.
 
 Open work and unfinished drafts: `TODO.md`. What is emulated: `HARDWARE.md`.
