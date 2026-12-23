@@ -14,7 +14,8 @@
 # CMC_QEMU     qemu-system-arm          (what build.sh made, else emu/uconnect-vp4/vm/native/qemu)
 # QNX_SDK, QNX_LIBS   for create: QNX SDK and 32-bit libraries for its mkqnx6fsimg
 # CMC_DISPLAY  QEMU display             (a window; without a desktop vnc=127.0.0.1:5, port 5905)
-# CMC_AUDIO    audio backend            (wav,path=out.wav; or none to disable; default: try pa then wav)
+# CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else IMAGES/audio.wav, with run -n nothing)
+#              e.g. pa; sdl; wav,path=/tmp/radio.wav
 # CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
 set -e
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -44,6 +45,31 @@ P
 }
 monitor() { talk "$sock.mon" "$1" prompt; }
 
+# Can this QEMU play through PulseAudio (or PipeWire's stand-in for it)? It exits at start if not, so
+# ask it with an empty machine. Only where a server is named or has its socket: libpulse may start one.
+pulse_works() {
+    [ -n "$PULSE_SERVER" ] || [ -S "${PULSE_RUNTIME_PATH:-$XDG_RUNTIME_DIR/pulse}/native" ] || return 1
+    timeout 10 "$qemu" -M none -audiodev pa,id=snd -display none -serial none -monitor stdio \
+        <<<quit >/dev/null 2>&1
+}
+pick_audio() {  # sets audio, empty for no sound
+    audio=${CMC_AUDIO:-auto}
+    [ "$audio" != none ] || { audio=; return 0; }
+    if ! "$qemu" -M harman-cmc,help | grep -q '^ *audiodev='; then
+        [ "$audio" = auto ] || echo "$qemu has no sound; run build.sh" >&2
+        audio=; return 0
+    fi
+    if [ "$audio" = auto ]; then
+        if pulse_works; then audio=pa
+        elif [ -z "$snap" ]; then audio=wav,path=$vm/audio.wav
+        else audio=; return 0           # run -n leaves nothing behind
+        fi
+    fi
+    case $audio in wav*path=*) ;; wav*) audio=$audio,path=$vm/audio.wav ;; esac
+    case $audio in wav*out.frequency*) ;; wav*) audio=$audio,out.frequency=48000 ;; esac
+    audio=$audio,id=snd
+}
+
 cmd=${1:-help}; shift || true
 case $cmd in
 create)
@@ -62,18 +88,9 @@ run)
         CMC_DISPLAY=vnc=127.0.0.1:5
         [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
     fi
-    audio=(); mach=harman-cmc
-    if [ "${CMC_AUDIO:-auto}" != none ]; then
-        if [ "$CMC_AUDIO" ]; then
-            audio=(-audiodev "$CMC_AUDIO,id=snd"); mach="$mach,audiodev=snd"
-        elif [ -n "$PULSE_SERVER$XDG_RUNTIME_DIR" ] && [ -e "${XDG_RUNTIME_DIR:-/run/user/0}/pulse" ]; then
-            audio=(-audiodev pa,id=snd); mach="$mach,audiodev=snd"
-        else
-            audio=(-audiodev "wav,id=snd,path=$vm/audio.wav"); mach="$mach,audiodev=snd"
-        fi
-    fi
-    echo "screen: $CMC_DISPLAY   audio: ${audio[*]:-(none)}   console: this terminal, Ctrl-A X quits" >&2
-    exec "$qemu" -M "$mach" -bios "$vm/ipl.bin" \
+    pick_audio
+    echo "screen: $CMC_DISPLAY   audio: ${audio:-none}   console: this terminal, Ctrl-A X quits" >&2
+    exec "$qemu" -M harman-cmc${audio:+,audiodev=snd} -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
         -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
@@ -81,7 +98,7 @@ run)
         -monitor unix:"$sock.mon",server=on,wait=off \
         -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
         -accel tcg,tb-size=256 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
-        "${audio[@]}" "$@" ;;
+        ${audio:+-audiodev "$audio"} "$@" ;;
 shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
 touch)
     python3 -I - "$sock.ioc" "$1" "$2" <<'P'
