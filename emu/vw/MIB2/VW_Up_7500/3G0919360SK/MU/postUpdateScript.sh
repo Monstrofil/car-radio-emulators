@@ -1,1 +1,0 @@
-#cp /mnt/SD/SK/metainfo2.txt /mnt/SD/SK/mu_post.txt

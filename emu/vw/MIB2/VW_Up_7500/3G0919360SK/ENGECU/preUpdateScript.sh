@@ -1,1 +1,0 @@
-#cp /mnt/SD/SK/metainfo2.txt /mnt/SD/SK/eng_pre.txt

@@ -15,5 +15,10 @@ emu/**/*.csv
 __pycache__/
 *.pyc
 
+# QEMU disk images (generated from firmware)
+src/**/*.img
+src/**/*.qcow2
+src/**/*.dtb
+
 # Stray downloads
 SYNC3_*.zip
