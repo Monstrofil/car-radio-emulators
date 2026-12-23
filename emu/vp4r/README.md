@@ -1,5 +1,7 @@
 # qemu-vm: the VP4R firmware in QEMU
 
+To continue the work, read [HANDOFF.md](HANDOFF.md).
+
 A QEMU machine (`-M vp4r`) for the head unit's TI DRA74x SoC. It boots the stock
 QNX boot IFS from an eMMC dump, and the firmware mounts its own partitions and
 starts its own services. No radio is needed.
@@ -82,6 +84,33 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - Flashloader mode (`--boot-mode 1`) and other dumps are untested.
 - The tiled (8/16/32-bit) TILER views are plain RAM; only page mode remaps.
 - Timing is not the radio's. Do not measure performance here.
+
+## What is missing
+
+Work stopped on 2026-12-23. The unmodified firmware boots, runs its services and
+shows its boot splash; it cannot be operated yet. The unfinished parts are on
+their own branches, **not merged and not covered by `test` unless stated**.
+
+| part | branch | works there | missing |
+|---|---|---|---|
+| HMI screen | `qemu-vm-hmi` | GPU waits for its sync objects; a more general render path. Neither checked with a screenshot, `test` or `test --resume` | `screen` never puts the HMI's window on the display, and `GtfStatic` only asks the GPU for black areas: no text, no button |
+| Touch | `qemu-vm-touch` | `vp4r-vm tap X Y`; the stock driver reads the taps and `screen` counts them for the HMI. `test` passed once; `test --resume` was not completed | the HMI does not react: its main thread was blocked in a call to `screen` in all samples but the first |
+| Secure storage | `qemu-vm-secure` | stand-in with keys of the VM; `nv_navigation`, `af_app_manager` and `Positioning.exe` make new keys and go on. `test` and `test --resume` were not run | `vs_can`, `nw_phone_book` and `BtStack` still log errors on the second boot; services 0x404 and 0x40a to 0x40e; an option to start without the old key files |
+| Navigation | `qemu-vm-secure` | no longer aborts on secure storage | aborts on its own 120 s watchdog, cause unknown; whether a reset request still follows is not known |
+| Bluetooth pairing | merged | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen, so it needs the HMI and touch |
+| RH850 | merged | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
+| Others | - | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
+
+Suggested order:
+
+1. Find out why `screen` does not present the window `HMI_main` and what
+   `GtfStatic` waits for (flip, vsync and frame-done in `machine/vp4r_dss.c`,
+   the threads of `screen`). The HMI, touch and pairing depend on this.
+2. Take a screenshot with `qemu-vm-hmi`, run `test` and `test --resume`, merge.
+3. Run `test --resume` on `qemu-vm-touch`, merge, then tap ACCEPT.
+4. Run both tests on `qemu-vm-secure`, then a long second boot on the same disk.
+
+How secure storage works: `docs/secure-storage.md`.
 
 ## How it fits together
 
