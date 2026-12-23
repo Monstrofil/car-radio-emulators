@@ -15,6 +15,7 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
+#include "chardev/char.h"
 #include "hw/arm/boot.h"
 #include "hw/boards.h"
 #include "hw/cpu/a15mpcore.h"
@@ -293,7 +294,10 @@ static void sync3_init(MachineState *machine)
     for (int i = 0; i < ARRAY_SIZE(sync3_uart); i++) {
         DeviceState *dev = qdev_new(TYPE_OMAP5_UART);
 
-        qdev_prop_set_chr(dev, "chardev", serial_hd(i));
+        /* UART1 leads to the vehicle microcontroller */
+        qdev_prop_set_chr(dev, "chardev", sync3_uart[i].base == 0x4806a000 ?
+                          qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL,
+                                           &error_fatal) : serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_uart[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
