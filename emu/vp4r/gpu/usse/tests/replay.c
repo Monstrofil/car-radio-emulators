@@ -36,7 +36,7 @@ static Gpu gpu;
 static Memory sa, state;
 static const char *keep;
 static bool verbose;
-static unsigned failures, events;
+static unsigned failures, events, left_out;
 static uint32_t noise = 1;
 
 static uint32_t rnd(void)
@@ -97,6 +97,21 @@ static uint32_t input_word(const UsseInput *in)
 static bool same(const uint32_t *a, const uint32_t *b)
 {
     return !memcmp(a, b, STATE_WORDS * 4);
+}
+
+/*
+ * Vulkan lets a GPU take denormal numbers for zero, and some do. Reading 64
+ * vertices from the start of each draw also reads what lies behind its last
+ * one; where that is not a float it often is such a number. Those are left out.
+ */
+static bool denormal(const uint32_t *pa, unsigned words)
+{
+    for (unsigned n = 0; n < words; n++) {
+        if (!(pa[n] & 0x7f800000) && (pa[n] & 0x7fffff)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
@@ -258,11 +273,21 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
         memcpy(state.map, start, sizeof(start));
         gpu_run_states(&gpu, words, count, &sa, &state, STATES);
         for (unsigned n = 0; n < states; n++) {
+            if (vertex && denormal(&start[n][STATE_PA], config.primary_words)) {
+                left_out++;
+                continue;
+            }
             entry[i].compared++;
             if (same(expect[n], actual[n])) {
                 entry[i].matched++;
-            } else {
-                failures++;
+                continue;
+            }
+            failures++;
+            for (int k = 0; k < STATE_WORDS && verbose; k++) {
+                if (expect[n][k] != actual[n][k]) {
+                    printf("%08x state %u word %d: %08x, translated %08x\n",
+                           hash, n, k, expect[n][k], actual[n][k]);
+                }
             }
         }
         if (keep) {
@@ -307,6 +332,7 @@ int main(int argc, char **argv)
                entry[n].translated ? "yes" : "NO", entry[n].compared,
                entry[n].matched, entry[n].reads_pixel ? "yes" : "no");
     }
+    printf("%u vertices with denormal numbers left out\n", left_out);
     printf("%u pixel event programs run\n%u failures\n", events, failures);
     memory_close(&gpu, &sa);
     memory_close(&gpu, &state);

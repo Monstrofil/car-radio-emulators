@@ -178,6 +178,16 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
             }
         }
     }
+    if (ok && !p->branches) {       /* phases must not lead back */
+        unsigned steps = 0;
+
+        for (int at = p->entry; at >= 0 && ok; steps++) {
+            at = p->insn[at].end ? p->insn[at].next : at + 1;
+            if (steps == p->count) {
+                ok = stop(&l, address, 0, "phases go round in a circle");
+            }
+        }
+    }
     free(l.state);
     free(l.work);
     if (!ok) {

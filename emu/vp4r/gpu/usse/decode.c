@@ -1416,8 +1416,6 @@ static bool refuse(char reason[160], const char *what)
 static bool operand_known(const Insn *in, const Operand *o, bool written,
                           char reason[160])
 {
-    unsigned last = usse_step(in, o, in->count - 1) + o->num;
-
     if (o->type == T_BAD) {
         return refuse(reason, "type of an operand not known");
     }
@@ -1429,8 +1427,10 @@ static bool operand_known(const Insn *in, const Operand *o, bool written,
             o->type != T_S32) {
             return refuse(reason, "type of an internal register not done");
         }
-        if (last > 2) {
-            return refuse(reason, "internal register beyond i2");
+        for (unsigned i = 0; i < in->count; i++) {
+            if ((unsigned)(o->num + usse_step(in, o, i)) > 2) {
+                return refuse(reason, "internal register beyond i2");
+            }
         }
         return true;
     }

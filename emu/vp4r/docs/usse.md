@@ -1,0 +1,128 @@
+# Shader code of the SGX544 (USSE)
+
+`gpu/usse/` decodes the programs that the firmware's driver uploads, interprets
+them, and translates vertex and fragment programs to SPIR-V. It is plain C11 and
+needs neither QEMU nor Vulkan; `usse.h` is the interface for the renderer.
+
+| File | |
+|---|---|
+| `table.h`, `decode.c` | instruction formats, decoder. What is not known is an error with address, code and reason, never skipped |
+| `program.c` | everything that can be reached from the entry point: branches, phases, register increments |
+| `disasm.c` | listing, in a notation of our own |
+| `interp.c`, `numeric.h` | interpreter: the reference for the tests. Also runs secondary, pixel event and single vertex programs for the renderer |
+| `reflect.c`, `spirv.c` | registers used; the translator |
+| `tools/programs.c` | lists the programs in captures (`-d`: their code, which is firmware content: do not publish) |
+| `tests/` | see below |
+
+## Sources and licences
+
+- Instruction formats, operand banks, swizzles and the constant table follow
+  [Vita3K](https://github.com/Vita3K/Vita3K) (commit 6559e5b7, `vita3k/shader`),
+  a translator for the SGX543. Its files are "GPL version 2 or (at your option)
+  any later version", that is GPL-2.0-or-later, as these files are. The table and
+  the constants are copied, the code is written anew.
+- EMIT, SMBO's units, C10 in the SOP instructions, the PDS data and the entry
+  points are from captures of this machine.
+- SPIR-V numbers: the Khronos SPIR-V specification.
+
+## Measured on the SGX544's captures
+
+- Code address: code base + `(DOUTU & 0xfffff0) / 2`. Next phase: code base + 8 *
+  the number in PHAS.
+- 64-bit instructions and the formats PHAS, NOP, VBW, SOP2, SOP2M, VPCK,
+  V32NMAD, V16NMAD, VMAD2, VMAD, VMOV, I16MAD, SMLSI, SMBO, LIMM and EMIT are as
+  on the SGX543. Every program of the captures decodes with them.
+- **SMBO's base counts in units of the operand**, two registers for a vector.
+  Only so do the splash screen's secondary and vertex program agree on where three
+  products are (words 476 to 481, right behind the 476 that are loaded).
+- The top bit of a register number in SOP2 selects C10x4 instead of U8x4.
+- C10x4: 40 bits in two registers, x lowest; 1.0 is 255.
+- F16: the first component is the low half of a register.
+- `s[idx * 2 + n]`: an index register counts in units of the operand as well.
+- With all this the corners of all splash and HMI rectangles looked at (48
+  vertices) fall on whole pixels of 1024x768.
+
+## Component order
+
+x is bits 7:0 of a U8x4 register, y 15:8, z 23:16, w 31:24. **No fragment
+program in the captures reorders components**: all their selectors are the
+identity. The orange of the highlighted text is (235, 115, 28) in x, y, z, so x is
+red in the shaders. Red and blue change places in the texture word's swizzle and in
+the pixel back end's format word only. The destination that a program reads is in
+the order of its own output.
+
+## The programs seen
+
+Hashes are those of [graphics.md](graphics.md). `s` is the source, `d` the
+destination, both not premultiplied unless said otherwise.
+
+| Hash | Stage | What the code does | What was wrong in the imitation |
+|---|---|---|---|
+| c23f61be | fragment | `d = colour` | nothing |
+| 27ce6741 | fragment | colour as F16x4, to U8x4; `d.rgb = s.rgb*s.a + d.rgb*(1-s.a)`, `d.a = s.a + d.a*(1-s.a)` | blending right; the colour is interpolated, not that of one vertex |
+| 480819a7 | fragment | `s = texel * colour`, all four components, colour as C10x4; then blended as 27ce6741 | **the colour was left out**: 9 of 136 such draws in the captures have an orange one |
+| 6836087e | fragment | `s = (colour.rgb, colour.a * texel.a)`, in F16x4; to U8x4; then blended as 27ce6741 | the product was rounded to 8 bits before the blending (one step at most); colour not interpolated |
+| 852b1689 | fragment | the constant colour that the secondary program has packed; `d = s*s.a + d*(1-s.a)`, **alpha too** | **was opaque** |
+| 59b803c4 | fragment | the texel, blended as 852b1689 | **was a copy without blending** |
+| d8aff790 | vertex | position `(x, y, z, 1)`; colour bytes / 255 | z was dropped |
+| 245c854d | vertex | position `(x, y, 1, 1)` | nothing |
+| 2c55c83b | vertex | `x * c14..17 + y * c10..13 + c18..21`; point size from c22 | only the diagonal was used, which is enough for the matrices seen |
+| bc659826 | vertex | position `(x, y, 0, 1)`, texture coordinates | nothing |
+| 256af8ae | vertex | splash and HMI, 75 instructions: position by a matrix that the vertex selects, then a second one, to clip coordinates; colour times a constant colour in C10 | the matrices, the depth and the constant colour were guessed |
+
+- All blended programs take a source that is **not premultiplied**.
+- `e2ba14a5` is not a program: it is the hash of 24 zero bytes. The word that
+  starts the splash's program was looked for in the wrong place, since its fetch
+  has four descriptors; it stands in the four words before the first PDS
+  instruction, 0x67800072. That program is 256af8ae.
+- `475d46e9` and `3e21e14b` are in none of the captures: **not decoded**.
+- Secondary programs: ccc0f9fc (splash: products of matrices), 73d95b10 (limits
+  the point size), 6a99371a (packs the colour of 852b1689), 822831b2 (empty).
+- The pixel event programs load six words and emit them. What EMIT's bits 27:21
+  mean is not known: 0x19 or 0x1b in renders, 9 in transfers. Neither is what bits
+  36:35 do, set in some transfers. `UssePixelEvent.flags` has them.
+
+## Assumed
+
+Not measured on the chip, and written so that every host GPU gives the same:
+
+- a multiply-add rounds twice; internal registers are F32 also for F16 operations;
+- F32 to F16 to the nearest, ties to even, overflow to infinity; F32 to integers
+  saturates; scaled integers to the nearest;
+- SOP: the sum of the products is exact and is rounded once, to the nearest;
+- a 16-bit result leaves the other half of its register alone, except that VPCK to
+  the low half clears the high one (from Vita3K).
+
+The signs of zeros, what is not a number, and denormal numbers are left to the
+host GPU.
+
+## Not done
+
+Errors, in the interpreter as in the translator: I8MAD; VPCK with O8; VMOV of 8
+and 16 bits and by U8 test; loads and stores of memory; DEPTHF; SMP other than 2D
+with an F16 or F32 result; VDP to clip planes; saturating I16MAD and I32MAD; tests
+of bytes; procedure calls; global registers; indexed access outside of the
+secondary attributes. The interpreter does no derivatives.
+
+`USSE_PIXEL_INPUT_ATTACHMENT` is only validated, not drawn with.
+
+## Tests
+
+```sh
+cd emu/vp4r/gpu/usse
+make tests                      # VULKAN=dir if headers and library are unpacked there
+make check VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json CASES=10 SEED=1
+```
+
+A device must be chosen, so that no test runs on a real GPU by accident.
+
+- `usse-fuzz`: random programs of up to 24 instructions through decoder,
+  interpreter and translator, with address and undefined behaviour checks.
+- `usse-random`: random instructions of every format on 256 random register
+  states each, the whole state compared, exactly except for reciprocal, square
+  root, logarithm and exponential; then programs with loops, predicates, discard,
+  phases, register increments and bases.
+- `usse-draw`: rectangles over each other, drawn through the renderer's interface,
+  with four different components; every pixel compared.
+- `usse-replay CAPTURE.bin...`: every program of captures with its own constants
+  and vertices (fragment inputs are random).
