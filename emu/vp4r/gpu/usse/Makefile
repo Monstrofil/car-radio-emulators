@@ -12,7 +12,11 @@ VULKAN_CFLAGS = $(if $(VULKAN),-I$(VULKAN)/usr/include)
 VULKAN_LIBS = $(if $(VULKAN),-L$(VULKAN)/usr/lib/x86_64-linux-gnu) -lvulkan
 
 all: $(BUILD)/usse-programs
-tests: $(addprefix $(BUILD)/usse-,random draw replay)
+tests: $(addprefix $(BUILD)/usse-,fuzz random draw replay)
+
+$(BUILD)/usse-fuzz: tests/fuzz.c $(addsuffix .c,$(LIB)) isa.h usse.h table.h numeric.h | $(BUILD)
+	$(CC) $(filter-out -MMD,$(CFLAGS)) -O1 -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -o $@ $(filter %.c,$^) -lm
 
 $(BUILD)/usse-random: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) random.o vk.o)
 	$(CC) $(LDFLAGS) -o $@ $^ $(VULKAN_LIBS) -lm
@@ -39,6 +43,7 @@ CASES ?= 10
 SEED ?= 1
 check: tests
 	mkdir -p $(BUILD)/modules
+	$(BUILD)/usse-fuzz 100000 $(SEED) $(BUILD)/modules
 	$(BUILD)/usse-random -s $(SEED) -n $(CASES) -o $(BUILD)/modules
 	$(BUILD)/usse-draw -o $(BUILD)/modules
 	for m in $(BUILD)/modules/*.spv; do \

@@ -116,6 +116,8 @@ make check VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json CASES=10 SEED=1
 
 A device must be chosen, so that no test runs on a real GPU by accident.
 
+- `usse-fuzz`: random programs of up to 24 instructions through decoder,
+  interpreter and translator, with address and undefined behaviour checks.
 - `usse-random`: random instructions of every format on 256 random register
   states each, the whole state compared, exactly except for reciprocal, square
   root, logarithm and exponential; then programs with loops, predicates, discard,
