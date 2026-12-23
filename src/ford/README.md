@@ -25,7 +25,7 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 |---|---|
 | `EMMC` | image from `mkemmc.py`; never written to |
 | `STATE` | overlay for the guest's writes; empty = throw them away |
-| `DISPLAY_MODE` | `sdl`, `gtk` or `none` |
+| `DISPLAY_MODE` | `sdl` or `none` |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
 | `GDB=1` | wait for a debugger on 127.0.0.1 |

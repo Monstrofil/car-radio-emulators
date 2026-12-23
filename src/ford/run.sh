@@ -6,7 +6,7 @@
 #   STATE     overlay that takes the guest's writes; empty = throw them away
 #   LOGS      directory for the serial and register logs
 #   QEMU      emulator binary made by build_qemu.sh
-#   DISPLAY_MODE  sdl, gtk or none (default: sdl when DISPLAY is set)
+#   DISPLAY_MODE  sdl or none (default: sdl when DISPLAY is set)
 #   VARIANT   board variant straps (see README), default 3
 #   TRACE=1   log each unmodelled register once to $LOGS/registers.log
 #   GDB=1     wait for a debugger on 127.0.0.1:$GDB_PORT (1234)
