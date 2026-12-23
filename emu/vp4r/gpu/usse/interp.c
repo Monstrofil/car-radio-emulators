@@ -724,51 +724,88 @@ bool usse_run(const Program *p, Cpu *cpu, UsseError *error)
     return true;
 }
 
+/* Load and run; the caller frees what is returned */
+static Cpu *run_at(uint32_t address, uint32_t code_base, UsseRead read,
+                   void *opaque, uint32_t *pa, unsigned pa_words, uint32_t *sa,
+                   unsigned sa_words, UsseError *error)
+{
+    Program p;
+    Cpu *cpu;
+
+    if (!usse_load(address, code_base, read, opaque, &p, error)) {
+        return NULL;
+    }
+    cpu = calloc(1, sizeof(*cpu));
+    if (!cpu) {
+        stop(p.insn, error, "out of memory");
+    } else {
+        cpu->pa = pa;
+        cpu->pa_words = pa_words;
+        cpu->sa = sa;
+        cpu->sa_words = sa_words;
+        if (!usse_run(&p, cpu, error)) {
+            free(cpu);
+            cpu = NULL;
+        }
+    }
+    usse_unload(&p);
+    return cpu;
+}
+
+/* The program ran but did not emit what it has to */
+static bool no_emit(uint32_t address, UsseError *error, const char *what)
+{
+    memset(error, 0, sizeof(*error));
+    error->address = address;
+    snprintf(error->reason, sizeof(error->reason), "no %s emitted", what);
+    return false;
+}
+
 bool usse_run_secondary(uint32_t address, uint32_t code_base, UsseRead read,
                         void *opaque, uint32_t *sa, unsigned words,
                         UsseError *error)
 {
-    Program p;
-    Cpu *cpu;
-    bool ok;
+    Cpu *cpu = run_at(address, code_base, read, opaque, sa, words, NULL, 0,
+                      error);
+    bool ok = cpu != NULL;
 
-    if (!usse_load(address, code_base, read, opaque, &p, error)) {
-        return false;
+    free(cpu);
+    return ok;
+}
+
+bool usse_run_vertex(uint32_t address, uint32_t code_base, UsseRead read,
+                     void *opaque, uint32_t *pa, unsigned pa_words,
+                     uint32_t *sa, unsigned sa_words,
+                     uint32_t out[USSE_MAX_REGS], UsseError *error)
+{
+    Cpu *cpu = run_at(address, code_base, read, opaque, pa, pa_words, sa,
+                      sa_words, error);
+    bool ok = cpu != NULL;
+
+    if (ok && cpu->emitted != 5) {
+        ok = no_emit(address, error, "vertex");
     }
-    cpu = calloc(1, sizeof(*cpu));
-    ok = cpu != NULL;
     if (ok) {
-        cpu->pa = sa;
-        cpu->pa_words = words;
-        ok = usse_run(&p, cpu, error);
-    } else {
-        stop(p.insn, error, "out of memory");
+        memcpy(out, cpu->o, sizeof(cpu->o));
     }
     free(cpu);
-    usse_unload(&p);
     return ok;
 }
 
 bool usse_run_pixel_event(uint32_t address, uint32_t code_base, UsseRead read,
                           void *opaque, UssePixelEvent *event, UsseError *error)
 {
-    Program p;
-    Cpu *cpu;
-    bool ok;
+    Cpu *cpu = run_at(address, code_base, read, opaque, NULL, 0, NULL, 0,
+                      error);
+    bool ok = cpu != NULL;
 
-    if (!usse_load(address, code_base, read, opaque, &p, error)) {
-        return false;
-    }
-    cpu = calloc(1, sizeof(*cpu));
-    ok = cpu ? usse_run(&p, cpu, error) : stop(p.insn, error, "out of memory");
     if (ok && cpu->emitted != 0) {
-        ok = stop(&p.insn[p.entry], error, "no pixels emitted");
+        ok = no_emit(address, error, "pixels");
     }
     if (ok) {
         memcpy(event->word, cpu->emit, sizeof(event->word));
         event->flags = cpu->emit_flags;
     }
     free(cpu);
-    usse_unload(&p);
     return ok;
 }

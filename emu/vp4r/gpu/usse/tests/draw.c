@@ -136,6 +136,20 @@ static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from,
 
 /* ---- what is expected ---- */
 
+static bool sample(Cpu *cpu, int state, const float at[2], int lod, float level,
+                   float texel[4])
+{
+    unsigned x = at[0] * TEXELS, y = at[1] * TEXELS;
+
+    (void)cpu;
+    (void)level;
+    for (int k = 0; k < 4; k++) {
+        texel[k] = f32_from_scaled(texels[y * TEXELS + x] >> (8 * k) & 0xff, 0,
+                                   1 / 255.0f);
+    }
+    return state == 0 && lod == 0;
+}
+
 static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
                          unsigned x, unsigned y)
 {
@@ -153,6 +167,11 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
                          ? texels[y * TEXELS / SIZE * TEXELS + x * TEXELS / SIZE]
                          : c->colour[layer];
 
+            if (in->format == USSE_F32) {       /* a texture coordinate */
+                pa[in->reg] = bits_from_f32((x + 0.5f) / SIZE);
+                pa[in->reg + 1] = bits_from_f32((y + 0.5f) / SIZE);
+                continue;
+            }
             for (int k = 0; k < 4; k++) {
                 float f = f32_from_scaled(v >> (8 * k) & 0xff, 0, 1 / 255.0f);
                 uint32_t *to = &pa[in->reg];
@@ -175,6 +194,7 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
         cpu.pa_words = USSE_MAX_REGS;
         cpu.sa = constants;
         cpu.sa_words = 4;
+        cpu.sample = sample;
         if (!usse_run(p, &cpu, &e)) {
             fprintf(stderr, "%s: %s\n", c->name, e.reason);
             exit(3);
@@ -383,7 +403,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
         }
     }
     /* without blending the vertex colour must arrive as it is, byte by byte */
-    if (!c->reads && c->inputs && got[0] != c->colour[1]) {
+    if (!c->reads && c->inputs && c->colour[1] && got[0] != c->colour[1]) {
         printf("%s: components reordered\n", c->name);
         wrong++;
     }
@@ -434,6 +454,11 @@ int main(int argc, char **argv)
         { "pack", { assemble("VPCK", "f5 t0 m15 h1 b2 k2 i1 j2 o3"), copy },
           1, { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
                  .format = USSE_F16 } }, false, { 0x44332211, 0x99bbddee } },
+        /* the program samples: coordinates pa0, state sa0, F32 to r0; pack */
+        { "sample", { assemble("SMP", "d1 f3 k1 i3"),
+                      assemble("VPCK", "f6 t0 m15 h1 b1 w1 i1 j2 o3 e1") }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          false, { 0, 0 } },
     };
     static const uint32_t constant[4] = { 0x0c0b0a09, 0xd4c3b2a1, 0, 0 };
     Memory vertices, constants, readback, upload;

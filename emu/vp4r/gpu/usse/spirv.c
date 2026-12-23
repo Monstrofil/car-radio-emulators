@@ -1735,7 +1735,7 @@ static void module(Spv *s, Buf *out)
              (uint32_t[]) { main, LocalSize, STATE_GROUP, 1, 1 }, 5);
     } else if (fragment) {
         putv(s, b, OpExecutionMode, (uint32_t[]) { main, OriginUpperLeft }, 2);
-        if (!s->r->writes_depth) {
+        if (!s->r->writes_depth && !s->config->late_tests) {
             putv(s, b, OpExecutionMode,
                  (uint32_t[]) { main, EarlyFragmentTests }, 2);
         }

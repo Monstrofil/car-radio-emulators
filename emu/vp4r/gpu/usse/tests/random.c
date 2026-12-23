@@ -2,6 +2,8 @@
  * Compare the translator with the interpreter: random instructions of every
  * format, each on random registers, the whole register state afterwards.
  *
+ * Then a few programs with branches, phases, register increments, ...
+ *
  *   usse-random [-s SEED] [-n CASES] [-f FORMAT] [-o DIRECTORY]
  *
  * -o keeps the modules, for spirv-val. The device is the first one that Vulkan
@@ -17,12 +19,13 @@
 #include <string.h>
 #include "../isa.h"
 #include "../numeric.h"
+#include "assemble.h"
 #include "vk.h"
 
 #define STATES      256
 #define SA_WORDS    USSE_MAX_SECONDARY
 #define BASE        0x1000u
-#define LENGTH      2       /* instructions of a program: it and an end */
+#define LENGTH      12      /* instructions of a program */
 
 static uint64_t seed = 1;
 
@@ -89,11 +92,6 @@ static uint64_t random_code(Format f)
     return v;
 }
 
-static uint64_t nop_end(void)
-{
-    return UINT64_C(0xf804014000000000);
-}
-
 static bool approximate(const Insn *in)
 {
     for (unsigned n = 0; n < in->parts; n++) {
@@ -156,14 +154,159 @@ static void from_cpu(const Cpu *cpu, uint32_t *state)
     state[STATE_KILLED] = cpu->killed;
 }
 
+static uint32_t expect[STATES][STATE_WORDS];
+static Memory sa, state;
+static Gpu gpu;
+static const char *keep;
+
+enum { SKIPPED, SAME, DIFFERENT };
+
+/* The program in code[], which "name" and "number" name in what is printed */
+static int compare(const char *name, unsigned number, bool random_format)
+{
+    UsseConfig config = { .stage = USSE_FRAGMENT,
+                          .pixel = USSE_PIXEL_INPUT_ATTACHMENT };
+    uint32_t *words, *actual = state.map;
+    UsseReflection used;
+    UsseError e;
+    Program p;
+    const Insn *in;
+    Type t = T_U32;
+    size_t count;
+    bool rough;
+    char text[256];
+    int result = SAME;
+
+    if (!usse_load(BASE, 0, read_code, NULL, &p, &e)) {
+        if (!random_format) {
+            printf("%s: %08x: %s\n", name, e.address, e.reason);
+        }
+        return SKIPPED;
+    }
+    in = &p.insn[p.entry];
+    if ((random_format && strcmp(name, usse_format_name[in->format])) ||
+        in->kind == K_SAMPLE || derivative(in) ||
+        !usse_emit(&config, &p, true, &words, &count, &used, &e)) {
+        usse_unload(&p);
+        return SKIPPED;
+    }
+    rough = approximate(in);
+    for (unsigned n = 0; n < in->parts; n++) {
+        for (int s = 0; s < 3; s++) {
+            const Operand *o = &in->part[n].src[s];
+
+            if (o->bank != USSE_INTERNAL &&
+                (o->type == T_F16 ||
+                 (o->type == T_F32 && t != T_F16 && o->field))) {
+                t = o->type;
+            }
+        }
+    }
+    for (int n = 0; n < SA_WORDS; n++) {
+        ((uint32_t *)sa.map)[n] = value(t);
+    }
+    for (int n = 0; n < STATES; n++) {
+        static Cpu cpu;
+        uint32_t pa[USSE_MAX_REGS];
+
+        for (int k = 0; k < STATE_WORDS; k++) {
+            expect[n][k] = k < STATE_I ? value(t)
+                           : k < STATE_IDX ? value(t == T_U32 ? t : T_F32)
+                           : k < STATE_P ? rnd() % 128
+                           : k < STATE_KILLED ? rnd() & 1 : 0;
+        }
+        memcpy(actual + n * STATE_WORDS, expect[n], sizeof(expect[n]));
+        memset(&cpu, 0, sizeof(cpu));
+        to_cpu(expect[n], &cpu, pa);
+        cpu.pa = pa;
+        cpu.pa_words = USSE_MAX_REGS;
+        cpu.sa = sa.map;
+        cpu.sa_words = SA_WORDS;
+        if (!usse_run(&p, &cpu, &e)) {
+            usse_disassemble(in, text, sizeof(text));
+            printf("INTERPRETER: %s %s: %s\n", name, text, e.reason);
+            result = DIFFERENT;
+            break;
+        }
+        from_cpu(&cpu, expect[n]);
+    }
+    if (keep) {
+        char path[512];
+        FILE *out;
+
+        snprintf(path, sizeof(path), "%s/%s-%u.spv", keep, name, number);
+        out = fopen(path, "wb");
+        if (out) {
+            fwrite(words, 4, count, out);
+            fclose(out);
+        }
+    }
+    gpu_run_states(&gpu, words, count, &sa, &state, STATES);
+    for (int n = 0; n < STATES * STATE_WORDS; n++) {
+        unsigned at = n % STATE_WORDS;
+        uint32_t a = expect[n / STATE_WORDS][at], b = actual[n];
+        Type d = at >= STATE_I && at < STATE_IDX ? T_F32
+                 : in->part[0].dst.type;
+
+        if (a != b && !(rough && close_to(a, b, d))) {
+            usse_disassemble(in, text, sizeof(text));
+            printf("DIFFERENT: %s %016" PRIx64 " %s: state %d word %u: %08x, "
+                   "translated %08x\n", name, code[0], text, n / STATE_WORDS,
+                   at, a, b);
+            result = DIFFERENT;
+            break;
+        }
+    }
+    free(words);
+    usse_unload(&p);
+    return result;
+}
+
+/* Fields by their letters in table.h; register 0 of r, o, pa, ... */
+static const struct {
+    const char *name;
+    const char *insn[LENGTH][2];
+} written[] = {
+    /* r1 = pa0 & 7 | 1; r0 = 0; do { r0++; pa1 = pa1 * 3 + r0; }
+     * while (r0 != r1); */
+    { "loop", { { "VBW", "o2 j1 f2 g2 x1 q7" },
+                { "VBW", "o2 b1 j1 f0 m1 g2 x1 q1" },
+                { "LIMM", "" },
+                { "I32MAD2", "i1 r1 f2 c1 h2 m1 q1" },
+                { "I32MAD2", "i1 t2 j1 k1 l1 r1 f2 m3" },
+                { "VTST", "l1 u14 z2 m1 q1" },
+                { "BR", "p1 r1 o0xffffd" },
+                { "NOP", "e1" } } },
+    /* if (pa0 < 0) discard; pa1 = pa2; */
+    { "discard", { { "VTST", "l1 u14 i1 m1 k2 e1 f2" },
+                   { "KILL", "p3" },
+                   { "VBW", "o2 b1 k2 j1 f2 m2 g2 x1 e1" } } },
+    { "predicate", { { "VTST", "l1 u14 i1 m1 k2 e1 f2 n1" },
+                     { "VBW", "o2 b1 p2 k2 j1 f2 m2 g2 x1" },
+                     { "VBW", "o2 b1 p6 k2 j1 f2 m3 g2 x1" },
+                     { "NOP", "e1" } } },
+    /* four times, by 2, 1, 3 and 1; then by a list; then as before */
+    { "increments", { { "SMLSI", "e2 a1 b3 f1" },
+                      { "VBW", "o2 b1 a3 k1 f2 g3 q4" },
+                      { "SMLSI", "e1 a1 c1 b0x1b f0xff" },
+                      { "VBW", "o3 a3 k1 j16 f2 m8 g3 q20" },
+                      { "SMLSI", "e1 a1 b1 f1" },
+                      { "VBW", "o2 a3 k1 j32 f2 m8 g3 q20 e1" } } },
+    { "bases", { { "SMBO", "d9 r33 c200" },
+                 { "VBW", "o3 a3 k1 f2 g3 q20" },
+                 { "SMBO", "" },
+                 { "VBW", "o2 b1 a1 k2 f1 m9 g2 x1 e1" } } },
+    /* the end of the first phase leads to another place */
+    { "phases", { { "PHAS", "i1 e1 o4 d2" },
+                  { "NOP", "" },
+                  { "PHAS", "i1 w7" },
+                  { "VBW", "o2 b1 k1 f2 m5 g2 x1 e1" } } },
+};
+
 int main(int argc, char **argv)
 {
-    static uint32_t expect[STATES][STATE_WORDS];
-    unsigned cases = 100, wrong = 0, done[FMT_COUNT] = { 0 }, total = 0;
-    unsigned tried[FMT_COUNT] = { 0 };
-    const char *only = NULL, *keep = NULL;
-    Memory sa, state;
-    Gpu gpu;
+    unsigned cases = 100, wrong = 0, total = 0;
+    const char *only = NULL;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         switch (argv[i][1]) {
@@ -181,117 +324,46 @@ int main(int argc, char **argv)
             break;
         }
     }
+    setvbuf(stdout, NULL, _IOLBF, 0);
     gpu_open(&gpu);
     printf("device: %s\n", gpu.name);
     memory_open(&gpu, &sa, SA_WORDS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memory_open(&gpu, &state, sizeof(expect), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
     for (int f = 0; f < FMT_COUNT; f++) {
+        unsigned done = 0, tried = 0;
+
         if (only && strcmp(only, usse_format_name[f])) {
             continue;
         }
-        while (done[f] < cases && tried[f]++ < cases * 4000) {
-            UsseConfig config = { .stage = USSE_FRAGMENT,
-                                  .pixel = USSE_PIXEL_INPUT_ATTACHMENT };
-            UsseReflection used;
-            uint32_t *words, *actual = state.map;
-            size_t count;
-            Program p;
-            UsseError e;
-            const Insn *in;
-            Type t = T_U32;
-            bool rough;
-            char text[256];
+        while (done < cases && tried++ < cases * 4000) {
+            int result;
 
+            memset(code, 0, sizeof(code));
             code[0] = random_code(f);
-            code[1] = nop_end();
-            if (!usse_load(BASE, 0, read_code, NULL, &p, &e)) {
-                continue;
-            }
-            in = &p.insn[p.entry];
-            if ((Format)in->format != (Format)f || in->kind == K_SAMPLE ||
-                derivative(in) ||
-                !usse_emit(&config, &p, true, &words, &count, &used, &e)) {
-                usse_unload(&p);
-                continue;
-            }
-            rough = approximate(in);
-            for (unsigned n = 0; n < in->parts; n++) {
-                for (int s = 0; s < 3; s++) {
-                    Type k = in->part[n].src[s].type;
-
-                    if (in->part[n].src[s].bank != USSE_INTERNAL &&
-                        (k == T_F16 || (k == T_F32 && t != T_F16 &&
-                                        in->part[n].src[s].field))) {
-                        t = k;
-                    }
-                }
-            }
-            for (int n = 0; n < SA_WORDS; n++) {
-                ((uint32_t *)sa.map)[n] = value(t);
-            }
-            for (int n = 0; n < STATES; n++) {
-                static Cpu cpu;
-                uint32_t pa[USSE_MAX_REGS];
-
-                memset(expect[n], 0, sizeof(expect[n]));
-                for (int k = 0; k < STATE_WORDS; k++) {
-                    expect[n][k] = k < STATE_I ? value(t)
-                                   : k < STATE_IDX ? value(t == T_U32 ? t : T_F32)
-                                   : k < STATE_P ? rnd() % 128
-                                   : k < STATE_KILLED ? rnd() & 1 : 0;
-                }
-                memcpy(actual + n * STATE_WORDS, expect[n], sizeof(expect[n]));
-                memset(&cpu, 0, sizeof(cpu));
-                to_cpu(expect[n], &cpu, pa);
-                cpu.pa = pa;
-                cpu.pa_words = USSE_MAX_REGS;
-                cpu.sa = sa.map;
-                cpu.sa_words = SA_WORDS;
-                if (!usse_run(&p, &cpu, &e)) {
-                    usse_disassemble(in, text, sizeof(text));
-                    printf("INTERPRETER: %s %s: %s\n", usse_format_name[f],
-                           text, e.reason);
-                    wrong++;
-                    break;
-                }
-                from_cpu(&cpu, expect[n]);
-            }
-            if (keep) {
-                char name[512];
-                FILE *out;
-
-                snprintf(name, sizeof(name), "%s/%s-%u.spv", keep,
-                         usse_format_name[f], done[f]);
-                out = fopen(name, "wb");
-                if (out) {
-                    fwrite(words, 4, count, out);
-                    fclose(out);
-                }
-            }
-            gpu_run_states(&gpu, words, count, &sa, &state, STATES);
-            for (int n = 0; n < STATES * STATE_WORDS; n++) {
-                unsigned at = n % STATE_WORDS;
-                uint32_t a = expect[n / STATE_WORDS][at], b = actual[n];
-                Type d = at >= STATE_I && at < STATE_IDX ? T_F32
-                         : in->part[0].dst.type;
-
-                if (a != b && !(rough && close_to(a, b, d))) {
-                    usse_disassemble(in, text, sizeof(text));
-                    printf("DIFFERENT: %s %016" PRIx64 " %s: state %d word %u: "
-                           "%08x, translated %08x\n", usse_format_name[f],
-                           code[0], text, n / STATE_WORDS, at, a, b);
-                    wrong++;
-                    break;
-                }
-            }
-            free(words);
-            usse_unload(&p);
-            done[f]++;
+            code[1] = assemble("NOP", "e1");
+            result = compare(usse_format_name[f], done, true);
+            done += result != SKIPPED;
+            wrong += result == DIFFERENT;
         }
-        printf("%-8s %5u instructions compared (%u tried)\n",
-               usse_format_name[f], done[f], tried[f]);
-        total += done[f];
+        printf("%-10s %5u instructions compared (%u tried)\n",
+               usse_format_name[f], done, tried);
+        total += done;
+    }
+    for (unsigned n = 0; n < sizeof(written) / sizeof(*written); n++) {
+        int result;
+
+        if (only && strcmp(only, written[n].name)) {
+            continue;
+        }
+        memset(code, 0, sizeof(code));
+        for (int i = 0; i < LENGTH && written[n].insn[i][0]; i++) {
+            code[i] = assemble(written[n].insn[i][0], written[n].insn[i][1]);
+        }
+        result = compare(written[n].name, 0, false);
+        printf("%-10s %s\n", written[n].name, result == SAME ? "same"
+               : result == SKIPPED ? "NOT TRANSLATED" : "DIFFERENT");
+        wrong += result != SAME;
     }
     printf("%u instructions, %u states each, %u different\n", total, STATES,
            wrong);

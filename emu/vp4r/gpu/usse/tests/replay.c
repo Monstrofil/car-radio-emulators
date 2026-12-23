@@ -36,7 +36,7 @@ static Gpu gpu;
 static Memory sa, state;
 static const char *keep;
 static bool verbose;
-static unsigned failures;
+static unsigned failures, events;
 static uint32_t noise = 1;
 
 static uint32_t rnd(void)
@@ -118,6 +118,21 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
     unsigned i, states = 0;
 
     (void)opaque;
+    if (cp->stage == USSE_PIXEL_EVENT) {
+        UssePixelEvent event;
+
+        events++;
+        if (!usse_run_pixel_event(cp->code, cp->base, capture_code,
+                                  config.opaque, &event, &e)) {
+            complain("pixel event", 0, &e);
+        } else if (verbose) {
+            printf("event %s: %08x %08x %08x %08x %08x %08x flags %x\n",
+                   strrchr(c->name, '/') + 1, event.word[0], event.word[1],
+                   event.word[2], event.word[3], event.word[4], event.word[5],
+                   event.flags);
+        }
+        return;
+    }
     if (cp->stage != USSE_VERTEX && cp->stage != USSE_FRAGMENT) {
         return;
     }
@@ -207,6 +222,17 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
             usse_unload(&p);
             return;
         }
+        if (vertex) {
+            uint32_t out[USSE_MAX_REGS], in[USSE_MAX_REGS];
+
+            memcpy(in, &start[n][STATE_PA], sizeof(in));
+            if (!usse_run_vertex(cp->code, cp->base, capture_code,
+                                 config.opaque, in, USSE_MAX_REGS, constants,
+                                 SA_WORDS, out, &e) ||
+                memcmp(out, cpu.o, sizeof(out))) {
+                complain("usse_run_vertex", hash, &e);
+            }
+        }
         memset(expect[n], 0, sizeof(expect[n]));
         memcpy(&expect[n][STATE_R], cpu.r, sizeof(cpu.r));
         memcpy(&expect[n][STATE_O], cpu.o, sizeof(cpu.o));
@@ -281,7 +307,7 @@ int main(int argc, char **argv)
                entry[n].translated ? "yes" : "NO", entry[n].compared,
                entry[n].matched, entry[n].reads_pixel ? "yes" : "no");
     }
-    printf("%u failures\n", failures);
+    printf("%u pixel event programs run\n%u failures\n", events, failures);
     memory_close(&gpu, &sa);
     memory_close(&gpu, &state);
     gpu_close(&gpu);
