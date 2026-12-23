@@ -18,6 +18,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
 ./vp4r-vm phone pair                    # second terminal: drive the virtual phone
 ./vp4r-vm reset                         # forget everything the guest wrote
+./vp4r-vm fresh-secrets                 # the same, and also the VM's keys and snapshots
 ```
 
 Ctrl-A X quits. `--dump NAME` picks another folder of `firmware/` that has
@@ -72,14 +73,18 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   could.** It recognises shader programs instead of running them. Unknown ones are
   logged and left out; the navigation map will need more. See
   [docs/graphics.md](docs/graphics.md).
-- **Secure storage cannot be decrypted.** Its keys are wrapped with a key fused
-  into the unit's processor and used only by the secure world, which here answers
-  every call with success and does nothing. `vs_can`, `Positioning.exe`,
-  `af_app_manager`, `af_aggregator` and others log "Could not decryp with CEK".
-- **The system manager asks for a reset** a few minutes after it starts (reason
-  0x10, FatalError): `nv_navigation` aborts on that error at every start until no
-  relaunch remains. A real RH850 would reset the J6; the virtual one only logs it
-  (`--rh850=--honour-reset` ends the VM instead).
+- **Data a radio encrypted stays unreadable.** The secure world is a stand-in with
+  keys of the VM, so most services replace their key files. `vs_can` and
+  `nw_phone_book` never do and log an error on every boot; that is how the
+  firmware is written. See
+  [docs/secure-storage.md](docs/secure-storage.md).
+- **Navigation does not start.** Its core stalls and its own 120 s watchdog aborts
+  it, four times; then the system manager logs "System will reset", but in a
+  14-minute boot no request reached the RH850. Not caused by secure storage. See
+  [the findings](docs/secure-storage-interface.md#the-navigation-watchdog).
+- **QEMU itself aborts in some cold boots** (2 of 11 so far), after about 20 s, with
+  an assertion in its own page table walk (`S1_ptw_translate`, `target/arm/ptw.c`).
+  The same disk boots the next time; the cause is not known.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -99,24 +104,24 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 ## What is missing
 
 The unmodified firmware boots, runs its services and shows its HMI, which can be
-operated by touch (2026-12-23). The unfinished parts are on
-their own branches, **not merged and not covered by `test` unless stated**.
+operated by touch (2026-12-23). The parts below are merged; `test` covers the
+display, the RH850 heartbeats, the Bluetooth chip's start and the HMI's first
+pictures, nothing else of them.
 
-| part | branch | works there | missing |
-|---|---|---|---|
-| HMI and touch | `qemu-vm-ui` | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; three images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
-| Secure storage | `qemu-vm-secure` | stand-in with keys of the VM; `nv_navigation`, `af_app_manager` and `Positioning.exe` make new keys and go on. `test` and `test --resume` were not run | `vs_can`, `nw_phone_book` and `BtStack` still log errors on the second boot; services 0x404 and 0x40a to 0x40e; an option to start without the old key files |
-| Navigation | `qemu-vm-secure` | no longer aborts on secure storage | aborts on its own 120 s watchdog, cause unknown; whether a reset request still follows is not known |
-| Bluetooth pairing | merged | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
-| RH850 | merged | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
-| Others | - | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
+| part | works | missing |
+|---|---|---|
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; three images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
+| Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
+| Navigation | gets past secure storage; the HMI shows its loading page | its core stalls after the phase "Startup" and its 120 s watchdog aborts it; cause unknown |
+| Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
+| RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
+| Others | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
 
 Suggested order:
 
-1. Merge `qemu-vm-ui`. It contains `qemu-vm-hmi` and `qemu-vm-touch`.
-2. Run both tests on `qemu-vm-secure`, then a long second boot on the same disk.
-3. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
-4. Shader programs beyond the recognised ones, for the navigation map.
+1. Find out what the navigation core waits for.
+2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
+3. Shader programs beyond the recognised ones, for the navigation map.
 
 How secure storage works: `docs/secure-storage.md`.
 
@@ -126,6 +131,7 @@ How secure storage works: `docs/secure-storage.md`.
 |---|---|
 | `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
 | `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
+| `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
 | `gpu/vk/`, `gpu/usse/` | the GPU's drawing with Vulkan, and the translator for the guest's shaders: `docs/gpu-renderer.md`, `docs/usse.md` |

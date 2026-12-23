@@ -51,10 +51,31 @@ secondary:
 monitor_vectors:
     b       .
     b       .
-    movs    pc, lr                      @ SMC: every ROM service succeeds silently
+    b       smc
     b       .
     b       .
     b       .
     b       .
     b       .
+
+/*
+ * ROM services of the kernel succeed silently. A call of the secure world
+ * bridge (smc #1 with r6 = 0xff, r12 = 0; r0 = service, r3 = physical address of
+ * the parameters) goes to the vp4r.secure device, which has registers per core.
+ * The machine always has the device.
+ */
+smc:
+    cmp     r6, #0xff
+    cmpeq   r12, #0
+    bne     1f
+    mrc     p15, 0, r12, c0, c0, 5      @ MPIDR
+    and     r12, r12, #3
+    lsl     r12, r12, #4
+    add     r12, r12, #0x40000000
+    add     r12, r12, #0x1000           @ VP4R_SECURE_BASE
+    str     r3, [r12, #0]               @ parameters
+    str     r0, [r12, #4]               @ service: runs it
+    ldr     r0, [r12, #8]               @ result
+    mov     r12, #0
+1:  movs    pc, lr
     .ltorg

@@ -76,10 +76,11 @@ key inside the processor          (how KEK and CEK derive from it: not recovered
 | `Vehicle/UserPINSecureKey` | `vs_can` |
 | `coral_dr/DrSecureKey`, `coral_dr/VstSecureKey` | `Positioning.exe` |
 | `networking/Phonebookkey` | `nw_phone_book` |
+| `networking/bt_encryption_key` | `BtStack` |
 | `wlan/WlanSecureKey` | Wi-Fi settings (which program writes it: not recovered) |
 
-`af_app_manager`, `af_aggregator` and `BtStack` use secure storage as well; the
-paths of their key files are not recovered.
+`af_app_manager` and `af_aggregator` keep theirs in `/fs/etfs` (`am_key_blob`,
+`key_blob`), on another eMMC partition.
 
 ## Opening a folder, step by step
 
@@ -101,10 +102,21 @@ Two failures look alike but end differently:
 | what happens | result |
 |---|---|
 | **The secure call itself fails.** Error "Could not decryp with CEK" (the library uses this text for the KEK too) | `nv_navigation` aborts at every start. When no relaunch is left, the system manager asks the RH850 for a reset. |
-| **The call succeeds with another key**, so the block is garbage: `corrupt_key_blob` | `nv_navigation`, `af_app_manager` and `Positioning.exe` make new keys and go on. |
+| **The call succeeds with another key**, so the block is garbage: `corrupt_key_blob` | It depends on the service, see below. |
 
-In the second case `vs_can`, `nw_phone_book` and `BtStack` still logged errors on
-the next boot; whether they ever recover is not recovered. **Data behind a
+In the second case (measured over a first and a cold second boot):
+
+- `nv_navigation`, `af_app_manager`, `af_aggregator` and `Positioning.exe` replace
+  their keys and have no key error on the second boot.
+- `BtStack` deletes its key file and makes a new one on the second boot. It then
+  reports another error, because it has not saved any data yet.
+- **`vs_can` and `nw_phone_book` never recover.** They make a new key only when the
+  file is missing or has the wrong size, and here it is present but unreadable. They
+  log the error on every boot and work without their stored data. This is how the
+  firmware is written; with the two files deleted, both made new keys, and the boot
+  after that was free of errors.
+
+**Data behind a
 replaced key is lost for good**, because the folder key existed only in the old
 file. Consequence for a real radio (derived from the above, not tried): moving an
 eMMC or its image to another processor loses this data, and nothing else restores
@@ -112,10 +124,17 @@ it than the original processor with the original key file.
 
 ## In the VM
 
-The real KEK is not in a dump and was not looked for. On the branch
-`qemu-vm` the secure call does no work, so the first row above
-applies. The branch `qemu-vm-secure` has a stand-in with keys that belong to the
-VM, so the second row applies: the firmware behaves like a radio whose keys were
-replaced. It uses AES-256-CTR by our choice; it says nothing about the real
-cipher. See "What is missing" in
-[`../README.md`](../README.md).
+The real KEK is not in a dump and was not looked for. The VM
+has a stand-in with keys of its own (`machine/vp4r_secure.c`), so the second row
+above applies: the firmware behaves like a radio whose keys were replaced. (Before
+the stand-in the secure call did no work, and the first row applied.) It uses AES-256-CTR by our choice; it says nothing about the real
+cipher. Services whose result is not understood, or is checked by somebody outside
+the VM (key generation, credential file, TLS signing, DSK, EFWEK), are logged and
+fail.
+
+The VM's keys are in `secure.key`, next to `state.qcow2`; what the guest wrote with
+them is useless without them. `vp4r-vm reset` forgets the disk and keeps the keys.
+`vp4r-vm fresh-secrets` forgets the keys, the disk and the snapshots of this
+`VP4R_VM_NAME` and dump, and nothing else; it refuses while that VM runs. The next
+boot is a first boot again, with the radio's own key files from the read-only dump,
+so the errors above return.
