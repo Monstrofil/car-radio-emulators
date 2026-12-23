@@ -4,7 +4,7 @@ Raw findings from firmware USA QR40.1. Sources: `libsy_secure_storage.so` (cited
 as `ss @ addr`, Ghidra image base 0x10000), `libsy_secure_storage_c.so`,
 `nv_navigation`, and logs of the firmware running in `emu/vp4r`.
 Unconfirmed points say "not recovered". No key values are recorded here.
-The work stopped on 2026-12-23 before it was finished; see "Open" at the end.
+State of 2026-12-23; see "Open" at the end.
 
 ## Path from a service to the secure world
 
@@ -49,14 +49,32 @@ or a size by value. Builders: ss @ 0x932f4 (ciphers), 0x93874, 0x93b5c, 0x93fc8,
 | 0x401 | queryMPKHash (0x93c64) | out, 0x20 | `detectMasterKey` (0x93d34) compares the hash with four built-in ones: key type 0..3, else 4 |
 | 0x402 | decryptWithCEK_AESCTR (0x93768) | in, out, input length | out = input length - 16 |
 | 0x403 | encryptWithCEK_AESCTR (0x9365c) | in, out, input length | out = input length + 16 |
-| 0x404 | decryptEFWEK (0x93978) | in (32 bytes), out | output format not recovered; no caller in this library |
+| 0x404 | decryptEFWEK (0x93978) | in (32 bytes), out | output format not recovered; no caller found |
 | 0x405 | decryptWithKEK_AESCTR (0x93550) | in, out, input length | out = input length - 16 |
 | 0x406 | encryptWithKEK_AESCTR (0x93444) | in, out, input length | out = input length + 16 |
 | 0x409 | queryIfSWKEK (0x940c0) | out | true when the word is 1 |
-| 0x40a | genEncryptionKeys (0x94898) | three | 0x3d0 bytes of output; layout not recovered |
-| 0x40b | decryptCredFile (0x94658) | key, input (256 bytes), out | |
-| 0x40d | tlsSignDigest (0x96ea4) | four | output 256 bytes |
+| 0x40a | genEncryptionKeys (0x94898) | three: 0x3d0 bytes out, a length word, up to 0x400 bytes out | makes an RSA key: wrapped private key and certificate request; layout of the first not recovered |
+| 0x40b | decryptCredFile (0x94658) | wrapped private key, input (256 bytes), out | |
+| 0x40d | tlsSignDigest (0x96ea4) | wrapped private key, digest, digest algorithm (0..5, by value), out (256 bytes) | |
 | 0x40e | deriveDSK (0x97214) | four: 48, 17 and 22 byte inputs, out (32 bytes) | |
+
+### Services that stay unimplemented
+
+Some programs contain a static copy of the library's code. They were found by its
+strings in all component IFS and both boot areas, and then searched for the
+service numbers (Thumb `movw` constants, so another way of loading the number would
+be missed). None of the five was called in any boot.
+
+| number | caller | what a true answer needs |
+|---|---|---|
+| 0x404 | none found. The updaters unwrap the EFWEK themselves (`decryptEFWEK_HiddenPair`) with data they decrypt with the CEK | the format, and the vendor's key |
+| 0x40a | `vs_vp4_diag`, `ecu_cert_impl::generateCSR`, on a diagnostic request | a real RSA key and a PKCS#10 request that `X509_REQ_verify` accepts. A VM key could do that, but the request's subject and the layout of the wrapped key are not recovered |
+| 0x40b | none found | the private key that the credential file was encrypted for |
+| 0x40d | none found | a private key whose certificate the TLS peer accepts |
+| 0x40e | `nw_modem`, `DeriveDSKForCoral`: a key for encrypted SMS from an encrypted master key file, IMEI and ICCID | the master key; the other end derives the same DSK |
+
+A made-up answer with "success" would move the error to a place where nobody
+looks for it. The stand-in logs the call and fails.
 
 The log text **"Could not decryp with CEK" also comes from the KEK decrypt**
 (ss @ 0x93550 throws the same string as 0x93768). No boot of the VM with the
@@ -110,7 +128,8 @@ fs-crypto on-disk format are not recovered.
 - `unlockDomain` fails with `corrupt_key_blob` (magic or hash wrong),
   `storage_id_match` (blob of another volume), `file_size_mismatch`, or
   `unlock_domain` (fs-crypto refused). `retrieveKey` (ss @ 0x75ff4) says "No
-  existing key found." when the file is missing or not 420 bytes.
+  existing key found." when the file is missing or not 420 bytes (then it deletes
+  it). It does not look at the content: a file that cannot be decrypted passes.
   `persistKey` (ss @ 0x7e16c) writes a new domain over the file.
 
 Key files seen on the dumped unit:
@@ -121,40 +140,56 @@ Key files seen on the dumped unit:
 | `Vehicle/UserPINSecureKey` | vs_can |
 | `coral_dr/DrSecureKey`, `coral_dr/VstSecureKey` | Positioning.exe |
 | `networking/Phonebookkey` | nw_phone_book |
+| `networking/bt_encryption_key` | BtStack |
 | `wlan/WlanSecureKey` | Wi-Fi settings (writer not recovered) |
 
-`af_app_manager`, `af_aggregator` and `BtStack` also use secure storage; their
-key file paths are not recovered.
+`af_app_manager` uses `/fs/etfs/am_key_blob` and `af_aggregator`
+`/fs/etfs/key_blob`, which are on another eMMC partition (fdisk number 13).
 
 ## When the keys do not match
 
-A radio's eMMC dump booted in the VM, whose stand-in has other keys. First boot
-on a fresh disk (`pas_debug.log`):
+A radio's eMMC dump booted in the VM, whose stand-in has other keys. Measured
+with `vp4r-vm fresh-secrets`, a first boot of 14 minutes and a **cold second boot**
+of 6 minutes on the same `state.qcow2` (PAS log, `devices.log`, and the key files
+on the disk before and after each boot). `test --resume` is not a second boot: it
+continues a snapshot.
 
-- `nv_navigation`: ten `key blob exception` lines
-  (`RetrieveSecurePersistanceData/841`; corrupt_key_blob), then "recreate new
-  persistKey" (`/893`), then "Success to Load Secure Storage DATA"
-  (`NaviCoreConnectingRequest/178`). No "Could not decryp" line.
-- `af_app_manager`: exception at `RetrieveToken/2048`, then "Reinitialize secure
-  storage" (`/2051`).
-- `Positioning.exe`: "Could not unlock domain", "Removing old key: ..." for both
-  of its files (`dr_backup_ReadAll/1102`, `VehicleSens_RegistNvTag/216`).
-- `af_aggregator` (`ReadSecureData/1104`), `nw_phone_book`
-  (`StartupHandling/812`): log the corrupt_key_blob exception.
-- `vs_can`: repeated empty "exception::" (`AfterSessionCreated/37957`); that it
-  is this error is inferred. `BtStack`: "Read from Secure Storage Error : 3"
-  (`BTStack_BackUpInit`).
+| service | first boot | key file after it | second boot |
+|---|---|---|---|
+| nv_navigation | ten `key blob exception` (`RetrieveSecurePersistanceData/841`), "recreate new persistKey" (`/893`) | new | key works; "Failed to Load Secure Storage DATA": no archive was ever saved |
+| af_app_manager | exception (`RetrieveToken/2048`), "Reinitialize secure storage" | new | silent |
+| af_aggregator | exception (`ReadSecureData/1104`) | new | silent |
+| Positioning.exe | "Could not unlock domain", "Removing old key" for both files | `DrSecureKey` new, `VstSecureKey` deleted | silent; makes the new `VstSecureKey` |
+| BtStack | "Read from Secure Storage Error : 3" (`BTStack_BackUpInit/1317`) | deleted | makes a new key; "Error : 4" (`/1333`): no data file yet |
+| nw_phone_book | corrupt_key_blob (`StartupHandling/812`), once | **unchanged** | the same again |
+| vs_can | empty "exception::" (`AfterSessionCreated/37957`), 17 times | **unchanged** | the same again, 15 times |
 
-Second boot on the same disk (first 3 minutes only):
+`WlanSecureKey` stayed unchanged too; no log line about it was found.
 
-- No exception from `nv_navigation`'s key, `af_app_manager`, `af_aggregator` or
-  `Positioning.exe`: their new keys work across boots.
-- `nw_phone_book` and `vs_can` log the same exceptions again, and `BtStack` says
-  "Error : 4". Why, and whether they ever write new keys, is not recovered.
-- `nv_navigation` still says "Failed to Load Secure Storage DATA" /
-  "Predictvie persistence ... doesn't exits" and `openF` exceptions
-  (secure_storage.cpp(130)): the archive was never saved into the new domain
-  (inferred from "navi_user.tar file not present").
+### Why two services never recover
+
+This is how the firmware is written, not a fault of the stand-in. From the
+decompiled programs:
+
+- **vs_can**: `LoadData` calls only `retrieveKey`, and makes a new key only when
+  that throws. A 420-byte file with foreign content passes. The unlock comes later,
+  in `AfterSessionCreated`, once per session; its handler logs the exception (whose
+  text is empty) and goes on with zeros.
+- **nw_phone_book**: a `security_exception` such as corrupt_key_blob is logged and
+  nothing else. Only the `runtime_error` "No existing key found." leads to a new
+  key.
+- **BtStack** differs: when the unlock fails it deletes the key file, so the next
+  boot makes a new one. Error 3 is the failed unlock. Error 4 is the failed open of
+  its data file, which `BTStackAdapter_persistent_write` first creates when the
+  stack has something to save. That Error 4 ends after a pairing is expected, not
+  tried.
+
+Counter-test: with `UserPINSecureKey` and `Phonebookkey` deleted from the VM's disk
+in a root shell, the next boot made both anew (vs_can: "No existing key found.",
+"Creating new file", "Created"), and in the cold boot after it both services were
+silent. So a key made with the VM's KEK works across boots, and only the old
+files are in the way. The launcher does not delete them: by the same code, a radio
+whose processor was replaced should show the same errors (not tried).
 
 What was in the old domains is lost: their domain keys are only in the blobs.
 
@@ -174,18 +209,38 @@ removes the domain and the key file first.
 `machine/bootrom.S`. AES-256-CTR with a 16-byte IV before the ciphertext (our
 choice, not the chip's), KEK and CEK from the VM's `disks/secure.key`; random
 services; public id "VP4R"; MPK hash of zeros (key type "unknown"); SWKEK false.
-0x404 and 0x40a..0x40e are not implemented and return failure.
+0x404, 0x40a, 0x40b, 0x40d and 0x40e are logged as not implemented and fail.
+
+## The navigation watchdog
+
+`nv_navigation` still aborts in every launch, from `OnNavRecoveryTimerExpiry`, the
+120 s watchdog of the navigation core. **Secure storage is not the cause**: it is
+finished ("Success to Load Secure Storage DATA", or "Failed ..." without an archive)
+and "NaviCore connected successfully" is logged before the core starts, and the
+stall is the same in both cases.
+
+Measured:
+
+- The core goes through its phases up to 5, "Startup", and then logs nothing until
+  the watchdog fires. It reached "Startup" 24 to 93 s after the timer started.
+- During the stall its thread `main` is not stuck in one call: in six samples over
+  a minute it was ready four times and waiting for a reply of `screen` twice, as
+  was `touch_screen`. The process used about 11 s of processor time in 2 minutes.
+- After three relaunches (guest log 00:02:52, 00:05:44, 00:08:36) the system manager
+  says "No relaunches remain. System will reset." (00:11:27), then "OnModuleExited()
+  failed with status: 41/'ContainerEmpty'". The virtual RH850 got no reset request
+  in the 2.5 minutes until the VM was stopped, and nothing was reset.
+
+Guess: the core waits for something from `screen` or the GPU stand-in, like the
+HMI. Why the reset does not follow is not recovered.
 
 ## Open
 
-- `nv_navigation` still aborts about every 2.7 minutes in the VM, now from
-  `OnNavRecoveryTimerExpiry` (120 s watchdog of the navigation core), not from
-  secure storage. Its cause is not recovered (the VM's graphics stand-in is a
-  guess). Two relaunches were counted in one boot; no reset request was in the
-  RH850 log when that boot ended after 15 minutes, and whether one comes later
-  is not known.
-- `vs_can`, `nw_phone_book`, `BtStack` on the second boot (above). A launcher
-  option to remove old key files (`--fresh-secrets`) was not built. Candidates
-  are the files in the table above, in the VM's overlay disk only.
-- Not tested: `vp4r-vm test`, `run --resume` with the new device, a run without
-  `secure-key`, the public id, MPK hash and SWKEK services (never called).
+- What the navigation core waits for (above).
+- The callers of the public id, MPK hash and SWKEK services were not seen in any
+  boot, so these answers are untested; so is a run without `secure-key`.
+- `BtStack` after its first save, and `nv_navigation` after a clean shutdown, when
+  it would save its archive.
+- `nw_phone_book` can also delete its domain when it stops for one particular
+  shutdown reason (probably a factory reset). Not tried, and it needs the unlock
+  that fails here.

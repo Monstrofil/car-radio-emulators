@@ -34,6 +34,7 @@
 #include "vp4r_dss.h"
 #include "vp4r_sgx.h"
 #include "rh850_spi.h"
+#include "vp4r_secure.h"
 #include "vp4r_bootrom.h"
 #include "vp4r_usb.h"
 #include "hw/i2c/i2c.h"
@@ -77,6 +78,7 @@ struct Vp4rMachineState {
     uint32_t boot_option;
     uint32_t boot_mode;    /* RH850 pins on GPIO4[4:3] */
     char *rh850_spi;       /* chardev of the SPI master */
+    char *secure_key;      /* file with the VM's secure world keys */
     char *fuses;           /* the unit's DIE_ID and MAC fuse words */
     uint8_t *ifs;
     size_t ifs_size;
@@ -348,6 +350,7 @@ static void vp4r_init(MachineState *machine)
         vp4r_load_ifs(s, NULL);
     }
     vp4r_create_display(mp);
+    vp4r_secure_create(s->secure_key);
     if (s->rh850_spi) {
         Chardev *master = qemu_chr_find(s->rh850_spi);
 
@@ -367,6 +370,16 @@ static char *vp4r_get_fuses(Object *obj, Error **errp)
 static void vp4r_set_fuses(Object *obj, const char *value, Error **errp)
 {
     VP4R_MACHINE(obj)->fuses = g_strdup(value);
+}
+
+static char *vp4r_get_secure_key(Object *obj, Error **errp)
+{
+    return g_strdup(VP4R_MACHINE(obj)->secure_key);
+}
+
+static void vp4r_set_secure_key(Object *obj, const char *value, Error **errp)
+{
+    VP4R_MACHINE(obj)->secure_key = g_strdup(value);
 }
 
 static char *vp4r_get_rh850(Object *obj, Error **errp)
@@ -427,6 +440,10 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
                               vp4r_set_boot_mode, NULL, NULL);
     object_class_property_set_description(oc, "boot-mode",
         "RH850 mode pins: 0 application, 1 flashloader, 2 ecall, 3 test");
+    object_class_property_add_str(oc, "secure-key", vp4r_get_secure_key,
+                                  vp4r_set_secure_key);
+    object_class_property_set_description(oc, "secure-key",
+        "64-byte file with the keys of the secure world stand-in");
     object_class_property_add_str(oc, "fuses", vp4r_get_fuses,
                                   vp4r_set_fuses);
     object_class_property_set_description(oc, "fuses",

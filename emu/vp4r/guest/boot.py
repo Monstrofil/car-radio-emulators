@@ -32,6 +32,7 @@ DUMP_ID = "/disks/dump.id"
 SNAPSHOTS = "/disks/snapshot"       # plus "-shell": one of each kind
 SHELL_IFS = "/tmp/shell.ifs"
 UNIT_IDENTITY = "/unit/die-id"
+SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
@@ -101,12 +102,43 @@ def unit_fuses():
     return ":".join(fields["DIE_ID"].split() + [mac[:8], mac[8:]])
 
 
+def secure_key():
+    """Create the keys of the secure world stand-in on first use."""
+    if not os.path.exists(SECURE_KEY):
+        with open(os.open(SECURE_KEY, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
+            f.write(os.urandom(64))
+    return SECURE_KEY
+
+
+def fresh_secrets():
+    """Forget the VM's keys and all that was written with them.
+
+    The key, state.qcow2 and the snapshots go together: domain key files that
+    the guest wrote are useless without the key. The caller holds the VM's lock,
+    and the sandbox shows only the disks of this VM name and dump; the dump is
+    read-only. The next boot is a first boot with other keys. The guest still
+    finds the radio's own key files, from the dump, and still cannot read them.
+    """
+    removed = []
+    for path in (SECURE_KEY, STATE):
+        if os.path.exists(path):
+            os.remove(path)
+            removed.append(path)
+    for path in (SNAPSHOTS, SNAPSHOTS + "-shell"):
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            removed.append(path)
+    print("vp4r-vm: removed %s"
+          % (", ".join(map(os.path.basename, removed)) or "nothing"), flush=True)
+
+
 def qemu_command(args, disk=STATE, discard=False):
     machine = "vp4r"
     if args.board_info:
         machine += ",board-info=" + args.board_info
     if args.boot_mode:
         machine += ",boot-mode=%d" % args.boot_mode
+    machine += ",secure-key=" + secure_key()
     fuses = unit_fuses()
     if fuses:
         machine += ",fuses=" + fuses
@@ -499,11 +531,16 @@ def main():
     parser.add_argument("--sdl", action="store_true")
     parser.add_argument("--board-info")
     parser.add_argument("--boot-mode", type=int, default=0)
+    parser.add_argument("--fresh-secrets", action="store_true",
+                        help="forget the VM's keys, disk and snapshots, and exit")
     parser.add_argument("--rh850", action="append", default=[],
                         help="option for rh850.py, as --rh850=--can=FILE")
     parser.add_argument("qemu_args", nargs="*")
     args = parser.parse_args()
     lock_vm()
+    if args.fresh_secrets:
+        fresh_secrets()
+        return
     create_disks()
     if args.resume and args.net:
         parser.error("--net cannot be resumed: usb-asix saves no state")
