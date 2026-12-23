@@ -23,6 +23,16 @@
 #include "system/block-backend.h"
 #include "nand_onfi.h"
 
+#ifndef NAND_DEBUG
+#define NAND_DEBUG 0            /* 1: log every command, address and length */
+#endif
+#define DPRINTF(...) \
+    do { \
+        if (NAND_DEBUG) { \
+            qemu_log("nand: " __VA_ARGS__); \
+        } \
+    } while (0)
+
 #define PAGE_DATA   4096
 #define PAGE_SPARE  224
 #define PAGE_RAW    (PAGE_DATA + PAGE_SPARE)
@@ -165,6 +175,7 @@ static void output_table(NandOnfiState *s, unsigned len)
 
 void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
 {
+    DPRINTF("command %02x\n", cmd);
     switch (cmd) {
     case 0x00:                  /* read, first cycle; also back to data */
         s->naddr = 0;
@@ -244,11 +255,15 @@ void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
 
 void nand_onfi_address(NandOnfiState *s, uint8_t addr)
 {
+    DPRINTF("address %02x\n", addr);
     if (s->naddr < ARRAY_SIZE(s->addr)) {
         s->addr[s->naddr++] = addr;
     }
     switch (s->cmd) {
     case 0x90:
+        if (s->naddr > 1) {             /* the chip looks at one cycle only */
+            break;
+        }
         memset(s->table, 0, 16);
         if (addr == 0x20) {
             memcpy(s->table, "ONFI", 4);
@@ -281,6 +296,7 @@ void nand_onfi_address(NandOnfiState *s, uint8_t addr)
 
 void nand_onfi_write(NandOnfiState *s, const uint8_t *buf, uint32_t len)
 {
+    DPRINTF("write %u bytes to row 0x%x column %u\n", len, s->row, s->column);
     if (s->cmd == 0xef) {
         memcpy(s->features[s->addr[0]], buf, MIN(len, 4));
         return;
@@ -297,6 +313,7 @@ void nand_onfi_write(NandOnfiState *s, const uint8_t *buf, uint32_t len)
 
 void nand_onfi_read(NandOnfiState *s, uint8_t *buf, uint32_t len)
 {
+    DPRINTF("read %u bytes of row 0x%x column %u\n", len, s->row, s->column);
     for (uint32_t i = 0; i < len; i++) {
         switch (s->out) {
         case OUT_ARRAY:

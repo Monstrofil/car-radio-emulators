@@ -126,6 +126,8 @@ static void create_nor(MazdaCmuState *m)
     if (m->nor) {
         qdev_prop_set_drive_err(flash, "drive", m->nor, &error_fatal);
     }
+    /* one dummy byte in a fast read: the ECSPI sends it as it is */
+    qdev_prop_set_uint8(flash, "spansion-cr2nv", 1);
     qdev_realize_and_unref(flash, bus, &error_fatal);
     qdev_connect_gpio_out(mux, 0,
                           qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));

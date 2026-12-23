@@ -69,6 +69,7 @@ struct Imx6GpmiState {
     uint32_t chan[APBH_CHANNELS][5];
     uint32_t gpmi[REG(0x130)];
     uint32_t bch[REG(0x170)];
+    uint32_t pending, filled;           /* transfer under way */
     uint8_t buf[0x10000];
 };
 
@@ -248,15 +249,37 @@ static void bch_page(Imx6GpmiState *s, bool encode)
 }
 
 /* Run the command in GPMI_CTRL0; bufaddr is the buffer of the DMA command */
-static void gpmi_run(Imx6GpmiState *s, uint32_t bufaddr, uint32_t dmalen)
+/* All bytes of a write are there: hand them to the chip. */
+static void gpmi_send(Imx6GpmiState *s)
 {
     uint32_t ctrl0 = s->gpmi[GPMI_CTRL0];
-    uint32_t ecc = s->gpmi[GPMI_ECCCTRL];
-    unsigned mode = ctrl0 >> 24 & 3, line = ctrl0 >> 17 & 3;
-    uint32_t count = ctrl0 & 0xffff;
-    bool use_ecc = ecc & (1u << 12);
+    unsigned line = ctrl0 >> 17 & 3;
 
-    s->gpmi[GPMI_CTRL0] &= ~(1u << 29); /* RUN */
+    if (line == 0) {
+        nand_onfi_write(s->nand, s->buf, s->filled);
+        return;
+    }
+    for (uint32_t i = 0; i < s->filled; i++) {
+        if (line == 1) {
+            nand_onfi_command(s->nand, s->buf[i]);
+            if (ctrl0 & (1u << 16)) {           /* ADDRESS_INCREMENT */
+                line = 2;
+            }
+        } else {
+            nand_onfi_address(s->nand, s->buf[i]);
+        }
+    }
+}
+
+/* The PIO words of a DMA descriptor start a transfer, without the RUN bit. */
+static void gpmi_run(Imx6GpmiState *s)
+{
+    uint32_t ctrl0 = s->gpmi[GPMI_CTRL0];
+    unsigned mode = ctrl0 >> 24 & 3, line = ctrl0 >> 17 & 3;
+
+    s->gpmi[GPMI_CTRL0] &= ~(1u << 29);
+    s->pending = 0;
+    s->filled = 0;
     if ((ctrl0 >> 20 & 7) != 0) {
         qemu_log_mask(LOG_UNIMP, "gpmi: chip select %u has no chip\n",
                       ctrl0 >> 20 & 7);
@@ -264,42 +287,47 @@ static void gpmi_run(Imx6GpmiState *s, uint32_t bufaddr, uint32_t dmalen)
     }
     switch (mode) {
     case 0:                             /* write */
-        if (use_ecc && line == 0) {
-            bch_page(s, true);
-            break;
-        }
-        count = MIN(count, dmalen);
-        dma_memory_read(&address_space_memory, bufaddr, s->buf, count,
-                        MEMTXATTRS_UNSPECIFIED);
-        if (line == 0) {
-            nand_onfi_write(s->nand, s->buf, count);
-            break;
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            if (line == 1) {
-                nand_onfi_command(s->nand, s->buf[i]);
-                if (ctrl0 & (1u << 16)) {       /* ADDRESS_INCREMENT */
-                    line = 2;
-                }
-            } else {
-                nand_onfi_address(s->nand, s->buf[i]);
-            }
-        }
-        break;
     case 1:                             /* read */
-        if (use_ecc) {
-            bch_page(s, false);
-            break;
+        if ((s->gpmi[GPMI_ECCCTRL] & (1u << 12)) && line == 0) {
+            bch_page(s, mode == 0);     /* the BCH does its own DMA */
+        } else {
+            s->pending = ctrl0 & 0xffff;
         }
-        count = MIN(count, dmalen);
-        nand_onfi_read(s->nand, s->buf, count);
-        dma_memory_write(&address_space_memory, bufaddr, s->buf, count,
-                         MEMTXATTRS_UNSPECIFIED);
         break;
     case 3:                             /* wait for ready: always is */
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "gpmi: command mode %u\n", mode);
+    }
+}
+
+/*
+ * The DMA moves data for the transfer that is under way. The data may come
+ * with the descriptor that started it, or with later ones.
+ */
+static void gpmi_dma(Imx6GpmiState *s, uint32_t addr, uint32_t len,
+                     bool to_memory)
+{
+    bool reading = (s->gpmi[GPMI_CTRL0] >> 24 & 3) == 1;
+
+    if (len > s->pending || to_memory != reading) {
+        qemu_log_mask(LOG_GUEST_ERROR, "gpmi: DMA of %u bytes, transfer has "
+                      "%u left\n", len, s->pending);
+        len = to_memory == reading ? s->pending : 0;
+    }
+    s->pending -= len;
+    if (to_memory) {
+        nand_onfi_read(s->nand, s->buf, len);
+        dma_memory_write(&address_space_memory, addr, s->buf, len,
+                         MEMTXATTRS_UNSPECIFIED);
+    } else {
+        dma_memory_read(&address_space_memory, addr, s->buf + s->filled, len,
+                        MEMTXATTRS_UNSPECIFIED);
+        s->filled += len;
+        if (!s->pending) {
+            gpmi_send(s);
+            s->filled = 0;
+        }
     }
 }
 
@@ -339,7 +367,11 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
             }
         }
         if (cmd >> 12 & 0xf) {
-            gpmi_run(s, ch[CH_BAR], cmd >> 16);
+            gpmi_run(s);
+        }
+        if (cmd & 3) {                  /* 1: to memory, 2: from memory */
+            gpmi_dma(s, ch[CH_BAR], cmd >> 16 ? cmd >> 16 : 0x10000,
+                     (cmd & 3) == 1);
         }
         if (cmd & 8) {
             s->apbh[APBH_CTRL1] |= 1u << n;
