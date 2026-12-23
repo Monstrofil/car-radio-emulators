@@ -32,7 +32,8 @@ typedef struct {
         size_t guest, host;     /* offsets */
         uint32_t stride;        /* guest: bytes per row, for rows and tiles */
     } level[TEXTURE_MAX_LEVELS];
-    size_t guest_size, host_size;
+    unsigned faces;             /* 6: a cube */
+    size_t guest_size, host_size;       /* of all faces */
 } TexturePlan;
 
 /* False: the format is not supported; says so. */

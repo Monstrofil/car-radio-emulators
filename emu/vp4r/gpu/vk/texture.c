@@ -88,7 +88,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
     unsigned components = extended ? 4 : info->components;
     size_t guest = 0, host = 0;
 
-    *p = (TexturePlan) { .levels = t->levels };
+    *p = (TexturePlan) { .levels = t->levels, .faces = t->faces };
     if (t->format == PVRTCII2 || t->format == PVRTCII4 || !components) {
         front_say(f, SGX_UNKNOWN, "texture %08x %08x: format is not supported",
                   t->word[0], t->word[1]);
@@ -128,7 +128,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
             }
             p->level[l].stride = bw;
             guest += (size_t)bw * bh * 8;
-        } else if (t->layout == LAYOUT_TWIDDLED) {
+        } else if (t->layout == LAYOUT_TWIDDLED || t->layout == LAYOUT_CUBE) {
             p->level[l].stride = pow2(w) * info->guest_bytes;
             guest += (size_t)pow2(w) * pow2(h) * info->guest_bytes;
         } else if (t->layout == LAYOUT_TILED) {
@@ -148,8 +148,8 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
     if (p->levels > TEXTURE_MAX_LEVELS) {
         p->levels = TEXTURE_MAX_LEVELS;
     }
-    p->guest_size = guest;
-    p->host_size = host;
+    p->guest_size = guest * p->faces;
+    p->host_size = host * p->faces;
     return true;
 }
 
@@ -432,8 +432,8 @@ static void pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
     free(grid);
 }
 
-void texture_unpack(const Texture *t, const TexturePlan *p,
-                    const uint8_t *guest, uint8_t *host)
+static void unpack_face(const Texture *t, const TexturePlan *p,
+                        const uint8_t *guest, uint8_t *host)
 {
     for (unsigned l = 0; l < p->levels; l++) {
         unsigned w = p->level[l].width, h = p->level[l].height;
@@ -476,7 +476,8 @@ void texture_unpack(const Texture *t, const TexturePlan *p,
             for (unsigned x = 0; x < w; x += step) {
                 const uint8_t *from;
 
-                if (t->layout == LAYOUT_TWIDDLED) {
+                if (t->layout == LAYOUT_TWIDDLED ||
+                    t->layout == LAYOUT_CUBE) {
                     from = in + (size_t)texture_twiddle(x, y, pw, ph) * size;
                     step = 1;
                 } else if (t->layout == LAYOUT_TILED) {
@@ -497,6 +498,15 @@ void texture_unpack(const Texture *t, const TexturePlan *p,
                 }
             }
         }
+    }
+}
+
+void texture_unpack(const Texture *t, const TexturePlan *p,
+                    const uint8_t *guest, uint8_t *host)
+{
+    for (unsigned n = 0; n < p->faces; n++) {
+        unpack_face(t, p, guest + n * (p->guest_size / p->faces),
+                    host + n * (p->host_size / p->faces));
     }
 }
 

@@ -202,7 +202,7 @@ static bool same_config(const UsseConfig *a, const UsseConfig *b)
             v->components != w->components || v->format != w->format ||
             v->projected != w->projected || v->linear != w->linear ||
             v->flat != w->flat || v->sampled != w->sampled ||
-            v->unit != w->unit) {
+            v->cube != w->cube || v->unit != w->unit) {
             return false;
         }
     }
@@ -501,19 +501,19 @@ typedef struct {
  * area, each cut to the canvas, is then that of the box around them.
  */
 static bool covered_rectangle(const Triangle *triangle, unsigned triangles,
-                              float width, float height, Rectangle *r)
+                              Rectangle in, Rectangle *r)
 {
-    float box[4] = { width, height, 0, 0 }, area = 0;
+    float box[4] = { in.right, in.bottom, in.left, in.top }, area = 0;
 
     for (unsigned t = 0; t < triangles; t++) {
         float a[8][2], b[8][2], twice = 0;
         unsigned n = 3;
 
         memcpy(a, triangle[t].at, sizeof(triangle[t].at));
-        n = cut_polygon(a, n, b, 0, 0, 1);
-        n = cut_polygon(b, n, a, 0, width, -1);
-        n = cut_polygon(a, n, b, 1, 0, 1);
-        n = cut_polygon(b, n, a, 1, height, -1);
+        n = cut_polygon(a, n, b, 0, in.left, 1);
+        n = cut_polygon(b, n, a, 0, in.right, -1);
+        n = cut_polygon(a, n, b, 1, in.top, 1);
+        n = cut_polygon(b, n, a, 1, in.bottom, -1);
         for (unsigned i = 0; i < n; i++) {
             const float *q = a[(i + 1) % n];
 
@@ -652,7 +652,7 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
     Triangle triangle[MAX_MASK_VERTICES];
     uint32_t *pa, secondary[USSE_MAX_SECONDARY];
     bool ok, allow = !(s->front.a & ISP_HAS_C) || (s->front.c & ISP_C_ALLOW);
-    Rectangle r;
+    Rectangle in, r;
 
     if ((d->primitive != PRIM_TRIANGLES && d->primitive != PRIM_STRIP &&
          d->primitive != PRIM_FAN) || d->count > MAX_MASK_VERTICES) {
@@ -706,16 +706,18 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
         memcpy(triangle[t].at[1], at[next], 8);
         memcpy(triangle[t].at[2], at[next + 1], 8);
     }
-    if (!covered_rectangle(triangle, triangles, c->scene->width,
-                           c->scene->height, &r)) {
+    in = intersect((Rectangle) { 0, 0, c->scene->width, c->scene->height },
+                   (Rectangle) { s->clip[0], s->clip[1], s->clip[2],
+                                 s->clip[3] });
+    if (empty(in)) {
+        return true;
+    }
+    if (!covered_rectangle(triangle, triangles, in, &r)) {
         front_say(&g->front, SGX_UNKNOWN, "mask of %u triangles that is not a "
                   "rectangle, around %d,%d to %d,%d", triangles, r.left, r.top,
                   r.right, r.bottom);
         return false;
     }
-    r = intersect(r, (Rectangle) {
-        s->clip[0], s->clip[1], s->clip[2], s->clip[3]
-    });
     if (!change_mask(c->scene, r, allow)) {
         front_say(&g->front, SGX_UNKNOWN, "mask of more than %u rectangles",
                   MAX_RECTANGLES);
@@ -801,9 +803,15 @@ static bool draw_textures(SgxGpu *g, const PixelProgram *pixel,
     for (unsigned i = 0; i < pixel->textures + r->textures; i++) {
         const uint32_t *word;
         unsigned unit = i;
+        bool cube = false;
 
         if (i < pixel->textures) {
             word = pixel->texture[i];
+            for (unsigned n = 0; n < pixel->inputs; n++) {
+                const UsseInput *in = &pixel->input[n];
+
+                cube |= in->sampled && in->unit == i && in->cube;
+            }
         } else {
             const UsseTexture *t = &r->texture[i - pixel->textures];
 
@@ -816,6 +824,12 @@ static bool draw_textures(SgxGpu *g, const PixelProgram *pixel,
                           program->config.address, t->bank, t->reg);
                 return false;
             }
+        }
+        if ((word[1] >> 29 == LAYOUT_CUBE) != cube) {
+            front_say(&g->front, SGX_UNKNOWN, "program 0x%08x: texture %08x "
+                      "%08x is %s cube", program->config.address, word[0],
+                      word[1], cube ? "no" : "a");
+            return false;
         }
         call->texture[unit] = find_texture(g, word, &call->sampler[unit]);
         if (!call->texture[unit]) {
@@ -1346,6 +1360,103 @@ void sgx_gpu_reset(SgxGpu *g)
         scene_drop(g, &g->scene[i]);
     }
     g->transfer_offset = 0;
+}
+
+typedef struct {
+    uint32_t magic, scene_bytes;        /* another build has another Scene */
+    uint32_t scenes, transfer_offset;
+} SavedHeader;                          /* then: Scene, contents, Scene, ... */
+#define SAVED_MAGIC         0x53475831
+
+static size_t canvas_bytes(const Scene *s)
+{
+    return (size_t)s->width * s->height * CANVAS_BYTES;
+}
+
+void *sgx_gpu_save(SgxGpu *g, size_t *size)
+{
+    SavedHeader h = { SAVED_MAGIC, sizeof(Scene), 0, g->transfer_offset };
+    uint8_t *data, *p;
+
+    *size = sizeof(h);
+    for (int i = 0; i < MAX_SCENES; i++) {
+        if (g->scene[i].open) {
+            h.scenes++;
+            *size += sizeof(Scene) + canvas_bytes(&g->scene[i]);
+        }
+    }
+    data = malloc(*size);
+    if (!data || (h.scenes && (!g->vk || vk_lost(g->vk)))) {
+        goto failed;
+    }
+    memcpy(data, &h, sizeof(h));
+    p = data + sizeof(h);
+    for (int i = 0; i < MAX_SCENES; i++) {
+        Scene *s = &g->scene[i], saved = *s;
+
+        if (!s->open) {
+            continue;
+        }
+        saved.canvas = NULL;
+        memcpy(p, &saved, sizeof(saved));
+        p += sizeof(saved);
+        s->open = false;
+        if (!vk_canvas_save(g->vk, s->canvas, p)) {
+            goto failed;
+        }
+        s->canvas = vk_canvas_load(g->vk, s->width, s->height, p);
+        s->open = s->canvas != NULL;
+        if (!s->open) {
+            goto failed;
+        }
+        p += canvas_bytes(s);
+    }
+    return data;
+
+failed:
+    free(data);
+    *size = 0;
+    return NULL;
+}
+
+bool sgx_gpu_load(SgxGpu *g, const void *data, size_t size)
+{
+    const uint8_t *p = data, *end = p + size;
+    SavedHeader h;
+
+    sgx_gpu_reset(g);
+    if (size < sizeof(h)) {
+        return false;
+    }
+    memcpy(&h, p, sizeof(h));
+    p += sizeof(h);
+    if (h.magic != SAVED_MAGIC || h.scene_bytes != sizeof(Scene) ||
+        h.scenes > MAX_SCENES || !g->vk || vk_lost(g->vk)) {
+        return false;
+    }
+    g->transfer_offset = h.transfer_offset;
+    for (unsigned i = 0; i < h.scenes; i++) {
+        Scene *s = &g->scene[i];
+
+        if ((size_t)(end - p) < sizeof(*s)) {
+            return false;
+        }
+        memcpy(s, p, sizeof(*s));
+        p += sizeof(*s);
+        s->open = false;
+        s->started = g->command;
+        if (!s->width || !s->height || s->width > 8192 || s->height > 8192 ||
+            s->masks > MAX_RECTANGLES || (size_t)(end - p) < canvas_bytes(s)) {
+            return false;
+        }
+        s->canvas = vk_canvas_load(g->vk, s->width, s->height, p);
+        s->open = s->canvas != NULL;
+        if (!s->open) {
+            return false;
+        }
+        p += canvas_bytes(s);
+    }
+    return p == end;
 }
 
 /*

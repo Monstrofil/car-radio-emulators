@@ -109,6 +109,15 @@ bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer);
 /* The client is gone, or the guest was reset: forget scenes, keep caches. */
 void sgx_gpu_reset(SgxGpu *gpu);
 
+/*
+ * For snapshots: what the scenes under way hand on from kick to kick, their
+ * pixels too. The scenes go on after both. Saving returns a block to free()
+ * and its size, 0 with NULL if it failed; loading replaces what is there, and
+ * returns false if the block is not one of this build's.
+ */
+void *sgx_gpu_save(SgxGpu *gpu, size_t *size);
+bool sgx_gpu_load(SgxGpu *gpu, const void *data, size_t size);
+
 typedef struct {
     unsigned renders, transfers, draws, skipped;    /* skipped: draws left out */
     unsigned pipelines, programs, textures;         /* created */

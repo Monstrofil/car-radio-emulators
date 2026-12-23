@@ -53,7 +53,7 @@ typedef struct {
     Layout layout;
     unsigned format;            /* T1 bits 28:24; 0x20 | for the others */
     unsigned swizzle;
-    unsigned width, height, levels;
+    unsigned width, height, levels, faces;
     uint32_t stride;            /* bytes per row of the first level */
     uint32_t address;
     uint8_t wrap_s, wrap_t;     /* GXM's numbers */

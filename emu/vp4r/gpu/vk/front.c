@@ -97,7 +97,7 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
         .swizzle = (t3 >> 28) & 7,
         .width = ((t1 >> 12) & 0xfff) + 1,
         .height = (t1 & 0xfff) + 1,
-        .levels = 1,
+        .levels = 1, .faces = 1,
         .address = word[2] & ~3u,
         .wrap_t = (t0 >> 3) & 7,
         .wrap_s = (t0 >> 6) & 7,
@@ -128,6 +128,17 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
         }
         t->levels = mips == 15 ? 1 : mips + 1;
         break;
+    case LAYOUT_CUBE:
+        /* six twiddled pictures, one after the other */
+        t->min_linear = (t0 >> 10) & 1;
+        t->faces = 6;
+        if (mips != 15 || t->width != t->height ||
+            t->width & (t->width - 1)) {
+            front_say(f, SGX_UNKNOWN, "texture %08x %08x: a cube with "
+                      "mipmaps, or whose sides are no squares", t0, t1);
+            return false;
+        }
+        break;
     default:
         front_say(f, SGX_UNKNOWN, "texture %08x %08x: layout %u is not "
                   "supported", t0, t1, t->layout);
@@ -139,7 +150,7 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
                       "is not supported", t0, t1, t->format & 31);
             return false;
         }
-        if (t->layout != LAYOUT_TWIDDLED) {
+        if (t->layout != LAYOUT_TWIDDLED && t->layout != LAYOUT_CUBE) {
             front_say(f, SGX_UNKNOWN, "texture %08x %08x: compressed, but not "
                       "twiddled", t0, t1);
             return false;
@@ -388,7 +399,7 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
             if (coord != 15) {
                 unsigned kind = (w >> 8) & 3;
 
-                if (coord > 9 || kind == 3 || waiting >= 0 ||
+                if (coord > 9 || waiting >= 0 ||
                     p->inputs == USSE_MAX_INPUTS) {
                     front_say(f, SGX_UNKNOWN, "iterator %08x: texture "
                               "coordinate", w);
@@ -397,7 +408,7 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
                 waiting = p->inputs;
                 p->input[p->inputs++] = (UsseInput) {
                     .slot = coord, .reg = reg, .components = 4,
-                    .projected = kind == 2, .linear = linear, .sampled = true,
+                    .projected = kind == 2, .cube = kind == 3, .linear = linear, .sampled = true,
                 };
                 reg += ((insn >> 6) & 3) + 1;
             }

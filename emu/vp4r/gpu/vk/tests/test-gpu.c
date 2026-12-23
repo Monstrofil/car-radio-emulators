@@ -20,6 +20,8 @@ static const uint32_t pass_vert[] = {
 #include "texture.frag.inc"
 }, copy_frag[] = {
 #include "copy.frag.inc"
+}, cube_frag[] = {
+#include "cube.frag.inc"
 };
 
 static unsigned failures, unexpected;
@@ -91,7 +93,10 @@ static void message(void *opaque, SgxLogLevel level, const char *text)
 
 /* ---- the compiler: programs are known by their number ---- */
 
-enum { SOLID = 1, BLEND, TEXTURED, COPY };
+enum { SOLID = 1, BLEND, TEXTURED, COPY, CUBE };
+
+/* the colour masks of the programs translated since begin(), or-ed */
+static uint32_t kept;
 
 static bool translate(void *opaque, const UsseConfig *config, uint32_t **words,
                       size_t *count, UsseReflection *reflection,
@@ -101,25 +106,28 @@ static bool translate(void *opaque, const UsseConfig *config, uint32_t **words,
         { pass_vert, sizeof(pass_vert) }, { solid_frag, sizeof(solid_frag) },
         { blend_frag, sizeof(blend_frag) },
         { texture_frag, sizeof(texture_frag) },
-        { copy_frag, sizeof(copy_frag) },
+        { copy_frag, sizeof(copy_frag) }, { cube_frag, sizeof(cube_frag) },
     };
     unsigned n = config->stage == USSE_VERTEX ? 0 :
                  (config->address - CODE) / 0x100;
-    bool textured = false, coloured = false;
+    bool textured = false, coloured = false, cube = false;
 
     /* as the translator: a module reads only what it is given */
     for (unsigned i = 0; i < config->inputs; i++) {
         textured |= config->input[i].sampled && !config->input[i].unit;
         coloured |= !config->input[i].sampled;
+        cube |= config->input[i].cube;
     }
     (void)opaque;
     memset(reflection, 0, sizeof(*reflection));
     if (config->stage == USSE_VERTEX ? config->address != VERTEX_CODE + 0x100 :
-        n < SOLID || n > COPY || config->address % 0x100 ||
-        (n >= TEXTURED && !textured) || (n != COPY && !coloured)) {
+        n < SOLID || n > CUBE || config->address % 0x100 ||
+        (n >= TEXTURED && !textured) || (n < COPY && !coloured) ||
+        (n == CUBE) != cube) {
         snprintf(error->reason, sizeof(error->reason), "not a program");
         return false;
     }
+    kept |= config->keep;
     *words = malloc(modules[n].size);
     memcpy(*words, modules[n].words, modules[n].size);
     *count = modules[n].size / 4;
@@ -215,8 +223,9 @@ static uint32_t pixel_program(unsigned program, const uint32_t texture[4])
                            texture[1], texture[2], texture[3], 0x070001b5,
                            0x07040c12, 0x07041004, 0xaf000000);
     }
-    if (program == COPY) {
-        return PDS_PROGRAM(8, doutu, 0xa, 0, 0x0c00f900, texture[0],
+    if (program == COPY || program == CUBE) {
+        return PDS_PROGRAM(8, doutu, 0xa, 0,
+                           program == CUBE ? 0x0c00fb00 : 0x0c00f900, texture[0],
                            texture[1], texture[2], texture[3], 0x070001b5,
                            0x07040c02, 0x07041004, 0xaf000000);
     }
@@ -290,6 +299,8 @@ typedef struct {
 
 enum { LIST, LINES, POINTS, STRIP, FAN };
 
+static uint32_t index_offset;
+
 static void draw(Stream *s, unsigned primitive, const Vertex *v,
                  unsigned vertices, const void *index, unsigned count,
                  bool wide)
@@ -302,7 +313,7 @@ static void draw(Stream *s, unsigned primitive, const Vertex *v,
 
     emit(s, 0x81c00000 | primitive << 26 | count);
     emit(s, at);
-    emit(s, 0x70000000 | (wide ? 0x01000000 : 0));
+    emit(s, 0x70000000 | (wide ? 0x01000000 : 0) | index_offset);
     emit(s, 0x003fffff);
     emit(s, 0x78000000 | (ref & 0xffffff));
     emit(s, 0x05800002);
@@ -412,6 +423,7 @@ static void begin(void)
     heap_at = HEAP + (4 << 20);
     pds_at = PDS;
     unexpected = 0;
+    kept = 0;
 }
 
 /* the first MiBs are for surfaces */
@@ -727,6 +739,105 @@ static void test_masks(void)
     EXPECT(&t, 63, 63, 0xffffffff);
     EXPECT(&t, 64, 20, 0u);
     EXPECT(&t, 32, 64, 0u);
+    /* one triangle that is bigger than the tiles it is clipped to; then one
+     * whose edge crosses them, which is refused */
+    for (unsigned i = 0; i < 2; i++) {
+        static const uint16_t index[] = { 0, 1, 2 };
+        Vertex v[3] = { { 0, 0, 0, 1 }, { i ? 60 : 128, 0, 0, 1 },
+                        { 0, 128, 0, 1 } };
+        Look l = MASK(true);
+
+        t = surface(0, 0, 128, 128);
+        look(&s, &MASK(false));
+        QUAD(&s, 0, 0, 128, 128, 0, WHITE);
+        l.clip[2] = l.clip[3] = 1;
+        look(&s, &l);
+        draw(&s, LIST, v, 3, index, 3, false);
+        look(&s, &LOOK(.program = SOLID, .clip = { 0, 0, 3, 3 }));
+        QUAD(&s, 0, 0, 128, 128, 0.5, WHITE);
+        quiet = i;
+        CHECK(kick(&t, 1, &s, true, true) == !i, "render");
+        quiet = false;
+        EXPECT(&t, 63, 63, i ? 0u : 0xffffffff);
+        EXPECT(&t, 64, 0, 0u);
+        EXPECT(&t, 0, 64, 0u);
+        CHECK(unexpected == i, "%u messages", unexpected);
+    }
+}
+
+/* The colour mask reaches the compiler, which has to keep the bits */
+static void test_colour_mask(void)
+{
+    static const uint32_t bits[4] = {
+        0xff000000, 0x000000ff, 0x0000ff00, 0x00ff0000
+    };
+    static Stream s;
+    Surface t = surface(0, 0, 64, 64);
+
+    for (int i = 0; i < 4; i++) {
+        begin();
+        look(&s, &LOOK(.program = SOLID, .isp_b = 0xf000 & ~(0x1000 << i)));
+        QUAD(&s, 0, 0, 64, 64, 0.5, WHITE);
+        CHECK(kick(&t, 1, &s, true, true), "render");
+        CHECK(kept == bits[i], "mask %d keeps %08x", i, kept);
+        CHECK(!unexpected, "%u messages", unexpected);
+    }
+}
+
+static void test_cube(void)
+{
+    static const uint32_t face[6] = {
+        0xff0000ff, 0xff00ff00, 0xffff0000, 0xff00ffff, 0xffffff00, 0xffff00ff
+    };
+    static const float way[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+    static const uint16_t index[] = { 0, 1, 2, 2, 1, 3 };
+    static Stream s;
+    Surface t = surface(0, 0, 64, 64), texels = surface(1, 0, 64, 64);
+    Look l = LOOK(.program = CUBE, .texture = {
+        0x07fe0090, 0x4c003003, texels.address, 0x2000
+    });
+
+    begin();
+    for (unsigned i = 0; i < 6 * 16; i++) {
+        guest_write(NULL, texels.address + i * 4, &face[i / 16], 4);
+    }
+    look(&s, &l);
+    for (int i = 0; i < 4; i++) {
+        Vertex v[4];
+
+        for (int n = 0; n < 4; n++) {
+            v[n] = (Vertex) { i * 16 + (n & 1) * 16, n / 2 * 64, 0.5, 1,
+                              { way[i][0], way[i][1], 0, 1 } };
+        }
+        draw(&s, LIST, v, 4, index, 6, false);
+    }
+    CHECK(kick(&t, 1, &s, true, true), "render");
+    for (int i = 0; i < 4; i++) {
+        EXPECT(&t, i * 16 + 8, 30, face[i]);
+    }
+    CHECK(!unexpected, "%u messages", unexpected);
+}
+
+/* The offset of a draw is added to each index of the list */
+static void test_index_offset(void)
+{
+    static const uint16_t index[] = { 0, 1, 2, 2, 1, 3 };
+    static Stream s;
+    Surface t = surface(0, 0, 64, 64);
+    Vertex v[8];
+
+    begin();
+    for (int i = 0; i < 8; i++) {
+        v[i] = (Vertex) { (i & 1) * 32 + i / 4 * 32, (i >> 1 & 1) * 64, 0.5, 1,
+                          WHITE };
+    }
+    look(&s, &LOOK(.program = SOLID));
+    index_offset = 4;
+    draw(&s, LIST, v, 8, index, 6, false);
+    index_offset = 0;
+    CHECK(kick(&t, 1, &s, true, true), "render");
+    EXPECT(&t, 8, 8, 0u);
+    EXPECT(&t, 40, 8, 0xffffffff);
     CHECK(!unexpected, "%u messages", unexpected);
 }
 
@@ -753,6 +864,48 @@ static void test_scenes(void)
     EXPECT(&b, 3, 3, 0xff00ff00);
     EXPECT(&b, 40, 3, 0xffff0000);
     CHECK(!unexpected, "%u messages", unexpected);
+}
+
+/* A scene that goes on after a snapshot: pixels, depth, stencil and state */
+static void test_snapshot(void)
+{
+    static Stream s;
+    Surface t = surface(0, 0, 64, 64);
+
+    for (int load = 0; load < 2; load++) {
+        size_t size;
+        void *saved;
+
+        begin();
+        look(&s, &LOOK(.program = SOLID, .isp_a = PASS(0) | DEPTH(7) | 5,
+                       .isp_c = 7 << 25 | 2 << 16 | 0xffff));
+        QUAD(&s, 0, 0, 32, 64, 0.25, RED);
+        CHECK(kick(&t, 1, &s, true, false), "render");
+        saved = sgx_gpu_save(gpu, &size);
+        CHECK(saved && size > 64 * 64 * 9, "%zu bytes saved", size);
+        if (load) {
+            sgx_gpu_reset(gpu);
+            /* something else in between */
+            look(&s, &LOOK(.program = SOLID, .isp_a = PASS(0) | DEPTH(7)));
+            QUAD(&s, 0, 0, 64, 64, 0.1, WHITE);
+            CHECK(kick(&t, 1, &s, true, false), "render");
+            CHECK(!sgx_gpu_load(gpu, saved, size - 1), "a cut block loaded");
+            CHECK(sgx_gpu_load(gpu, saved, size), "load");
+        }
+        free(saved);
+        /* the state goes on: stencil 5 over the right half's upper part */
+        QUAD(&s, 32, 0, 64, 32, 0.75, BLUE);
+        look(&s, &LOOK(.program = SOLID, .isp_a = PASS(0) | DEPTH(1) |
+                                                  NO_DEPTH_WRITE | 5,
+                       .isp_c = 2 << 25 | 0xff00));
+        QUAD(&s, 0, 0, 64, 64, 0.5, GREEN);
+        CHECK(kick(&t, 1, &s, false, true), "render");
+        EXPECT(&t, 8, 8, 0xff0000ff);
+        EXPECT(&t, 8, 40, 0xff0000ff);
+        EXPECT(&t, 40, 8, 0xff00ff00);
+        EXPECT(&t, 40, 40, 0u);
+        CHECK(!unexpected, "%u messages", unexpected);
+    }
 }
 
 static void test_primitives(void)
@@ -1030,7 +1183,11 @@ int main(int argc, char **argv)
     test_stencil_operations();
     test_culling_and_viewport();
     test_masks();
+    test_colour_mask();
+    test_cube();
+    test_index_offset();
     test_scenes();
+    test_snapshot();
     test_primitives();
     test_changed_texture();
     test_filters();

@@ -132,6 +132,7 @@ static bool picture(Front *f, const Target *t, const char *path, bool alpha)
         .layout = layouts[t->layout], .format = formats[t->format],
         .swizzle = t->format == 8 ? 3 : t->swizzle,
         .width = t->x + t->width, .height = t->y + t->height, .levels = 1,
+        .faces = 1,
         .stride = t->stride * t->bytes, .address = t->address,
     };
     TexturePlan plan;

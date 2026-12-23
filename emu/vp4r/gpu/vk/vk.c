@@ -17,6 +17,7 @@
 #include "vk.h"
 #include <dlfcn.h>
 #include <stdarg.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1025,7 +1026,8 @@ static VkPipeline find_pipeline(Vk *vk, const DrawCall *d,
 /* ---- images ---- */
 
 static bool make_image(Vk *vk, VkFormat format, unsigned width, unsigned height,
-                       unsigned levels, VkImageUsageFlags usage,
+                       unsigned levels, unsigned faces,
+                       VkImageUsageFlags usage,
                        VkImageAspectFlags aspect,
                        const VkComponentMapping *order, VkImage *image,
                        VkImageView *view, int *block)
@@ -1033,14 +1035,17 @@ static bool make_image(Vk *vk, VkFormat format, unsigned width, unsigned height,
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D, .format = format,
-        .extent = { width, height, 1 }, .mipLevels = levels, .arrayLayers = 1,
+        .extent = { width, height, 1 }, .mipLevels = levels, .arrayLayers = faces,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
+        .flags = faces == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
     };
     VkImageViewCreateInfo look = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
-        .subresourceRange = { aspect, 0, levels, 0, 1 },
+        .format = format,
+        .viewType = faces == 6 ? VK_IMAGE_VIEW_TYPE_CUBE :
+                                 VK_IMAGE_VIEW_TYPE_2D,
+        .subresourceRange = { aspect, 0, levels, 0, faces },
     };
 
     *view = VK_NULL_HANDLE;
@@ -1118,7 +1123,8 @@ static void barrier(Vk *vk, VkCommandBuffer commands, VkImage image,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = image,
-        .subresourceRange = { aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1 },
+        .subresourceRange = { aspect, 0, VK_REMAINING_MIP_LEVELS, 0,
+                              VK_REMAINING_ARRAY_LAYERS },
     };
     VkDependencyInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -1185,7 +1191,8 @@ GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
         order[plan->channel[0]], order[plan->channel[1]],
         order[plan->channel[2]], order[plan->channel[3]],
     };
-    VkBufferImageCopy copy[TEXTURE_MAX_LEVELS];
+    VkBufferImageCopy copy[TEXTURE_MAX_LEVELS * 6];
+    unsigned copies = 0;
     GpuTexture *t;
     VkDeviceSize offset;
     int chunk;
@@ -1194,7 +1201,7 @@ GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
         return NULL;
     }
     if (!make_image(vk, host_format[plan->format], plan->level[0].width,
-                    plan->level[0].height, plan->levels,
+                    plan->level[0].height, plan->levels, plan->faces,
                     VK_IMAGE_USAGE_SAMPLED_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                     &map, &t->image, &t->view, &t->block)) {
@@ -1208,17 +1215,21 @@ GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
         vk_texture_free(vk, t);
         return NULL;
     }
-    for (unsigned l = 0; l < plan->levels; l++) {
-        copy[l] = (VkBufferImageCopy) {
-            .bufferOffset = offset + plan->level[l].host,
-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1 },
-            .imageExtent = { plan->level[l].width, plan->level[l].height, 1 },
-        };
+    for (unsigned n = 0; n < plan->faces; n++) {
+        for (unsigned l = 0; l < plan->levels; l++) {
+            copy[copies++] = (VkBufferImageCopy) {
+                .bufferOffset = offset + plan->level[l].host +
+                                n * (plan->host_size / plan->faces),
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, n, 1 },
+                .imageExtent = { plan->level[l].width, plan->level[l].height,
+                                 1 },
+            };
+        }
     }
     barrier(vk, vk->upload, t->image, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
             &copied_to);
     vk->CmdCopyBufferToImage(vk->upload, vk->staging.chunk[chunk].buffer,
-                             t->image, copied_to.layout, plan->levels, copy);
+                             t->image, copied_to.layout, copies, copy);
     barrier(vk, vk->upload, t->image, VK_IMAGE_ASPECT_COLOR_BIT, &copied_to,
             &sampled);
     *texels = vk->staging.chunk[chunk].map + offset;
@@ -1347,13 +1358,16 @@ static Canvas *canvas_new(Vk *vk, unsigned width, unsigned height)
     c->width = width;
     c->height = height;
     c->colour_block = c->depth_block = -1;
-    if (make_image(vk, VK_FORMAT_R32_UINT, width, height, 1,
+    if (make_image(vk, VK_FORMAT_R32_UINT, width, height, 1, 1,
                    VK_IMAGE_USAGE_STORAGE_BIT |
-                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                    NULL, &c->colour, &c->colour_view, &c->colour_block) &&
-        make_image(vk, vk->depth_format, width, height, 1,
-                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, DEPTH_ASPECTS,
-                   NULL, &c->depth, &c->depth_view, &c->depth_block) &&
+        make_image(vk, vk->depth_format, width, height, 1, 1,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT, DEPTH_ASPECTS, NULL,
+                   &c->depth, &c->depth_view, &c->depth_block) &&
         make_pool(vk, &c->pool, &c->commands)) {
         return c;
     }
@@ -1383,14 +1397,84 @@ void vk_canvas_drop(Vk *vk, Canvas *c)
     }
 }
 
-Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth)
+/* The three parts of a canvas in a buffer */
+static void canvas_parts(const Canvas *c, VkDeviceSize at,
+                         VkBufferImageCopy part[3])
+{
+    static const VkImageAspectFlags aspect[3] = {
+        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_ASPECT_STENCIL_BIT
+    };
+
+    for (int i = 0; i < 3; i++) {
+        part[i] = (VkBufferImageCopy) {
+            .bufferOffset = at + (VkDeviceSize)c->width * c->height * 4 * i,
+            .imageSubresource = { aspect[i], 0, 0, 1 },
+            .imageExtent = { c->width, c->height, 1 },
+        };
+    }
+}
+
+/* Depths are floats outside, but 24 bits in the image of some devices. */
+static void convert_depths(const Vk *vk, uint32_t *depth, size_t count,
+                           bool to_float)
+{
+    if (vk->depth_format != VK_FORMAT_D24_UNORM_S8_UINT) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        float f;
+
+        if (to_float) {
+            f = (depth[i] & 0xffffff) / 16777215.0f;
+            memcpy(&depth[i], &f, 4);
+        } else {
+            memcpy(&f, &depth[i], 4);
+            depth[i] = f >= 0 && f <= 1 ? lrint(f * 16777215.0) : 0xffffff;
+        }
+    }
+}
+
+/* Fill a canvas that is not in use: with the next submission's uploads */
+static bool canvas_upload(Vk *vk, Canvas *c, const uint8_t *contents)
+{
+    size_t count = (size_t)c->width * c->height;
+    VkBufferImageCopy part[3];
+    VkDeviceSize offset;
+    int chunk = arena_take(vk, &vk->staging, count * CANVAS_BYTES, 16, &offset);
+    uint8_t *to;
+
+    if (chunk < 0 || (!vk->uploading &&
+                      !(vk->uploading = begin(vk, vk->pool, vk->upload)))) {
+        return false;
+    }
+    to = vk->staging.chunk[chunk].map + offset;
+    memcpy(to, contents, count * CANVAS_BYTES);
+    convert_depths(vk, (uint32_t *)(to + count * 4), count, false);
+    canvas_parts(c, offset, part);
+    barrier(vk, vk->upload, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
+            &copied_to);
+    barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &unused, &copied_to);
+    vk->CmdCopyBufferToImage(vk->upload, vk->staging.chunk[chunk].buffer,
+                             c->colour, copied_to.layout, 1, part);
+    vk->CmdCopyBufferToImage(vk->upload, vk->staging.chunk[chunk].buffer,
+                             c->depth, copied_to.layout, 2, part + 1);
+    barrier(vk, vk->upload, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &copied_to,
+            &pixels);
+    barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &copied_to, &depth_test);
+    return true;
+}
+
+static Canvas *canvas_open(Vk *vk, unsigned width, unsigned height, float depth,
+                           const uint8_t *contents)
 {
     Canvas *c = NULL;
     VkRenderingAttachmentInfo attachment = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageLayout = depth_test.layout,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .loadOp = contents ? VK_ATTACHMENT_LOAD_OP_LOAD :
+                             VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,        /* it may be saved */
         .clearValue.depthStencil = { depth >= 0 && depth <= 1 ? depth : 1, 0 },
     };
     VkRenderingInfo rendering = {
@@ -1425,15 +1509,21 @@ Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth)
     c->sets_left = c->pool_at = 0;
     arena_reset(vk, &c->arena, false);
     write.dstSet = descriptor_set(vk, c, USSE_SET_PIXEL);
-    if (!write.dstSet || !begin(vk, c->pool, c->commands)) {
+    if (!write.dstSet || (contents && !canvas_upload(vk, c, contents)) ||
+        !begin(vk, c->pool, c->commands)) {
+        if (contents) {         /* the upload may be recorded already */
+            submit(vk, NULL);
+        }
         canvas_free(vk, c);
         return NULL;
     }
     pixel.imageView = c->colour_view;
     vk->UpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
-    barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
-            &pixels);
-    barrier(vk, c->commands, c->depth, DEPTH_ASPECTS, &unused, &depth_test);
+    if (!contents) {
+        barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
+                &pixels);
+        barrier(vk, c->commands, c->depth, DEPTH_ASPECTS, &unused, &depth_test);
+    }
     attachment.imageView = c->depth_view;
     vk->CmdBeginRendering(c->commands, &rendering);
     vk->CmdSetViewport(c->commands, 0, 1, &viewport);
@@ -1441,6 +1531,17 @@ Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth)
                               vk->layout, USSE_SET_PIXEL, 1, &write.dstSet, 0,
                               NULL);
     return c;
+}
+
+Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth)
+{
+    return canvas_open(vk, width, height, depth, NULL);
+}
+
+Canvas *vk_canvas_load(Vk *vk, unsigned width, unsigned height,
+                       const uint8_t *contents)
+{
+    return canvas_open(vk, width, height, 0, contents);
 }
 
 Data vk_data(Vk *vk, Canvas *c, size_t words)
@@ -1611,15 +1712,11 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
     return true;
 }
 
-const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
+/* Draw, then copy "part" of the pixels, or if there are three the depths and
+ * stencils too, "size" bytes in all. */
+static const uint8_t *read_canvas(Vk *vk, Canvas *c, VkDeviceSize size,
+                                  const VkBufferImageCopy *part, unsigned parts)
 {
-    unsigned width = area.right - area.left, height = area.bottom - area.top;
-    VkDeviceSize size = (VkDeviceSize)width * height * 4;
-    VkBufferImageCopy copy = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageOffset = { area.left, area.top, 0 },
-        .imageExtent = { width, height, 1 },
-    };
     VkMemoryBarrier2 to_host = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1645,13 +1742,18 @@ const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     }
-    ok = !vk->lost && vk->readback.map && c->width >= (unsigned)area.right &&
-         c->height >= (unsigned)area.bottom;
+    ok = !vk->lost && vk->readback.map;
     if (ok) {
         barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &pixels,
                 &copied_from);
         vk->CmdCopyImageToBuffer(c->commands, c->colour, copied_from.layout,
-                                 vk->readback.buffer, 1, &copy);
+                                 vk->readback.buffer, 1, part);
+        if (parts > 1) {
+            barrier(vk, c->commands, c->depth, DEPTH_ASPECTS, &depth_test,
+                    &copied_from);
+            vk->CmdCopyImageToBuffer(c->commands, c->depth, copied_from.layout,
+                                     vk->readback.buffer, parts - 1, part + 1);
+        }
         vk->CmdPipelineBarrier2(c->commands, &dependency);
         range.memory = vk->readback.memory;
         ok = CHECK(EndCommandBuffer(c->commands)) && submit(vk, c->commands) &&
@@ -1661,5 +1763,38 @@ const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
         vk->DeviceWaitIdle(vk->device);
     }
     vk_canvas_drop(vk, c);
-    return ok ? (const uint32_t *)vk->readback.map : NULL;
+    return ok ? vk->readback.map : NULL;
+}
+
+const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
+{
+    unsigned width = area.right - area.left, height = area.bottom - area.top;
+    VkBufferImageCopy part = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { area.left, area.top, 0 },
+        .imageExtent = { width, height, 1 },
+    };
+
+    if (c->width < (unsigned)area.right || c->height < (unsigned)area.bottom) {
+        vk_canvas_drop(vk, c);
+        return NULL;
+    }
+    return (const uint32_t *)read_canvas(vk, c, (VkDeviceSize)width * height * 4,
+                                         &part, 1);
+}
+
+bool vk_canvas_save(Vk *vk, Canvas *c, uint8_t *contents)
+{
+    size_t count = (size_t)c->width * c->height;
+    VkBufferImageCopy part[3];
+    const uint8_t *data;
+
+    canvas_parts(c, 0, part);
+    data = read_canvas(vk, c, count * CANVAS_BYTES, part, 3);
+    if (!data) {
+        return false;
+    }
+    memcpy(contents, data, count * CANVAS_BYTES);
+    convert_depths(vk, (uint32_t *)(contents + count * 4), count, true);
+    return true;
 }

@@ -56,6 +56,7 @@ shaders:
 	$(GLSL) -DBLEND -o tests/blend.frag.inc tests/colour.frag
 	$(GLSL) -DTEXTURE -o tests/texture.frag.inc tests/colour.frag
 	$(GLSL) -DCOPY -o tests/copy.frag.inc tests/colour.frag
+	$(GLSL) -DCUBE -o tests/cube.frag.inc tests/colour.frag
 
 clean:
 	rm -rf $(BUILD)

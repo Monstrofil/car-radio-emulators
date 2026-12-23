@@ -51,6 +51,14 @@ typedef struct {
 
 /* Pixels are undefined at first, depth is "depth" and the stencil 0. */
 Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth);
+/*
+ * Draw what is recorded and give the contents, for vk_canvas_load(): pixels,
+ * depths as floats, and stencils, all rows without gaps. The canvas is gone.
+ */
+#define CANVAS_BYTES        9           /* per pixel */
+bool vk_canvas_save(Vk *vk, Canvas *c, uint8_t *contents);
+Canvas *vk_canvas_load(Vk *vk, unsigned width, unsigned height,
+                       const uint8_t *contents);
 void vk_canvas_drop(Vk *vk, Canvas *c);
 
 /* Memory that a draw reads. words NULL: there is none left. */
