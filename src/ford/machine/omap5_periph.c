@@ -1,277 +1,38 @@
 /*
- * TI DRA74x peripherals as used by the VP4R firmware: a catch-all register
- * file, UART, GPIO, I2C, HSMMC wrapper and general purpose timer.
+ * TI OMAP5432 peripherals used by the SYNC 3 firmware: UART, GPIO, I2C and
+ * general purpose timer.
  *
- * Copyright (c) 2026 vp4r project
+ * The register layouts are those of the OMAP4/5 generation (Linux:
+ * 8250_omap, gpio-omap "ti,omap4-gpio", i2c-omap "ti,omap4-i2c", timer
+ * "ti,omap5430-timer"). Derived from the DRA74x models of the vp4r project.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/fifo8.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "qemu/fifo8.h"
-#include "qapi/error.h"
-#include "hw/core/cpu.h"
+#include "chardev/char-fe.h"
+#include "hw/i2c/i2c.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "migration/vmstate.h"
-#include "hw/i2c/i2c.h"
-#include "hw/sd/sdhci.h"
-#include "chardev/char-fe.h"
-#include "system/runstate.h"
-#include "cpu.h"
-#include "dra7_devices.h"
-
-/* ------------------------------------------------------------------------
- * Register file: every SoC register without a model of its own. Reads return
- * the last value written (or the preset), which satisfies clock, pad and power
- * configuration code. The first access to each register is logged (-d unimp).
- */
-#define DRA7_REGFILE_BASE 0x40000000u
-#define DRA7_REGFILE_SIZE 0x20000000u
-
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7RegfileState, DRA7_REGFILE)
-
-struct Dra7RegfileState {
-    SysBusDevice parent_obj;
-    MemoryRegion iomem;
-    GHashTable *values;   /* word address -> value */
-    GHashTable *presets;
-    GHashTable *seen;     /* word address | is_write -> logged */
-    /* "values" flattened, only while saving or loading a VM snapshot */
-    uint32_t count, *addresses, *words;
-};
-
-/* CM_IDLEST_DPLL_x; CM_CLKMODE_DPLL_x is the word before each of them.
- * Both DRA74x (0x4a005xxx) and OMAP5432 (0x4a004xxx) CKGEN_CM1 addresses;
- * CKGEN_CM2 at 0x4a008xxx is the same on both SoCs. */
-static const uint32_t dpll_idlest[] = {
-    /* DRA74x CKGEN_CM1 */
-    0x4a005124, 0x4a005164, 0x4a0051a4, 0x4a0051e4, 0x4a005214, 0x4a005238,
-    0x4a005288, 0x4a0052ac, 0x4a0052dc,
-    /* OMAP5432 CKGEN_CM1 */
-    0x4a004124, 0x4a004164, 0x4a0041a4, 0x4a0041e4, 0x4a004214,
-    /* CKGEN_CM2 (shared) */
-    0x4a008144, 0x4a008184, 0x4a008204,
-};
-
-/* CM_x_CLKSTCTRL: bits 31:8 report which clocks of the domain are running. */
-static const uint32_t clkstctrl[] = {
-    /* DRA74x */
-    0x4a005300, 0x4a005400, 0x4a005500, 0x4a005540, 0x4a005600, 0x4a005640,
-    0x4a005680, 0x4a005740, 0x4a005760,
-    /* OMAP5432 (0x1000 lower) */
-    0x4a004300, 0x4a004400, 0x4a004500, 0x4a004540, 0x4a004600, 0x4a004640,
-    0x4a004680, 0x4a004740, 0x4a004760,
-    /* Shared CM2 */
-    0x4a008600, 0x4a008700, 0x4a008900,
-    0x4a008a00, 0x4a008b00, 0x4a008c20, 0x4a008d00, 0x4a008e00, 0x4a008f00,
-    0x4a009000, 0x4a009100, 0x4a009200, 0x4a009300, 0x4a0093a0, 0x4a0093c0,
-    0x4a009600, 0x4a009700, 0x4a009880, 0x4a0098fc, 0x4a009910, 0x4ae07800,
-};
-#define CLKTRCTRL_SW_SLEEP 1
-
-/*
- * MAILBOX1..13: the soft reset bit of SYSCONFIG clears itself. A driver spins
- * on it without a timeout, so leaving it set costs a whole CPU for ever.
- */
-static const uint32_t mailbox[] = {
-    0x4a0f4000, 0x4883a000, 0x4883c000, 0x4883e000, 0x48840000, 0x48842000,
-    0x48844000, 0x48846000, 0x4885e000, 0x48860000, 0x48862000, 0x48864000,
-    0x48802000,
-};
-#define MAILBOX_SYSCONFIG 0x10
-#define MCSPI_SYSCONFIG_RESET 0x15
-
-static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
-{
-    void *v;
-
-    if (g_hash_table_lookup_extended(s->values, GUINT_TO_POINTER(addr),
-                                     NULL, &v) ||
-        g_hash_table_lookup_extended(s->presets, GUINT_TO_POINTER(addr),
-                                     NULL, &v)) {
-        return GPOINTER_TO_UINT(v);
-    }
-    return 0;
-}
-
-static void regfile_log(Dra7RegfileState *s, uint32_t addr, bool write,
-                        uint32_t value)
-{
-    void *key = GUINT_TO_POINTER(addr | write);
-
-    if (!qemu_loglevel_mask(LOG_UNIMP) || g_hash_table_contains(s->seen, key)) {
-        return;
-    }
-    g_hash_table_add(s->seen, key);
-    qemu_log("dra7: %s 0x%08x %s 0x%08x (cpu%d pc 0x%08x)\n",
-             write ? "write" : "read ", addr, write ? "<-" : "->", value,
-             current_cpu ? current_cpu->cpu_index : -1,
-             current_cpu ? (uint32_t)ARM_CPU(current_cpu)->env.regs[15] : 0);
-}
-
-static uint64_t regfile_read(void *opaque, hwaddr offset, unsigned size)
-{
-    Dra7RegfileState *s = opaque;
-    uint32_t addr = DRA7_REGFILE_BASE + (offset & ~3);
-    uint32_t value = regfile_get(s, addr);
-
-    for (int i = 0; i < ARRAY_SIZE(dpll_idlest); i++) {
-        if (addr == dpll_idlest[i]) {
-            /* locked when the DPLL is enabled in lock mode, else bypass */
-            value = (regfile_get(s, addr - 4) & 7) == 7 ? 0x1 : 0x100;
-        }
-    }
-    for (int i = 0; i < ARRAY_SIZE(clkstctrl); i++) {
-        if (addr == clkstctrl[i] && (value & 3) != CLKTRCTRL_SW_SLEEP) {
-            /* the graphics driver compares the GPU domain with 0x702 */
-            value |= addr == 0x4a009200 ? 0x700 : 0xffffff00;
-        }
-    }
-    if (addr == 0x4ae04030 || addr == 0x4ae04010) { /* 32 kHz sync counter */
-        return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 32768,
-                        NANOSECONDS_PER_SECOND);
-    }
-    regfile_log(s, addr, false, value);
-    return extract32(value, (offset & 3) * 8, size * 8);
-}
-
-static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
-                          unsigned size)
-{
-    Dra7RegfileState *s = opaque;
-    uint32_t addr = DRA7_REGFILE_BASE + (offset & ~3);
-    uint32_t word = deposit32(regfile_get(s, addr), (offset & 3) * 8, size * 8,
-                              value);
-
-    regfile_log(s, addr, true, word);
-    if ((addr >= 0x4a004300 && addr < 0x4a005000) ||  /* OMAP5432 CLKCTRL */
-        (addr >= 0x4a005300 && addr < 0x4a006000) ||  /* DRA74x CLKCTRL */
-        (addr >= 0x4a008600 && addr < 0x4a00a000) ||  /* shared CM2 */
-        (addr >= 0x4ae07800 && addr < 0x4ae07900)) {
-        word &= ~0x00070000;    /* CLKCTRL IDLEST/STBYST: always functional */
-    }
-    if (addr == 0x4ae07d00 && (word & 3)) {        /* PRM_RSTCTRL */
-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-        return;
-    }
-    if (addr == 0x48098110 || addr == 0x4809a110 || addr == 0x480b8110 ||
-        addr == 0x480ba110) {
-        if (word & 2) {
-            /*
-             * McSPI soft reset is done: SYSCONFIG is back at its reset value.
-             * The SPI driver waits for AUTOIDLE (bit 0) to show up again and
-             * spins for seconds before giving up if it never does.
-             */
-            word = MCSPI_SYSCONFIG_RESET;
-        }
-    }
-    for (int i = 0; i < ARRAY_SIZE(mailbox); i++) {
-        if (addr == mailbox[i] + MAILBOX_SYSCONFIG) {
-            word &= ~1;
-        }
-    }
-    g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),
-                        GUINT_TO_POINTER(word));
-}
-
-static const MemoryRegionOps regfile_ops = {
-    .read = regfile_read,
-    .write = regfile_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 8 },
-    .impl = { .min_access_size = 1, .max_access_size = 4 },
-};
-
-void dra7_regfile_preset(DeviceState *dev, hwaddr addr, uint32_t value)
-{
-    g_hash_table_insert(DRA7_REGFILE(dev)->presets, GUINT_TO_POINTER(addr),
-                        GUINT_TO_POINTER(value));
-}
-
-static int regfile_pre_save(void *opaque)
-{
-    Dra7RegfileState *s = opaque;
-    GHashTableIter iter;
-    void *key, *value;
-    uint32_t i = 0;
-
-    s->count = g_hash_table_size(s->values);
-    s->addresses = g_renew(uint32_t, s->addresses, s->count);
-    s->words = g_renew(uint32_t, s->words, s->count);
-    g_hash_table_iter_init(&iter, s->values);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        s->addresses[i] = GPOINTER_TO_UINT(key);
-        s->words[i++] = GPOINTER_TO_UINT(value);
-    }
-    return 0;
-}
-
-static int regfile_post_load(void *opaque, int version_id)
-{
-    Dra7RegfileState *s = opaque;
-
-    g_hash_table_remove_all(s->values);
-    for (uint32_t i = 0; i < s->count; i++) {
-        g_hash_table_insert(s->values, GUINT_TO_POINTER(s->addresses[i]),
-                            GUINT_TO_POINTER(s->words[i]));
-    }
-    return 0;
-}
-
-static const VMStateDescription regfile_vmstate = {
-    .name = TYPE_DRA7_REGFILE,
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .pre_save = regfile_pre_save,
-    .post_load = regfile_post_load,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT32(count, Dra7RegfileState),
-        VMSTATE_VARRAY_UINT32_ALLOC(addresses, Dra7RegfileState, count, 0,
-                                    vmstate_info_uint32, uint32_t),
-        VMSTATE_VARRAY_UINT32_ALLOC(words, Dra7RegfileState, count, 0,
-                                    vmstate_info_uint32, uint32_t),
-        VMSTATE_END_OF_LIST()
-    }
-};
-
-static void regfile_reset(DeviceState *dev)
-{
-    g_hash_table_remove_all(DRA7_REGFILE(dev)->values);
-}
-
-static void regfile_init(Object *obj)
-{
-    Dra7RegfileState *s = DRA7_REGFILE(obj);
-
-    s->values = g_hash_table_new(NULL, NULL);
-    s->presets = g_hash_table_new(NULL, NULL);
-    s->seen = g_hash_table_new(NULL, NULL);
-    memory_region_init_io(&s->iomem, obj, &regfile_ops, s, TYPE_DRA7_REGFILE,
-                          DRA7_REGFILE_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
-}
-
-static void regfile_class_init(ObjectClass *klass, void *data)
-{
-    device_class_set_legacy_reset(DEVICE_CLASS(klass), regfile_reset);
-    DEVICE_CLASS(klass)->vmsd = &regfile_vmstate;
-}
+#include "omap5.h"
 
 /* ------------------------------------------------------------------------
  * UART: 16550 register set with the OMAP banked registers. Transmission is
  * instantaneous.
  */
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7UartState, DRA7_UART)
+OBJECT_DECLARE_SIMPLE_TYPE(Omap5UartState, OMAP5_UART)
 
 #define UART_FIFO_SIZE 64
 #define UART_LCR_CONFIG_MODE_B 0xbf
 #define UART_IER_RX  0x01
 #define UART_IER_THR 0x02
 
-struct Dra7UartState {
+struct Omap5UartState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     CharBackend chr;
@@ -282,20 +43,20 @@ struct Dra7UartState {
     uint32_t regs[0x100 / 4];
 };
 
-static void uart_update(Dra7UartState *s)
+static void uart_update(Omap5UartState *s)
 {
     qemu_set_irq(s->irq, ((s->ier & UART_IER_RX) && !fifo8_is_empty(&s->rx)) ||
                          ((s->ier & UART_IER_THR) && s->thr_pending));
 }
 
-static bool uart_tcr_tlr(Dra7UartState *s)
+static bool uart_tcr_tlr(Omap5UartState *s)
 {
     return (s->efr & 0x10) && (s->mcr & 0x40);
 }
 
 static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
 {
-    Dra7UartState *s = opaque;
+    Omap5UartState *s = opaque;
     uint32_t ret = 0;
 
     switch (offset) {
@@ -353,7 +114,7 @@ static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
 static void uart_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
-    Dra7UartState *s = opaque;
+    Omap5UartState *s = opaque;
     uint8_t ch = value;
 
     switch (offset) {
@@ -421,41 +182,41 @@ static const MemoryRegionOps uart_ops = {
 
 static int uart_can_receive(void *opaque)
 {
-    return fifo8_num_free(&DRA7_UART(opaque)->rx);
+    return fifo8_num_free(&OMAP5_UART(opaque)->rx);
 }
 
 static void uart_receive(void *opaque, const uint8_t *buf, int size)
 {
-    Dra7UartState *s = opaque;
+    Omap5UartState *s = opaque;
 
     fifo8_push_all(&s->rx, buf, size);
     uart_update(s);
 }
 
 static const VMStateDescription uart_vmstate = {
-    .name = TYPE_DRA7_UART,
+    .name = TYPE_OMAP5_UART,
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_FIFO8(rx, Dra7UartState),
-        VMSTATE_BOOL(thr_pending, Dra7UartState),
-        VMSTATE_UINT8(ier, Dra7UartState),
-        VMSTATE_UINT8(lcr, Dra7UartState),
-        VMSTATE_UINT8(mcr, Dra7UartState),
-        VMSTATE_UINT8(efr, Dra7UartState),
-        VMSTATE_UINT8(spr, Dra7UartState),
-        VMSTATE_UINT8(tcr, Dra7UartState),
-        VMSTATE_UINT8(tlr, Dra7UartState),
-        VMSTATE_UINT8(dll, Dra7UartState),
-        VMSTATE_UINT8(dlh, Dra7UartState),
-        VMSTATE_UINT32_ARRAY(regs, Dra7UartState, 0x100 / 4),
+        VMSTATE_FIFO8(rx, Omap5UartState),
+        VMSTATE_BOOL(thr_pending, Omap5UartState),
+        VMSTATE_UINT8(ier, Omap5UartState),
+        VMSTATE_UINT8(lcr, Omap5UartState),
+        VMSTATE_UINT8(mcr, Omap5UartState),
+        VMSTATE_UINT8(efr, Omap5UartState),
+        VMSTATE_UINT8(spr, Omap5UartState),
+        VMSTATE_UINT8(tcr, Omap5UartState),
+        VMSTATE_UINT8(tlr, Omap5UartState),
+        VMSTATE_UINT8(dll, Omap5UartState),
+        VMSTATE_UINT8(dlh, Omap5UartState),
+        VMSTATE_UINT32_ARRAY(regs, Omap5UartState, 0x100 / 4),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static void uart_reset(DeviceState *dev)
 {
-    Dra7UartState *s = DRA7_UART(dev);
+    Omap5UartState *s = OMAP5_UART(dev);
 
     fifo8_reset(&s->rx);
     s->thr_pending = false;
@@ -466,7 +227,7 @@ static void uart_reset(DeviceState *dev)
 
 static void uart_realize(DeviceState *dev, Error **errp)
 {
-    Dra7UartState *s = DRA7_UART(dev);
+    Omap5UartState *s = OMAP5_UART(dev);
 
     fifo8_create(&s->rx, UART_FIFO_SIZE);
     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive, NULL,
@@ -475,15 +236,15 @@ static void uart_realize(DeviceState *dev, Error **errp)
 
 static void uart_init(Object *obj)
 {
-    Dra7UartState *s = DRA7_UART(obj);
+    Omap5UartState *s = OMAP5_UART(obj);
 
-    memory_region_init_io(&s->iomem, obj, &uart_ops, s, TYPE_DRA7_UART, 0x1000);
+    memory_region_init_io(&s->iomem, obj, &uart_ops, s, TYPE_OMAP5_UART, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
 static const Property uart_properties[] = {
-    DEFINE_PROP_CHR("chardev", Dra7UartState, chr),
+    DEFINE_PROP_CHR("chardev", Omap5UartState, chr),
 };
 
 static void uart_class_init(ObjectClass *klass, void *data)
@@ -500,9 +261,9 @@ static void uart_class_init(ObjectClass *klass, void *data)
  * GPIO bank. Input levels come from the "straps" property; a pin that another
  * device drives through the bank's QEMU input lines takes that level instead.
  */
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7GpioState, DRA7_GPIO)
+OBJECT_DECLARE_SIMPLE_TYPE(Omap5GpioState, OMAP5_GPIO)
 
-struct Dra7GpioState {
+struct Omap5GpioState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq[2];
@@ -512,14 +273,14 @@ struct Dra7GpioState {
     uint32_t regs[0x200 / 4];
 };
 
-static uint32_t gpio_levels(Dra7GpioState *s)
+static uint32_t gpio_levels(Omap5GpioState *s)
 {
     uint32_t in = (s->straps & ~s->driven) | s->external;
 
     return (in & s->oe) | (s->out & ~s->oe);
 }
 
-static void gpio_update(Dra7GpioState *s)
+static void gpio_update(Omap5GpioState *s)
 {
     /* level detect 0 at 0x140, level detect 1 at 0x144 */
     uint32_t level = (s->regs[0x140 / 4] & ~gpio_levels(s)) |
@@ -534,7 +295,7 @@ static void gpio_update(Dra7GpioState *s)
 /* An input line moved: latch the edges the guest asked for. */
 static void gpio_input(void *opaque, int pin, int level)
 {
-    Dra7GpioState *s = opaque;
+    Omap5GpioState *s = opaque;
     uint32_t bit = 1u << pin, before = gpio_levels(s), after, edges;
 
     s->driven |= bit;
@@ -550,7 +311,7 @@ static void gpio_input(void *opaque, int pin, int level)
 
 static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
-    Dra7GpioState *s = opaque;
+    Omap5GpioState *s = opaque;
 
     switch (offset) {
     case 0x000:
@@ -579,7 +340,7 @@ static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
 static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
-    Dra7GpioState *s = opaque;
+    Omap5GpioState *s = opaque;
 
     switch (offset) {
     case 0x024: case 0x028:
@@ -622,24 +383,24 @@ static const MemoryRegionOps gpio_ops = {
 };
 
 static const VMStateDescription gpio_vmstate = {
-    .name = TYPE_DRA7_GPIO,
+    .name = TYPE_OMAP5_GPIO,
     .version_id = 2,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32(driven, Dra7GpioState),
-        VMSTATE_UINT32(external, Dra7GpioState),
-        VMSTATE_UINT32(oe, Dra7GpioState),
-        VMSTATE_UINT32(out, Dra7GpioState),
-        VMSTATE_UINT32_ARRAY(status, Dra7GpioState, 2),
-        VMSTATE_UINT32_ARRAY(enable, Dra7GpioState, 2),
-        VMSTATE_UINT32_ARRAY(regs, Dra7GpioState, 0x200 / 4),
+        VMSTATE_UINT32(driven, Omap5GpioState),
+        VMSTATE_UINT32(external, Omap5GpioState),
+        VMSTATE_UINT32(oe, Omap5GpioState),
+        VMSTATE_UINT32(out, Omap5GpioState),
+        VMSTATE_UINT32_ARRAY(status, Omap5GpioState, 2),
+        VMSTATE_UINT32_ARRAY(enable, Omap5GpioState, 2),
+        VMSTATE_UINT32_ARRAY(regs, Omap5GpioState, 0x200 / 4),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static void gpio_reset(DeviceState *dev)
 {
-    Dra7GpioState *s = DRA7_GPIO(dev);
+    Omap5GpioState *s = OMAP5_GPIO(dev);
 
     s->oe = 0xffffffff;
     s->out = 0;
@@ -650,9 +411,9 @@ static void gpio_reset(DeviceState *dev)
 
 static void gpio_init(Object *obj)
 {
-    Dra7GpioState *s = DRA7_GPIO(obj);
+    Omap5GpioState *s = OMAP5_GPIO(obj);
 
-    memory_region_init_io(&s->iomem, obj, &gpio_ops, s, TYPE_DRA7_GPIO, 0x200);
+    memory_region_init_io(&s->iomem, obj, &gpio_ops, s, TYPE_OMAP5_GPIO, 0x200);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
@@ -660,7 +421,7 @@ static void gpio_init(Object *obj)
 }
 
 static const Property gpio_properties[] = {
-    DEFINE_PROP_UINT32("straps", Dra7GpioState, straps, 0),
+    DEFINE_PROP_UINT32("straps", Omap5GpioState, straps, 0),
 };
 
 static void gpio_class_init(ObjectClass *klass, void *data)
@@ -674,7 +435,7 @@ static void gpio_class_init(ObjectClass *klass, void *data)
  * I2C controller (OMAP4+ register layout), master mode. An address without a
  * device on the QEMU bus is answered with NACK.
  */
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7I2cState, DRA7_I2C)
+OBJECT_DECLARE_SIMPLE_TYPE(Omap5I2cState, OMAP5_I2C)
 
 #define I2C_ST_NACK  0x0002
 #define I2C_ST_ARDY  0x0004
@@ -690,7 +451,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7I2cState, DRA7_I2C)
 #define I2C_CON_MST  0x0400
 #define I2C_CON_EN   0x8000
 
-struct Dra7I2cState {
+struct Omap5I2cState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     I2CBus *bus;
@@ -702,13 +463,13 @@ struct Dra7I2cState {
     uint32_t regs[0x100 / 4];
 };
 
-static void i2c_update(Dra7I2cState *s)
+static void i2c_update(Omap5I2cState *s)
 {
     qemu_set_irq(s->irq, (s->stat & s->enable) != 0);
 }
 
 /* Raise the status bits for the next byte, or finish the transfer. */
-static void i2c_step(Dra7I2cState *s)
+static void i2c_step(Omap5I2cState *s)
 {
     bool tx = s->con & I2C_CON_TRX;
 
@@ -735,7 +496,7 @@ static void i2c_step(Dra7I2cState *s)
     }
 }
 
-static void i2c_start(Dra7I2cState *s)
+static void i2c_start(Omap5I2cState *s)
 {
     s->con &= ~I2C_CON_STT;
     s->left = s->cnt;
@@ -766,7 +527,7 @@ static void i2c_start(Dra7I2cState *s)
 
 static uint64_t i2c_read(void *opaque, hwaddr offset, unsigned size)
 {
-    Dra7I2cState *s = opaque;
+    Omap5I2cState *s = opaque;
     uint32_t ret;
 
     switch (offset) {
@@ -812,7 +573,7 @@ static uint64_t i2c_read(void *opaque, hwaddr offset, unsigned size)
 static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
                       unsigned size)
 {
-    Dra7I2cState *s = opaque;
+    Omap5I2cState *s = opaque;
 
     switch (offset) {
     case 0x10:                                  /* SYSC: soft reset */
@@ -886,28 +647,28 @@ static const MemoryRegionOps i2c_ops = {
 };
 
 static const VMStateDescription i2c_vmstate = {
-    .name = TYPE_DRA7_I2C,
+    .name = TYPE_OMAP5_I2C,
     .version_id = 2,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32(stat, Dra7I2cState),
-        VMSTATE_UINT32(enable, Dra7I2cState),
-        VMSTATE_UINT32(con, Dra7I2cState),
-        VMSTATE_UINT32(sa, Dra7I2cState),
-        VMSTATE_UINT32(cnt, Dra7I2cState),
-        VMSTATE_UINT32(buf, Dra7I2cState),
-        VMSTATE_UINT32(left, Dra7I2cState),
-        VMSTATE_BOOL(active, Dra7I2cState),
-        VMSTATE_UINT8_ARRAY(fifo, Dra7I2cState, 64),
-        VMSTATE_UINT32(filled, Dra7I2cState),
-        VMSTATE_UINT32_ARRAY(regs, Dra7I2cState, 0x100 / 4),
+        VMSTATE_UINT32(stat, Omap5I2cState),
+        VMSTATE_UINT32(enable, Omap5I2cState),
+        VMSTATE_UINT32(con, Omap5I2cState),
+        VMSTATE_UINT32(sa, Omap5I2cState),
+        VMSTATE_UINT32(cnt, Omap5I2cState),
+        VMSTATE_UINT32(buf, Omap5I2cState),
+        VMSTATE_UINT32(left, Omap5I2cState),
+        VMSTATE_BOOL(active, Omap5I2cState),
+        VMSTATE_UINT8_ARRAY(fifo, Omap5I2cState, 64),
+        VMSTATE_UINT32(filled, Omap5I2cState),
+        VMSTATE_UINT32_ARRAY(regs, Omap5I2cState, 0x100 / 4),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static void i2c_reset(DeviceState *dev)
 {
-    Dra7I2cState *s = DRA7_I2C(dev);
+    Omap5I2cState *s = OMAP5_I2C(dev);
 
     s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
     s->filled = 0;
@@ -917,9 +678,9 @@ static void i2c_reset(DeviceState *dev)
 
 static void i2c_init(Object *obj)
 {
-    Dra7I2cState *s = DRA7_I2C(obj);
+    Omap5I2cState *s = OMAP5_I2C(obj);
 
-    memory_region_init_io(&s->iomem, obj, &i2c_ops, s, TYPE_DRA7_I2C, 0x1000);
+    memory_region_init_io(&s->iomem, obj, &i2c_ops, s, TYPE_OMAP5_I2C, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->bus = i2c_init_bus(DEVICE(obj), "i2c");
@@ -932,147 +693,14 @@ static void i2c_class_init(ObjectClass *klass, void *data)
 }
 
 /* ------------------------------------------------------------------------
- * HSMMC: OMAP header registers, with a standard SDHCI block at +0x200.
- */
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7HsmmcState, DRA7_HSMMC)
-
-struct Dra7HsmmcState {
-    SysBusDevice parent_obj;
-    MemoryRegion container;
-    MemoryRegion iomem;
-    MemoryRegion response;
-    SDHCIState sdhci;
-    uint32_t regs[0x200 / 4];
-};
-
-static uint64_t hsmmc_read(void *opaque, hwaddr offset, unsigned size)
-{
-    Dra7HsmmcState *s = opaque;
-
-    switch (offset) {
-    case 0x000:
-        return 0x50901000;                      /* HL_REV */
-    case 0x004:
-        return 0x1;                             /* HL_HWINFO: ADMA */
-    case 0x114:
-        return 1;                               /* SYSSTATUS: reset done */
-    default:
-        return offset < 0x200 ? s->regs[offset / 4] : 0;
-    }
-}
-
-static void hsmmc_write(void *opaque, hwaddr offset, uint64_t value,
-                        unsigned size)
-{
-    Dra7HsmmcState *s = opaque;
-
-    if (offset == 0x010) {
-        value &= ~1;                            /* HL_SYSCONFIG soft reset */
-    } else if (offset == 0x110) {
-        value &= ~2;                            /* SYSCONFIG soft reset */
-    }
-    if (offset < 0x200) {
-        s->regs[offset / 4] = value;
-    }
-}
-
-static const MemoryRegionOps hsmmc_ops = {
-    .read = hsmmc_read,
-    .write = hsmmc_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
-
-/*
- * MMCHS_RSP10..RSP76. For a 136-bit response the OMAP controller returns bits
- * 127:0 including the CRC byte; the SDHCI standard returns bits 127:8.
- */
-static uint64_t hsmmc_response_read(void *opaque, hwaddr offset, unsigned size)
-{
-    SDHCIState *sdhci = &DRA7_HSMMC(opaque)->sdhci;
-    unsigned i = offset / 4;
-
-    if ((sdhci->cmdreg & 3) != 1) {             /* RSP_TYPE: 136 bits */
-        return sdhci->rspreg[i];
-    }
-    return sdhci->rspreg[i] << 8 | (i ? sdhci->rspreg[i - 1] >> 24 : 0);
-}
-
-static void hsmmc_response_write(void *opaque, hwaddr offset, uint64_t value,
-                                 unsigned size)
-{
-}
-
-static const MemoryRegionOps hsmmc_response_ops = {
-    .read = hsmmc_response_read,
-    .write = hsmmc_response_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
-
-static const VMStateDescription hsmmc_vmstate = {
-    .name = TYPE_DRA7_HSMMC,
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_ARRAY(regs, Dra7HsmmcState, 0x200 / 4),
-        VMSTATE_END_OF_LIST()
-    }
-};
-
-static void hsmmc_reset(DeviceState *dev)
-{
-    memset(DRA7_HSMMC(dev)->regs, 0, sizeof(DRA7_HSMMC(dev)->regs));
-}
-
-static void hsmmc_realize(DeviceState *dev, Error **errp)
-{
-    Dra7HsmmcState *s = DRA7_HSMMC(dev);
-    SysBusDevice *host = SYS_BUS_DEVICE(&s->sdhci);
-
-    /* 3.3 V, 3.0 V, 1.8 V, high speed, ADMA2, 1024 byte blocks, 48 MHz */
-    object_property_set_uint(OBJECT(host), "capareg", 0x07690080, &error_abort);
-    object_property_set_uint(OBJECT(host), "sd-spec-version", 3, &error_abort);
-    if (!sysbus_realize(host, errp)) {
-        return;
-    }
-    memory_region_add_subregion(&s->container, 0x200,
-                                sysbus_mmio_get_region(host, 0));
-    memory_region_add_subregion_overlap(&s->container, 0x210, &s->response, 1);
-    sysbus_pass_irq(SYS_BUS_DEVICE(dev), host);
-    object_property_add_alias(OBJECT(dev), "sd-bus", OBJECT(host), "sd-bus");
-}
-
-static void hsmmc_init(Object *obj)
-{
-    Dra7HsmmcState *s = DRA7_HSMMC(obj);
-
-    memory_region_init(&s->container, obj, "dra7-hsmmc-container", 0x1000);
-    memory_region_init_io(&s->iomem, obj, &hsmmc_ops, s, TYPE_DRA7_HSMMC,
-                          0x1000);
-    memory_region_init_io(&s->response, obj, &hsmmc_response_ops, s,
-                          "dra7-hsmmc-response", 0x10);
-    memory_region_add_subregion_overlap(&s->container, 0, &s->iomem, -1);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->container);
-    object_initialize_child(obj, "sdhci", &s->sdhci, TYPE_SYSBUS_SDHCI);
-}
-
-static void hsmmc_class_init(ObjectClass *klass, void *data)
-{
-    DEVICE_CLASS(klass)->realize = hsmmc_realize;
-    DEVICE_CLASS(klass)->vmsd = &hsmmc_vmstate;
-    device_class_set_legacy_reset(DEVICE_CLASS(klass), hsmmc_reset);
-}
-
-/* ------------------------------------------------------------------------
  * General purpose timer: up-counter with overflow interrupt and auto reload.
  */
-OBJECT_DECLARE_SIMPLE_TYPE(Dra7TimerState, DRA7_TIMER)
+OBJECT_DECLARE_SIMPLE_TYPE(Omap5TimerState, OMAP5_TIMER)
 
 #define TIMER_ST_OVF 2
 #define TIMER_MAX_OWED 5000
 
-struct Dra7TimerState {
+struct Omap5TimerState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq;
@@ -1084,12 +712,12 @@ struct Dra7TimerState {
     uint32_t regs[0x100 / 4];
 };
 
-static uint32_t timer_rate(Dra7TimerState *s)
+static uint32_t timer_rate(Omap5TimerState *s)
 {
     return s->tclr & 0x20 ? s->freq >> (((s->tclr >> 2) & 7) + 1) : s->freq;
 }
 
-static uint32_t timer_count(Dra7TimerState *s)
+static uint32_t timer_count(Omap5TimerState *s)
 {
     if (!(s->tclr & 1)) {
         return s->count;
@@ -1098,7 +726,7 @@ static uint32_t timer_count(Dra7TimerState *s)
                                timer_rate(s), NANOSECONDS_PER_SECOND);
 }
 
-static void timer_schedule(Dra7TimerState *s)
+static void timer_schedule(Omap5TimerState *s)
 {
     if (s->tclr & 1) {
         timer_mod(s->overflow, s->epoch +
@@ -1109,21 +737,21 @@ static void timer_schedule(Dra7TimerState *s)
     }
 }
 
-static void timer_load(Dra7TimerState *s, uint32_t count)
+static void timer_load(Omap5TimerState *s, uint32_t count)
 {
     s->count = count;
     s->epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     timer_schedule(s);
 }
 
-static void timer_update(Dra7TimerState *s)
+static void timer_update(Omap5TimerState *s)
 {
     qemu_set_irq(s->irq, (s->status & s->enable) != 0);
 }
 
 static void timer_overflow(void *opaque)
 {
-    Dra7TimerState *s = opaque;
+    Omap5TimerState *s = opaque;
 
     if (s->tclr & 2) {
         /*
@@ -1154,7 +782,7 @@ static void timer_overflow(void *opaque)
 
 static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
 {
-    Dra7TimerState *s = opaque;
+    Omap5TimerState *s = opaque;
 
     switch (offset) {
     case 0x00:
@@ -1181,7 +809,7 @@ static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
 static void timer_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size)
 {
-    Dra7TimerState *s = opaque;
+    Omap5TimerState *s = opaque;
     uint32_t now;
 
     switch (offset) {
@@ -1233,26 +861,26 @@ static const MemoryRegionOps timer_ops = {
 };
 
 static const VMStateDescription timer_vmstate = {
-    .name = TYPE_DRA7_TIMER,
+    .name = TYPE_OMAP5_TIMER,
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_TIMER_PTR(overflow, Dra7TimerState),
-        VMSTATE_UINT32(tclr, Dra7TimerState),
-        VMSTATE_UINT32(tldr, Dra7TimerState),
-        VMSTATE_UINT32(count, Dra7TimerState),
-        VMSTATE_UINT32(status, Dra7TimerState),
-        VMSTATE_UINT32(enable, Dra7TimerState),
-        VMSTATE_INT64(epoch, Dra7TimerState),
-        VMSTATE_UINT32(owed, Dra7TimerState),
-        VMSTATE_UINT32_ARRAY(regs, Dra7TimerState, 0x100 / 4),
+        VMSTATE_TIMER_PTR(overflow, Omap5TimerState),
+        VMSTATE_UINT32(tclr, Omap5TimerState),
+        VMSTATE_UINT32(tldr, Omap5TimerState),
+        VMSTATE_UINT32(count, Omap5TimerState),
+        VMSTATE_UINT32(status, Omap5TimerState),
+        VMSTATE_UINT32(enable, Omap5TimerState),
+        VMSTATE_INT64(epoch, Omap5TimerState),
+        VMSTATE_UINT32(owed, Omap5TimerState),
+        VMSTATE_UINT32_ARRAY(regs, Omap5TimerState, 0x100 / 4),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static void timer_reset(DeviceState *dev)
 {
-    Dra7TimerState *s = DRA7_TIMER(dev);
+    Omap5TimerState *s = OMAP5_TIMER(dev);
 
     timer_del(s->overflow);
     s->tclr = s->tldr = s->count = s->status = s->enable = s->owed = 0;
@@ -1261,17 +889,17 @@ static void timer_reset(DeviceState *dev)
 
 static void timer_init_instance(Object *obj)
 {
-    Dra7TimerState *s = DRA7_TIMER(obj);
+    Omap5TimerState *s = OMAP5_TIMER(obj);
 
     s->overflow = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_overflow, s);
-    memory_region_init_io(&s->iomem, obj, &timer_ops, s, TYPE_DRA7_TIMER,
+    memory_region_init_io(&s->iomem, obj, &timer_ops, s, TYPE_OMAP5_TIMER,
                           0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
 static const Property timer_properties[] = {
-    DEFINE_PROP_UINT32("freq", Dra7TimerState, freq, 19200000),
+    DEFINE_PROP_UINT32("freq", Omap5TimerState, freq, 19200000),
 };
 
 static void timer_class_init(ObjectClass *klass, void *data)
@@ -1281,44 +909,32 @@ static void timer_class_init(ObjectClass *klass, void *data)
     device_class_set_props(DEVICE_CLASS(klass), timer_properties);
 }
 
-static const TypeInfo dra7_types[] = {
+static const TypeInfo omap5_periph_types[] = {
     {
-        .name = TYPE_DRA7_REGFILE,
+        .name = TYPE_OMAP5_UART,
         .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7RegfileState),
-        .instance_init = regfile_init,
-        .class_init = regfile_class_init,
-    }, {
-        .name = TYPE_DRA7_UART,
-        .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7UartState),
+        .instance_size = sizeof(Omap5UartState),
         .instance_init = uart_init,
         .class_init = uart_class_init,
     }, {
-        .name = TYPE_DRA7_GPIO,
+        .name = TYPE_OMAP5_GPIO,
         .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7GpioState),
+        .instance_size = sizeof(Omap5GpioState),
         .instance_init = gpio_init,
         .class_init = gpio_class_init,
     }, {
-        .name = TYPE_DRA7_I2C,
+        .name = TYPE_OMAP5_I2C,
         .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7I2cState),
+        .instance_size = sizeof(Omap5I2cState),
         .instance_init = i2c_init,
         .class_init = i2c_class_init,
     }, {
-        .name = TYPE_DRA7_HSMMC,
+        .name = TYPE_OMAP5_TIMER,
         .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7HsmmcState),
-        .instance_init = hsmmc_init,
-        .class_init = hsmmc_class_init,
-    }, {
-        .name = TYPE_DRA7_TIMER,
-        .parent = TYPE_SYS_BUS_DEVICE,
-        .instance_size = sizeof(Dra7TimerState),
+        .instance_size = sizeof(Omap5TimerState),
         .instance_init = timer_init_instance,
         .class_init = timer_class_init,
     },
 };
 
-DEFINE_TYPES(dra7_types)
+DEFINE_TYPES(omap5_periph_types)
