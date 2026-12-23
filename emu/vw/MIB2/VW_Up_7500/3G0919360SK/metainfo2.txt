@@ -1,0 +1,331 @@
+[common]
+Release = "MEN2_WW_VWPQm_P2210L"
+MUVersion = "7500"
+Vendor = "LG"
+Variant = "15270"
+Variant2 = "15271"
+Variant3 = "15272"
+Variant4 = "15273"
+Variant5 = "15274"
+Variant6 = "15275"
+Region = "Europe"
+FinalScriptName = "Main Unit Final Script"
+FinalScript = "./script/finalUpdateScript.sh"
+FinalScriptChecksum = "6314F6E32D0BA1B634AD86FE4A4DA9E516410FB1"
+FinalScriptMaxTime = "10"
+MetafileChecksum = "03D197D6C5C3840FB944C9BFDC7C3EAE081B4B67"
+
+[BT]
+VendorInfo="LG"
+DeviceDescription="BT UNIT"
+DeviceRelease = "7500"
+scriptPreName = "BlueTooth Pre Script"
+scriptPre = "./BT/preUpdateScript.sh"
+scriptPreChecksum = "269DD1F70383600708658BEEA82AF5A4D315A258"
+scriptPreMaxTime = "10"
+scriptPostName = "BlueTooth Post Script"
+scriptPost = "./BT/postUpdateScript.sh"
+scriptPostChecksum = "E4303CE81A1DEABF44D5912883367D3A2C44DB31"
+scriptPostMaxTime = "10"
+
+[BT\BT\019\default\application]
+FileName = "bt.bin"
+FileSize = "1250324" 
+Checksum = "ECF430F74841C90FEC43523B0C6E7A83F0342DBF"
+Version = "3140"
+
+[BT\BT\038\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\058\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\059\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\068\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\069\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\070\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[BT\BT\080\default\application]
+Link = "[BT\BT\019\default\application]"
+
+[MU]
+VendorInfo="LG"
+DeviceDescription="MAIN UNIT"
+DeviceRelease = "7500"
+scriptPreName = "Main Unit Pre Script"
+scriptPre = "./MU/preUpdateScript.sh"
+scriptPreChecksum = "3A8A92281C916BEB65CC301C320ABEB2D4192FBF"
+scriptPreMaxTime = "10"
+scriptPostName = "Main Unit Post Script"
+scriptPost = "./MU/postUpdateScript.sh"
+scriptPostChecksum = "BE872B61569EF354940F0661C2F2D2CB332107B2"
+scriptPostMaxTime = "10"
+
+[MU\DAB\019\default\application]
+FileName = "dab_app.bin"
+FileSize = "606983"  
+Checksum = "8B59252E69744F565E50E9ED3C98EA6D507A2D8E"
+Version = "0828"
+
+[MU\DAB\038\default\application]
+Link = "[MU\DAB\019\default\application]"
+
+[MU\DAB\058\default\application]
+FileName = "dab_app.bin"
+FileSize = "606983"  
+Checksum = "47937B29505D1F1B672050A24DA9BB54B6C48819"
+Version = "0828"
+
+[MU\DAB\059\default\application]
+Link = "[MU\DAB\058\default\application]"
+
+[MU\DAB\068\default\application]
+Link = "[MU\DAB\058\default\application]"
+
+[MU\DAB\069\default\application]
+Link = "[MU\DAB\058\default\application]"
+
+[MU\DAB\070\default\application]
+Link = "[MU\DAB\058\default\application]"
+
+[MU\DAB\080\default\application]
+Link = "[MU\DAB\058\default\application]"
+
+[MU\CPU\019\default\application]
+FileName = "mu_cpu_app.bin"
+FileSize = "42120360"
+Checksum = "BCFBEDCB25F2753C8533E93EC8AC1E441521ABCD"
+Version = "7500"
+
+[MU\CPU\019\default\bootloader]
+FileName = "nandboot.bin"
+FileSize = "17148"   
+Checksum = "091076B875B0BC51727F9337AB521A0472A3D04F"
+Version = "7500"
+
+[MU\CPU\038\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\038\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\058\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\058\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\059\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\059\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\068\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\068\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\069\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\069\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\070\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\070\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\CPU\080\default\application]
+Link = "[MU\CPU\019\default\application]"
+
+[MU\CPU\080\default\bootloader]
+Link = "[MU\CPU\019\default\bootloader]"
+
+[MU\PIC\019\default\application]
+FileName = "pic_app.bin"
+FileSize = "784384"  
+Checksum = "97B8336038C832610425C0680F38C9E339CEE9E4"
+Version = "7500"
+
+[MU\PIC\038\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\058\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\059\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\068\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\069\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\070\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\PIC\080\default\application]
+Link = "[MU\PIC\019\default\application]"
+
+[MU\TNR\019\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\038\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\058\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\059\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\068\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\069\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\070\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[MU\TNR\080\default\file]
+Version = "7500"
+Source = "tnrref.csv"
+FileSize = "741"     
+Checksum = "DB57679F034B9B4C10DF8788EAC2BEB718FCAAD9"
+Destination = "/mnt/userfs/tnrref.csv"
+DisplayName = "TNR file"
+
+[ENGECU]
+VendorInfo="LG"
+DeviceDescription="ENGECU UNIT"
+DeviceRelease = "7500"
+scriptPreName = "Engineering ECU Pre Script"
+scriptPre = "./ENGECU/preUpdateScript.sh"
+scriptPreChecksum = "FE7D951EAFD74063BF9EAB54CFB5A4448897FA71"
+scriptPreMaxTime = "10"
+scriptPostName = "Engineering ECU Post Script"
+scriptPost = "./ENGECU/postUpdateScript.sh"
+scriptPostChecksum = "7379A6CEBA6F157E5D6F1562E9B4BD0879246A32"
+scriptPostMaxTime = "10"
+
+[ENGECU\ENGECU\019\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\038\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\058\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\059\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\068\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\069\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\070\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[ENGECU\ENGECU\080\default\File]
+Version = "7500"
+Source = "EngineeringECU.txt"
+FileSize = "407"     
+Checksum = "F0485602056497A6C329D7AAE56BE16FFBB3C04F"
+Destination = "/mnt/userfs/EngineeringECU.txt"
+DisplayName = "Engineering Samples"
+
+[Signature]
+signature1 = "2bb85a51f14cfb260fddd38dbaade6e6"
+signature2 = "7c6c81778d414bdc8f5bde7446c34b60"
+signature3 = "3d34decc05d68623f2f84c7eeb030f72"
+signature4 = "b6073ea472539f187130363358bb9e09"
+signature5 = "98b49fb66dbad2113f5c937a29f93c9d"
+signature6 = "9b8c9efb884a11a422ccc74e081ae4b4"
+signature7 = "2ca81162f3fbc7db1ba8750b9aacac2f"
+signature8 = "617437decd88bb986cc403774cb2abdd"
