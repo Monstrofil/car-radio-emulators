@@ -50,7 +50,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - `startup_4s_my18.sh` through `*** Launch System Manager ***`, then PAS services;
 - both USB 3 (xHCI) controllers with the stock `io-usb-otg`, and with `--net`
   a USB Ethernet adapter, see Network below;
-- a virtual RH850 (below): the clock is set from the host (UTC), the door status
+- a virtual RH850 (below): it keeps the clock (the host's local time), the door status
   is answered, `ss_power` gets its startup confirmation, power request, ignition,
   voltage and heartbeats, and answers the heartbeats;
 - Bluetooth: a virtual controller and phone, see below;
@@ -398,6 +398,23 @@ What it answers is in `UART_REPLIES` and `IPC_REPLIES`; add an entry there for a
 new request. `grep UNKNOWN rh850.log` shows what is still unanswered. The message
 layouts come from the firmware's own parsers (addresses are in the comments);
 fields marked "not recovered" are guesses or zero.
+
+### Clock
+
+`UpdateRTC` sets the time in early boot, but `startup_4s_my18.sh` then writes a
+fake date (2015-07-23 23:59). The real one comes later from the RH850 to `vs_can`,
+in message 0x350, which sets the system clock (UTC) and what the HMI shows. The
+HMI does not count by itself: without the message it stands at 20:35, with a single
+one at that minute. The virtual RH850 sends it when `vs_can` reports ready and at
+every new minute; how often the real one does is not known.
+
+The other way, message 0x310, was read while operating Settings > Clock: kind 0
+sets the time, 2 the format (0 = 12, 1 = 24 hours), 3 the mode (0 = sync with GPS,
+1 = by hand), 5 the time zone from the navigation when sync is switched on. Kind 1
+(date) and 4 (GPS time, all zeros without a fix) come from the disassembly. The
+virtual RH850 starts with "by hand", because the VM has no GPS and the navigation
+would set the time zone of its default position. What the user sets lasts until the
+VM ends.
 
 ### CAN
 

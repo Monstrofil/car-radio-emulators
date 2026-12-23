@@ -317,7 +317,6 @@ decoder matches the SGX544 code here is unchecked.
   in four other logged runs. Its target was not on the display.
 - The driver's seat symbol on the Controls page has a doubled row of pixels at its
   top left. Not compared with its file.
-- The clock stands at 20:35 on every page, also minutes later.
 
 ## Next steps
 

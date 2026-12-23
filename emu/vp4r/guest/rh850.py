@@ -47,7 +47,8 @@ MODULE_NAMES = {6: "vs_can", 8: "ss_power", 0x12: "software download", 0x17: "vs
 
 
 # what a VM snapshot needs besides the guest's side of the link
-LINK_STATE = ("sequence", "last_j6_sequence", "send_init", "started")
+LINK_STATE = ("sequence", "last_j6_sequence", "send_init", "started",
+              "clock_wanted")
 
 
 class Log:
@@ -160,6 +161,8 @@ IGNITION_STATUS = 0x55
 BOOT_MODE_RESPONSE = 0xFE
 # to vs_can (OnRecvIPCMessageCB): u16 signal number, u8 length, the value
 VEHICLE_SIGNAL = 0x97
+# to vs_can (OnRecvDateTimeIPCMessageCB, registered at 0x809522a)
+CLOCK = 0x350
 
 
 def startup_confirmation(rh850):
@@ -234,6 +237,107 @@ def on_heartbeat_response(rh850, payload):
                  hexdump(payload)))
 
 
+class Clock:
+    """The clock the HMI shows. The RH850 keeps it; the J6 gets it in message
+    0x350 and changes it with 0x310. (The time that UpdateRTC asks for in early
+    boot is overwritten by startup_4s_my18.sh with a fake date.) The settings
+    are not kept from one run of the VM to the next."""
+    # minutes west of UTC that vs_can has a zone name for (table at 0x812a070)
+    ZONES = {600, 540, 480, 420, 360, 300, 270, 240, 210, 180, 120, 0, -60,
+             -120, -180, -210, -240, -300, -330, -345, -360, -420, -480, -540,
+             -570, -600, -660, -720}
+    DST_BIAS = -60
+
+    def __init__(self):
+        self.utc_offset = 0             # seconds: GPS time against the host's
+        self.user_offset = 0            # what the user added on the Clock page
+        self.format = 1                 # 0: 12 hours, 1: 24 hours
+        # 0: "Sync Time with GPS", 1: set by hand. There is no GPS here; with 0
+        # the navigation sends the time zone of its default position
+        self.mode = 1
+        now = time.localtime()
+        self.dst = int(now.tm_isdst > 0)
+        self.bias = -now.tm_gmtoff // 60 - self.dst * self.DST_BIAS
+        if self.bias not in self.ZONES:
+            self.bias = self.dst = 0
+
+    def utc(self):
+        return (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                + datetime.timedelta(seconds=self.utc_offset))
+
+    def shown(self):
+        west = self.bias + self.dst * self.DST_BIAS
+        return self.utc() + datetime.timedelta(seconds=self.user_offset - west * 60)
+
+    def message(self, kind):
+        """31 bytes. Kind 0: time and date, 1: format, 2: mode, 3: all."""
+        # byte 28 is passed on by vs_can, its meaning is not recovered
+        return (bytes((kind,)) + clock_fields(self.shown())
+                + clock_fields(self.utc())
+                + struct.pack("<BiiiBBB", self.dst, self.bias, self.DST_BIAS, 0,
+                              0, self.format, self.mode))
+
+
+def clock_fields(when):
+    return struct.pack("<BBBHBB", when.second, when.minute, when.hour,
+                       when.year, when.month, when.day)
+
+
+def on_vehicle_service(rh850, payload):
+    """vs_can says it is up (SendServiceReadyIPC, byte 3 = 1) or going down.
+    That the RH850 answers with the clock is inferred: the HMI has no other
+    source, and vs_can never asks for it."""
+    rh850.clock_wanted = payload[3:4] == b"\1"
+    if rh850.clock_wanted:
+        rh850.send_clock(3)
+
+
+def on_clock_setting(rh850, payload):
+    """29 bytes: kind, second, minute, hour, u16 year, month, day, ..., three
+    i32 at 15 (bias, DST bias, standard bias), format at 27, mode at 28. Kinds 0
+    to 3 come from the HMI, 4 and 5 from the navigation. The answers are
+    inferred from what vs_can accepts."""
+    clock = rh850.wall_clock
+    kind = payload[0]
+    second, minute, hour, year, month, day = struct.unpack_from("<BBBHBB",
+                                                                payload, 1)
+    try:
+        if kind in (0, 1):
+            old = clock.shown()
+            new = (old.replace(hour=hour, minute=minute, second=second)
+                   if kind == 0 else old.replace(year=year, month=month, day=day))
+            clock.user_offset += round((new - old).total_seconds())
+            answer = 0
+        elif kind == 2:
+            clock.format = payload[27]
+            answer = 1
+        elif kind == 3:
+            clock.mode = payload[28]
+            if clock.mode == 0:
+                clock.user_offset = 0
+            answer = 2
+        elif kind == 4:
+            if not month:
+                return                  # no GPS fix, all fields are zero
+            gps = datetime.datetime(year, month, day, hour, minute, second)
+            clock.utc_offset += round((gps - clock.utc()).total_seconds())
+            answer = 3
+        elif kind == 5:
+            clock.bias = struct.unpack_from("<i", payload, 15)[0]
+            answer = 3
+        else:
+            rh850.log("UNKNOWN kind %d of clock setting" % kind)
+            return
+    except ValueError as error:
+        rh850.log("clock setting refused: %s" % error)
+        return
+    rh850.log("clock: shows %s, UTC %s, format %d, mode %d"
+              % (clock.shown().isoformat(" ", "seconds"),
+                 clock.utc().isoformat(" ", "seconds"), clock.format,
+                 clock.mode))
+    rh850.send_clock(answer)
+
+
 # (sender module, message id) -> (name, handler or None: noted, no answer known
 # or needed)
 IPC_REPLIES = {
@@ -242,6 +346,8 @@ IPC_REPLIES = {
     (MODULE_POWER, 0x42): ("acknowledgement", None),
     (MODULE_POWER, 0xFD): ("set boot mode", on_set_boot_mode),
     (MODULE_POWER, 0xFF): ("reset request", on_reset_request),
+    (MODULE_CAN, 0x96): ("vehicle service", on_vehicle_service),
+    (MODULE_CAN, 0x310): ("clock setting", on_clock_setting),
 }
 
 
@@ -314,6 +420,7 @@ class Rh850:
         self.reset_at = None
         self.signals = ()               # (vs_can signal id, data bytes)
         self.vehicle = Vehicle()
+        self.wall_clock = Clock()
         self.heartbeat_period = heartbeat_period
         self.uart_socket = None
         self.spi_socket = None
@@ -324,6 +431,8 @@ class Rh850:
 
     def restart_link(self):
         self.queue.clear()
+        self.clock_wanted = False       # vs_can is up
+        self.clock_minute = None        # the last one sent
         self.signal_at = None           # when to (re)send the vs_can signals
         self.send_init = True
         self.sequence = FIRST_DATA_SEQUENCE
@@ -343,6 +452,10 @@ class Rh850:
         self.log("can %03x: %s = %d" % (can_id, attribute, value), True)
         if attribute == "ignition_status" and self.started:
             self.send(MODULE_POWER, IGNITION_STATUS, ignition_status(self))
+
+    def send_clock(self, kind):
+        self.clock_minute = self.wall_clock.shown().minute
+        self.send(MODULE_CAN, CLOCK, self.wall_clock.message(kind))
 
     def send_uart(self, data):
         self.uart_socket.sendall(data)
@@ -438,6 +551,10 @@ class Rh850:
                 self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
                 self.send(MODULE_CAN, VEHICLE_SIGNAL,
                           struct.pack("<HB", signal, len(data)) + data)
+        # The HMI shows what the last message said until the next one comes
+        if (self.clock_wanted and
+                self.wall_clock.shown().minute != self.clock_minute):
+            self.send_clock(0)
         if not self.started:
             return
         if self.status_at is None:
