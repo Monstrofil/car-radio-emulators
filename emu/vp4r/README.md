@@ -60,14 +60,13 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   (flag, logo, disclaimer, "Loading...") and does the transfer queue; the HMI's
   renders complete without drawing. No touch. See
   [docs/graphics.md](docs/graphics.md).
-- **Secure storage cannot be decrypted.** Its keys are wrapped with a key fused
-  into the unit's processor and used only by the secure world, which here answers
-  every call with success and does nothing. `vs_can`, `Positioning.exe`,
-  `af_app_manager`, `af_aggregator` and others log "Could not decryp with CEK".
-- **The system manager asks for a reset** a few minutes after it starts (reason
-  0x10, FatalError): `nv_navigation` aborts on that error at every start until no
-  relaunch remains. A real RH850 would reset the J6; the virtual one only logs it
-  (`--rh850=--honour-reset` ends the VM instead).
+- **Data a radio encrypted stays unreadable** (work in progress). The secure
+  world is a stand-in with keys of the VM, so most services replace their key
+  files on the first boot; `vs_can`, `nw_phone_book` and `BtStack` still log
+  errors on the second one.
+- **The system manager may still ask for a reset.** `nv_navigation` now aborts
+  from its own 120 s navigation watchdog. See
+  [the findings](docs/secure-storage-interface.md).
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -90,6 +89,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 |---|---|
 | `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
 | `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
+| `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |

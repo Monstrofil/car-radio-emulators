@@ -32,6 +32,7 @@ DUMP_ID = "/disks/dump.id"
 SNAPSHOTS = "/disks/snapshot"       # plus "-shell": one of each kind
 SHELL_IFS = "/tmp/shell.ifs"
 UNIT_IDENTITY = "/unit/die-id"
+SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
@@ -100,12 +101,21 @@ def unit_fuses():
     return ":".join(fields["DIE_ID"].split() + [mac[:8], mac[8:]])
 
 
+def secure_key():
+    """Create the keys of the secure world stand-in on first use."""
+    if not os.path.exists(SECURE_KEY):
+        with open(os.open(SECURE_KEY, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
+            f.write(os.urandom(64))
+    return SECURE_KEY
+
+
 def qemu_command(args, disk=STATE, discard=False):
     machine = "vp4r"
     if args.board_info:
         machine += ",board-info=" + args.board_info
     if args.boot_mode:
         machine += ",boot-mode=%d" % args.boot_mode
+    machine += ",secure-key=" + secure_key()
     fuses = unit_fuses()
     if fuses:
         machine += ",fuses=" + fuses
