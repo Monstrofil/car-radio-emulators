@@ -9,6 +9,9 @@
  *   -serial                          1st: UART3 (console), then UART1, UART2, UART4
  *   -chardev ...,id=ioc              messages of the V850 companion controller, see cmc_ioc.c
  *   -M ...,audiodev=ID                sound of McBSP2 (the amplifier path); without it none
+ *   -M ...,tuners=us|eu               the tuner chips on the board: Si4761 + Si4769 (default), or
+ *                                     2 x Si4766 (phase diversity) + Si4769
+ *   -global si476x.air=FILE           the stations they receive, see air-us.ini; without it only noise
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -41,6 +44,7 @@
 #define IFS_LOAD  0x80100000
 
 static DeviceState *intc;
+static bool tuners_eu;
 
 static qemu_irq irqn(int n)
 {
@@ -88,6 +92,16 @@ static void cmc_reset(void *opaque)
     poke(0x6d000040, 2);
     poke(0x6d000080, 0x02000000 | (128 << 8) | 0x99);
     poke(0x6d0000b0, 0x02000000 | (128 << 8) | 0x99);
+}
+
+static qemu_irq tuner_reset[3];
+static int n_tuners;
+
+static void tuners_reset(void *opaque, int n, int level)
+{
+    for (int i = 0; i < n_tuners; i++) {
+        qemu_set_irq(tuner_reset[i], level);
+    }
 }
 
 static void cmc_init(MachineState *m)
@@ -270,6 +284,23 @@ static void cmc_init(MachineState *m)
     sysbus_connect_irq(SYS_BUS_DEVICE(gpmc), 0, irqn(20));
     qdev_connect_gpio_out_named(gpmc, "dma", 0, qdev_get_gpio_in(sdma, 4));
 
+    /* Tuners on I2C1. dev-tuner is told which to expect by main.lua, from the product id in the FRAM. All
+     * share the reset line, GPIO 91. The HD Radio processor of a US unit (0x17) has no model. */
+    for (i = 0; i < 3; i++) {
+        static const struct { uint8_t addr, us, eu; } chips[] = {
+            { 0x62, 61, 66 }, { 0x60, 0, 66 }, { 0x63, 69, 69 },
+        };
+        uint8_t part = tuners_eu ? chips[i].eu : chips[i].us;
+        if (part) {
+            d = DEVICE(i2c_slave_new(TYPE_SI476X, chips[i].addr));
+            qdev_prop_set_uint8(d, "part", part);
+            i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[0], "i2c")),
+                                        &error_fatal);
+            tuner_reset[n_tuners++] = qdev_get_gpio_in_named(d, "reset", 0);
+        }
+    }
+    qdev_connect_gpio_out(gpio[2], 27, qemu_allocate_irq(tuners_reset, NULL, 0));
+
     /* FRAM on I2C2 */
     d = DEVICE(i2c_slave_new("at24c-eeprom", 0x50));
     qdev_prop_set_uint32(d, "rom-size", 8 * KiB);
@@ -326,6 +357,20 @@ static void cmc_init(MachineState *m)
     qemu_register_reset(cmc_reset, ARM_CPU(cpu));
 }
 
+static char *get_tuners(Object *obj, Error **errp)
+{
+    return g_strdup(tuners_eu ? "eu" : "us");
+}
+
+static void set_tuners(Object *obj, const char *v, Error **errp)
+{
+    if (strcmp(v, "us") && strcmp(v, "eu")) {
+        error_setg(errp, "tuners: us or eu, not %s", v);
+        return;
+    }
+    tuners_eu = !strcmp(v, "eu");
+}
+
 static void cmc_machine_init(MachineClass *mc)
 {
     static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
@@ -338,6 +383,7 @@ static void cmc_machine_init(MachineClass *mc)
     mc->block_default_type = IF_SD;
     mc->max_cpus = 1;
     machine_add_audiodev_property(mc);
+    object_class_property_add_str(OBJECT_CLASS(mc), "tuners", get_tuners, set_tuners);
 }
 
 DEFINE_MACHINE("harman-cmc", cmc_machine_init)

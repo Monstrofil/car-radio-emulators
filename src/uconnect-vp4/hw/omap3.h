@@ -33,6 +33,9 @@
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
 
+/* Silicon Labs AM/FM tuner */
+#define TYPE_SI476X "si476x"
+
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"
 
