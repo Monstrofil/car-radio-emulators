@@ -1,0 +1,7 @@
+
+config SYNC3
+    bool
+    default y
+    depends on TCG && ARM
+    select A15MPCORE
+    select I2C

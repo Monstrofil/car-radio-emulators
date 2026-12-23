@@ -1,0 +1,23 @@
+/*
+ * TI DRA74x peripherals as used by the VP4R firmware.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef HW_ARM_DRA7_DEVICES_H
+#define HW_ARM_DRA7_DEVICES_H
+
+#include "hw/sysbus.h"
+#include "qom/object.h"
+
+#define TYPE_DRA7_REGFILE "dra7-regfile"
+#define TYPE_DRA7_UART    "dra7-uart"
+#define TYPE_DRA7_GPIO    "dra7-gpio"
+#define TYPE_DRA7_I2C     "dra7-i2c"
+#define TYPE_DRA7_HSMMC   "dra7-hsmmc"
+#define TYPE_DRA7_TIMER   "dra7-timer"
+
+/* Preset the value a register of the regfile returns after reset. */
+void dra7_regfile_preset(DeviceState *dev, hwaddr addr, uint32_t value);
+
+#endif
