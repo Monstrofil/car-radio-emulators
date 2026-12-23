@@ -9,7 +9,9 @@
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include "vk.h"
@@ -746,8 +748,9 @@ static bool make_cache(Vk *vk, const char *path)
 
 static void save_cache(Vk *vk)
 {
-    size_t size = 0;
+    size_t size = 0, written = 0;
     void *data;
+    char *part;
     FILE *file;
 
     if (!vk->cache_file || !vk->cache || vk->lost ||
@@ -755,11 +758,21 @@ static void save_cache(Vk *vk)
         !(data = malloc(size))) {
         return;
     }
-    if (vk->GetPipelineCacheData(vk->device, vk->cache, &size, data) ==
-        VK_SUCCESS && (file = fopen(vk->cache_file, "wb"))) {
-        fwrite(data, 1, size, file);
-        fclose(file);
+    /* never a file that is only half there: drivers trust its contents */
+    part = malloc(strlen(vk->cache_file) + 6);
+    if (part && vk->GetPipelineCacheData(vk->device, vk->cache, &size, data) ==
+        VK_SUCCESS) {
+        sprintf(part, "%s.part", vk->cache_file);
+        file = fopen(part, "wb");
+        if (file) {
+            written = fwrite(data, 1, size, file);
+            if (fclose(file) || written != size ||
+                rename(part, vk->cache_file)) {
+                remove(part);
+            }
+        }
     }
+    free(part);
     free(data);
 }
 

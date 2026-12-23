@@ -5,7 +5,9 @@
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "sgx_gpu.h"
 #include "front.h"
 #include "texture.h"
