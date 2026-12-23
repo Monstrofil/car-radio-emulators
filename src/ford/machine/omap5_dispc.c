@@ -22,6 +22,8 @@
 #define DISPC_SYSSTATUS       0x014
 #define DISPC_IRQSTATUS       0x018
 #define DISPC_IRQENABLE       0x01c
+#define DISPC_LINE_NUMBER     0x060
+#define IRQ_LINE_NUMBER       (1u << 5)
 #define DISPC_CONTROL         0x040
 #define DISPC_GLOBAL_ALPHA    0x074
 #define DISPC_CONTROL2        0x238
@@ -140,6 +142,11 @@ static void dispc_vsync(void *opaque)
         if (dispc_enabled(s, m)) {
             REG(s, managers[m].control) &= ~managers[m].go;
             REG(s, DISPC_IRQSTATUS) |= managers[m].vsync;
+            /* LCD1 has a line interrupt too: the firmware's end of frame */
+            if (managers[m].vsync == IRQ_VSYNC &&
+                REG(s, DISPC_LINE_NUMBER) <= (REG(s, managers[m].size) >> 16)) {
+                REG(s, DISPC_IRQSTATUS) |= IRQ_LINE_NUMBER;
+            }
             running = true;
         }
     }
