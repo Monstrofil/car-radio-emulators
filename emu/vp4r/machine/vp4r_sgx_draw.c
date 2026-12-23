@@ -46,6 +46,12 @@
 #define FILL_COLOUR         0x48
 #define PBE_X(w)            ((w) & 0xfff)
 #define PBE_Y(w)            (((w) >> 12) & 0xfff)
+/*
+ * Colours are in the shader's registers, in RGBA textures and in the vertices
+ * with red lowest. With this bit the back end swaps red and blue, for buffers
+ * that the display shows as ARGB8888.
+ */
+#define PBE_IS_ARGB(f)      ((f) & 0x00100000)
 #define PBE_IS_TWIDDLED(f)  ((((f) >> 26) & 3) == 2)    /* 0, 1: rows */
 #define USSE_LIMM_OPCODE    0x1f        /* bits 31:27 of the second word */
 
@@ -57,6 +63,8 @@
 #define TEX_FORMAT(c)       (((c) >> 24) & 0x1f)
 #define TEX_FORMAT_U8       0x00
 #define TEX_FORMAT_U8888    0x0c
+/* fourth word: how a texel fills the register; 0: as it is, 7: 8-bit alpha */
+#define TEX_SWIZZLE(w)      ((w) >> 29)
 #define TEX_WIDTH(c)        ((((c) >> 12) & 0xfff) + 1)
 #define TEX_HEIGHT(c)       (((c) & 0xfff) + 1)
 /* bytes between the rows of a stride texture, from control word 0 */
@@ -298,6 +306,16 @@ static int blit_sources(uint32_t pd, Surface src[MAX_SOURCES])
     return 0;
 }
 
+static void swap_red_blue(uint8_t *pixel, uint32_t pixels)
+{
+    for (uint32_t i = 0; i < pixels; i++, pixel += 4) {
+        uint8_t red = pixel[0];
+
+        pixel[0] = pixel[2];
+        pixel[2] = red;
+    }
+}
+
 /* premultiplied "source over" of B8G8R8A8 pixels */
 static void blit_over(uint8_t *dst, const uint8_t *src, uint32_t pixels)
 {
@@ -393,6 +411,9 @@ void vp4r_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event)
                     blit_over(row, over, n);
                 }
             }
+        }
+        if (bytes == 4 && PBE_IS_ARGB(t.format)) {
+            swap_red_blue(row, count);
         }
         if (PBE_IS_TWIDDLED(t.format)) {
             for (uint32_t i = 0; i < count; i++) {
@@ -513,14 +534,14 @@ static uint32_t colour_from_floats(uint32_t pd, uint32_t va)
 
         c[i] = f <= 0 ? 0 : f >= 1 ? 255 : (uint32_t)(f * 255 + 0.5f);
     }
-    return c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2];
+    return c[3] << 24 | c[2] << 16 | c[1] << 8 | c[0];
 }
 
 /* Identify the fragment program and fetch what it reads. */
 static bool draw_shade(uint32_t pd, const DrawState *st, Shade *sh)
 {
     uint32_t code = program_address(USE_CODE, blit_ldl(pd, st->primary));
-    uint32_t c0, c1, address, stride;
+    uint32_t c0, c1, c3, address, stride;
     bool twiddled;
 
     sh->hash = program_hash(pd, code);
@@ -540,15 +561,17 @@ static bool draw_shade(uint32_t pd, const DrawState *st, Shade *sh)
         c0 = blit_ldl(pd, st->primary + TEXTURE_DATA_AT);
         c1 = blit_ldl(pd, st->primary + TEXTURE_DATA_AT + 4);
         address = blit_ldl(pd, st->primary + TEXTURE_DATA_AT + 8);
+        c3 = blit_ldl(pd, st->primary + TEXTURE_DATA_AT + 12);
         sh->bytes = TEX_FORMAT(c1) == TEX_FORMAT_U8888 ? 4 : 1;
         twiddled = TEX_TYPE(c1) == TEX_TYPE_TWIDDLED &&
                    TEX_WIDTH(c1) == TEX_HEIGHT(c1) &&
                    is_power_of_2(TEX_WIDTH(c1));
         if ((TEX_TYPE(c1) != TEX_TYPE_LINEAR && !twiddled) ||
             (sh->bytes == 1 && TEX_FORMAT(c1) != TEX_FORMAT_U8) ||
-            (sh->bytes == 1) != (sh->hash == FRAG_TEXT)) {
-            qemu_log_mask(LOG_UNIMP, "sgx: texture %08x %08x of program "
-                          "%08x not recognised\n", c0, c1, sh->hash);
+            (sh->bytes == 1) != (sh->hash == FRAG_TEXT) ||
+            TEX_SWIZZLE(c3) != (sh->bytes == 1 ? 7 : 0)) {
+            qemu_log_mask(LOG_UNIMP, "sgx: texture %08x %08x %08x of program "
+                          "%08x not recognised\n", c0, c1, c3, sh->hash);
             return false;
         }
         sh->width = TEX_WIDTH(c1);
@@ -675,6 +698,9 @@ static void draw_triangle(uint32_t pd, const Target *t, const DrawState *st,
         if (!blit_access(pd, line, row, (right - left) * 4, false)) {
             return;
         }
+        if (PBE_IS_ARGB(t->format)) {
+            swap_red_blue(row, right - left);
+        }
         for (int x = left; x < right; x++) {
             float px = x + 0.5f, py = y + 0.5f;
             float wa = edge(b, c, px, py), wb = edge(c, a, px, py);
@@ -689,6 +715,9 @@ static void draw_triangle(uint32_t pd, const Target *t, const DrawState *st,
                         (wa * a->v + wb * b->v + wc * c->v) / area,
                         a->colour);
             drawn = true;
+        }
+        if (PBE_IS_ARGB(t->format)) {
+            swap_red_blue(row, right - left);
         }
         if (drawn &&
             !blit_access(pd, line, row, (right - left) * 4, true)) {
