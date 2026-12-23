@@ -483,7 +483,8 @@ static void uart_class_init(ObjectClass *klass, void *data)
 }
 
 /* ------------------------------------------------------------------------
- * GPIO bank. Input levels come from the "straps" property.
+ * GPIO bank. Input levels come from the "straps" property; a pin that another
+ * device drives through the bank's QEMU input lines takes that level instead.
  */
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7GpioState, DRA7_GPIO)
 
@@ -492,13 +493,16 @@ struct Dra7GpioState {
     MemoryRegion iomem;
     qemu_irq irq[2];
     uint32_t straps;
+    uint32_t driven, external;      /* input lines in use and their levels */
     uint32_t oe, out, status[2], enable[2];
     uint32_t regs[0x200 / 4];
 };
 
 static uint32_t gpio_levels(Dra7GpioState *s)
 {
-    return (s->straps & s->oe) | (s->out & ~s->oe);
+    uint32_t in = (s->straps & ~s->driven) | s->external;
+
+    return (in & s->oe) | (s->out & ~s->oe);
 }
 
 static void gpio_update(Dra7GpioState *s)
@@ -511,6 +515,23 @@ static void gpio_update(Dra7GpioState *s)
         s->status[i] |= level & s->enable[i];
         qemu_set_irq(s->irq[i], (s->status[i] & s->enable[i]) != 0);
     }
+}
+
+/* An input line moved: latch the edges the guest asked for. */
+static void gpio_input(void *opaque, int pin, int level)
+{
+    Dra7GpioState *s = opaque;
+    uint32_t bit = 1u << pin, before = gpio_levels(s), after, edges;
+
+    s->driven |= bit;
+    s->external = level ? s->external | bit : s->external & ~bit;
+    after = gpio_levels(s);
+    /* rising detect at 0x148, falling detect at 0x14c */
+    edges = (s->regs[0x148 / 4] & after & ~before) |
+            (s->regs[0x14c / 4] & before & ~after);
+    s->status[0] |= edges;
+    s->status[1] |= edges;
+    gpio_update(s);
 }
 
 static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
@@ -588,9 +609,11 @@ static const MemoryRegionOps gpio_ops = {
 
 static const VMStateDescription gpio_vmstate = {
     .name = TYPE_DRA7_GPIO,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(driven, Dra7GpioState),
+        VMSTATE_UINT32(external, Dra7GpioState),
         VMSTATE_UINT32(oe, Dra7GpioState),
         VMSTATE_UINT32(out, Dra7GpioState),
         VMSTATE_UINT32_ARRAY(status, Dra7GpioState, 2),
@@ -619,6 +642,7 @@ static void gpio_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
+    qdev_init_gpio_in(DEVICE(obj), gpio_input, 32);
 }
 
 static const Property gpio_properties[] = {
@@ -659,6 +683,8 @@ struct Dra7I2cState {
     qemu_irq irq;
     uint32_t stat, enable, con, sa, cnt, buf, left;
     bool active;
+    uint8_t fifo[64];       /* transmit bytes written before the start */
+    uint32_t filled;
     uint32_t regs[0x100 / 4];
 };
 
@@ -705,6 +731,7 @@ static void i2c_start(Dra7I2cState *s)
             i2c_end_transfer(s->bus);
         }
         s->active = false;
+        s->filled = 0;
         if (s->con & I2C_CON_STP) {
             s->stat |= I2C_ST_BF | I2C_ST_ARDY;
             s->con &= ~(I2C_CON_STP | I2C_CON_MST);
@@ -712,6 +739,14 @@ static void i2c_start(Dra7I2cState *s)
         return;
     }
     s->active = true;
+    if (s->con & I2C_CON_TRX) {
+        for (uint32_t i = 0; i < s->filled && s->left; i++, s->left--) {
+            if (i2c_send(s->bus, s->fifo[i])) {
+                s->stat |= I2C_ST_NACK;
+            }
+        }
+        s->filled = 0;
+    }
     i2c_step(s);
 }
 
@@ -784,6 +819,9 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 0x94:
         s->buf = value & ~0x4040;               /* FIFO clear bits */
+        if (value & 0x40) {
+            s->filled = 0;
+        }
         break;
     case 0x98:
         s->cnt = value & 0xffff;
@@ -796,6 +834,9 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
             if (!--s->left) {
                 i2c_step(s);
             }
+        } else if (s->filled < sizeof(s->fifo)) {
+            /* the guest's driver fills the FIFO, then sets the start bit */
+            s->fifo[s->filled++] = value;
         }
         break;
     case 0xa4:
@@ -832,8 +873,8 @@ static const MemoryRegionOps i2c_ops = {
 
 static const VMStateDescription i2c_vmstate = {
     .name = TYPE_DRA7_I2C,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(stat, Dra7I2cState),
         VMSTATE_UINT32(enable, Dra7I2cState),
@@ -843,6 +884,8 @@ static const VMStateDescription i2c_vmstate = {
         VMSTATE_UINT32(buf, Dra7I2cState),
         VMSTATE_UINT32(left, Dra7I2cState),
         VMSTATE_BOOL(active, Dra7I2cState),
+        VMSTATE_UINT8_ARRAY(fifo, Dra7I2cState, 64),
+        VMSTATE_UINT32(filled, Dra7I2cState),
         VMSTATE_UINT32_ARRAY(regs, Dra7I2cState, 0x100 / 4),
         VMSTATE_END_OF_LIST()
     }
@@ -853,6 +896,7 @@ static void i2c_reset(DeviceState *dev)
     Dra7I2cState *s = DRA7_I2C(dev);
 
     s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
+    s->filled = 0;
     s->active = false;
     memset(s->regs, 0, sizeof(s->regs));
 }
