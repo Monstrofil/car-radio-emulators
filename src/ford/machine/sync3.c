@@ -177,12 +177,51 @@ static const ARMCPRegInfo sync3_cpregs[] = {
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
+/* DMM/TILER, display controller and GPU (omap5.dtsi) */
+static DeviceState *sync3_create_graphics(DeviceState *mp)
+{
+    DeviceState *dmm = sync3_create(TYPE_OMAP5_DMM, 0x4e000000, NULL);
+
+    sysbus_mmio_map(SYS_BUS_DEVICE(dmm), 1, 0x78000000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dmm), 2, 0x60000000);
+    sync3_create(TYPE_OMAP5_SGX, 0x56000000, qdev_get_gpio_in(mp, 21));
+    return sync3_create(TYPE_OMAP5_DISPC, 0x58001000, qdev_get_gpio_in(mp, 25));
+}
+
+static DeviceState *sync3_i2c_slave(DeviceState *controller, const char *type,
+                                    uint8_t address)
+{
+    I2CBus *bus = I2C_BUS(qdev_get_child_bus(controller, "i2c"));
+
+    return DEVICE(i2c_slave_create_simple(bus, type, address));
+}
+
+/*
+ * CPLD on I2C4; serializer and display module on I2C3. The serializer's INTB
+ * is GPIO8_0: disp_rsrmgr makes it level sensitive, active low, and attaches
+ * to interrupt 1224 = 1000 + 7 * 32.
+ */
+static void sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
+                                 DeviceState *dispc)
+{
+    DeviceState *cpld = sync3_i2c_slave(i2c[3], TYPE_SYNC3_CPLD, 0x18);
+    DeviceState *display = sync3_i2c_slave(i2c[2], TYPE_SYNC3_DISPLAY, 0x14);
+
+    qdev_connect_gpio_out_named(cpld, "display-power", 0,
+                                qdev_get_gpio_in_named(display, "power", 0));
+    qdev_connect_gpio_out_named(dispc, "pclk", 0,
+                                qdev_get_gpio_in_named(display, "pclk", 0));
+    qdev_connect_gpio_out_named(display, "intb", 0,
+                                qdev_get_gpio_in(gpio8, 0));
+}
+
 static void sync3_init(MachineState *machine)
 {
     Sync3MachineState *s = SYNC3_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
+    DeviceState *gpio[ARRAY_SIZE(sync3_gpio)];
 
     if (!drive) {
         error_report("sync3: pass the eMMC image with "
@@ -268,6 +307,7 @@ static void sync3_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_gpio[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(mp, sync3_gpio[i].spi));
+        gpio[i] = dev;
     }
     for (int i = 0; i < ARRAY_SIZE(sync3_timer); i++) {
         sync3_create(TYPE_OMAP5_TIMER, sync3_timer[i].base,
@@ -277,8 +317,7 @@ static void sync3_init(MachineState *machine)
         i2c[i] = sync3_create(TYPE_OMAP5_I2C, sync3_i2c[i].base,
                               qdev_get_gpio_in(mp, sync3_i2c[i].spi));
     }
-    pmic = DEVICE(i2c_slave_create_simple(
-        I2C_BUS(qdev_get_child_bus(i2c[0], "i2c")), TYPE_PALMAS, 0x48));
+    pmic = sync3_i2c_slave(i2c[0], TYPE_PALMAS, 0x48);
     omap5_regs_set_pmic(regs, pmic);
 
     sdma = sync3_create(TYPE_OMAP5_SDMA, 0x4a056000, qdev_get_gpio_in(mp, 12));
@@ -302,6 +341,7 @@ static void sync3_init(MachineState *machine)
                                    &error_fatal);
         }
     }
+    sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
 }
 
 static void sync3_get_u8(Object *obj, Visitor *v, const char *name,
