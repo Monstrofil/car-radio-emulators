@@ -109,6 +109,32 @@ def secure_key():
     return SECURE_KEY
 
 
+def fresh_secrets():
+    """Remove old key material so every service starts from scratch.
+
+    Removes the VM's secure-world key and the guest overlay, and clears
+    any snapshots that contain the old device state. The next boot is a
+    first boot with fresh VM keys: every service's old domain key file
+    decrypts to garbage, which makes most of them create a new key.
+    """
+    removed = []
+    for path in (SECURE_KEY, STATE):
+        if os.path.exists(path):
+            os.remove(path)
+            removed.append(os.path.basename(path))
+    for suffix in ("", "-shell"):
+        snap = SNAPSHOTS + suffix
+        if os.path.isdir(snap):
+            shutil.rmtree(snap)
+            removed.append(os.path.basename(snap))
+    if removed:
+        print("vp4r-vm: fresh secrets: removed %s" % ", ".join(removed),
+              file=sys.stderr, flush=True)
+    else:
+        print("vp4r-vm: fresh secrets: already clean", file=sys.stderr,
+              flush=True)
+
+
 def qemu_command(args, disk=STATE, discard=False):
     machine = "vp4r"
     if args.board_info:
@@ -498,11 +524,16 @@ def main():
     parser.add_argument("--vnc", action="store_true")
     parser.add_argument("--board-info")
     parser.add_argument("--boot-mode", type=int, default=0)
+    parser.add_argument("--fresh-secrets", action="store_true",
+                        help="remove old VM keys and disk overlay so every "
+                             "service starts from scratch")
     parser.add_argument("--rh850", action="append", default=[],
                         help="option for rh850.py, as --rh850=--can=FILE")
     parser.add_argument("qemu_args", nargs="*")
     args = parser.parse_args()
     lock_vm()
+    if args.fresh_secrets:
+        fresh_secrets()
     create_disks()
     if args.resume and args.net:
         parser.error("--net cannot be resumed: usb-asix saves no state")
