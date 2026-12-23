@@ -17,8 +17,6 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "crypto/aes.h"
-#include "crypto/hash.h"
-#include "crypto/hmac.h"
 #include "exec/address-spaces.h"
 #include "hw/core/cpu.h"
 #include "hw/sysbus.h"
@@ -36,15 +34,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(Vp4rSecureState, VP4R_SECURE)
 
 #define KEY_SIZE        32
 #define IV_SIZE         16
-#define MAX_PARAMS      5
+#define MAX_PARAMS      4
 #define MAX_DATA        (4 * MiB)
 #define PUBLIC_ID_SIZE  4
 #define MPK_HASH_SIZE   32
-#define EFWEK_SIZE      32
-#define CRED_INPUT_SIZE 256
-#define TLS_SIG_SIZE    256
-#define DSK_SIZE        32
-#define GEN_KEYS_SIZE   0x3d0
 
 /* service numbers, as the library passes them */
 enum {
@@ -153,170 +146,6 @@ static uint32_t random_data(hwaddr out, uint32_t size)
 }
 
 /*
- * HMAC-SHA-256 key derivation: use the VM's key material and a label to
- * produce deterministic output of arbitrary length by iterating.
- */
-static bool kdf(const uint8_t *key, size_t key_len,
-                const uint8_t *label, size_t label_len,
-                uint8_t *out, size_t out_len)
-{
-    g_autoptr(QCryptoHmac) hmac = NULL;
-    uint8_t counter = 1;
-    size_t done = 0;
-
-    hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA256, key, key_len, NULL);
-    if (!hmac) {
-        return false;
-    }
-    while (done < out_len) {
-        g_autofree uint8_t *mac = NULL;
-        size_t mac_len = 0;
-        uint8_t len_be[2] = { (out_len >> 8) & 0xff, out_len & 0xff };
-        struct iovec iov[3] = {
-            { .iov_base = &counter, .iov_len = 1 },
-            { .iov_base = (void *)label, .iov_len = label_len },
-            { .iov_base = len_be, .iov_len = 2 },
-        };
-        if (qcrypto_hmac_bytesv(hmac, iov, 3,
-                                &mac, &mac_len, NULL) < 0) {
-            return false;
-        }
-        size_t chunk = MIN(mac_len, out_len - done);
-        memcpy(out + done, mac, chunk);
-        done += chunk;
-        counter++;
-    }
-    return true;
-}
-
-/*
- * 0x404: decrypt EFWEK. Input is 32 bytes (16-byte IV + 16-byte ciphertext),
- * decrypt with KEK using AES-256-CTR.
- */
-static uint32_t decrypt_efwek(const uint8_t *kek, hwaddr in, hwaddr out)
-{
-    uint8_t buf[EFWEK_SIZE];
-    uint8_t iv[IV_SIZE];
-
-    if (!guest_read(in, buf, EFWEK_SIZE)) {
-        return RESULT_FAILED;
-    }
-    memcpy(iv, buf, IV_SIZE);
-    aes_ctr(kek, iv, buf + IV_SIZE, EFWEK_SIZE - IV_SIZE);
-    return guest_write(out, buf + IV_SIZE, EFWEK_SIZE - IV_SIZE)
-           ? RESULT_OK : RESULT_FAILED;
-}
-
-/*
- * 0x40a: generate encryption keys. Deterministic from the VM's KEK so that
- * the same VM key file produces the same set.  Output: GEN_KEYS_SIZE bytes.
- */
-static uint32_t gen_encryption_keys(const uint8_t *kek, uint32_t *p,
-                                    uint32_t count)
-{
-    g_autofree uint8_t *out = g_malloc(GEN_KEYS_SIZE);
-    hwaddr dst;
-
-    if (count < 1) {
-        return RESULT_FAILED;
-    }
-    dst = p[count - 1];
-    if (!kdf(kek, KEY_SIZE, (const uint8_t *)"genEncKeys", 10,
-             out, GEN_KEYS_SIZE)) {
-        return RESULT_FAILED;
-    }
-    return guest_write(dst, out, GEN_KEYS_SIZE) ? RESULT_OK : RESULT_FAILED;
-}
-
-/*
- * 0x40b: decrypt credential file. The input is 256 bytes of CEK-encrypted
- * data with the standard 16-byte IV prefix; output is 240 bytes.
- */
-static uint32_t decrypt_cred_file(const uint8_t *cek,
-                                  hwaddr in, hwaddr out)
-{
-    return crypt_data(cek, false, in, out, CRED_INPUT_SIZE);
-}
-
-/*
- * 0x40d: TLS sign digest. HMAC the digest with a key derived from the
- * VM's CEK, padded to 256 bytes, keeping the output deterministic.
- */
-static uint32_t tls_sign_digest(const uint8_t *cek, uint32_t *p,
-                                uint32_t count)
-{
-    g_autofree uint8_t *digest = NULL;
-    g_autofree uint8_t *sig = NULL;
-    uint8_t derived[KEY_SIZE];
-    hwaddr digest_addr, out_addr;
-    uint32_t digest_len;
-
-    if (count != 4) {
-        return RESULT_FAILED;
-    }
-    digest_addr = p[0];
-    digest_len = p[1];
-    out_addr = p[2];
-    if (digest_len == 0 || digest_len > 512) {
-        return RESULT_FAILED;
-    }
-    digest = g_malloc(digest_len);
-    if (!guest_read(digest_addr, digest, digest_len)) {
-        return RESULT_FAILED;
-    }
-    if (!kdf(cek, KEY_SIZE, (const uint8_t *)"tlsSign", 7,
-             derived, sizeof(derived))) {
-        return RESULT_FAILED;
-    }
-    sig = g_malloc0(TLS_SIG_SIZE);
-    if (!kdf(derived, sizeof(derived), digest, digest_len,
-             sig, TLS_SIG_SIZE)) {
-        return RESULT_FAILED;
-    }
-    return guest_write(out_addr, sig, TLS_SIG_SIZE)
-           ? RESULT_OK : RESULT_FAILED;
-}
-
-/*
- * 0x40e: derive DSK. Three inputs (48, 17, 22 bytes), 32-byte output.
- * HMAC-SHA-256 of the concatenated inputs keyed with a CEK derivative.
- */
-static uint32_t derive_dsk(const uint8_t *cek, uint32_t *p, uint32_t count)
-{
-    uint8_t inputs[48 + 17 + 22];
-    g_autoptr(QCryptoHmac) hmac = NULL;
-    g_autofree uint8_t *mac = NULL;
-    size_t mac_len = 0;
-    uint8_t derived[KEY_SIZE];
-    hwaddr out_addr;
-
-    if (count != 4) {
-        return RESULT_FAILED;
-    }
-    if (!guest_read(p[0], inputs, 48)
-        || !guest_read(p[1], inputs + 48, 17)
-        || !guest_read(p[2], inputs + 48 + 17, 22)) {
-        return RESULT_FAILED;
-    }
-    out_addr = p[3];
-    if (!kdf(cek, KEY_SIZE, (const uint8_t *)"deriveDSK", 9,
-             derived, sizeof(derived))) {
-        return RESULT_FAILED;
-    }
-    hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA256,
-                            derived, sizeof(derived), NULL);
-    if (!hmac) {
-        return RESULT_FAILED;
-    }
-    if (qcrypto_hmac_bytes(hmac, (const char *)inputs, sizeof(inputs),
-                           &mac, &mac_len, NULL) < 0) {
-        return RESULT_FAILED;
-    }
-    return guest_write(out_addr, mac, MIN(mac_len, DSK_SIZE))
-           ? RESULT_OK : RESULT_FAILED;
-}
-
-/*
  * The parameter block is a count followed by that many words: physical
  * addresses of buffers, and sizes by value.
  */
@@ -363,12 +192,14 @@ static uint32_t run_service(Vp4rSecureState *s, uint32_t service,
     case SVC_PRNG_INIT:
         return RESULT_OK;
     case SVC_PUBLIC_ID:
+        /* stable for one VM key, and says nothing about the key */
         if (count != 1) {
             break;
         }
         return guest_write(p[0], "VP4R", PUBLIC_ID_SIZE)
                ? RESULT_OK : RESULT_FAILED;
     case SVC_MPK_HASH: {
+        /* matches none of the library's known boot keys: "unknown" */
         static const uint8_t none[MPK_HASH_SIZE];
 
         if (count != 2 || p[1] != sizeof(none)) {
@@ -385,31 +216,10 @@ static uint32_t run_service(Vp4rSecureState *s, uint32_t service,
         }
         return guest_write(p[0], &no, sizeof(no)) ? RESULT_OK : RESULT_FAILED;
     }
-    case SVC_DECRYPT_EFWEK:
-        if (count != 2 || !s->has_keys) {
-            break;
-        }
-        return decrypt_efwek(s->kek, p[0], p[1]);
-    case SVC_GEN_ENCRYPTION_KEYS:
-        if (!s->has_keys) {
-            return RESULT_FAILED;
-        }
-        return gen_encryption_keys(s->kek, p, count);
-    case SVC_DECRYPT_CRED_FILE:
-        if (count != 3 || !s->has_keys) {
-            break;
-        }
-        return decrypt_cred_file(s->cek, p[1], p[2]);
-    case SVC_TLS_SIGN_DIGEST:
-        if (!s->has_keys) {
-            return RESULT_FAILED;
-        }
-        return tls_sign_digest(s->cek, p, count);
-    case SVC_DERIVE_DSK:
-        if (!s->has_keys) {
-            return RESULT_FAILED;
-        }
-        return derive_dsk(s->cek, p, count);
+    /*
+     * The rest (0x404, 0x40a, 0x40b, 0x40d, 0x40e) must fail: the format of
+     * their results is not known, or somebody outside the VM checks them.
+     */
     default:
         qemu_log_mask(LOG_UNIMP, "secure: service 0x%x is not implemented\n",
                       service);
