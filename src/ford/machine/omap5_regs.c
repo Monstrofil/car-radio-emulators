@@ -89,6 +89,17 @@ static const uint32_t dss_pll[] = { 0x58004000, 0x58005000 };
 #define DSI_PLL_STATUS        0x304         /* bit 0 reset done, 1 lock */
 #define DSI_PLL_GO            0x308
 
+/*
+ * Bandgap temperature sensors (MPU, GPU, CORE): software sets SOC, waits for
+ * EOCZ and reads the code. 540..945 stand for -40..125 degrees Celsius (the
+ * conversion table in the firmware's dvfsmgr-omap5). The machine is at 45.
+ */
+#define TEMP_SENSOR_MPU       0x4a00232c
+#define TEMP_SENSOR_CORE      0x4a002334
+#define TEMP_SOC              (1u << 12)
+#define TEMP_EOCZ             (1u << 10)
+#define TEMP_CODE_45C         746
+
 #define COUNTER_32K_CR        0x4ae04030    /* "ti,omap-counter32k" */
 #define PRM_IRQSTATUS_MPU_2   0x4ae06014    /* bit 7: ABB_MPU_DONE */
 #define PRM_IRQSTATUS_MPU     0x4ae06010    /* bit 31: ABB_MM_DONE */
@@ -269,6 +280,14 @@ static void regs_write(void *opaque, hwaddr offset, uint64_t value,
             word &= ~1;
         } else if (addr == dss_pll[i] + DSI_CLK_CTRL && !(word >> 30)) {
             regs_set(s, dss_pll[i] + DSI_PLL_STATUS, 0);
+        }
+    }
+    if (addr >= TEMP_SENSOR_MPU && addr <= TEMP_SENSOR_CORE) {
+        word &= ~(TEMP_EOCZ | 0x3ff);
+        if (word & TEMP_SOC) {
+            word |= TEMP_EOCZ | TEMP_CODE_45C;
+        } else {
+            word |= old & 0x3ff;                /* the last result stays */
         }
     }
     switch (addr) {
