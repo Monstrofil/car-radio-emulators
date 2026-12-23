@@ -1,0 +1,23 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -396,6 +396,11 @@
+     /* All voltages OK */
+     sd->ocr = R_OCR_VDD_VOLTAGE_WIN_HI_MASK;
+ 
++    if (sd_is_emmc(sd)) {
++        /* JESD84: high voltage (2.7 - 3.6 V) and dual voltage (1.70 - 1.95 V) */
++        sd->ocr = 0x00ff8000 | R_OCR_DUAL_VOLTAGE_CARD_MASK;
++    }
++
+     if (sd_is_spi(sd)) {
+         /*
+          * We don't need to emulate power up sequence in SPI-mode.
+@@ -769,7 +774,7 @@
+ 
+ static void sd_response_r3_make(SDState *sd, uint8_t *response)
+ {
+-    stl_be_p(response, sd->ocr & ACMD41_R3_MASK);
++    stl_be_p(response, sd->ocr & (sd_is_emmc(sd) ? UINT32_MAX : ACMD41_R3_MASK));
+ }
+ 
+ static void sd_response_r6_make(SDState *sd, uint8_t *response)
