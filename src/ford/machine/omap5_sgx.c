@@ -2,8 +2,8 @@
  * PowerVR SGX544: registers, MMU and a stand-in for the microkernel.
  *
  * The microcode the driver loads is not executed. A kick runs the kernel
- * command queue here. Commands complete at once; what of them can be drawn is
- * in omap5_sgx_draw.c. See docs/graphics.md.
+ * command queue here. Commands are drawn at once, by the software renderer in
+ * sgx/, which runs the guest's own shader programs.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -19,9 +19,11 @@
 #include "qom/object.h"
 #include "omap5.h"
 #include "migration/vmstate.h"
+#include "sgx/sgx_gpu.h"
 
 #define SGX_SIZE              0x10000
 #define SGX_BANK_MASK         0x3fff
+#define CR_USE_CODE_BASE0     0x0a0c    /* 16 of them */
 #define CR_EVENT_KICK1        0x0ab0
 #define CR_EVENT_KICK2        0x0ac0
 #define CR_EVENT_KICKER       0x0ac4
@@ -68,6 +70,10 @@
 #define CLIENT_CCB_SIZE       0x10000
 
 /* SGXMKIF_CMDTA and its shared part (SGXMKIF_CMDTA_SHARED) */
+#define CMDTA_FLAGS           0x04
+#define CMDTA_FIRST_KICK      (1u << 0)
+#define CMDTA_LAST_KICK       (1u << 1) /* bit 0: the first one of a scene */
+#define CMDTA_BACKGROUND      0x08      /* three PDS words */
 #define CMDTA_HW_SYNC_LIST    0x3c
 #define CMDTA_SHARED_OFFSET   0x50
 #define CMDTA_TATQ_SYNCS      0x0c
@@ -78,8 +84,18 @@
 #define CMDTA_3D_STATUS       0x448
 #define CMDTA_3D_REGS         0x38      /* kernel address of the 3D registers */
 #define CMDTA_VDM_BASE        0x4d0
+/*
+ * Two structures of a scene are lent to the microkernel until it is rendered.
+ * The client library has three of each. It sets a word to 1 when it takes one,
+ * and with none left waits in SGXKickTA until a word is 0 again: without the
+ * release a client can render three times. The GPU address of the word is at:
+ */
+#define SYNC_LIST_ACCESS      0x00      /* sAccessDevAddr of the sync list */
+#define REGS3D_ACCESS         0xf8      /* the same in the 3D registers */
+#define REGS3D_BACKGROUND_Z   0x68      /* a float */
 #define REGS3D_PIXEL_EVENT    0x84      /* its pixel event data address */
 /* and of SGXMKIF_TRANSFERCMD */
+#define TRANSFER_STREAM       0x18      /* its control stream is after this */
 #define TRANSFER_PIXEL_EVENT  0x24
 
 /* SGXMKIF_TRANSFERCMD_SHARED */
@@ -90,7 +106,7 @@
 #define TRANSFER_STATUS         0x100
 
 #define SYNC_OBJECT_SIZE      24
-#define MAX_WAITING           16        /* contexts with a command held back */
+#define MAX_KICKED            16        /* contexts with kicks to answer */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap5SgxState, OMAP5_SGX)
 
@@ -99,11 +115,12 @@ struct Omap5SgxState {
     MemoryRegion iomem;
     qemu_irq irq;
     QEMUBH *ukernel;
+    SgxGpu *gpu;
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
     uint32_t client_pd;                 /* of the command being run */
-    /* hardware contexts whose next command waits for a sync object */
-    uint32_t waiting[MAX_WAITING], waiting_kick[MAX_WAITING];
+    /* client contexts, their kind of kick, and how many are not answered */
+    uint32_t kicked[MAX_KICKED], kick_kind[MAX_KICKED], kicks[MAX_KICKED];
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
@@ -112,7 +129,7 @@ static uint32_t ldl_phys_le(hwaddr a)
                                 MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
-bool omap5_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa)
+static bool sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa)
 {
     uint32_t pde = ldl_phys_le(pd + (va >> 22) * 4);
     uint32_t pte;
@@ -200,7 +217,7 @@ static uint32_t sgx_ldl(Omap5SgxState *s, uint32_t va)
 {
     uint32_t pa;
 
-    if (!omap5_sgx_translate(s->pd, va, &pa)) {
+    if (!sgx_translate(s->pd, va, &pa)) {
         qemu_log_mask(LOG_GUEST_ERROR, "sgx: read of unmapped 0x%08x\n", va);
         return 0;
     }
@@ -211,7 +228,7 @@ static void sgx_stl(Omap5SgxState *s, uint32_t va, uint32_t value)
 {
     uint32_t pa;
 
-    if (!omap5_sgx_translate(s->pd, va, &pa)) {
+    if (!sgx_translate(s->pd, va, &pa)) {
         qemu_log_mask(LOG_GUEST_ERROR, "sgx: write of unmapped 0x%08x\n", va);
         return;
     }
@@ -230,7 +247,7 @@ static bool sgx_find_layout(Omap5SgxState *s)
          va += 0x100) {
         uint32_t pa;
 
-        if (!omap5_sgx_translate(s->pd, va, &pa) || ldl_phys_le(pa) != va) {
+        if (!sgx_translate(s->pd, va, &pa) || ldl_phys_le(pa) != va) {
             continue;
         }
         s->host_ctl = sgx_ldl(s, va + TA3D_HOST_CTL);
@@ -341,6 +358,14 @@ static void sgx_write_status(Omap5SgxState *s, uint32_t va, unsigned count,
     }
 }
 
+/* Give a structure back to the client library: clear its access word. */
+static void sgx_release(Omap5SgxState *s, uint32_t address)
+{
+    if (address) {
+        sgx_stl(s, address, 0);
+    }
+}
+
 /* One PVRSRV_DEVICE_SYNC_OBJECT that was read from (source) */
 static void sgx_sync_read_done(Omap5SgxState *s, uint32_t va)
 {
@@ -389,19 +414,52 @@ static bool sgx_render_ready(Omap5SgxState *s, uint32_t cmd)
     return true;
 }
 
+static void sgx_draw_render(Omap5SgxState *s, uint32_t cmd, uint32_t regs3d)
+{
+    uint32_t flags = sgx_ldl(s, cmd + CMDTA_FLAGS);
+    SgxRender r = {
+        .scene = regs3d,
+        .first = flags & CMDTA_FIRST_KICK, .last = flags & CMDTA_LAST_KICK,
+        .vdm = sgx_ldl(s, cmd + CMDTA_VDM_BASE),
+        .pixel_event = sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT),
+    };
+    union { uint32_t word; float value; } z = {
+        .word = sgx_ldl(s, regs3d + REGS3D_BACKGROUND_Z)
+    };
+
+    r.background_depth = z.value;
+    for (int i = 0; i < 3; i++) {
+        r.background[i] = sgx_ldl(s, cmd + CMDTA_BACKGROUND + i * 4);
+    }
+    memcpy(r.code_base, &s->regs[CR_USE_CODE_BASE0 / 4], sizeof(r.code_base));
+    sgx_gpu_render(s->gpu, &r);
+}
+
+static void sgx_draw_transfer(Omap5SgxState *s, uint32_t cmd)
+{
+    SgxTransfer t = {
+        .flags = sgx_ldl(s, cmd),
+        .stream_window = sgx_ldl(s, cmd + TRANSFER_STREAM),
+        .pixel_event = sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT),
+    };
+
+    memcpy(t.code_base, &s->regs[CR_USE_CODE_BASE0 / 4], sizeof(t.code_base));
+    sgx_gpu_transfer(s->gpu, &t);
+}
+
 /* A render command (SGXMKIF_CMDTA). */
 static uint32_t sgx_render(Omap5SgxState *s, uint32_t cmd)
 {
     uint32_t shared = cmd + CMDTA_SHARED_OFFSET;
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
     uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
+    uint32_t regs3d;
 
     if (!sgx_render_ready(s, cmd)) {
         return 0;
     }
-    omap5_sgx_render(s->client_pd, sgx_ldl(s, cmd + CMDTA_VDM_BASE),
-                    sgx_ldl(s, sgx_ldl(s, cmd + CMDTA_3D_REGS) +
-                            REGS3D_PIXEL_EVENT));
+    regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
+    sgx_draw_render(s, cmd, regs3d);
     sgx_write_status(s, shared + CMDTA_TA_STATUS, sgx_ldl(s, shared + 4), 32);
     sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8), 4);
     sgx_sync_queue_done(s, shared + CMDTA_TATQ_SYNCS);
@@ -411,12 +469,19 @@ static uint32_t sgx_render(Omap5SgxState *s, uint32_t cmd)
         sgx_sync_read_done(s, shared + CMDTA_NUM_SRC_SYNCS + 4 +
                            i * SYNC_OBJECT_SIZE);
     }
+    if (!(sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_LAST_KICK)) {
+        return sgx_ldl(s, cmd);         /* more of this scene is to come */
+    }
     if (list) {                 /* SGXMKIF_HWDEVICE_SYNC_LIST: destinations */
         uint32_t count = sgx_ldl(s, list + 4);
 
         for (unsigned i = 0; i < MIN(count, 8); i++) {
             sgx_sync_write_done(s, list + 8 + i * SYNC_OBJECT_SIZE);
         }
+        sgx_release(s, sgx_ldl(s, list + SYNC_LIST_ACCESS));
+    }
+    if (regs3d) {
+        sgx_release(s, sgx_ldl(s, regs3d + REGS3D_ACCESS));
     }
     return sgx_ldl(s, cmd);             /* ui32Size */
 }
@@ -449,8 +514,7 @@ static uint32_t sgx_transfer(Omap5SgxState *s, uint32_t cmd)
     if (!sgx_transfer_ready(s, cmd)) {
         return 0;
     }
-    omap5_sgx_blit(s->client_pd, sgx_ldl(s, cmd),
-                  sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT));
+    sgx_draw_transfer(s, cmd);
     for (unsigned i = 0; i < MIN(sources, 8); i++) {
         sgx_sync_read_done(s, shared + 4 + i * SYNC_OBJECT_SIZE);
     }
@@ -465,23 +529,27 @@ static uint32_t sgx_transfer(Omap5SgxState *s, uint32_t cmd)
 }
 
 /*
- * Work through the commands a client has queued in the circular buffer of a
- * hardware render or transfer context. False if the next one has to wait.
+ * Answer the kicks of a hardware render or transfer context from the circular
+ * buffer its client queues commands in, one command each. A command is in the
+ * buffer before what it reads is: the client writes a texture's data to its
+ * staging buffer after moving the write offset, and then kicks. So one without
+ * a kick of its own is left alone.
  */
-static bool sgx_client_queue(Omap5SgxState *s, uint32_t context, uint32_t kick,
-                             bool *worked)
+static void sgx_client_queue(Omap5SgxState *s, int slot, bool *worked)
 {
+    uint32_t context = s->kicked[slot];
+    bool transfer = s->kick_kind[slot] == KICK_TRANSFER;
     uint32_t base = sgx_ldl(s, context + CONTEXT_CCB);
     uint32_t ctl = sgx_ldl(s, context + CONTEXT_CCB_CTL);
     uint32_t write = sgx_ldl(s, ctl), read = sgx_ldl(s, ctl + 4);
 
     s->client_pd = sgx_ldl(s, context + CONTEXT_PD) & ~0xfffu;
-    for (int n = 0; read != write && n < 256; n++) {
-        uint32_t size = kick == KICK_TRANSFER ? sgx_transfer(s, base + read)
-                                              : sgx_render(s, base + read);
+    while (s->kicks[slot] && read != write) {
+        uint32_t size = transfer ? sgx_transfer(s, base + read)
+                                 : sgx_render(s, base + read);
 
         if (!size) {
-            return false;
+            return;                     /* it has to wait for another */
         }
         if (size > 0x1000) {
             qemu_log_mask(LOG_GUEST_ERROR, "sgx: bad command size 0x%x\n",
@@ -491,52 +559,49 @@ static bool sgx_client_queue(Omap5SgxState *s, uint32_t context, uint32_t kick,
             read = (read + size) & (CLIENT_CCB_SIZE - 1);
         }
         sgx_stl(s, ctl + 4, read);
+        s->kicks[slot]--;
         *worked = true;
     }
-    return true;
+    if (s->kicks[slot]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sgx: context 0x%08x: %u kicks without "
+                      "a command\n", context, s->kicks[slot]);
+        s->kicks[slot] = 0;
+    }
 }
 
-/* Keep a context whose command waits, or forget one that no longer does. */
-static void sgx_set_waiting(Omap5SgxState *s, uint32_t context, uint32_t kick,
-                            bool waits)
+static void sgx_kick(Omap5SgxState *s, uint32_t context, uint32_t kind,
+                     bool *worked)
 {
     int slot = -1;
 
-    for (int i = 0; i < MAX_WAITING; i++) {
-        if (s->waiting[i] == context) {
+    for (int i = 0; i < MAX_KICKED; i++) {
+        if (s->kicks[i] && s->kicked[i] == context) {
             slot = i;
             break;
         }
-        if (!s->waiting[i] && slot < 0) {
+        if (!s->kicks[i] && slot < 0) {
             slot = i;
         }
     }
     if (slot < 0) {
         qemu_log_mask(LOG_UNIMP, "sgx: too many waiting contexts\n");
-    } else if (waits) {
-        if (s->waiting[slot] != context) {
-            qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
-        }
-        s->waiting[slot] = context;
-        s->waiting_kick[slot] = kick;
-    } else if (s->waiting[slot] == context) {
-        s->waiting[slot] = 0;
+        return;
     }
-}
-
-static void sgx_run_context(Omap5SgxState *s, uint32_t context, uint32_t kick,
-                            bool *worked)
-{
-    sgx_set_waiting(s, context, kick,
-                    !sgx_client_queue(s, context, kick, worked));
+    s->kicked[slot] = context;
+    s->kick_kind[slot] = kind;
+    s->kicks[slot]++;
+    sgx_client_queue(s, slot, worked);
+    if (s->kicks[slot]) {
+        qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
+    }
 }
 
 /* The driver kicks again (PROCESS_QUEUES) when the CPU has finished with one */
 static void sgx_retry_waiting(Omap5SgxState *s, bool *worked)
 {
-    for (int i = 0; i < MAX_WAITING; i++) {
-        if (s->waiting[i]) {
-            sgx_run_context(s, s->waiting[i], s->waiting_kick[i], worked);
+    for (int i = 0; i < MAX_KICKED; i++) {
+        if (s->kicks[i]) {
+            sgx_client_queue(s, i, worked);
         }
     }
 }
@@ -558,7 +623,7 @@ static void sgx_command(Omap5SgxState *s, const uint32_t cmd[8], bool *worked)
         break;
     case KICK_TRANSFER:
     case KICK_TA:
-        sgx_run_context(s, cmd[3], cmd[0], worked);
+        sgx_kick(s, cmd[3], cmd[0], worked);
         break;
     case KICK_CLEANUP:
         /* nothing is ever in use here; the driver polls for this */
@@ -669,27 +734,72 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32(ccb_ctl, Omap5SgxState),
         VMSTATE_UINT32(edm_tasks, Omap5SgxState),
         VMSTATE_UINT32(captures, Omap5SgxState),
-        VMSTATE_UINT32_ARRAY(waiting, Omap5SgxState, MAX_WAITING),
-        VMSTATE_UINT32_ARRAY(waiting_kick, Omap5SgxState, MAX_WAITING),
+        VMSTATE_UINT32_ARRAY(kicked, Omap5SgxState, MAX_KICKED),
+        VMSTATE_UINT32_ARRAY(kick_kind, Omap5SgxState, MAX_KICKED),
+        VMSTATE_UINT32_ARRAY(kicks, Omap5SgxState, MAX_KICKED),
         VMSTATE_END_OF_LIST()
     }
 };
+
+/* The renderer's view: device virtual addresses of the client that kicked */
+static bool sgx_client_access(Omap5SgxState *s, uint32_t va, uint8_t *buf,
+                              size_t len, bool write)
+{
+    while (len) {
+        uint32_t pa;
+        size_t n = MIN(len, 4096 - (va & 0xfff));
+
+        if (!sgx_translate(s->client_pd, va, &pa)) {
+            return false;
+        }
+        address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                         buf, n, write);
+        va += n;
+        buf += n;
+        len -= n;
+    }
+    return true;
+}
+
+static bool sgx_client_read(void *opaque, uint32_t va, void *buf, size_t len)
+{
+    return sgx_client_access(opaque, va, buf, len, false);
+}
+
+static bool sgx_client_write(void *opaque, uint32_t va, const void *buf,
+                             size_t len)
+{
+    return sgx_client_access(opaque, va, (uint8_t *)buf, len, true);
+}
+
+static void sgx_renderer_log(void *opaque, SgxLogLevel level, const char *text)
+{
+    qemu_log_mask(level == SGX_GUEST ? LOG_GUEST_ERROR : LOG_UNIMP,
+                  "sgx: %s\n", text);
+}
 
 static void sgx_reset(DeviceState *dev)
 {
     Omap5SgxState *s = OMAP5_SGX(dev);
 
+    sgx_gpu_reset(s->gpu);
+
     memset(s->regs, 0, sizeof(s->regs));
     s->pd = s->ccb = 0;
-    memset(s->waiting, 0, sizeof(s->waiting));
+    memset(s->kicks, 0, sizeof(s->kicks));
     qemu_set_irq(s->irq, 0);
 }
 
 static void sgx_realize(DeviceState *dev, Error **errp)
 {
     Omap5SgxState *s = OMAP5_SGX(dev);
+    SgxHost host = {
+        .opaque = s, .read = sgx_client_read, .write = sgx_client_write,
+        .log = sgx_renderer_log,
+    };
 
     s->ukernel = qemu_bh_new(sgx_ukernel, s);
+    s->gpu = sgx_gpu_new(&host, &(SgxOptions) { 0 });
 }
 
 static void sgx_init(Object *obj)

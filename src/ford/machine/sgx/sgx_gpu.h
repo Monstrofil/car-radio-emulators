@@ -1,0 +1,115 @@
+/*
+ * A virtual PowerVR SGX544: takes the renders and transfers that the guest's
+ * driver kicks, and draws them with Vulkan on the host. The guest's own shader
+ * programs run, translated by ../usse.
+ *
+ * Plain C11 without a dependency on QEMU. One thread at a time.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef SGX_GPU_H
+#define SGX_GPU_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "usse.h"
+
+typedef struct SgxGpu SgxGpu;
+
+typedef enum {
+    SGX_INFO,       /* once, at the start: device chosen */
+    SGX_UNKNOWN,    /* state that is not understood, with its words */
+    SGX_GUEST,      /* the guest gave something impossible, or unmapped */
+    SGX_HOST,       /* Vulkan failed */
+} SgxLogLevel;
+
+/*
+ * The world outside. Addresses are the client's device virtual addresses; an
+ * access may cross pages. False: some of it is not mapped, nothing else is
+ * promised about the buffer then.
+ */
+typedef struct {
+    void *opaque;
+    bool (*read)(void *opaque, uint32_t va, void *buf, size_t len);
+    bool (*write)(void *opaque, uint32_t va, const void *buf, size_t len);
+    void (*log)(void *opaque, SgxLogLevel level, const char *text);
+} SgxHost;
+
+/* The compiler of ../usse; tests put their own in its place. */
+typedef struct {
+    void *opaque;
+    bool (*translate)(void *opaque, const UsseConfig *config, uint32_t **words,
+                      size_t *count, UsseReflection *reflection,
+                      UsseError *error);
+    bool (*run_secondary)(void *opaque, uint32_t address, uint32_t code_base,
+                          UsseRead read, void *read_opaque, uint32_t *sa,
+                          unsigned words, UsseError *error);
+} SgxCompiler;
+
+typedef enum {
+    SGX_DEVICE_AUTO,        /* a GPU if there is one, else the CPU, with a
+                             * notice */
+    SGX_DEVICE_GPU,
+    SGX_DEVICE_CPU,         /* lavapipe */
+} SgxDevice;
+
+typedef struct {
+    SgxDevice device;
+    bool validation;            /* the Khronos layer, if it is installed */
+    const char *cache_file;     /* pipeline cache; NULL: none */
+    const SgxCompiler *compiler;        /* NULL: ../usse */
+    size_t texture_memory;      /* bytes kept in the cache; 0: 192 MiB */
+} SgxOptions;
+
+/* NULL: no usable device; the log says why. */
+SgxGpu *sgx_gpu_new(const SgxHost *host, const SgxOptions *options);
+void sgx_gpu_free(SgxGpu *gpu);
+const char *sgx_gpu_name(const SgxGpu *gpu);
+
+#define SGX_CODE_BASES      16      /* EUR_CR_USE_CODE_BASE_n */
+
+/* A render kick (SGXMKIF_CMDTA). */
+typedef struct {
+    uint32_t scene;             /* what its kicks have in common: the address
+                                 * of the block of 3D registers */
+    bool first, last;           /* flags bits 0 and 1 */
+    uint32_t vdm;               /* control stream */
+    uint32_t pixel_event;       /* PDS data of the pixel event */
+    uint32_t background[3];     /* PDS words of the background object: command
+                                 * words 2 to 4 */
+    float background_depth;     /* 3D registers + 0x68 */
+    uint32_t code_base[SGX_CODE_BASES];         /* the registers */
+} SgxRender;
+
+/* A transfer queue command (SGXMKIF_TRANSFERCMD). */
+typedef struct {
+    uint32_t flags;             /* word 0, only for messages */
+    uint32_t stream_window;     /* word 6: its control stream is in the MiB
+                                 * from here */
+    uint32_t pixel_event;       /* word 9 */
+    uint32_t code_base[SGX_CODE_BASES];
+} SgxTransfer;
+
+/*
+ * When these return, guest memory that the command reads is no longer needed,
+ * and that it writes has been written: the last kick of a scene writes the
+ * target, earlier ones nothing. So the guest may be told of the completion.
+ * False: something was left out or failed; the log says what.
+ */
+bool sgx_gpu_render(SgxGpu *gpu, const SgxRender *render);
+bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer);
+
+/* The client is gone, or the guest was reset: forget scenes, keep caches. */
+void sgx_gpu_reset(SgxGpu *gpu);
+
+typedef struct {
+    unsigned renders, transfers, draws, skipped;    /* skipped: draws left out */
+    unsigned pipelines, programs, textures;         /* created */
+    uint64_t bytes_uploaded, bytes_written;
+    double seconds_front, seconds_gpu, seconds_write;
+} SgxStats;
+void sgx_gpu_stats(const SgxGpu *gpu, SgxStats *stats);
+
+#endif

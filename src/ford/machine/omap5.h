@@ -37,17 +37,4 @@ void palmas_dvs_write(DeviceState *dev, uint8_t reg, uint8_t value);
 #define TYPE_OMAP5_DISPC  "omap5-dispc"
 #define TYPE_OMAP5_SGX    "omap5-sgx"
 
-/* bits of a transfer command's first word, as seen in captures */
-#define OMAP5_SGX_BLIT_SOURCES 0x06000000   /* a copy or a composite */
-
-/* Physical address of a device virtual address in the page directory pd. */
-bool omap5_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa);
-
-/*
- * A transfer command and a render, in the client's directory. "event" is the
- * address of the pixel event's PDS data, "vdm" of the vertex data stream.
- */
-void omap5_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event);
-void omap5_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event);
-
 #endif

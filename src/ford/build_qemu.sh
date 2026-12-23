@@ -29,11 +29,12 @@ fi
 
 # Machine sources. The base tree may carry the VP4R machine: take it out.
 arm=$BUILD_TREE/hw/arm
-mkdir -p "$arm/sync3"
-for f in "$here"/machine/*.c "$here"/machine/*.h; do
-    cmp -s "$f" "$arm/sync3/$(basename "$f")" || cp "$f" "$arm/sync3/"
+mkdir -p "$arm/sync3/sgx"
+for f in "$here"/machine/*.[ch] "$here"/machine/sgx/*.[ch]; do
+    to=$arm/sync3/${f#"$here"/machine/}
+    cmp -s "$f" "$to" || cp "$f" "$to"
 done
-sources=$(cd "$here/machine" && ls ./*.c | sed "s|^\./\(.*\)|'sync3/\1'|" | paste -sd, -)
+sources=$(cd "$here/machine" && ls ./*.c ./sgx/*.c | sed "s|^\./\(.*\)|'sync3/\1'|" | paste -sd, -)
 line="arm_ss.add(when: 'CONFIG_SYNC3', if_true: files($sources))"
 if ! grep -qxF "$line" "$arm/meson.build"; then
     sed -i "/CONFIG_SYNC3\|CONFIG_VP4R/d" "$arm/meson.build"
