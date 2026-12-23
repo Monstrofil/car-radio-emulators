@@ -106,8 +106,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
         unsigned w = t->width >> l, h = t->height >> l;
 
         if (!w && !h) {
-            front_say(f, SGX_GUEST, "texture %08x %08x: %u levels",
-                      t->word[0], t->word[1], t->levels);
+            /* the driver gives 13 for every texture with mipmaps */
             p->levels = l;
             break;
         }

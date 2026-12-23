@@ -1259,6 +1259,18 @@ static void fragment_end(Spv *s)
     if (s->config->pixel == USSE_PIXEL_INTERLOCK) {
         Id zero = u32(s, 0);
 
+        if (s->config->keep) {
+            Id old = OP(OpImageRead, vec(s, s->t_u32, 4),
+                        OP(OpLoad, s->t_pixel, s->pixel), s->coordinate);
+
+            colour = u_op(s, OpBitwiseOr,
+                          u_op(s, OpBitwiseAnd, colour,
+                               u32(s, ~s->config->keep)),
+                          u_op(s, OpBitwiseAnd,
+                               OP(OpCompositeExtract, s->t_u32, old, 0),
+                               u32(s, s->config->keep)));
+        }
+
         PUT(code, OpImageWrite, OP(OpLoad, s->t_pixel, s->pixel), s->coordinate,
             OP(OpCompositeConstruct, vec(s, s->t_u32, 4), colour, zero, zero,
                zero));
@@ -1817,6 +1829,10 @@ static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
     if (c->stage == USSE_FRAGMENT && r->reads_pixel &&
         c->pixel == USSE_PIXEL_WRITE_ONLY) {
         return refuse(e, p, "program reads the pixel, which is write only");
+    }
+    if (c->stage == USSE_FRAGMENT && c->keep &&
+        c->pixel != USSE_PIXEL_INTERLOCK) {
+        return refuse(e, p, "a colour mask without the interlock");
     }
     used = c->stage == USSE_FRAGMENT ? used : 0;
     for (unsigned t = 0; t < r->textures; t++) {

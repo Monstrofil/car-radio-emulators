@@ -155,7 +155,7 @@ typedef struct {
 #define ISP_OBJECT(a)       (((a) >> 15) & 7)
 #define ISP_LINE_WIDTH(a)   (((a) >> 28) + 1)
 #define ISP_STENCIL_REF(a)  ((a) & 0xff)
-#define ISP_COLOUR_MASK(b)  (((b) >> 12) & 15)
+#define ISP_COLOUR_MASK(b)  (((b) >> 12) & 15)      /* 1 A, 2 R, 4 G, 8 B */
 #define ISP_BIAS_FACTOR(b)  ((int32_t)((b) << 6) >> 27)
 #define ISP_BIAS_UNITS(b)   ((int32_t)((b) << 11) >> 27)
 #define ISP_C_ALLOW         0x02000000      /* mask passes */

@@ -13,6 +13,7 @@
 #include "qemu/module.h"
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "exec/address-spaces.h"
 #include "system/cpu-timers.h"
 #include "hw/irq.h"
@@ -494,7 +495,21 @@ static void sgx_draw_render(Vp4rSgxState *s, uint32_t cmd, uint32_t regs3d,
         memcpy(&r.background_depth, &depth, 4);
         memcpy(r.code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
                sizeof(r.code_base));
-        sgx_gpu_render(gpu, &r);
+        {
+            SgxStats before, after;
+            int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+
+            sgx_gpu_stats(gpu, &before);
+            sgx_gpu_render(gpu, &r);
+            sgx_gpu_stats(gpu, &after);
+            qemu_log_mask(LOG_UNIMP, "sgx: scene 0x%08x%s: %u draws, %u left "
+                          "out, %" PRId64 " us, at %" PRId64 " ms, guest %"
+                          PRId64 " ms\n", regs3d, r.last ? " done" : "",
+                          after.draws - before.draws,
+                          after.skipped - before.skipped,
+                          qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start,
+                          start / 1000, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        }
         return;
     }
     scene = sgx_scene(s, regs3d, flags & CMDTA_FIRST_KICK);

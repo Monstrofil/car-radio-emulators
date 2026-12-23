@@ -183,7 +183,8 @@ static bool same_config(const UsseConfig *a, const UsseConfig *b)
     if (a->stage != b->stage || a->address != b->address ||
         a->code_base != b->code_base ||
         a->primary_words != b->primary_words || a->varyings != b->varyings ||
-        a->inputs != b->inputs || a->late_tests != b->late_tests) {
+        a->inputs != b->inputs || a->late_tests != b->late_tests ||
+        a->keep != b->keep) {
         return false;
     }
     for (unsigned i = 0; i < a->varyings; i++) {
@@ -585,6 +586,7 @@ static uint32_t *read_indices(SgxGpu *g, const Draw *d, uint32_t *first,
         if (d->index32) {
             v |= raw[i * 4 + 2] << 16 | (uint32_t)raw[i * 4 + 3] << 24;
         }
+        v += d->index_offset;
         index[i] = v;
         *first = v < *first ? v : *first;
         *last = v > *last ? v : *last;
@@ -772,10 +774,6 @@ static bool depth_state(SgxGpu *g, const State *s, DrawCall *call)
     if (f->a & ISP_HAS_B) {
         call->bias_slope = ISP_BIAS_FACTOR(f->b);
         call->bias_constant = ISP_BIAS_UNITS(f->b);
-        if (ISP_COLOUR_MASK(f->b) != 0 && ISP_COLOUR_MASK(f->b) != 15) {
-            front_say(&g->front, SGX_UNKNOWN, "colour mask %08x", f->b);
-            return false;
-        }
     }
     stencil_face(f, &call->clockwise);
     stencil_face(b, &call->counter);
@@ -850,13 +848,29 @@ static bool upload(SgxGpu *g, Canvas *canvas, const void *words, size_t count,
     return true;
 }
 
+/* The bits of a pixel, in the shader's order, that a colour mask protects */
+static uint32_t kept_bits(const Isp *isp)
+{
+    static const uint32_t bits[4] = {
+        0xff000000, 0x000000ff, 0x0000ff00, 0x00ff0000
+    };
+    uint32_t keep = 0;
+
+    for (int i = 0; i < 4 && (isp->a & ISP_HAS_B); i++) {
+        if (!(ISP_COLOUR_MASK(isp->b) >> i & 1)) {
+            keep |= bits[i];
+        }
+    }
+    return keep;
+}
+
 /* The fragment stage of a draw: program, constants, textures */
 static bool draw_fragment(SgxGpu *g, Canvas *canvas, uint32_t secondary,
-                          uint32_t primary, DrawCall *call)
+                          uint32_t primary, uint32_t keep, DrawCall *call)
 {
     uint32_t sa[USSE_MAX_SECONDARY];
     PixelProgram pixel;
-    UsseConfig config = { .stage = USSE_FRAGMENT };
+    UsseConfig config = { .stage = USSE_FRAGMENT, .keep = keep };
     Program *p;
 
     if (!front_pixel_program(&g->front, primary, &pixel) ||
@@ -955,12 +969,6 @@ static bool draw_geometry(DrawContext *c, const State *s, const Draw *d)
     unsigned pass = ISP_PASS(s->front.a);
     bool ok;
 
-    if (d->index_offset) {
-        /* added to every index, or to the address? not seen */
-        front_say(&g->front, SGX_UNKNOWN, "draw with index offset %u",
-                  d->index_offset);
-        return false;
-    }
     if (!d->count) {
         return true;
     }
@@ -1007,7 +1015,7 @@ static bool draw_geometry(DrawContext *c, const State *s, const Draw *d)
                   "fragment program", s->front.a);
         return false;
     } else if (!draw_fragment(g, scene->canvas, s->secondary, s->primary,
-                              &call)) {
+                              kept_bits(&s->front), &call)) {
         return false;
     }
     return vk_draw(g->vk, scene->canvas, &call);
@@ -1059,7 +1067,7 @@ static bool draw_quad(SgxGpu *g, Scene *scene, uint32_t secondary,
     }
     if (!upload(g, scene->canvas, v, 48, &call.primary) ||
         !upload(g, scene->canvas, order, 4, &call.indices) ||
-        !draw_fragment(g, scene->canvas, secondary, primary, &call)) {
+        !draw_fragment(g, scene->canvas, secondary, primary, 0, &call)) {
         return false;
     }
     call.vertex_secondary = call.fragment_secondary;

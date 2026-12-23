@@ -143,6 +143,9 @@ typedef struct {
      * the tests to the end: right only for draws whose tests always pass.
      */
     bool late_tests;
+    /* Bits of the pixel that stay as they are: a colour mask. With
+     * USSE_PIXEL_INTERLOCK only; the interpreter does not look at it. */
+    uint32_t keep;
 } UsseConfig;
 
 /*
