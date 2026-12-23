@@ -157,6 +157,7 @@ static void end_of_frame(Imx6IpuState *s, unsigned ch)
     unsigned cur = current_buffer(s, ch), next = (cur + 1) % count;
 
     event(s, ch);
+    event(s, IRQ_NFACK + ch);           /* and the next one begins */
     if (count > 1 && (cm[rdy[next] + ch / 32] & bit)) {
         cm[rdy[cur] + ch / 32] &= ~bit;
         if (triple) {

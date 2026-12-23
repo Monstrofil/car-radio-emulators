@@ -34,6 +34,6 @@ bool gc_write(Imx6GcState *s, uint32_t addr, const void *buf, uint32_t len);
 /* The 2D engine of the GC320 (imx6_gc2d.c). rects: x,y pairs, 2 words each */
 void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,
                const uint32_t *data, unsigned ndata);
-void gc2d_state_written(Imx6GcState *s, unsigned state);
+void gc2d_write_state(Imx6GcState *s, unsigned state, uint32_t value);
 
 #endif

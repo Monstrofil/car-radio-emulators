@@ -156,12 +156,15 @@ static void gc_event(Imx6GcState *s, unsigned id)
 
 static void gc_load_state(Imx6GcState *s, unsigned state, uint32_t value)
 {
-    s->state[state & 0xffff] = value;
+    state &= 0xffff;
+    if (s->model == 0x320) {
+        gc2d_write_state(s, state, value);
+    } else {
+        s->state[state] = value;
+    }
     if (state == STATE_GL_EVENT) {
         /* everything before it is already done, so the source is no matter */
         gc_event(s, value & 31);
-    } else if (s->model == 0x320) {
-        gc2d_state_written(s, state);
     }
 }
 
