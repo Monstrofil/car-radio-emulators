@@ -458,6 +458,7 @@ struct Omap5I2cState {
     qemu_irq irq;
     uint32_t stat, enable, con, sa, cnt, buf, left;
     bool active;
+    bool nacked;            /* bus held after a NACK until the stop bit */
     uint8_t fifo[64];       /* transmit bytes written before the start */
     uint32_t filled;
     uint32_t regs[0x100 / 4];
@@ -510,9 +511,12 @@ static void i2c_start(Omap5I2cState *s)
         if (s->con & I2C_CON_STP) {
             s->stat |= I2C_ST_BF | I2C_ST_ARDY;
             s->con &= ~(I2C_CON_STP | I2C_CON_MST);
+        } else {
+            s->nacked = true;
         }
         return;
     }
+    s->nacked = false;
     s->active = true;
     if (s->con & I2C_CON_TRX) {
         for (uint32_t i = 0; i < s->filled && s->left; i++, s->left--) {
@@ -620,11 +624,15 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
             if (s->active) {
                 i2c_end_transfer(s->bus);
             }
-            s->active = false;
+            s->active = s->nacked = false;
             s->stat = 0;
         } else if ((value & (I2C_CON_STT | I2C_CON_MST)) ==
                    (I2C_CON_STT | I2C_CON_MST)) {
             i2c_start(s);
+        } else if ((value & I2C_CON_STP) && s->nacked) {
+            s->nacked = false;
+            s->stat |= I2C_ST_BF | I2C_ST_ARDY;
+            s->con &= ~(I2C_CON_STP | I2C_CON_MST);
         } else if ((value & I2C_CON_STP) && s->active) {
             i2c_step(s);
         }
@@ -648,8 +656,8 @@ static const MemoryRegionOps i2c_ops = {
 
 static const VMStateDescription i2c_vmstate = {
     .name = TYPE_OMAP5_I2C,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(stat, Omap5I2cState),
         VMSTATE_UINT32(enable, Omap5I2cState),
@@ -659,6 +667,7 @@ static const VMStateDescription i2c_vmstate = {
         VMSTATE_UINT32(buf, Omap5I2cState),
         VMSTATE_UINT32(left, Omap5I2cState),
         VMSTATE_BOOL(active, Omap5I2cState),
+        VMSTATE_BOOL(nacked, Omap5I2cState),
         VMSTATE_UINT8_ARRAY(fifo, Omap5I2cState, 64),
         VMSTATE_UINT32(filled, Omap5I2cState),
         VMSTATE_UINT32_ARRAY(regs, Omap5I2cState, 0x100 / 4),
@@ -672,7 +681,7 @@ static void i2c_reset(DeviceState *dev)
 
     s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
     s->filled = 0;
-    s->active = false;
+    s->active = s->nacked = false;
     memset(s->regs, 0, sizeof(s->regs));
 }
 
