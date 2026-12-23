@@ -1407,6 +1407,141 @@ bool usse_decode(uint32_t address, uint64_t code, Insn *in, char reason[160])
     return !d->bad;
 }
 
+static bool refuse(char reason[160], const char *what)
+{
+    snprintf(reason, 160, "%s", what);
+    return false;
+}
+
+static bool operand_known(const Insn *in, const Operand *o, bool written,
+                          char reason[160])
+{
+    unsigned last = usse_step(in, o, in->count - 1) + o->num;
+
+    if (o->type == T_BAD) {
+        return refuse(reason, "type of an operand not known");
+    }
+    if (o->bank == USSE_GLOBAL) {
+        return refuse(reason, "global register not known");
+    }
+    if (o->bank == USSE_INTERNAL) {
+        if (o->type != T_F32 && o->type != T_F16 && o->type != T_U32 &&
+            o->type != T_S32) {
+            return refuse(reason, "type of an internal register not done");
+        }
+        if (last > 2) {
+            return refuse(reason, "internal register beyond i2");
+        }
+        return true;
+    }
+    if (is_float(o->type) && o->bank == USSE_IMMEDIATE) {
+        return refuse(reason, "immediate as a float not known");
+    }
+    if (o->type == T_C10 && o->bank == USSE_CONSTANT) {
+        return refuse(reason, "constant as C10 not known");
+    }
+    if (o->bank == USSE_INDEX && (!written || o->type == T_U8 ||
+                                  is_float(o->type) || in->count > 1)) {
+        return refuse(reason, "this use of an index register not known");
+    }
+    return true;
+}
+
+/* zero and sign tests that can be read in only one way */
+static bool test_known(const Insn *in)
+{
+    static const bool ok[3][3][2] = {   /* zero, sign, both */
+        { { true, true }, { false, true }, { false, true } },
+        { { false, true }, { true, false }, { true, false } },
+        { { false, true }, { false, true }, { false, true } },
+    };
+
+    return ok[in->tst.zero][in->tst.sign][in->tst.both];
+}
+
+bool usse_supported(const Insn *in, char reason[160])
+{
+    const Part *p = &in->part[0];
+    bool vector = in->parts && is_float(p->src[0].type);
+
+    for (unsigned i = 0; i < in->parts; i++) {
+        const Part *q = &in->part[i];
+        bool all = in->kind == K_PACK || in->kind == K_MOVE;
+
+        if (q->mask && !operand_known(in, &q->dst, true, reason)) {
+            return false;
+        }
+        for (unsigned s = 0; s < (all ? 3 : q->nsrc); s++) {
+            if ((!all || q->src[s].field) &&
+                !(in->kind == K_PACK && s == 1 && !in->pair) &&
+                !operand_known(in, &q->src[s], false, reason)) {
+                return false;
+            }
+        }
+    }
+    switch (in->kind) {
+    case K_MOVE:
+        if (!is_float(p->dst.type) && p->dst.type != T_S32) {
+            return refuse(reason, "VMOV of 8 or 16 bits not known");
+        }
+        break;
+    case K_PACK:
+        if (in->scale && !is_float(p->dst.type) && !is_float(p->src[0].type)) {
+            return refuse(reason, "VPCK: scaling between integers not known");
+        }
+        break;
+    case K_BITS:
+        if (p->dst.type == T_U16 && (p->op == OP_ASR || p->op == OP_ROL)) {
+            return refuse(reason, "16-bit rotation or signed shift not known");
+        }
+        break;
+    case K_TEST:
+    case K_TESTMASK:
+        if (!test_known(in)) {
+            return refuse(reason, "combination of zero and sign test not known");
+        }
+        if (in->kind == K_TEST && in->tst.write) {
+            return refuse(reason, "VTST that also writes its result not known");
+        }
+        if (in->kind == K_TESTMASK && (!vector || in->tst.mask_type == 1)) {
+            return refuse(reason, "VTSTMSK: kind of mask not done");
+        }
+        if (!vector && (in->tst.channel || p->src[0].type == T_U8 ||
+                        p->src[0].type == T_S8)) {
+            return refuse(reason, "VTST: test of bytes not done");
+        }
+        break;
+    case K_IMA16:
+        if (in->ima.saturate) {
+            return refuse(reason, "I16MAD: saturation not done");
+        }
+        break;
+    case K_LOAD:
+    case K_STORE:
+        return refuse(reason, "memory access not done");
+    case K_SAMPLE:
+        if (!in->smp.convert) {
+            return refuse(reason, "SMP: result in the format of the texture not "
+                                  "done");
+        }
+        if (p->src[1].bank != USSE_SECONDARY_ATTR || p->src[1].index) {
+            return refuse(reason, "SMP: texture state outside of the secondary "
+                                  "attributes");
+        }
+        break;
+    case K_DEPTH:
+        return refuse(reason, "DEPTHF not done");
+    case K_EMIT:
+        if (in->emit != 0 && in->emit != 5) {
+            return refuse(reason, "EMIT: target not known");
+        }
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
 int usse_step(const Insn *in, const Operand *o, unsigned i)
 {
     bool inner = o->bank == USSE_INTERNAL;
@@ -1437,5 +1572,10 @@ int usse_step(const Insn *in, const Operand *o, unsigned i)
     case REP_NONE:
         break;
     }
-    return by + (inner ? 0 : in->moe.base[o->field]);
+    /*
+     * The base counts in units of the operand, as its number does. (Measured:
+     * the two programs of the splash screen find each other's three constants,
+     * right after the 476 that are loaded, only this way.)
+     */
+    return by + (inner ? 0 : in->moe.base[o->field] * o->scale);
 }

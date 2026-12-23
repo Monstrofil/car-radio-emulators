@@ -139,9 +139,11 @@ typedef struct {
 /*
  * The fixed interface of a module, entry point "main":
  *
- * set 0 binding 0  readonly buffer { uint sa[]; }  secondary attributes
+ * set 0 binding 0  readonly buffer { uint sa[]; }  vertex: secondary attributes
  * set 0 binding 1  readonly buffer { uint pa[]; }  vertex: vertex i has its
  *                  words at i * primary_words, i = gl_VertexIndex
+ * set 0 binding 2  readonly buffer { uint sa[]; }  fragment: its secondary
+ *                  attributes, which are others than the vertex program's
  * set 1 binding u  sampler2D of unit u, see UsseTexture
  * set 2 binding 0  the pixel, see UssePixel
  * push constants   vertex: { vec4 scale; vec4 offset; }
@@ -151,6 +153,9 @@ typedef struct {
  * and for programs that emit pixels instead of clip coordinates.
  */
 #define USSE_SET_REGISTERS  0
+#define USSE_BINDING_VERTEX_SECONDARY   0
+#define USSE_BINDING_VERTEX_PRIMARY     1
+#define USSE_BINDING_FRAGMENT_SECONDARY 2
 #define USSE_SET_TEXTURES   1
 #define USSE_SET_PIXEL      2
 
@@ -158,7 +163,7 @@ typedef struct {
 typedef struct {
     uint8_t unit;
     UsseBank bank;          /* USSE_SECONDARY_ATTR or USSE_PRIMARY */
-    uint8_t reg;            /* first of four registers */
+    uint16_t reg;           /* first of four registers */
 } UsseTexture;
 
 typedef struct {

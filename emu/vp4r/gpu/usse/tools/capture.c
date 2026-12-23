@@ -182,20 +182,14 @@ static void event_program(const Capture *c, uint32_t data, CaptureFn *fn,
 
 /*
  * The vertex fetch: descriptors of four words, {address, registers, stride,
- * step}, then the word that starts the program. Its PDS code, which follows,
- * has a pair of instructions (0x67800n72, ...) per descriptor.
+ * step}, four words with the one that starts the program first, then the PDS
+ * code, whose first instruction is 0x67800072.
  */
 static uint32_t vertex_start(const CaptureSpace *s, uint32_t data)
 {
-    for (unsigned at = 0; at < 64; at += 4) {
+    for (unsigned at = 4; at < 64; at += 4) {
         if (capture_word(s, data + at * 4) == 0x67800072u) {
-            unsigned n = 0;
-
-            while (capture_word(s, data + (at + 2 * n) * 4) ==
-                   (0x67800072u | n << 9)) {
-                n++;
-            }
-            return capture_word(s, data + n * 16);
+            return capture_word(s, data + (at - 4) * 4);
         }
     }
     return 0;
@@ -228,6 +222,122 @@ static void secondary_program(const Capture *c, uint32_t data, uint32_t base,
             return;
         }
     }
+}
+
+bool capture_code(void *opaque, uint32_t address, uint32_t *word)
+{
+    return capture_read(opaque, address, word);
+}
+
+/* "words - 1" in bits 7:0, the first register above */
+static bool copy(const CaptureSpace *s, uint32_t from, uint32_t field,
+                 uint32_t *to, unsigned room, unsigned *used)
+{
+    unsigned first = field >> 8 & 0xfff, n = (field & 0xff) + 1;
+
+    if (first + n > room) {
+        return false;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        if (!capture_read(s, from + i * 4, &to[first + i])) {
+            return false;
+        }
+    }
+    if (used && first + n > *used) {
+        *used = first + n;
+    }
+    return true;
+}
+
+/*
+ * A DMA descriptor is {address, field}, the field as in the vertex fetch:
+ * 0x100db is 220 words to register 256.
+ */
+bool capture_constants(const Capture *c, uint32_t data, uint32_t base,
+                       uint32_t *sa, unsigned words, UsseError *error)
+{
+    const CaptureSpace *s = &c->client;
+
+    memset(error, 0, sizeof(*error));
+    snprintf(error->reason, sizeof(error->reason), "constants not known");
+    error->address = data;
+    for (unsigned at = 0; at < 16; at += 4) {
+        uint32_t w = capture_word(s, data + at * 4);
+        uint32_t n = capture_word(s, data + at * 4 + 4);
+
+        if (w >> 28 == 15) {
+            if (!copy(s, w, n, sa, words, NULL)) {
+                return false;
+            }
+        } else {
+            return usse_run_secondary(base + ((w & 0xfffff0) >> 1), base,
+                                      capture_code, (void *)s, sa, words,
+                                      error);
+        }
+    }
+    return false;
+}
+
+unsigned capture_vertex(const Capture *c, uint32_t data, unsigned index,
+                        uint32_t pa[USSE_MAX_REGS])
+{
+    const CaptureSpace *s = &c->client;
+    unsigned used = 0;
+
+    for (unsigned at = 0; capture_word(s, data + (at + 4) * 4) != 0x67800072u;
+         at += 4) {
+        uint32_t d[4];
+
+        for (int i = 0; i < 4; i++) {
+            d[i] = capture_word(s, data + (at + i) * 4);
+        }
+        if (at == 32 || !copy(s, d[0] + index * d[2], d[1], pa, USSE_MAX_REGS,
+                              &used)) {
+            return 0;
+        }
+    }
+    return used;
+}
+
+/*
+ * The PDS code (docs/graphics.md) loads the iterated value first, then the
+ * texel. Bits 5:4 and 7:6 of the DOUTI instruction are the registers of the
+ * two, minus one; bits 5:4 of DOUTT the format of the texel, 2: F16.
+ */
+unsigned capture_inputs(const Capture *c, uint32_t data,
+                        UsseInput input[USSE_MAX_INPUTS])
+{
+    const CaptureSpace *s = &c->client;
+    uint32_t douti = capture_word(s, data + 12), code = 0;
+    unsigned n = 0, reg = 0;
+
+    if (capture_word(s, data + 16) == 0x070001b5u) {
+        code = data + 16;
+    } else if (capture_word(s, data + 32) == 0x070001b5u) {
+        code = data + 32;
+    }
+    if (!code || !douti) {
+        return 0;
+    }
+    if ((douti >> 12 & 15) != 15) {
+        static const UsseFormat formats[] = { USSE_F32, USSE_C10, USSE_F16,
+                                              USSE_F32 };
+        unsigned slot = douti >> 12 & 15;
+
+        input[n++] = (UsseInput) {
+            .slot = slot, .reg = reg, .components = 4,
+            .format = slot >= USSE_SLOT_COLOUR && !(douti >> 28 & 3)
+                      ? USSE_U8 : formats[douti >> 28 & 3] };
+        reg += 1 + (capture_word(s, code + 4) >> 4 & 3);
+    }
+    if ((douti & 15) != 15) {
+        bool half = (capture_word(s, code + 8) >> 4 & 3) == 2;
+
+        input[n++] = (UsseInput) { .slot = douti & 15, .reg = reg,
+                                   .components = 4, .sampled = true,
+                                   .format = half ? USSE_F16 : USSE_U8 };
+    }
+    return n;
 }
 
 static void draw_programs(const Capture *c, uint32_t stream, CaptureFn *fn,
@@ -299,6 +409,9 @@ bool capture_programs(const Capture *c, CaptureFn *fn, void *opaque)
 
             for (unsigned n = 4; n <= 32; n += 4) {
                 op = capture_word(&c->client, at + n * 4);
+                if (op == 0x070001a5u) {        /* starts constants */
+                    break;
+                }
                 if (op == 0x070001b5u) {
                     uint32_t code = USE_FRAGMENT_BASE + ((d & 0xfffff0) >> 1);
 
