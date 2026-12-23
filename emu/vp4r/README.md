@@ -148,7 +148,8 @@ IPL prefers, and it does not check the boot IFS signature.
 `--vnc` serves the display on `127.0.0.1` only (port 5900, or
 `VP4R_VM_VNC_PORT`). `--sdl` opens a window on the X display of the caller; it
 needs a QEMU that was configured with the SDL 2 development files installed
-(`libsdl2-dev`), which `build` does not fetch. It was run with SDL's dummy driver only,
+(`libsdl2-dev`), which `build` does not fetch; without them `--sdl` says so and
+stops. It was run with SDL's dummy driver only,
 so the window and the mouse in it are untested. `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
 memory in the log folder; those files hold firmware content.
 

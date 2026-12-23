@@ -155,6 +155,10 @@ enter() {
     set -- --setenv TMPDIR /disks --chdir /work -- "$@"
     if [ "$sdl" ]; then             # a window on the X display of the caller
         [ -n "$DISPLAY" ] || { echo "vp4r-vm: --sdl needs an X display" >&2; exit 1; }
+        sandbox "$source" -- qemu-system-arm -display help | grep -qx sdl || {
+            echo "vp4r-vm: this QEMU was built without SDL: install libsdl2-dev," >&2
+            echo "remove $base and $source, then '$0 build'" >&2
+            exit 1; }
         cookie=${XAUTHORITY:-$HOME/.Xauthority}
         set -- --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
             --ro-bind-try "$cookie" /xauthority --setenv XAUTHORITY /xauthority "$@"
@@ -177,7 +181,12 @@ case "$command" in
     fresh-secrets)
         [ $# -eq 0 ] || usage
         enter python3 /vm/guest/boot.py --fresh-secrets ;;
-    reset) rm -f "$disks/state.qcow2" ;;
+    reset)
+        [ $# -eq 0 ] || usage
+        mkdir -p "$state/tmp"       # boot.py holds this lock while the VM runs
+        flock -n -E 9 "$state/tmp/lock" rm -f "$disks/state.qcow2" || {
+            [ $? -ne 9 ] || echo "vp4r-vm: this VM is running, not reset" >&2
+            exit 1; } ;;
     -h|--help) usage 0 ;;
     *) usage ;;
 esac
