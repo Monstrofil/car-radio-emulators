@@ -51,8 +51,51 @@ The tool says "Supports all regions" and lets you "Choose your region, release a
 - Docs: https://cyanlabs.net/docs/syn3updater/
 - Software database: https://cyanlabs.net/fhub/sync3/sw-db/
 
+## Direct Firmware Downloads (Ford IVSU Server)
+
+Official Ford firmware packages are hosted on `ivsu.binaries.ford.com`. These are the same
+files that the Syn3 Updater downloads automatically.
+
+### Official Full Packages
+
+| Build | URL | Size |
+|-------|-----|------|
+| 3.4.20136 | https://ivsu.binaries.ford.com/owner-package/7773052909818975042/SYNC3_2807651462_Update.zip | — |
+| 3.4.21194 | https://ivsu.binaries.ford.com/owner-package/12381518037/SYNC3_1670612701_Update.zip | 1.7 GB |
+| 3.4.22200 | https://ivsu.binaries.ford.com/owner-package/9296981635/NU5T-14G381-AA.zip | 2.4 GB |
+
+### App Firmware Components
+
+| Build | URL | Notes |
+|-------|-----|-------|
+| 3.4.23188 | https://ivsu.binaries.ford.com/swparts/NU5T-14G381-AD_1689364279000.TAR.GZ | Stable |
+| 3.4.26057 | https://ivsu.binaries.ford.com/swparts/NU5T-14G381-AE_1778770590000.TAR.GZ | May 2026, latest |
+
+### Voice / Logo Components (Build 26057)
+
+| Component | URL |
+|-----------|-----|
+| System Voice | https://ivsu.binaries.ford.com/swparts/5U5T-14G391-AT_1660763323000.TAR.GZ |
+| GraceNote | https://ivsu.binaries.ford.com/swparts/4U5T-14G423-AC_1615425645000.TAR.GZ |
+| SXM/DAB/FM logos | https://ivsu.binaries.ford.com/swparts/1U5T-14G658-AH_1644006443000.TAR.GZ |
+
+### Firmware Structure
+
+Each `.TAR.GZ` app package extracts to:
+- **MLO** — TI DRA7xx first-stage bootloader (23 KB)
+- **QNX-IFS** — QNX Image Filesystem / OS kernel (3.3 MB)
+- **apps.tar.gz** → **apps.img** — QNX6 Power-safe filesystem containing the full SYNC 3 application suite (870 MB)
+- **Version.der** — Signed version certificate
+
+Apps include: `AudioDriver`, `BT_Service`, `HMI_AL`, `MM_MediaService`, `MM_ProjectionService` (AA/CP),
+`NET_AAP_Service` (Android Auto Protocol), `FM_DispatchAndRouting`, `NAV_*` (navigation), and
+the full Ford HMI with QML UI, fonts, keyboards, language bundles.
+
+Region configuration is NOT in firmware — it's in the APIM as-built data, changeable via FORScan.
+
 ### Sources
 
 - [CyanLabs homepage](https://cyanlabs.net/)
 - [Syn3 Updater application page](https://cyanlabs.net/applications/syn3updater/)
 - [GitHub releases](https://github.com/cyanlabs/Syn3Updater/releases/tag/3.0.3.0)
+- [my-ford-focus.de download links](https://my-ford-focus.de/en/sync-download-links-2/) — community-maintained link list
