@@ -180,6 +180,12 @@ static int usage(void)
     return 2;
 }
 
+/* cmd99 before cmd100 */
+static int by_number(const void *a, const void *b)
+{
+    return strverscmp(*(char *const *)a, *(char *const *)b);
+}
+
 int main(int argc, char **argv)
 {
     SgxHost host = { NULL, read_current, write_current, message };
@@ -232,12 +238,15 @@ int main(int argc, char **argv)
             continue;
         }
         free(pattern);
+        qsort(files.gl_pathv, files.gl_pathc, sizeof(*files.gl_pathv),
+              by_number);
         for (unsigned n = 0; n < times; n++) {
             Memory *memory = memory_new();
 
             sgx_gpu_reset(gpu);
             for (size_t i = 0; memory && i < files.gl_pathc; i++) {
                 const char *file = strrchr(files.gl_pathv[i], '/') + 1;
+                int length = strcspn(file, ".");
                 SgxRender r;
                 SgxTransfer t;
                 CaptureKind kind;
@@ -280,8 +289,8 @@ int main(int argc, char **argv)
                 sgx_gpu_stats(gpu, &after);
                 done++;
                 right += ok;
-                printf("%s/%.5s %s %s %7.2f ms (%.2f + %.2f + %.2f)", name,
-                       file,
+                printf("%s/%.*s %s %s %7.2f ms (%.2f + %.2f + %.2f)", name,
+                       length, file,
                        kind == CAPTURE_RENDER ? "render  " : "transfer",
                        ok ? "ok    " : "FAILED", start,
                        (after.seconds_front - before.seconds_front) * 1000,
@@ -298,7 +307,7 @@ int main(int argc, char **argv)
                     if (out && !n && (kind != CAPTURE_RENDER || r.last)) {
                         char *path;
 
-                        if (asprintf(&path, "%s/%s-%.5s-%08x.png", out, name,
+                        if (asprintf(&path, "%s/%s-%.*s-%08x.png", out, name, length,
                                      file, target.address) > 0 &&
                             !picture(&front, &target, path, alpha)) {
                             printf("  no picture");
