@@ -5,7 +5,7 @@
 #                                               update (the folder with installer/ primary/ secondary/)
 #   cmc-vm run [-n] [qemu options]              start; -n discards all changes at exit
 #   cmc-vm shot FILE.png                        save the picture of the running radio
-#   cmc-vm touch X Y                            touch the 640x480 screen for a moment
+#   cmc-vm touch X Y [SECONDS]                  touch the 640x480 screen for a moment, or hold the finger there
 #   cmc-vm key-off | key-on                     ignition
 #   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
 #   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
@@ -16,6 +16,8 @@
 # CMC_DISPLAY  QEMU display             (a window; without a desktop vnc=127.0.0.1:5, port 5905)
 # CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else IMAGES/audio.wav, with run -n nothing)
 #              e.g. pa; sdl; wav,path=/tmp/radio.wav
+# CMC_TUNERS   us or eu: tuner chips on the board (us). For a European radio make the FRAM too, see mkfram.py
+# CMC_AIR      file with the stations to receive, or none   (air-us.ini or air-eu.ini, made-up stations)
 # CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
 set -e
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -88,9 +90,16 @@ run)
         CMC_DISPLAY=vnc=127.0.0.1:5
         [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
     fi
+    if ! "$qemu" -M harman-cmc,help | grep -q '^ *tuners='; then
+        echo "$qemu is older than hw/ here and may refuse the images: run build.sh, or set CMC_QEMU" >&2
+        exit 1
+    fi
+    tuners=${CMC_TUNERS:-us}
+    air=$(realpath "${CMC_AIR:-$here/air-$tuners.ini}")
+    [ "$CMC_AIR" != none ] || air=
     pick_audio
     echo "screen: $CMC_DISPLAY   audio: ${audio:-none}   console: this terminal, Ctrl-A X quits" >&2
-    exec "$qemu" -M harman-cmc${audio:+,audiodev=snd} -bios "$vm/ipl.bin" \
+    exec "$qemu" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd} ${air:+-global "si476x.air=$air"} -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
         -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
@@ -101,11 +110,11 @@ run)
         ${audio:+-audiodev "$audio"} "$@" ;;
 shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
 touch)
-    python3 -I - "$sock.ioc" "$1" "$2" <<'P'
+    python3 -I - "$sock.ioc" "$1" "$2" "${3:-0.15}" <<'P'
 import socket, struct, sys, time
-s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); x, y = map(int, sys.argv[2:])
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); x, y = map(int, sys.argv[2:4])
 raw = struct.pack("<HH", 0x40 + x * 0xf58 // 639, 0x80 + y * 0xee0 // 479)
-s.sendall(b"3 01" + raw.hex().encode() + b"\n"); time.sleep(0.15)
+s.sendall(b"3 01" + raw.hex().encode() + b"\n"); time.sleep(float(sys.argv[4]))
 s.sendall(b"3 0100000000\n"); time.sleep(0.1)
 P
     ;;
