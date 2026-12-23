@@ -1,0 +1,40 @@
+imx6_ccm: keep the PLL lock bits when the guest writes a PLL register
+
+--- a/hw/misc/imx6_ccm.c	2026-12-23 22:16:43.532945754 +0100
++++ b/hw/misc/imx6_ccm.c	2026-12-23 22:16:43.533945752 +0100
+@@ -583,6 +583,27 @@
+     return (uint64_t)value;
+ }
+ 
++/* The LOCK bits are read-only: a PLL is locked while it has power */
++static void imx6_analog_update_lock(IMX6CCMState *s)
++{
++    static const struct {
++        int reg;
++        bool powered;           /* the level of bit 12 that means power on */
++    } pll[] = {
++        { CCM_ANALOG_PLL_ARM, false }, { CCM_ANALOG_PLL_SYS, false },
++        { CCM_ANALOG_PLL_AUDIO, false }, { CCM_ANALOG_PLL_VIDEO, false },
++        { CCM_ANALOG_PLL_ENET, false },
++        { CCM_ANALOG_PLL_USB1, true }, { CCM_ANALOG_PLL_USB2, true },
++    };
++
++    for (int i = 0; i < ARRAY_SIZE(pll); i++) {
++        uint32_t *r = &s->analog[pll[i].reg];
++        bool on = !!(*r & (1u << 12)) == pll[i].powered;
++
++        *r = deposit32(*r, 31, 1, on);
++    }
++}
++
+ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
+                               unsigned size)
+ {
+@@ -678,6 +699,7 @@
+         s->analog[index] = value;
+         break;
+     }
++    imx6_analog_update_lock(s);
+ }
+ 
+ static const struct MemoryRegionOps imx6_ccm_ops = {
