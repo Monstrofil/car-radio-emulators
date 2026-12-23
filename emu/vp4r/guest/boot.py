@@ -134,6 +134,8 @@ def qemu_command(args, disk=STATE, discard=False):
             "-device", "usb-asix,netdev=net,bus=usb-bus.0"]
     if args.gdb:
         command += ["-gdb", "tcp:127.0.0.1:1234"]
+    if args.sdl:
+        command[command.index("-display") + 1] = "sdl"
     if args.vnc:
         # the network is the host's: the display stays on this machine
         port = int(os.environ.get("VP4R_VM_VNC_PORT", "5900"))
@@ -487,6 +489,7 @@ def main():
                         help="seconds after the system manager before the "
                              "snapshot is taken")
     parser.add_argument("--vnc", action="store_true")
+    parser.add_argument("--sdl", action="store_true")
     parser.add_argument("--board-info")
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--rh850", action="append", default=[],
