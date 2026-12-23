@@ -7,15 +7,18 @@ unmodified image.
 |---|---|
 | 1. DISPC scanout, console, VNC | done: test picture (`vp4r-vm test`), VNC handshake, and the splash below |
 | 2. SGX init, `screen` stays up | done |
-| 3. 3D rendering | partly: transfer queue and the boot splash's textured rectangles. Nothing else is drawn |
-| 4. Touch | the controller is modelled and `screen` delivers touches to the HMI's window; the HMI does not process them (below) |
+| 3. 3D rendering | the transfer queue and everything the HMI's pages looked at so far submit; programs are recognised, not run |
+| 4. Touch | done: the HMI reacts to taps |
 
-**What is on the screen.** Two to four minutes into `vp4r-vm run` the unmodified
-firmware's boot splash appears complete: the chequered flag, the Uconnect logo,
-"IMPORTANT", the disclaimer and "Loading..." (seen in a screendump of the display
-controller's output, 2026-12-23). The HMI's own renders (`GtfStatic`) are not
-drawn, so no HMI screen has been seen. The screendumps show firmware content and
-stay outside the repository.
+**What is on the screen.** About a minute into `vp4r-vm run` (idle host) the
+unmodified firmware shows the disclaimer, first with "Loading...", then with
+"Accept"; about 10 s later, or after a tap on it, the home screen. Looked at in
+screendumps, on a clean disk and without `--shell`: home (both Apps pages),
+Settings from the first to the last entry, Media, Climate, Controls, Phone and
+the navigation's loading page. Measured against the firmware's own files:
+the Uconnect logo, the CarLife icon and the loading page's globe are identical in
+every opaque pixel, and the highlighted text has the theme's colour. The
+screendumps show firmware content and stay outside the repository.
 
 ## Display path
 
@@ -54,6 +57,21 @@ A client command whose sync objects are not ready (a CPU-side operation is
 pending) is not completed: the context waits and is retried on every later kick.
 Before this, `GtfStatic` failed with "PVRSRVModifyCompleteSyncOps: Bad
 Synchronisation State" after its first frames; with it the error is gone.
+
+**One command per kick.** The client moves its write offset before it has written
+the data that the command reads (a texture in its staging buffer), and kicks
+afterwards. The model counts the kicks of a context and runs that many commands.
+When it ran all that was queued, an upload sometimes copied the data of the one
+before it.
+
+**Giving structures back.** `SGXKickTA` (client library) takes a free "render
+details" structure and a free block of 3D registers for each scene, three of each,
+and marks them with 1 in a word that the GPU also sees. The microkernel has to
+clear both words when the last kick of the scene is done. Without that the HMI
+stopped after its third picture: its main thread waited in `SGXKickTA` for a free
+structure, which looks like a thread blocked on `screen`, because the driver's
+kernel part runs there. A context can have several scenes under way, with their
+kicks interleaved; the address of the 3D register block tells them apart.
 
 The watchdog of the driver reads 0xB10/0xB1C and resets the GPU if they stop
 changing, so 0xB10 counts reads.
@@ -98,7 +116,9 @@ Render and transfer context: +0x0c client CCB address, +0x10 its control
 
 | Offset | Field | Source |
 |---|---|---|
-| 0x3c | HW sync list `{?, count, sync objects}` of destinations | C |
+| 0x04 | flags: bit 0 first kick of a scene, bit 1 last kick | C |
+| 0x38 | block of 3D registers; +0xf8 there: address of its "in use" word | C, B |
+| 0x3c | HW sync list `{address of its "in use" word, count, sync objects}` of destinations | S, C |
 | 0x50 | shared part; +4 TA status count, +8 3D status count | C |
 | 0x50+0x0c, +0x1c, +0x2c | TA-TQ, 3D-TQ, TA/3D sync pairs | layout only |
 | 0x50+0x44 | source sync count and objects | layout only |
@@ -133,19 +153,29 @@ bits 31:27 = 0x1f; value = `lo[20:0] | hi[8:4] << 21 | hi[17:12] << 26`):
 
 | Code offset | Value |
 |---|---|
-| 0x08 | pixel format and layout (only logged) |
+| 0x08 | format: bits 27:26 layout (0 and 1: rows, 2: twiddled), bit 20: swap red and blue |
 | 0x10 | target address |
 | 0x18 | stride in pixel pairs, minus one |
-| 0x28, 0x30 | top left and bottom right, `y << 12 \| x`, inclusive |
+| 0x28, 0x30 | top left and bottom right, `y << 12 \| x`, inclusive; bits above 23 are used for a twiddled target (seen: 0x11 for 32x32) |
 | 0x48 | fill colour (in the fill programs) |
 
 The pixel event data address is at +0x24 of `SGXMKIF_TRANSFERCMD`, and at +0x84
 of the 3D register block that `SGXMKIF_CMDTA` +0x38 points to.
 
-**Texture words.** Control word 1: type in bits 31:29 (4: rows padded to 32
-texels; 6: stride texture), format in 28:24 (0x00 U8, 0x0c ARGB8888), width-1 in
+**Colour order.** Red is the lowest byte in textures (they hold the bytes of the
+PNG files), in shader registers and in colours made from floats. The window
+buffers have the format 0x00110000: bit 20 makes the back end swap red and blue,
+and the display shows them as ARGB8888 (attributes 0x8e0008b9). A texture that is
+rendered into has 0x04010000, like an upload: no swap. Not known: the order of the
+packed colour in clears; only black and transparent were seen.
+
+**Texture words.** Control word 1: type in bits 31:29 (0: twiddled, seen with one
+32x32 texture; 4: rows padded to 32
+texels; 6: stride texture), format in 28:24 (0x00 U8, 0x0c 8888), width-1 in
 23:12, height-1 in 11:0. A stride texture's row length in bytes is
-`(((c0 >> 16) & 0xff) * 4 + ((c0 >> 9) & 7) + 1) * 4` (assumed from five sizes).
+`(((c0 >> 16) & 0xff) * 4 + ((c0 >> 9) & 7) + 1) * 4` (assumed from five sizes). In renders a
+fourth word follows the address; its bits 31:29 are 0 for 8888 and 7 for U8
+textures (assumed: how a texel fills the register). Others are logged.
 
 **Transfers.** The first command word had 0x8400 or 0x2400 for a fill, 0x02008100
 for a copy and 0x04002400 for a composite of two layers (mask 0x06000000 =
@@ -156,37 +186,56 @@ ISP state: assumed unique. Copies are unscaled; the second layer is blended
 premultiplied over the first (**order not recovered**; 8-bit sources are copied
 as they are).
 
-**Renders (work in progress, see "State of GtfStatic" below).** The TA command's
-+0x4d0 is the VDM control stream (ends with 0xc0000000). It holds
+**Renders.** The TA command's
++0x4d0 is the VDM control stream (ends with 0xc0000000). It is in a ring buffer: a
+word with bits 31:30 = 0 between two commands is a link, the stream goes on at
+the word times 4. It holds
 `{PDS ref, 0x1a......}` state updates, `{PDS ref, 0x1.......}` for the vertex
-constants, and draws `{0x81c0|count` (list) or `0x91c0|count` (strip)`, index
-list, ...}` with the vertex fetch reference 4 words further on.
+constants, and draws `{0x81c0|count` (list), `0x91c0|count` (strip) or `0x8dc0|4`
+(rectangle, corners in strip order)`, index list, ...}`, 6 words with the vertex
+fetch reference in the fifth. A `{0x6f......, 0x1a......}` reference ends every
+kick; it holds the target's size in tiles and is skipped.
 
 - State block: `{state words address, count - 1}`. Bits of the first word select
-  the groups that follow: ISP A and B (0x1, 0x2), PDS data (0x40: secondary,
-  size, primary), clip (0x80), viewport (0x100: x centre, x scale, y centre,
-  y scale).
+  the groups that follow: ISP A, B and C (0x1, 0x2, 0x4), PDS data (0x40:
+  secondary, size, primary), clip (0x80), viewport (0x100: x centre, x scale,
+  y centre, y scale).
+- Clip: `{enable << 31 | first x << 16 | last x, first y << 16 | last y}` in tiles
+  of 32 pixels. It can only be coarser than the scissor.
+- Scissor: mask draws (ISP A 0x07e00100) that shade nothing. With ISP C 0 they
+  forbid, with 0x02000000 they allow the pixels they cover. The driver forbids the
+  whole screen, then allows a rectangle; ISP A 0x07e00000, without a word C, over
+  the whole screen ends the scissor. The mask holds for the later kicks of the
+  scene. The model keeps one rectangle and logs what does not fit.
+- ISP A bit 21: no colour is written. Seen between layers of the HMI with a
+  triangle around the whole screen (a depth clear, assumed); depth is not modelled.
 - Vertex fetch data: `{stream, ?, stride, ...}`, then the DOUTU word of the
   vertex program (USE code base 0xfe000000).
 - Fragment programs: USE code base 0xf9000000; a textured one has
   `{control 0, control 1, address}` at +0x10 of the primary PDS data.
 
 A program is identified by the FNV-1a hash of its first three instructions and
-replaced by the same operation in C. What each does is **inferred** from its
-inputs, not decoded from its instructions.
+replaced by an operation in C. What each does is **inferred** from its inputs and
+the picture, never decoded from its instructions.
 
 | Hash | Stage | Taken to be | Seen in |
 |---|---|---|---|
 | 0xc23f61be | fragment | vertex colour (clear) | splash, HMI |
 | 0x852b1689 | fragment | constant colour, 4 floats at word 10 | HMI |
 | 0x59b803c4 | fragment | texture copy, no blending | HMI |
-| 0x480819a7 | fragment | texture, source alpha over | splash |
-| 0x6836087e | fragment | 8-bit coverage of white | splash |
+| 0x480819a7 | fragment | texture, source alpha over; opaque pixels checked against files | splash, HMI |
+| 0x6836087e | fragment | 8-bit coverage times the vertex colour; checked against the theme's colour | splash, HMI |
+| 0x27ce6741 | fragment | vertex colour, source alpha over | disclaimer's buttons |
+| 0x475d46e9 | fragment | vertex colour, opaque; covered by a later draw where seen, so **not checked** | Controls, Phone |
 | 0xd8aff790 | vertex | `{x, y, z, colour}` in pixels | splash, HMI (clear) |
+| 0x245c854d | vertex | `{x, y}` in pixels | mask draws |
 | 0x2c55c83b | vertex | `{x, y}` times a matrix (scale words 14, 11; offset 18, 19) | HMI |
 | 0xbc659826 | vertex | `{x, y, u, v}`, then the viewport | HMI |
 
-The splash's own vertex program is still recognised by its data: stride 0x4c,
+Seen but not drawn: vertex program 0x3e21e14b (stride 8, once, in the render
+context with the offscreen texture).
+
+The vertex program of the splash and the HMI (0xe2ba14a5) is recognised by its data: stride 0x4c,
 constants word 2 = 2/255, translation in words 56 and 57, mapping
 `((x + tx) * 3/2, (y + ty) * 2)`. **Assumed**: that matrix layout is not
 recovered; with it all rectangles are as large as their textures.
@@ -194,8 +243,9 @@ recovered; with it all rectangles are as large as their textures.
 Unknown programs, texture types and formats are logged (`-d unimp`) and not
 drawn.
 
-**Not recovered:** ISP/TSP state words (blend, depth, scissor), PDS programs,
-USSE code other than load-immediate, twiddled and tiled textures.
+**Not recovered:** the rest of the ISP/TSP state words (blend, depth), PDS
+programs, USSE code other than load-immediate, texture filtering (the nearest
+texel is taken), twiddled textures that are not square.
 
 ## Capturing command streams
 
@@ -204,7 +254,8 @@ VP4R_SGX_CAPTURE=1 ./vp4r-vm run            # into the log folder
 VP4R_SGX_CAPTURE=/tmp/cap ./vp4r-vm run     # on ext4, much faster; create the folder
 ```
 
-leaves `cmdNN.bin` per kick (at most 64, or `VP4R_SGX_CAPTURE_MAX`): 8 command words, the 64 KiB register
+leaves `cmdNN.bin` per kick (at most 64, or `VP4R_SGX_CAPTURE_MAX`;
+`VP4R_SGX_CAPTURE_SKIP=N` leaves out the first N kicks): 8 command words, the 64 KiB register
 file, then `{address, PTE, 4096 bytes}` for every mapped page of the kernel
 directory (a page of zeros is written as its address with bit 0 set and no data). For a render or transfer kick, `cmdNN.client` has the same records
 for the client's directory (physical address at context +0x08), 11-25 MB each.
@@ -220,43 +271,26 @@ them. They are taken before the command is completed.
 3. It renders five rectangles into one of two window buffers.
 4. `screen` composes by transfer: a fill, then a composite of two layers into the
    frame buffer.
-5. `GtfStatic` renders into an offscreen surface (0x1034b000, 1024x576) and its
-   window (0x100a0000, 1024x768); see below.
+5. `GtfStatic` renders the disclaimer and every page of the HMI into the same two
+   window buffers (1024x768), which the display shows without a composition.
+6. A second render context (0xf400ff80, the process was not looked up), a few
+   minutes into the boot, renders black into an offscreen texture (0x1034b000, 1024x576) and copies that
+   into its own window buffer (0x100a0000).
 
-## State of GtfStatic (2026-12-23, unfinished)
+## Where the HMI stopped, and what it was not
 
-**Seen in captures and logs.** `GtfStatic` does not crash; it logs "Enter into
-HMI_DISCLAIMER" and "ACCEPT_button_displayed". Its GPU work arrives at the model
-(9 TA kicks in one run, then it idles). Each frame is an optional clear
-triangle and one 4-index strip: into the offscreen surface a full-surface quad of
-constant colour 0,0,0,1; into the window a quad that samples the offscreen
-surface. No image or glyph textures and no button geometry were seen, so **the
-disclaimer with ACCEPT is not in any GPU command seen so far**: what it draws is
-black. Some renders are empty.
+Measured on 2026-12-23, over 322 s of guest time: after three pictures no render
+came any more. A breakpoint in the guest had `GtfStatic`'s main thread in
+`SGXKickTA`, waiting, with all three "render details" and all three 3D register
+blocks marked as in use. Clearing the marks at the end of a scene cured it.
 
-**Seen on the display (before the render rewrite).** DISPC kept scanning the
-splash buffer (GFX BA0 0xdf800000) and never changed to `HMI_main`, although that
-window is visible, full screen, order 1500, with 3 updates posted. The root
-framebuffer buffers were black.
+Ruled out on the way:
 
-**Unexplained.** The `HMI_main` window buffer read from
-`/dev/screen/<pid>/win-4/*.bmp` showed the splash picture. Do not take this as
-drawn by `GtfStatic`; the buffer may reuse the splash's memory, or reading the
-bmp may convert another surface.
-
-**Built, not verified.** The generic render path above (it compiles; in one run
-of about 3 minutes the splash and HMI draws were all recognised and logged, but
-no screenshot was taken and neither `test` nor `test --resume` was run, although
-the vmstate of the GPU changed to version 2). The composite order fix (a source
-that is also the destination is the lower layer; before, `screen`'s composites
-came out black).
-
-**Next.** Take a screenshot with this build and check the splash is unchanged;
-run both tests. Then find why `screen` does not present `HMI_main` (flip, vsync
-and frame-done handling in `machine/vp4r_dss.c`, the pending sync at
-0xef000668, `screen`'s thread states), and why `GtfStatic` issues no draws for
-the disclaimer's contents (it may be waiting for an event or a buffer swap; its
-main thread and thread 2 were REPLY-blocked on `screen`).
+- the vsync rate: 60 Hz raised and acknowledged (about 598 in 10 s);
+- the frame-done interrupt: only VSYNC3 is enabled in the mask, and flips work;
+- `screen` not presenting the window `HMI_main`: what was taken for the splash of
+  another process is the HMI's own first picture, in that window;
+- a system state or an RH850 message that the HMI waits for.
 
 ## Provenance and licences
 
@@ -277,16 +311,16 @@ borrowed. It starts from GXM shader programs, so it helps with USSE decoding but
 not with the hardware control stream, ISP/TSP state or PDS; whether its USSE2
 decoder matches the SGX544 code here is unchecked.
 
+## Open
+
+- A composite of `screen` (first word 0x04002404) had no recognised source, once; not
+  in four other logged runs. Its target was not on the display.
+- The driver's seat symbol on the Controls page has a doubled row of pixels at its
+  top left. Not compared with its file.
+- The clock stands at 20:35 on every page, also minutes later.
+
 ## Next steps
 
-1. Replace the splash's assumed vertex mapping by reading the matrices.
-2. Perspective, depth and arbitrary blend states (the navigation map and
-   animations will need them).
-
-## Remaining effort
-
-The splash took transfers and one shader program recognised from its data. The
-HMI uses more programs and states; recognising them one by one may give its
-first screen in a few long agent sessions, but this has not been looked into far
-enough to promise it. A general USSE/PDS interpreter remains a much larger job
-(ten or more sessions). Touch is about one.
+1. Replace the assumed vertex mapping (0xe2ba14a5) by reading the matrices.
+2. Perspective, depth and arbitrary blend states: the navigation map needs them.
+   A USSE/PDS interpreter would replace the table of recognised programs.
