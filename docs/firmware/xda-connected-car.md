@@ -22,7 +22,7 @@ Summary of modifications, firmware dumps, root methods, and tools found across t
 - **IFS image**: Non-standard, requires jailbroken unit for full examination
 - **QNX VM**: IPL bootloader found in update ISOs but won't run in QEMU (ARM-only binaries)
 
-### Uconnect 5 (SA8155P)
+### Uconnect 5
 - **No XDA root thread found**
 - **Firmware**: Dealer-only via DealerCONNECT
 - **Known versions**: U35.18, U33.43, U31.42, U29.44, T27.46

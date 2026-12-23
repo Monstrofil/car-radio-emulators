@@ -4,15 +4,17 @@
 
 | Property | Value |
 |----------|-------|
-| Head Unit | Panasonic VP4R (8.4" Uconnect 4C NAV) |
-| SoC | TI Jacinto DRA7xx (J6) |
-| OS | QNX Neutrino RTOS |
+| Head Unit | Panasonic VP4R (8.4"; "Uconnect 4C NAV" is unverified) |
+| SoC | TI DRA74x (Jacinto 6), dual Cortex-A15, SGX544 (firmware: `startup-dra74x-vp4-4s`) |
+| OS | QNX Neutrino 6.6 (firmware: boot message) |
 | Boot Micro | Renesas RH850 |
 | eMMC | 32GB (31,268,536,320 bytes raw) |
-| Display | 8.4" 1024×600 |
+| Display | 8.4" 1024×768 (firmware: `graphics.conf`) |
+| Bluetooth / WiFi | Qualcomm ROME family, QCA6174 class (firmware: `devc-seromap_hci-qcabt`, `devnp-qcwlan-j6`) |
+| FM Tuner | Not verified |
 | Vehicles | 2017-2022 Chrysler, Dodge, Jeep, Ram |
 | Signing | RSA-2048, SHA-256 (FCA_MPK2_ROOTCA_V2) |
-| Sales Codes | VPR4, VP4 |
+| Sales Codes | Not verified ("VPR4, VP4" had no source); see [VP4R](../uconnect/vp3-vp4-vpr4-harman.md#vp4r--84-inch-panasonic-with-navigation) |
 
 ## Firmware Versions (from Internet Archive)
 

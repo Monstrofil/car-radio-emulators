@@ -1,18 +1,20 @@
 # Hyundai / Kia Display Audio
 
+> **Unverified page.** Gen5W and ccNC come from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess. For the ccNC, [RESEARCH.md](../../RESEARCH.md) names another possible SoC (NVIDIA Tegra X2, unconfirmed).
+
 ## Variants
 
 ### Gen5W (2016-2021)
 
 | Spec | Value |
 |------|-------|
-| SoC | Telechips TCC8935 |
+| SoC | Telechips TCC8935 (*unverified*) |
 | Architecture | ARM Cortex-A9 |
 | OS | Linux (custom) |
 | Storage | 16GB eMMC |
 | RAM | 1GB DDR3 |
 | Display | 8-inch / 10.25-inch, 1280x720 |
-| FM Tuner | NXP TEF668x |
+| FM Tuner | Not verified (was "NXP TEF668x", no source) |
 | Bluetooth | BCM4354 (BT 4.1) — A2DP, HFP, AVRCP, PBAP |
 | WiFi | BCM4354 — 802.11ac, **hardware WiFi Direct capable but firmware-locked** |
 | Wireless AA | **No** (hackable) |
@@ -21,13 +23,13 @@
 
 | Spec | Value |
 |------|-------|
-| SoC | Qualcomm SA8155P |
+| SoC | Qualcomm SA8155P (*unverified*) |
 | Architecture | ARM Cortex-A76 + A55 (Kryo 485) |
 | OS | Android Automotive (ccOS) |
 | Storage | 64GB UFS |
 | RAM | 8GB LPDDR5 |
 | Display | 12.3-inch, 1920x720 |
-| FM Tuner | NXP TEF668x |
+| FM Tuner | Not verified (was "NXP TEF668x", no source) |
 | Bluetooth | QCA6390 (BT 5.1) — A2DP, HFP, AVRCP, PBAP, MAP |
 | WiFi | QCA6390 — 802.11ax (WiFi 6), WiFi Direct, dual-band |
 | Wireless AA | **Yes** |

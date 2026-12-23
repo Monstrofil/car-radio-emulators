@@ -2,6 +2,8 @@
 
 Full family documentation: [uconnect/README.md](../uconnect/README.md)
 
+Only the VP4 and VP4R rows were checked against firmware, and UC5 in part. All other hardware values are **unverified** early research without a source.
+
 ## Family at a Glance
 
 | Gen | Sales Code | Screen | Manufacturer | Nav | AA/CarPlay | WiFi | Era |
@@ -11,7 +13,7 @@ Full family documentation: [uconnect/README.md](../uconnect/README.md)
 | UC3 | VP2 (RA2) | 5.0" | Continental | No | None | None | 2013-2018 |
 | UC3C | VP3 (RA3) | 8.4" | Harman | No | None | 2.4 GHz | 2013-2018 |
 | UC3C | VP4 (RA4) | 8.4" | Harman | Yes | None | 2.4 GHz | 2013-2018 |
-| UC3C | VPR4 | 8.4" | Harman | Yes | None | 2.4 GHz | 2014-2018 (ROW) |
+| Not verified | VP4R | 8.4" | Panasonic | Yes | Not verified | Qualcomm, bands not verified | 2017-2022 |
 | UC4 | UAG | 7.0" | Harman | No | Wired | 2.4 GHz | 2018-2023 |
 | UC4 | UAS | 8.4" | Panasonic | No | Wired | 2.4 GHz | 2017-2023 |
 | UC4C | UAQ | 8.4" | Harman | Yes | Wired | 2.4 GHz | 2018-2023 |
@@ -24,25 +26,26 @@ Full family documentation: [uconnect/README.md](../uconnect/README.md)
 
 | Platform | SoC | RAM | OS |
 |----------|-----|-----|-----|
-| RE2/RB5 (Delphi/Aptiv) | TI OMAP DM8148 | 512MB DDR3 | QNX (Delphi) |
-| VP2 (Continental) | Freescale i.MX515 | 256MB DDR2 | QNX (Continental) |
-| VP3/VP4/VPR4 (Harman) | Freescale i.MX53 | 512MB DDR3 | QNX 6.5 (Harman) |
-| UAS (Panasonic) | Renesas SH-4A | 512MB DDR3 | QNX (Panasonic) |
-| UAG/UAQ (Harman) | NXP i.MX6 Solo/DualLite | 1GB DDR3 | QNX 6.6 (Harman) |
-| UBD/UBL/UBN/UBQ (Harman) | Qualcomm SA8155P | 6GB LPDDR4X | Android Automotive |
+| RE2/RB5 (Delphi/Aptiv) | TI DM8148 (*unverified*) | 512MB DDR3 (*unverified*) | QNX (Delphi) |
+| VP2 (Continental) | Freescale i.MX515 (*unverified*) | 256MB DDR2 (*unverified*) | QNX (Continental) |
+| VP4 (Harman), VP3 probably the same | TI OMAP3730 (firmware) | Not verified | QNX 6.5 (firmware) |
+| VP4R (Panasonic) | TI DRA74x (firmware) | 2GB (not checked on a board) | QNX 6.6 (firmware) |
+| UAS (Panasonic) | Renesas SH-4A (*unverified*) | 512MB DDR3 (*unverified*) | QNX (Panasonic) |
+| UAG/UAQ (Harman) | NXP i.MX6 Solo/DualLite (*unverified*) | 1GB DDR3 (*unverified*) | QNX 6.6 (Harman) |
+| UBD/UBL/UBN/UBQ (Harman) | Not verified | 6GB LPDDR4X (*unverified*) | Android 8.1.0 (firmware metadata) |
 
 ## Detailed Pages
 
 - [RE2 / RB5 — Delphi/Aptiv](../uconnect/re2-rb5-delphi.md)
 - [VP2 — Continental](../uconnect/vp2-continental.md)
-- [VP3 / VP4 / VPR4 — Harman](../uconnect/vp3-vp4-vpr4-harman.md)
+- [VP3 / VP4 — Harman, VP4R — Panasonic](../uconnect/vp3-vp4-vpr4-harman.md)
 - [UC4 — UAG / UAS / UAQ](../uconnect/uc4-uag-uas-uaq.md)
 - [UC5 — UBD / UBL / UBN / UBQ](../uconnect/uc5-ubd-ubl-ubn-ubq.md)
 
 ## Key Issues
 
-1. **No AA/CarPlay at all** on RE2, RB5, VP2, VP3, VP4, VPR4 (pre-2018)
+1. **No AA/CarPlay at all** on RE2, RB5, VP2, VP3, VP4 (unverified)
 2. **Wired-only AA/CarPlay** on UAG, UAS, UAQ (UC4, 2018-2023)
-3. **US FM 200kHz step** — AlfaOBD region change is unreliable on VP3/VP4 (audio may go silent)
-4. **VPR4 is the only UC3-era unit with EU FM config** (Rest of World variant)
+3. **US FM 200kHz step** — silent FM after an AlfaOBD region change is reported by a user, radio model unclear; the VP4 behaviour is being measured
+4. **VP4R is not an EU variant of the VP4** — it is a Panasonic unit on another platform; the former claim that it alone has correct EU FM had no source
 5. **VP2 has no WiFi at all** — no connected services, no OTA

@@ -45,7 +45,7 @@ Community-sourced firmware has been found on enthusiast forums:
 
 | Item | Value |
 |------|-------|
-| Platform | Harman FCA DV2 (Qualcomm SA8155P) |
+| Platform | Harman FCA DV2 (from the package metadata; the SoC is not named, "SA8155P" is unverified) |
 | OS | Android 8.1.0 (Oreo) |
 | Build | `FCA-MY23.T27.46-PROD` |
 | Update scheme | A/B (seamless) |
@@ -62,10 +62,10 @@ Community-sourced firmware has been found on enthusiast forums:
 | `sam_payload.bin` | SAM | 1 MB | Secure Access Module firmware |
 | `peripherals_upd_pkg.zip` | PERIPHERALS | 13 MB | MCU/DSP/tuner peripheral firmware |
 
-**Key Android HALs (from vendor_manifest.xml):**
+**Key Android HALs (names from vendor_manifest.xml; the descriptions are interpretation):**
 - `android.hardware.broadcastradio` — FM/AM/DAB/SXM tuner
-- `android.hardware.bluetooth` — BT 5.0 (QCA6390)
-- `android.hardware.wifi` / `wifi.supplicant` — WiFi 6 (QCA6390)
+- `android.hardware.bluetooth` — Bluetooth (chip not named)
+- `android.hardware.wifi` / `wifi.supplicant` — WiFi (chip not named)
 - `android.hardware.automotive.vehicle` — CAN bus vehicle interface
 - `android.hardware.automotive.evs` — surround view cameras
 - `android.hardware.gnss` — GPS/GLONASS
@@ -121,22 +121,15 @@ Community-sourced firmware has been found on enthusiast forums:
 
 ---
 
-## Uconnect 3/3C (VP3/VP4) — Latest: 40.01.01
+## Uconnect 3/3C (VP3/VP4)
 
 ### No TSB — End of Life
 
-The VP3/VP4/VPR4 platform is no longer receiving firmware updates. The last known version is **40.01.01** (US) / **40.01.01_EU** (EU).
-
-| Region | File | Notes |
-|--------|------|-------|
-| US | 40.01.01 | Final US build |
-| EU | 40.01.01_EU | EU build, 100kHz FM step |
-
-No public download available. The EU firmware must be obtained through a dealer or aftermarket channels.
+The latest version is not verified. The newest one examined for the VP4 is **18.45.01** (North America, built 2019-09). The former entries 40.01.01 (US) and 40.01.01_EU ("100kHz FM step") have no source; QR40.1 is a version of the [VP4R](uconnect-vp4r-firmware.md), a different radio.
 
 ### AlfaOBD Alternative (Region Coding Only)
 
-For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Destination without a full firmware flash. **Warning:** FM audio may go silent — see [VP3/VP4/VPR4 docs](../uconnect/vp3-vp4-vpr4-harman.md).
+For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Destination without a full firmware flash. **Warning:** a user reports silent FM after this change (radio model unclear); the VP4 is being measured. See [VP3/VP4 docs](../uconnect/vp3-vp4-vpr4-harman.md).
 
 ---
 
@@ -146,7 +139,7 @@ For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Dest
 |------------|---------------|------------------|------------|
 | UC5 (UBD/UBL/UBN/UBQ/UQX) | U33.43 | Community | Dealer (DealerCONNECT), OTA, or community forums |
 | UC4 (UAG/UAS/UAQ/etc.) | 23.04.17.01 | No | Dealer (DealerCONNECT) |
-| UC3C (VP3/VP4/VPR4) | 40.01.01 | No | Dealer or aftermarket |
+| UC3C (VP3/VP4) | Not verified (18.45.01 examined) | No | Dealer or aftermarket |
 | UC3 (VP2/RE2/RB5) | Varies | No | Dealer |
 
 ### Sources

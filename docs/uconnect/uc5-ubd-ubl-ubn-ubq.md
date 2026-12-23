@@ -1,20 +1,22 @@
 # Uconnect 5 — UBD / UBL / UBN / UBQ
 
-Current-generation Uconnect. All Harman-manufactured on Qualcomm SA8155P running Android Automotive. Wireless Android Auto and CarPlay across the board.
+Current-generation Uconnect with wireless Android Auto and CarPlay.
+
+> **Partly verified.** The metadata of one update package (R1 High, T27.46, model years 2022-24) was read; the system images in it are encrypted. It confirms Harman, the platform name `fca_dv2` and **Android 8.1.0**. It does not name the SoC, the tuner or the WiFi/BT chip, and does not say which sales codes it serves. Everything else on this page is from early web research without a source; the FM tuner (NXP TEF66xx nearly everywhere in it) looks like a repeated guess.
 
 ## Common Hardware (all UC5 variants)
 
 | Spec | Value |
 |------|-------|
-| Manufacturer | Harman |
-| SoC | Qualcomm SA8155P |
-| Architecture | ARM Cortex-A76 + Cortex-A55 (Kryo 485) |
-| OS | Android Automotive (Stellantis custom) |
-| Storage | 64GB UFS 2.1 |
-| RAM | 6GB LPDDR4X |
-| FM Tuner | NXP TEF668x + HD Radio |
-| Bluetooth | Qualcomm QCA6390 — BT 5.1, BLE, A2DP/HFP/AVRCP/PBAP/MAP, SBC/AAC/aptX/aptX HD |
-| WiFi | Qualcomm QCA6390 — 802.11ax (WiFi 6), dual-band (2.4+5 GHz), WiFi Direct |
+| Manufacturer | Harman (from the firmware: build fingerprint) |
+| SoC | Not verified (was "Qualcomm SA8155P", no source) |
+| Architecture | Not verified |
+| OS | Android 8.1.0 with Harman's vehicle, tuner and cluster interfaces (from the firmware: `metadata`, `vendor_manifest.xml`) |
+| Storage | 64GB UFS 2.1 (*unverified*) |
+| RAM | 6GB LPDDR4X (*unverified*) |
+| FM Tuner | Not verified (was "NXP TEF668x + HD Radio", no source) |
+| Bluetooth | Qualcomm QCA6390 — BT 5.1, BLE, A2DP/HFP/AVRCP/PBAP/MAP, SBC/AAC/aptX/aptX HD (*unverified*) |
+| WiFi | Qualcomm QCA6390 — 802.11ax (WiFi 6), dual-band (2.4+5 GHz), WiFi Direct (*unverified*) |
 | Android Auto | **Wireless** |
 | CarPlay | **Wireless** |
 | Max paired devices | 10 |
@@ -81,7 +83,7 @@ Current-generation Uconnect. All Harman-manufactured on Qualcomm SA8155P running
 
 ## FM Region Fix
 
-OTA or firmware flash. Reliable — the NXP TEF668x tuner supports worldwide bands and the Android Automotive OS makes region configuration straightforward.
+**Unverified.** Early research says "OTA or firmware flash, reliable"; no source or test supports it, and the tuner chip that was given as the reason is itself unverified.
 
 ## Firmware
 
@@ -92,7 +94,9 @@ OTA or firmware flash. Reliable — the NXP TEF668x tuner supports worldwide ban
 | UC5_2406 | US | 2024-06 | Stability and BT fixes |
 | UC5_2406_EU | EU | 2024-06 | EU build, fixes FM |
 
-Source: [moparonlineparts.com](https://www.moparonlineparts.com/), [uconnect.com](https://www.driveuconnect.com/)
+These versions could not be traced to the sources given; versions known from bulletins and packages are in [Uconnect firmware](../firmware/stellantis-uconnect-firmware.md).
+
+Source given: [moparonlineparts.com](https://www.moparonlineparts.com/), [uconnect.com](https://www.driveuconnect.com/)
 
 ## Retrofit Kits
 

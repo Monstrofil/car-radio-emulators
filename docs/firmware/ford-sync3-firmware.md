@@ -41,9 +41,7 @@ The community-standard tool for SYNC 3 firmware updates, including cross-region 
 
 ### Cross-Region (US→EU) for FM Fix
 
-The tool says "Supports all regions" and lets you "Choose your region, release and maps." The software database at https://cyanlabs.net/fhub/sync3/sw-db/ lists packages by region. Select EU region to get EU FM band configuration.
-
-**Combined with FORScan As-Built edit** (APIM 7D0-02-01 market byte → EU), this is the most reliable FM region change available on any platform.
+The tool says "Supports all regions" and lets you "Choose your region, release and maps." The software database at https://cyanlabs.net/fhub/sync3/sw-db/ lists packages by region. **Unverified:** that this changes the FM band. The tuner is in the ACM, not in the APIM that this firmware runs on, and the claim "most reliable FM region change on any platform" had no source. See [Ford SYNC 3](../platforms/ford-sync3.md#fm-region-fix).
 
 ### Documentation
 
@@ -82,7 +80,7 @@ files that the Syn3 Updater downloads automatically.
 ### Firmware Structure
 
 Each `.TAR.GZ` app package extracts to:
-- **MLO** — TI DRA7xx first-stage bootloader (23 KB)
+- **MLO** — TI OMAP5432 first-stage bootloader (23 KB)
 - **QNX-IFS** — QNX Image Filesystem / OS kernel (3.3 MB)
 - **apps.tar.gz** → **apps.img** — QNX6 Power-safe filesystem containing the full SYNC 3 application suite (870 MB)
 - **Version.der** — Signed version certificate
@@ -91,7 +89,7 @@ Apps include: `AudioDriver`, `BT_Service`, `HMI_AL`, `MM_MediaService`, `MM_Proj
 `NET_AAP_Service` (Android Auto Protocol), `FM_DispatchAndRouting`, `NAV_*` (navigation), and
 the full Ford HMI with QML UI, fonts, keyboards, language bundles.
 
-Region configuration is NOT in firmware — it's in the APIM as-built data, changeable via FORScan.
+The package contains region and market property files for the user interface. Which region applies is as-built data; the tuner region is a field of the ACM ([CyanLabs guide](https://community.cyanlabs.net/t/installation-of-row-nng-maps-on-na-32gb-sync-3-apim/3817)).
 
 ### Sources
 

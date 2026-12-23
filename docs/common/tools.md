@@ -6,14 +6,13 @@
 
 | Tool | Purpose | Link |
 |------|---------|------|
-| FORScan | OBD2 scanner + As-Built editor. Can change APIM region coding for FM band fix | [forscan.org](https://forscan.org/) |
+| FORScan | OBD2 scanner + As-Built editor. Can change region coding in the as-built data (effect on FM unverified) | [forscan.org](https://forscan.org/) |
 | CyanLabs Syn3 Updater | Cross-region SYNC 3 firmware flashing, downgrades/upgrades | [cyanlabs.net](https://cyanlabs.net/) |
 
-**FM region fix via FORScan:**
-- Module: APIM (7D0)
-- As-Built block 7D0-02-01
-- Change byte to EU market code
-- Also adjusts de-emphasis and RDS
+**Region coding via FORScan** ([CyanLabs guide](https://community.cyanlabs.net/t/installation-of-row-nng-maps-on-na-32gb-sync-3-apim/3817)):
+- APIM (7D0), block 7D0-02-01: country code
+- ACM (727), block 727-04-01: tuner region, 3 = Europe. The tuner is in the ACM, not in the APIM
+- What this does to the FM step, de-emphasis and RDS is unverified
 
 ### Mazda Connect
 
@@ -22,7 +21,7 @@
 | MZD-AIO-TI | All-in-one tweaker: region, SSH, AA enablement, UI mods | [mazdatweaks.com](https://mazdatweaks.com/) |
 | miatafy.com | Community firmware/tweaks archive | [miatafy.com](https://miatafy.com/) |
 
-**Note:** CMU v1 FM fix is software + hardware — the TAU (tuner board) must be physically swapped for EU part.
+**Note:** the tuner is in a separate unit (TAU). That it must be swapped for an EU part is unverified.
 
 ### VW / Audi / Skoda (MIB2/MIB3)
 
@@ -41,12 +40,11 @@
 |------|---------|------|
 | AlfaOBD | OBD2 diagnostic + region coding for Stellantis vehicles | [intouchgse.com](https://www.intouchgse.com/) |
 
-**AlfaOBD FM region change (VP3/VP4):**
+**AlfaOBD FM region change (from user reports, radio model unclear; the VP4 is being measured, see [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue)):**
 - Path: BodyComputer (BCM) → ECUConfig 3 → Country of Destination → Germany
-- Effect: Unlocks 100kHz FM step
-- **Known bug:** FM audio may go completely SILENT. RDS data displays correctly but no sound.
+- Reported effect: EU frequencies can be tuned, but FM is silent
 - Workaround: Revert to USA to restore audio
-- Recommendation: Flash full EU firmware instead
+- The former advice to flash EU firmware instead is unverified
 
 ### Hyundai / Kia
 
@@ -64,7 +62,7 @@ Closed system. No known community tools for region change or feature enablement.
 
 ### Toyota / Lexus
 
-No known FM region fix for Entune 3.0. Toyota Audio Multimedia (2022+) is software-configurable via dealer tool.
+No known FM region fix for Entune 3.0. That Toyota Audio Multimedia (2022+) is software-configurable via dealer tool is unverified.
 
 ## Generic / Cross-Platform
 

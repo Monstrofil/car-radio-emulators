@@ -2,20 +2,22 @@
 
 The base/entry-level Uconnect with a 5-inch resistive touchscreen. Continental-manufactured. No WiFi, no nav, no Android Auto.
 
+> **Unverified page.** The VP2 comes from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess.
+
 ## Specs
 
 | Spec | Value |
 |------|-------|
 | Sales Code | VP2 / RA2 |
 | Manufacturer | Continental |
-| SoC | Freescale i.MX515 |
+| SoC | Freescale i.MX515 (*unverified*) |
 | Architecture | ARM Cortex-A8 @ 800MHz |
 | OS | QNX (Continental) |
 | Storage | 4GB eMMC |
 | RAM | 256MB DDR2 |
 | Display | 5.0-inch **resistive**, **400x240** |
-| FM Tuner | NXP TEF6686 |
-| Bluetooth | Broadcom BCM20730 — BT 3.0, A2DP/HFP/AVRCP, SBC only |
+| FM Tuner | Not verified (was "NXP TEF6686", no source) |
+| Bluetooth | Broadcom BCM20730 — BT 3.0, A2DP/HFP/AVRCP, SBC only (*unverified*) |
 | WiFi | **None** |
 | Android Auto | **None** |
 | CarPlay | **None** |
@@ -39,7 +41,7 @@ The base/entry-level Uconnect with a 5-inch resistive touchscreen. Continental-m
 
 ## FM Region Issue
 
-US-spec VP2 uses 200kHz FM step. Limited tools available due to lack of WiFi and minimal connectivity.
+US-spec VP2 uses 200kHz FM step (*unverified*). Limited tools available due to lack of WiFi and minimal connectivity.
 
 ## Upgrade Path
 

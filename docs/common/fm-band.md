@@ -8,6 +8,8 @@
 | EU | 87.5–108.0 MHz | 100 kHz | 206 | 50 µs | RDS |
 | Japan | 76.0–95.0 MHz | 100 kHz | 191 | 50 µs | — |
 
+These are the general broadcast rules, not measurements of a radio. A radio's own limits can differ a little: the VP4 firmware sets 87.7–107.9 MHz for the US, and allows 50 kHz steps in the EU area.
+
 ## The Core Problem
 
 A US-spec radio tunes in 200 kHz steps starting at 87.9 MHz. An EU radio tunes in 100 kHz steps starting at 87.5 MHz. Of the 206 EU frequencies, **only 101 overlap** with the US grid — the remaining **105 EU frequencies are unreachable** on a US radio without modification.
@@ -26,23 +28,37 @@ A US-spec radio tunes in 200 kHz steps starting at 87.9 MHz. An EU radio tunes i
 
 ## Hardware Reality
 
-Most modern tuner chips (NXP TEF668x, Silicon Labs Si4769) support the full 65–108 MHz range worldwide. The 200 kHz vs 100 kHz step is **purely a software/configuration issue**, not a hardware limitation.
+Worldwide tuner chips can usually do both steps, so the step is often set by software. That is a general statement, **not verified** for the radios here: which tuner chip a radio has is confirmed only for the Uconnect VP4 (Silicon Labs Si4761 and Si4769). Its firmware has tuning tables for both areas, 100 kHz for ECE and 200 kHz for the US.
 
-**Exception:** Mazda Connect CMU v1 — the tuner board (TAU) itself differs between US and EU regions. Software-only fix is not enough; physical TAU swap required.
+In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but in a separate audio unit (from the firmware of both), so firmware for the head unit alone may not change the FM step.
+
+**Unverified:** for the Mazda CMU v1, that the tuner unit (TAU) differs between US and EU cars and has to be swapped.
 
 ## Fix Methods by Platform
 
-| Platform | Fix Method | Reliable? | Tool |
-|----------|------------|-----------|------|
-| Ford SYNC 3 | APIM As-Built data change | Yes | FORScan |
-| Mazda CMU v1 | TAU hardware swap + software | Partial | MZD-AIO-TI |
-| Mazda CMU v2 | Software region config | Yes | Dealer tool |
-| VW MIB2/MIB3 | Region coding | Yes | ODIS / VCP |
-| Stellantis UC3/UC3C | Country of Destination coding | **No** — audio may go silent | AlfaOBD |
-| Stellantis UC4 | Firmware flash | Yes | Dealer / firmware |
-| Stellantis UC5 | OTA or firmware | Yes | OTA / dealer |
-| Stellantis VPR4 | Already EU-configured | N/A | — |
-| GM IO6 / IOS | No known fix | — | — |
-| Toyota Entune 3.0 | No known fix | — | — |
-| Hyundai Gen5W | Unknown | — | — |
-| Subaru Starlink | Closed system, no known fix | — | — |
+"Sourced" says whether a public source for the method was found, not that it works. None of these methods has been tested in this project.
+
+| Platform | Fix Method | Reliable? | Tool | Sourced? |
+|----------|------------|-----------|------|----------|
+| Ford SYNC 3 | Tuner region in the ACM as-built data (727-04-01) | Not verified | FORScan | The field, yes ([CyanLabs](https://community.cyanlabs.net/t/installation-of-row-nng-maps-on-na-32gb-sync-3-apim/3817)); its effect on FM, no |
+| Mazda CMU v1 | TAU hardware swap + software | Not verified | MZD-AIO-TI | No |
+| Mazda CMU v2 | Software region config | Not verified | Dealer tool | No |
+| VW MIB2/MIB3 | Region coding | Not verified | ODIS / VCP | No |
+| Stellantis UC3/UC3C | Country of Destination coding | Silent FM reported by a user, radio model unclear | AlfaOBD | User report only ([RamForum](https://www.ramforum.com/threads/alfaobd.123982/page-705), read as a search extract) |
+| Stellantis VP4 | Country of Destination coding | **Being measured** | AlfaOBD | See [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue) |
+| Stellantis UC4 | Firmware flash | Not verified | Dealer / firmware | No |
+| Stellantis UC5 | OTA or firmware | Not verified | OTA / dealer | No |
+| Stellantis VP4R | Separate USA, Canada and Europe builds | Not verified | — | The builds, yes ([archive.org](https://archive.org/details/uconnect-vp4r-firmware-index)); FM, no |
+| GM IO6 / IOS | No known fix | — | — | No |
+| Toyota Entune 3.0 | No known fix | — | — | No |
+| Hyundai Gen5W | Unknown | — | — | No |
+| Subaru Starlink | Closed system, no known fix | — | — | No |
+
+### Claims withdrawn
+
+- "VPR4 is the only UC3-era unit with correct EU FM": no source. The unit meant, the VP4R, is a Panasonic radio with separate USA, Canada and Europe builds.
+- "40.01.01_EU fixes FM" and similar EU builds in the version tables: no source.
+
+### Other tools
+
+JScan documents a [radio region conversion](https://jscan-docs.readthedocs.io/en/latest/general/radio.html) for Panasonic and Delphi radios in Stellantis cars, marked as work in progress. It says that the needs differ by year and model, and has a step for missing sound. It does not state the FM step that results.
