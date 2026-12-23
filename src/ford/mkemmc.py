@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the SYNC 3 eMMC image from the stock files of an update package.
 
-    mkemmc.py PACKAGE_DIR OUTPUT [--size GIB] [--images DIR]
+    mkemmc.py PACKAGE_DIR OUTPUT [--size GIB]
 
 PACKAGE_DIR holds MLO, QNX-IFS and apps.img (or apps/apps.img, or apps.tar.gz
 with apps.img in it). They go into the image unchanged. The layout is the one
@@ -98,6 +98,10 @@ def qnx6_empty(size, inodes):
     bitmap_node, bitmap_blocks = node((blocks + 7) // 8)
     inode_node, inode_blocks = node(inodes * 128)
     empty = (0, [NONE] * 16, 0)
+    # QNX6 flips between two copies of bitmap and inode table: every other block
+    # lies behind the space for both (fs-qnx6.so calls the file system corrupted
+    # otherwise), and the space counts as used
+    allocate(used)
     root_block, boot_block = allocate(2)
 
     def entry(inode, name):
@@ -121,7 +125,7 @@ def qnx6_empty(size, inodes):
     for i, block in enumerate(bitmap_blocks[:used // 8 // bs + 1]):
         put(block, bytes(bitmap[i * bs:(i + 1) * bs]).ljust(bs, b'\0'))
     tail = len(bitmap_blocks) - 1
-    put(bitmap_blocks[tail], bytes(bitmap[tail * bs:]).ljust(bs, b'\0'))
+    put(bitmap_blocks[tail], bytes(bitmap[tail * bs:]).ljust(bs, b'\xff'))
 
     volume = os.urandom(16)
     sb2 = QNX6_HEAD + blocks * bs
