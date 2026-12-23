@@ -53,7 +53,7 @@ What is sourced: a [CyanLabs guide](https://community.cyanlabs.net/t/installatio
 | APIM (7D0) | 7D0-02-01 | Country code |
 | ACM (727) | 727-04-01 | Tuner region: 0 North America, 1 GCC, 2 Japan, 3 Europe, 4 Asia Pacific |
 
-Since the tuner is in the ACM, the ACM field is the likely one for the FM step. The former instruction here, to change only 7D0-02-01 and get 100 kHz steps, 50 µs and RDS, is unverified. [RESEARCH.md](../../RESEARCH.md) says that the ACM change loses RDS; that has no source either. Save the as-built data before any change.
+Since the tuner is in the ACM, the ACM field is the likely one for the FM step. The former instruction here, to change only 7D0-02-01 and get 100 kHz steps, 50 µs and RDS, is unverified. An earlier research note (since removed) says that the ACM change loses RDS; that has no source either. Save the as-built data before any change.
 
 **Alternative:** flashing EU firmware with Syn3 Updater. That this changes FM is unverified: the APIM firmware does not contain the tuner.
 

@@ -1,6 +1,6 @@
 # VW / Audi / Skoda — MIB2 / MIB3
 
-> **Unverified page.** MIB2 and MIB3 come from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess. The MIB2 processor is inconsistent: "Jacinto 5e" and "DRA724" are different TI families, and [RESEARCH.md](../../RESEARCH.md) gives DRA623 with a Cortex-A8.
+> **Unverified page.** MIB2 and MIB3 come from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess. The MIB2 processor is inconsistent: "Jacinto 5e" and "DRA724" are different TI families, and an earlier research note (since removed) gives DRA623 with a Cortex-A8.
 
 ## Variants
 

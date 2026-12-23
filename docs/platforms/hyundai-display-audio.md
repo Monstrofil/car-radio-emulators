@@ -1,6 +1,6 @@
 # Hyundai / Kia Display Audio
 
-> **Unverified page.** Gen5W and ccNC come from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess. For the ccNC, [RESEARCH.md](../../RESEARCH.md) names another possible SoC (NVIDIA Tegra X2, unconfirmed).
+> **Unverified page.** Gen5W and ccNC come from early web research. No firmware of these units was examined and no source is cited, so read every chip, memory, display and radio value as a lead, not a fact. The FM tuner in particular is given as NXP TEF66xx on nearly every page of the early research, which looks like a repeated guess. For the ccNC, an earlier research note (since removed) names another possible SoC (NVIDIA Tegra X2, unconfirmed).
 
 ## Variants
 

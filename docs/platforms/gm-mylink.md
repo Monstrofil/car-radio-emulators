@@ -54,7 +54,7 @@
 
 ## FM Region Fix
 
-**No known FM region fix for any GM platform** (nothing found in early research; [RESEARCH.md](../../RESEARCH.md) says that a dealer tool can do it, also without a source).
+**No known FM region fix for any GM platform** (nothing found in early research; an earlier research note (since removed) says that a dealer tool can do it, also without a source).
 
 GM systems have no documented region coding path, no community tools, and no known workaround for US→EU FM band conversion.
 
