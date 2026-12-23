@@ -113,6 +113,20 @@ static bool derivative(const Insn *in)
     return false;
 }
 
+/* The constants from 56 on are not numbers: their sign is anybody's guess */
+static bool no_number(const Insn *in)
+{
+    for (int s = 0; s < 3; s++) {
+        const Operand *o = &in->part[0].src[s];
+
+        if (o->bank == USSE_CONSTANT && o->num >= 56 &&
+            (o->type == T_F32 || o->type == T_F16)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool close_to(uint32_t a, uint32_t b, Type t)
 {
     if (t == T_F16) {
@@ -210,7 +224,7 @@ static int compare(const char *name, unsigned number, bool random_format)
     if ((random_format && strcmp(name, usse_format_name[in->format])) ||
         in->kind == K_SAMPLE || derivative(in) ||
         /* the test of a result that is not exact may go either way */
-        (approximate(in) && in->kind != K_FLOAT) ||
+        (in->kind != K_FLOAT && (approximate(in) || no_number(in))) ||
         !usse_emit(&config, &p, true, &words, &count, &used, &e)) {
         usse_unload(&p);
         return SKIPPED;
