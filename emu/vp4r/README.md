@@ -60,8 +60,12 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 
 - **The picture stops at the boot splash.** The GPU stand-in draws the splash
   (flag, logo, disclaimer, "Loading...") and does the transfer queue; the HMI's
-  renders complete without drawing. No touch. See
-  [docs/graphics.md](docs/graphics.md).
+  renders complete without drawing. See [docs/graphics.md](docs/graphics.md).
+- **The HMI does not react to touches.** They arrive: `screen` delivers them to
+  the `HMI_main` window. `GtfStatic`'s main thread is blocked in a call to
+  `screen` (its buffer thread logs `PVRSRVModifyCompleteSyncOps: Bad
+  Synchronisation State` against the GPU stand-in), so the disclaimer's ACCEPT
+  button cannot be pressed yet. See [Touch](#touch).
 - **Secure storage cannot be decrypted.** Its keys are wrapped with a key fused
   into the unit's processor and used only by the secure world, which here answers
   every call with success and does nothing. `vs_can`, `Positioning.exe`,
@@ -129,6 +133,8 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
 | `guest/boot.py` | runs in the sandbox: disks, QEMU command line, smoke test |
+| `machine/vp4r_touch.c` | the touch panel controller, fed by QEMU's pointer |
+| `guest/tap.py` | `vp4r-vm tap` |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word
@@ -203,6 +209,28 @@ In the guest, `ax0` belongs to the second stack: `SOCK=/alt ifconfig ax0`.
 Measured on an idle host, 2026-12-23: `run --net` answered SSH in 12 of 12 boots,
 20 to 33 s after the start.
 
+## Touch
+
+The panel's controller is an Atmel maXTouch at address `0x4a` on I2C5
+(`/dev/pasi2c4`), with its interrupt line on GPIO3 pin 9 (vector 1073). The
+model (`machine/vp4r_touch.c`, facts in
+`docs/touch-controller.md`) takes QEMU's pointer, one
+finger:
+
+```sh
+./vp4r-vm tap 512 600            # pixels of the VM's picture, of a running VM
+./vp4r-vm tap 512 600 --hold 1.5 # a long press
+./vp4r-vm run --vnc              # the left mouse button is the finger
+```
+
+QMP `input-send-event` works the same way, and so do the monitor's `mouse_move`
+(relative, in sensor units of 1024x768) and `mouse_button`. `run` serves QMP for
+`tap` on a socket inside the sandbox.
+
+The guest side to look at is `screen`'s own view over SSH:
+`cat /dev/screen/<pid of GtfStatic>/win-*/win-*` counts the input events of the
+HMI's window in `metrics.total.events`, two per tap.
+
 ## Bluetooth
 
 The radio's Bluetooth chip (Qualcomm ROME family, as in the QCA6174) is
@@ -258,8 +286,8 @@ The details and their sources are in
   (reason `0x0e`). This is the stock policy, not a fault of the model:
   `nw_bluetooth` accepts a new phone only while its requested scan mode is
   "inquiry and page", and only the HMI's "add phone" request
-  (`SetDiscoveryModeRequest`) sets that. The HMI cannot be operated here (no
-  touch). Past that step, `nw_bluetooth` would also wait for the user to confirm
+  (`SetDiscoveryModeRequest`) sets that. The HMI cannot be operated here yet
+  ([Touch](#touch)). Past that step, `nw_bluetooth` would also wait for the user to confirm
   the pairing code, and rejects it after about 30 s.
 - With `--rh850=--no-startup` the radio never gets past waiting for its
   companion controller, and `nw_bluetooth` does not take these decisions. The

@@ -8,7 +8,7 @@ unmodified image.
 | 1. DISPC scanout, console, VNC | done: test picture (`vp4r-vm test`), VNC handshake, and the splash below |
 | 2. SGX init, `screen` stays up | done |
 | 3. 3D rendering | partly: transfer queue and the boot splash's textured rectangles. Nothing else is drawn |
-| 4. Touch | not started |
+| 4. Touch | the controller is modelled and `screen` delivers touches to the HMI's window; the HMI does not process them (below) |
 
 **What is on the screen.** Two to four minutes into `vp4r-vm run` the unmodified
 firmware's boot splash appears complete: the chequered flag, the Uconnect logo,
@@ -279,13 +279,9 @@ decoder matches the SGX544 code here is unchecked.
 
 ## Next steps
 
-1. Finish the above: verify the new render path, then get the first HMI screen.
-2. Replace the splash's assumed vertex mapping by reading the matrices.
-3. Perspective, depth and arbitrary blend states (the navigation map and
+1. Replace the splash's assumed vertex mapping by reading the matrices.
+2. Perspective, depth and arbitrary blend states (the navigation map and
    animations will need them).
-4. Touch: `graphics_5s.conf` configures mtouch `atmel-vp4` (I2C address 0x4a on
-   `/dev/pasi2c4`, interrupt 1073, 1024x768). Model that controller on the I2C
-   bus and feed it from the QEMU pointer.
 
 ## Remaining effort
 

@@ -29,6 +29,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
                                       boot to the system manager, then discard
+       vp4r-vm tap X Y [--hold S]     touch the screen of a running VM, in the
+                                      pixels of its picture
        vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
        vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
                                       /tmp (sockets), /work (logs) and /src (QEMU)
@@ -158,6 +160,7 @@ case "$command" in
     run) enter python3 /vm/guest/boot.py "$@" ;;
     test) enter python3 /vm/guest/boot.py --test "$@" ;;
     exec) enter "$@" ;;
+    tap) enter python3 /vm/guest/tap.py "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
     reset) rm -f "$disks/state.qcow2" ;;
     -h|--help) usage 0 ;;

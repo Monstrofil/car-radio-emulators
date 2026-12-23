@@ -35,6 +35,7 @@ UNIT_IDENTITY = "/unit/die-id"
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
+INPUT_QMP = "/tmp/input-qmp"      # for tap.py, while `run` is running
 DISK_SIZE = "32G"           # the emulated eMMC needs a power of two
 TEST_TIMEOUT = 420
 # --net: a USB Ethernet adapter on the first controller, behind QEMU user
@@ -509,7 +510,8 @@ def main():
             sys.exit(run_test(command, args.shell, args.net, rh850_options))
     command += ["-chardev", "stdio,id=con,mux=on,signal=off,"
                             "logfile=/work/console.log",
-                "-serial", "chardev:con", "-mon", "chardev=con"]
+                "-serial", "chardev:con", "-mon", "chardev=con",
+                "-qmp", "unix:%s,server=on,wait=off" % INPUT_QMP]
     command += start_companions(rh850_options)
     os.execvp(command[0], command)
 

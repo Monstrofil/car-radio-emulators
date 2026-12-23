@@ -36,6 +36,8 @@
 #include "rh850_spi.h"
 #include "vp4r_bootrom.h"
 #include "vp4r_usb.h"
+#include "hw/i2c/i2c.h"
+#include "vp4r_touch.h"
 
 #define TYPE_VP4R_MACHINE MACHINE_TYPE_NAME("vp4r")
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
@@ -43,6 +45,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
 #define VP4R_CPUS          2
 #define VP4R_NUM_IRQ       192          /* 160 shared + 32 private */
 #define EDMA_IRQ           49           /* routed by the crossbar at boot */
+#define TOUCH_I2C          4            /* index of I2C5, the guest's pasi2c4 */
+#define TOUCH_GPIO         2            /* index of GPIO3, the CHG line */
+#define TOUCH_PIN          9
 #define BOOTROM_BASE       0x40000000
 #define BOOTROM_SIZE       0x1000
 #define OCMC_BASE          0x40300000
@@ -210,6 +215,7 @@ static void vp4r_init(MachineState *machine)
     MemoryRegion *rom = g_new(MemoryRegion, 1), *ocmc = g_new(MemoryRegion, 1);
     MemoryRegion *tiler = g_new(MemoryRegion, 1);
     DeviceState *regs, *mp;
+    DeviceState *gpio[ARRAY_SIZE(vp4r_gpio)], *i2c[ARRAY_SIZE(vp4r_i2c)];
     BlockBackend *emmc = NULL;
 
     if (machine->ram_size != 2 * GiB) {
@@ -304,6 +310,8 @@ static void vp4r_init(MachineState *machine)
     for (int i = 0; i < ARRAY_SIZE(vp4r_gpio); i++) {
         DeviceState *dev = qdev_new(TYPE_DRA7_GPIO);
 
+        gpio[i] = dev;
+
         qdev_prop_set_uint32(dev, "straps", i == 3 ? s->boot_mode << 3 : 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, vp4r_gpio[i].base);
@@ -311,9 +319,11 @@ static void vp4r_init(MachineState *machine)
                            qdev_get_gpio_in(mp, vp4r_gpio[i].spi));
     }
     for (int i = 0; i < ARRAY_SIZE(vp4r_i2c); i++) {
-        vp4r_create(TYPE_DRA7_I2C, vp4r_i2c[i].base,
-                    qdev_get_gpio_in(mp, vp4r_i2c[i].spi));
+        i2c[i] = vp4r_create(TYPE_DRA7_I2C, vp4r_i2c[i].base,
+                             qdev_get_gpio_in(mp, vp4r_i2c[i].spi));
     }
+    vp4r_touch_create(I2C_BUS(qdev_get_child_bus(i2c[TOUCH_I2C], "i2c")),
+                      qdev_get_gpio_in(gpio[TOUCH_GPIO], TOUCH_PIN));
     for (int i = 0; i < ARRAY_SIZE(vp4r_timer); i++) {
         vp4r_create(TYPE_DRA7_TIMER, vp4r_timer[i].base,
                     qdev_get_gpio_in(mp, vp4r_timer[i].spi));
