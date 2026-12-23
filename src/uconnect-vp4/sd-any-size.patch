@@ -1,0 +1,13 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2754,7 +2754,9 @@
+         }
+ 
+         blk_size = blk_getlength(sd->blk);
+-        if (blk_size > 0 && !is_power_of_2(blk_size)) {
++        /* SD_ANY_SIZE: real cards are odd sizes; above 2 GiB the CSD counts units of 512 KiB */
++        if (blk_size > 0 && !is_power_of_2(blk_size) &&
++            !(blk_size > SDSC_MAX_CAPACITY && QEMU_IS_ALIGNED(blk_size, 512 * KiB))) {
+             int64_t blk_size_aligned = pow2ceil(blk_size);
+             char *blk_size_str;
+ 

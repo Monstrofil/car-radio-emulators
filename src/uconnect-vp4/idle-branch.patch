@@ -1,0 +1,19 @@
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6602,6 +6602,16 @@
+ 
+ static bool trans_B(DisasContext *s, arg_i *a)
+ {
++    /*
++     * IDLE_BRANCH: only an interrupt leaves an unconditional branch to itself. The QNX kernel idles in
++     * one, without WFI. Halt the CPU there as WFI does, with the PC still at the branch.
++     */
++    if (jmp_diff(s, a->imm) == 0 && !s->condjmp && !s->condexec_mask && !IS_USER(s) &&
++        !arm_dc_feature(s, ARM_FEATURE_M)) {
++        gen_update_pc(s, 0);
++        s->base.is_jmp = DISAS_WFI;
++        return true;
++    }
+     gen_jmp(s, jmp_diff(s, a->imm));
+     return true;
+ }

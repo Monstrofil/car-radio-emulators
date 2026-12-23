@@ -14,6 +14,9 @@ etc/*_postinstall.txt / *_preinstall.txt lists of the update package:
 A cell is 64 heads x 32 sectors = 1 MiB. Each filesystem is made only as large as its content
 needs plus --slack; the partition around it keeps the real size, with the second superblock in its
 last 4 KiB, where fs-qnx6.so looks for it.
+
+The size of the card matters: antiReadDisturbService reads one sector every 86400 / (sectors / 365)
+seconds, in integers. Above 15.04 GiB that is 0, and it reads without a pause.
 """
 import argparse
 import os
@@ -25,7 +28,7 @@ from pathlib import Path
 
 CELL = 2048                                     # sectors
 CLUSTER = 65536
-CARD = 16 << 30
+CARD = 15007 << 20                              # the Micron part; the SanDisk one is 15187 (mmc.sh)
 
 
 def tree_size(p: Path) -> int:
