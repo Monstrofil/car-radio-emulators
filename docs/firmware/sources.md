@@ -1,5 +1,11 @@
 # Firmware Sources
 
+## Detailed Firmware Guides
+
+- [Ford SYNC 3 — Firmware & Syn3 Updater](ford-sync3-firmware.md) — download links, checksums, cross-region flashing
+- [Mazda Connect CMU v1 — v74 Firmware](mazda-connect-firmware.md) — direct download URL from Mazda S3, SHA-256, full procedure
+- [Stellantis Uconnect — Firmware Updates](stellantis-uconnect-firmware.md) — UC5 U33.43, UC4 23.04.17.01, TSB details
+
 ## Official
 
 | Platform | Source | URL | Update Method |
