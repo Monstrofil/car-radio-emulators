@@ -72,10 +72,12 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   `nw_phone_book` never do and log an error on every boot; that is how the
   firmware is written. See
   [docs/secure-storage.md](docs/secure-storage.md).
-- **Navigation does not start.** Its core stalls and its own 120 s watchdog aborts
-  it, four times; then the system manager logs "System will reset", but in a
-  14-minute boot no request reached the RH850. Not caused by secure storage. See
-  [the findings](docs/secure-storage-interface.md#the-navigation-watchdog).
+- **The navigation map stays black.** The navigation starts and draws, but with
+  shader programs that the GPU stand-in does not know, see
+  [the list](docs/graphics.md#programs-the-navigation-needs).
+- **An "App Update Failed" window appears** some minutes into the boot and can come
+  back; Cancel closes it. The app manager reports an internal error for two of
+  the apps it installs on every start; not looked into.
 - **QEMU itself aborts in some cold boots** (2 of 11 so far), after about 20 s, with
   an assertion in its own page table walk (`S1_ptw_translate`, `target/arm/ptw.c`).
   The same disk boots the next time; the cause is not known.
@@ -104,18 +106,17 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; three images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
-| Navigation | gets past secure storage; the HMI shows its loading page | its core stalls after the phase "Startup" and its 120 s watchdog aborts it; cause unknown |
+| Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open | the map: its shader programs. No GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Others | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
 
 Suggested order:
 
-1. Find out what the navigation core waits for.
+1. Run shader programs instead of recognising them, for the navigation map.
 2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
-3. Shader programs beyond the recognised ones, for the navigation map.
 
 How secure storage works: `docs/secure-storage.md`.
 

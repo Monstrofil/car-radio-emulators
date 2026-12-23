@@ -235,7 +235,7 @@ the picture, never decoded from its instructions.
 Seen but not drawn: vertex program 0x3e21e14b (stride 8, once, in the render
 context with the offscreen texture).
 
-The vertex program of the splash and the HMI (0xe2ba14a5) is recognised by its data: stride 0x4c,
+The vertex program of the splash and the HMI (0x256af8ae) is recognised by its data: stride 0x4c,
 constants word 2 = 2/255, translation in words 56 and 57, mapping
 `((x + tx) * 3/2, (y + ty) * 2)`. **Assumed**: that matrix layout is not
 recovered; with it all rectangles are as large as their textures.
@@ -315,11 +315,29 @@ decoder matches the SGX544 code here is unchecked.
 
 - A composite of `screen` (first word 0x04002404) had no recognised source, once; not
   in four other logged runs. Its target was not on the display.
-- The driver's seat symbol on the Controls page has a doubled row of pixels at its
-  top left. Not compared with its file.
+- The driver's seat symbol on the Controls page has a doubled row of pixels. The
+  HMI draws `Control/HEAT_OFF_LeftBig.png`, 92x99, into 92x100 pixels; with the
+  nearest texel one row must appear twice, and all 9200 pixels are as expected. The
+  stretching is the firmware's, the hard edge is ours if the texture asks for
+  linear filtering: that field is not decoded.
+
+Not a fault: the icons without a name on the Apps page in the first minutes are
+the firmware's placeholder `Applications/defaultIcon.png` (identical). The app
+manager fills in the real ones later ("Backup Cam" and "Media").
+
+## Programs the navigation needs
+
+Vertex programs that are logged as not recognised with the Nav page open, with the
+stride of their vertices, most frequent first: ca82fd4a (10), 93ce2e09 (22),
+a310c420 (22), 2f5c2495 (6), a2bb1ebd (18), 14132639 (10), 61c1a1b7 (10), 5580efc0
+(22), ae61e39f (22), a0a62598 (16), 69b81d77 (16), and once per boot 3e21e14b (8), in
+another render context. Lines with e2ba14a5 and strides 18, 28 and 36 are draws
+whose program was not found: that is the hash of 24 zero bytes. Fragment programs
+are not listed, a draw stops at its vertex program. Beside them there are transfers
+from a source that is not recognised and a twiddled one of 256x64.
 
 ## Next steps
 
-1. Replace the assumed vertex mapping (0xe2ba14a5) by reading the matrices.
+1. Replace the assumed vertex mapping (0x256af8ae) by reading the matrices.
 2. Perspective, depth and arbitrary blend states: the navigation map needs them.
    A USSE/PDS interpreter would replace the table of recognised programs.
