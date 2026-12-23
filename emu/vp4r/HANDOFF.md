@@ -9,8 +9,11 @@ branches and suggested order). Findings are in [docs/](docs/).
 
 ## Set up
 
-Built and tested on Ubuntu 22.04 (x86-64, WSL 2) with Python 3.10, without root
-or Docker. Other systems are untested. KVM is not used.
+Built and tested on Ubuntu 22.04 (WSL 2, Python 3.10, as a normal user) and Ubuntu
+24.04 (Python 3.12, as root), x86-64, without Docker. Other systems are untested.
+A C compiler, `pkg-config`, `libglib2.0-dev`, `rsync`, `curl` and `patch` must be
+installed; the rest is fetched into `~/.cache/vp4r-vm` (`VP4R_VM_HOME`). KVM is not
+used. A container or policy that forbids user namespaces stops `bwrap`.
 
 ```sh
 git clone -b qemu-vm https://github.com/Monstrofil/car-radio-emulators.git
