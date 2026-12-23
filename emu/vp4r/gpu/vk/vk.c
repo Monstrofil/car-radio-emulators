@@ -790,7 +790,7 @@ Vk *vk_new(SgxDevice device, bool validation, const char *cache_file,
     VkFenceCreateInfo fence = {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
     };
-    Features have;
+    Features have = { 0 };
 
     if (!vk) {
         return NULL;
@@ -1507,20 +1507,13 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
         [PRIM_FAN] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
     };
     VkDescriptorBufferInfo buffers[3] = {
-        buffer_info(c, d->vertex_secondary), buffer_info(c, d->primary),
-        buffer_info(c, d->fragment_secondary),
+        [USSE_BINDING_VERTEX_SECONDARY] = buffer_info(c, d->vertex_secondary),
+        [USSE_BINDING_VERTEX_PRIMARY] = buffer_info(c, d->primary),
+        [USSE_BINDING_FRAGMENT_SECONDARY] =
+            buffer_info(c, d->fragment_secondary),
     }, indices = buffer_info(c, d->indices);
     VkDescriptorImageInfo images[USSE_MAX_TEXTURES];
-    VkWriteDescriptorSet write[2] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-          .descriptorCount = 3,
-          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-          .pBufferInfo = buffers },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-          .descriptorCount = d->textures,
-          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          .pImageInfo = images },
-    };
+    VkWriteDescriptorSet write[4];
     VkCommandBuffer commands = c->commands;
     VkPipeline pipeline = find_pipeline(vk, d, topologies[d->primitive]);
     VkDescriptorSet sets[2];
@@ -1530,10 +1523,25 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
     if (!pipeline || vk->lost) {
         return false;
     }
-    sets[0] = write[0].dstSet = descriptor_set(vk, c, USSE_SET_REGISTERS);
-    sets[1] = write[1].dstSet = descriptor_set(vk, c, USSE_SET_TEXTURES);
+    sets[USSE_SET_REGISTERS] = descriptor_set(vk, c, USSE_SET_REGISTERS);
+    sets[USSE_SET_TEXTURES] = descriptor_set(vk, c, USSE_SET_TEXTURES);
     if (!sets[0] || !sets[1]) {
         return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        bool texture = i == 3;
+
+        write[i] = (VkWriteDescriptorSet) {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets[texture ? USSE_SET_TEXTURES : USSE_SET_REGISTERS],
+            .dstBinding = texture ? 0 : i,
+            .descriptorCount = texture ? d->textures : 1,
+            .descriptorType = texture ?
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = texture ? NULL : &buffers[i],
+            .pImageInfo = images,
+        };
     }
     for (unsigned i = 0; i < d->textures; i++) {
         images[i] = (VkDescriptorImageInfo) {
@@ -1544,7 +1552,7 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
             return false;
         }
     }
-    vk->UpdateDescriptorSets(vk->device, d->textures ? 2 : 1, write, 0, NULL);
+    vk->UpdateDescriptorSets(vk->device, d->textures ? 4 : 3, write, 0, NULL);
     vk->CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vk->CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               vk->layout, 0, 2, sets, 0, NULL);

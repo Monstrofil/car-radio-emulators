@@ -311,23 +311,21 @@ static uint32_t pds_operand(const Pds *p, uint32_t insn, unsigned which)
 {
     unsigned sel = (insn >> (10 - 2 * which)) & 3;
     unsigned pair = sel & 2 ? ((insn >> 12) & 0x3f) * 4 + 2 :
-                              ((insn >> 18) & 0xff) * 4;
+                              ((insn >> 18) & 0x3f) * 4;
 
     return pds_data(p, pair + (sel & 1));
 }
 
-static void pds_unknown(Front *f, const char *what, uint32_t reference,
-                        const Pds *p, unsigned at)
+static void pds_unknown(Front *f, const char *what, const Pds *p, unsigned at)
 {
     front_say(f, SGX_UNKNOWN, "%s: instruction %08x (word %u after %u words "
               "of data)", what, p->w[at], at - p->data, p->data);
-    (void)reference;
 }
 
 /* words of a copy, and the register they go to */
 static void dma(uint32_t control, unsigned *words, unsigned *to)
 {
-    *words = ((control & 15) + 1) * (((control >> 4) & 15) + 1);
+    *words = (control & 0xff) + 1;
     *to = (control >> 8) & 0xffff;
 }
 
@@ -351,7 +349,7 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
         uint32_t insn = pds.w[i], w = pds_operand(&pds, insn, 0);
 
         if (!PDS_IS_MOVE(insn)) {
-            pds_unknown(f, "fragment PDS program", reference, &pds, i);
+            pds_unknown(f, "fragment PDS program", &pds, i);
             return false;
         }
         switch (insn & 15) {
@@ -408,14 +406,14 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
         case PDS_DOUTT: {
             /* two pairs of words: the first is chosen by bits 11:10 */
             unsigned first = (insn >> 11) & 1;
-            unsigned a = ((insn >> 18) & 0xff) * 4;
+            unsigned a = ((insn >> 18) & 0x3f) * 4;
             unsigned b = ((insn >> 12) & 0x3f) * 4 + 2;
             unsigned at0 = first ? b : a, at2 = first ? a : b;
             unsigned convert = (insn >> 4) & 3;
 
             if (waiting < 0 || p->textures == MAX_UNITS || convert == 1 ||
                 (insn & 0x7c0)) {
-                pds_unknown(f, "fragment PDS program", reference, &pds, i);
+                pds_unknown(f, "fragment PDS program", &pds, i);
                 return false;
             }
             p->input[waiting].unit = p->textures;
@@ -430,7 +428,7 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
             continue;
         }
         default:
-            pds_unknown(f, "fragment PDS program", reference, &pds, i);
+            pds_unknown(f, "fragment PDS program", &pds, i);
             return false;
         }
     }
@@ -474,7 +472,7 @@ bool front_constants(Front *f, uint32_t reference, Constants *c)
         } else if (PDS_IS_MOVE(insn) && (insn & 15) == PDS_DOUTU && !c->code) {
             c->code = front_code(f, w, &c->code_base);
         } else {
-            pds_unknown(f, "constants PDS program", reference, &pds, i);
+            pds_unknown(f, "constants PDS program", &pds, i);
             return false;
         }
     }
@@ -507,10 +505,14 @@ bool front_vertex_program(Front *f, uint32_t reference, unsigned data_words,
     }
     for (unsigned i = pds.data; i < pds.words - 1; i++) {
         uint32_t insn = pds.w[i];
-        /* words of the second bank, counted through */
+        /* twice the number of a word of the second bank, counted through */
         unsigned n = FETCH_FIELD(insn);
-        uint32_t factor = pds_data(&pds, n / 2 * 4 + 2 + n % 2);
+        uint32_t factor = pds_data(&pds, n / 4 * 4 + 2 + n / 2 % 2);
 
+        if ((FETCH_IS_MUL(insn) || FETCH_IS_MUL_SHIFTED(insn)) && n % 2) {
+            pds_unknown(f, "vertex PDS program", &pds, i);
+            return false;
+        }
         if (FETCH_IS_MUL(insn)) {
             stride = factor;
             constant = insn & FETCH_INSTANCE;   /* there is one instance */
@@ -519,7 +521,7 @@ bool front_vertex_program(Front *f, uint32_t reference, unsigned data_words,
             shifted = true;
             zero = (insn & FETCH_SHIFT_INSTANCE) || n == 31;
             if (!zero && n) {
-                pds_unknown(f, "vertex PDS program", reference, &pds, i);
+                pds_unknown(f, "vertex PDS program", &pds, i);
                 return false;
             }
         } else if (FETCH_IS_MUL_SHIFTED(insn) && shifted) {
@@ -547,7 +549,7 @@ bool front_vertex_program(Front *f, uint32_t reference, unsigned data_words,
         } else if (PDS_IS_LAST_MOVE(insn)) {
             p->code = front_code(f, pds_operand(&pds, insn, 0), &p->code_base);
         } else {
-            pds_unknown(f, "vertex PDS program", reference, &pds, i);
+            pds_unknown(f, "vertex PDS program", &pds, i);
             return false;
         }
     }
@@ -847,7 +849,7 @@ static bool transfer_object(Front *f, uint32_t address, TransferObject *o)
 
     if (!front_read(f, address, w, sizeof(w)) ||
         !front_words(f, address, w, TRANSFER_WORDS, "transfer") ||
-        w[0] >> 24 != 0x0f || (w[1] & 0x1ffff) != 0xe000 ||
+        w[0] >> 24 != 0x0f || (w[1] & 0xffff) != 0xe000 ||
         PDS_WORDS(w[2]) == 0 || (w[2] & 0x07000000) != 0x07000000 ||
         !front_read(f, PDS_ADDRESS(w[2]), &doutu, 4)) {
         return false;

@@ -44,7 +44,8 @@ uint32_t front_code(const Front *f, uint32_t doutu, uint32_t *code_base);
 /* ---- textures and targets ---- */
 
 typedef enum {
-    LAYOUT_TWIDDLED, LAYOUT_CUBE, LAYOUT_LINEAR, LAYOUT_TILED, LAYOUT_STRIDED,
+    LAYOUT_TWIDDLED = 0, LAYOUT_CUBE = 2, LAYOUT_LINEAR = 3, LAYOUT_TILED = 4,
+    LAYOUT_STRIDED = 6,         /* bits 31:29 of the second word */
 } Layout;
 
 typedef struct {

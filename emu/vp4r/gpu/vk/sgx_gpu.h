@@ -46,6 +46,11 @@ typedef struct {
     bool (*run_secondary)(void *opaque, uint32_t address, uint32_t code_base,
                           UsseRead read, void *read_opaque, uint32_t *sa,
                           unsigned words, UsseError *error);
+    /* one vertex: "out" gets the output registers */
+    bool (*run_vertex)(void *opaque, uint32_t address, uint32_t code_base,
+                       UsseRead read, void *read_opaque, uint32_t *pa,
+                       unsigned pa_words, uint32_t *sa, unsigned sa_words,
+                       uint32_t *out, UsseError *error);
 } SgxCompiler;
 
 typedef enum {
