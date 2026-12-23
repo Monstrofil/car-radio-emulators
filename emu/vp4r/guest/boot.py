@@ -357,10 +357,10 @@ def run_resume_test(command, shell, rh850_options):
     return 1 if failed else 0
 
 
-def log_contains(path, pattern):
+def log_contains(path, pattern, times=1):
     try:
         with open(path, errors="replace") as log:
-            return any(re.search(pattern, line) for line in log)
+            return sum(bool(re.search(pattern, line)) for line in log) >= times
     except OSError as error:
         if error.errno != errno.ENODATA:
             raise
@@ -372,7 +372,13 @@ def render_kicked():
 
 
 def splash_drawn():
-    return log_contains("/work/devices.log", "^sgx: quad ")
+    return log_contains("/work/devices.log", "^sgx: draw 480819a7")
+
+
+def hmi_goes_on():
+    # every scene starts with a clear; the client stops after three if the GPU
+    # does not give its render structures back
+    return log_contains("/work/devices.log", "^sgx: draw c23f61be", 8)
 
 
 def heartbeat_answered():
@@ -440,7 +446,8 @@ def run_test(command, shell, net, rh850_options):
         for name, reached in (("Bluetooth chip init", bt_boot.chip_initialised),
                               ("RH850 heartbeat answered", heartbeat_answered),
                               ("GPU takes render kicks", render_kicked),
-                              ("boot splash drawn", splash_drawn)):
+                              ("boot splash drawn", splash_drawn),
+                              ("HMI goes on drawing", hmi_goes_on)):
             if failed:
                 break
             while not reached():
