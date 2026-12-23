@@ -11,6 +11,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/cutils.h"
 #include "qemu/main-loop.h"
 #include "exec/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -89,6 +90,7 @@
 #define TRANSFER_STATUS         0x100
 
 #define SYNC_OBJECT_SIZE      24
+#define MAX_WAITING           16        /* contexts with a command held back */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rSgxState, VP4R_SGX)
 
@@ -100,6 +102,8 @@ struct Vp4rSgxState {
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
     uint32_t client_pd;                 /* of the command being run */
+    /* hardware contexts whose next command waits for a sync object */
+    uint32_t waiting[MAX_WAITING], waiting_kick[MAX_WAITING];
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
@@ -124,7 +128,10 @@ bool vp4r_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa)
     return true;
 }
 
-/* {address, PTE, 4096 bytes} for every page mapped by directory pd */
+/*
+ * {address, PTE, 4096 bytes} for every page mapped by directory pd; for a page
+ * of zeros the address has bit 0 set and the bytes are left out.
+ */
 static void sgx_capture_space(FILE *f, uint32_t pd)
 {
     g_autofree uint8_t *page = g_malloc(4096);
@@ -137,17 +144,23 @@ static void sgx_capture_space(FILE *f, uint32_t pd)
             uint32_t head[2] = { i << 22 | j << 12, pte };
 
             if (pte & 1) {
+                bool zero;
+
                 address_space_read(&address_space_memory, pte & ~0xfffu,
                                    MEMTXATTRS_UNSPECIFIED, page, 4096);
+                zero = buffer_is_zero(page, 4096);
+                head[0] |= zero;        /* most pages are: no bytes follow */
                 fwrite(head, 4, 2, f);
-                fwrite(page, 1, 4096, f);
+                if (!zero) {
+                    fwrite(page, 1, 4096, f);
+                }
             }
         }
     }
 }
 
 /*
- * With VP4R_SGX_CAPTURE=DIR, every command leaves cmdNN.bin with its eight
+ * With VP4R_SGX_CAPTURE=DIR, the first VP4R_SGX_CAPTURE_MAX (64) commands leave cmdNN.bin with its eight
  * words, the registers and the kernel address space, and for a render or
  * transfer kick cmdNN.client with the address space of the client, for offline
  * study. They hold firmware content: keep them out of the repository.
@@ -156,11 +169,12 @@ static void sgx_capture(Vp4rSgxState *s, const uint32_t cmd[8],
                         uint32_t client_pd)
 {
     const char *dir = getenv("VP4R_SGX_CAPTURE");
+    const char *max = getenv("VP4R_SGX_CAPTURE_MAX");
     g_autofree char *name = NULL;
     g_autofree char *client = NULL;
     FILE *f;
 
-    if (!dir || s->captures >= 64) {
+    if (!dir || s->captures >= (max ? strtoul(max, NULL, 0) : 64)) {
         return;
     }
     name = g_strdup_printf("%s/cmd%02u.bin", dir, s->captures);
@@ -282,6 +296,38 @@ static void sgx_complete(Vp4rSgxState *s, uint32_t address, uint32_t pending)
     }
 }
 
+/*
+ * A command runs only when what it depends on is over: the completion counter
+ * at "address" has reached "value". Completing a command early would move a
+ * counter past an operation the CPU still holds (a window system posting a
+ * buffer), which the driver reports as a bad synchronisation state and the
+ * window system then gives up posting.
+ */
+static bool sgx_reached(Vp4rSgxState *s, uint32_t address, uint32_t value)
+{
+    return !address || (int32_t)(sgx_ldl(s, address) - value) >= 0;
+}
+
+/* A source waits for the writes to it */
+static bool sgx_sync_read_ready(Vp4rSgxState *s, uint32_t va)
+{
+    return sgx_reached(s, sgx_ldl(s, va + 12), sgx_ldl(s, va + 8));
+}
+
+/* a destination for the writes and both kinds of reads */
+static bool sgx_sync_write_ready(Vp4rSgxState *s, uint32_t va)
+{
+    return sgx_sync_read_ready(s, va) &&
+           sgx_reached(s, sgx_ldl(s, va + 4), sgx_ldl(s, va)) &&
+           sgx_reached(s, sgx_ldl(s, va + 20), sgx_ldl(s, va + 16));
+}
+
+static bool sgx_sync_queue_ready(Vp4rSgxState *s, uint32_t va)
+{
+    return sgx_reached(s, sgx_ldl(s, va + 4), sgx_ldl(s, va)) &&
+           sgx_reached(s, sgx_ldl(s, va + 12), sgx_ldl(s, va + 8));
+}
+
 /* {address, value} pairs the driver wants written when the work is done */
 static void sgx_write_status(Vp4rSgxState *s, uint32_t va, unsigned count,
                              unsigned limit)
@@ -314,6 +360,35 @@ static void sgx_sync_queue_done(Vp4rSgxState *s, uint32_t va)
     sgx_complete(s, sgx_ldl(s, va + 12), sgx_ldl(s, va + 8));
 }
 
+static bool sgx_render_ready(Vp4rSgxState *s, uint32_t cmd)
+{
+    uint32_t shared = cmd + CMDTA_SHARED_OFFSET;
+    uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
+    uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
+
+    if (!sgx_sync_queue_ready(s, shared + CMDTA_TATQ_SYNCS) ||
+        !sgx_sync_queue_ready(s, shared + CMDTA_3DTQ_SYNCS) ||
+        !sgx_sync_write_ready(s, shared + CMDTA_TA3D_SYNC)) {
+        return false;
+    }
+    for (unsigned i = 0; i < MIN(sources, 32); i++) {
+        if (!sgx_sync_read_ready(s, shared + CMDTA_NUM_SRC_SYNCS + 4 +
+                                 i * SYNC_OBJECT_SIZE)) {
+            return false;
+        }
+    }
+    if (list) {
+        uint32_t count = sgx_ldl(s, list + 4);
+
+        for (unsigned i = 0; i < MIN(count, 8); i++) {
+            if (!sgx_sync_write_ready(s, list + 8 + i * SYNC_OBJECT_SIZE)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* A render command (SGXMKIF_CMDTA). */
 static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
 {
@@ -321,6 +396,9 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
     uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
 
+    if (!sgx_render_ready(s, cmd)) {
+        return 0;
+    }
     vp4r_sgx_render(s->client_pd, sgx_ldl(s, cmd + CMDTA_VDM_BASE),
                     sgx_ldl(s, sgx_ldl(s, cmd + CMDTA_3D_REGS) +
                             REGS3D_PIXEL_EVENT));
@@ -343,6 +421,24 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     return sgx_ldl(s, cmd);             /* ui32Size */
 }
 
+static bool sgx_transfer_ready(Vp4rSgxState *s, uint32_t cmd)
+{
+    uint32_t shared = cmd + TRANSFER_SHARED_OFFSET;
+    uint32_t sources = sgx_ldl(s, shared);
+
+    for (unsigned i = 0; i < MIN(sources, 8); i++) {
+        if (!sgx_sync_read_ready(s, shared + 4 + i * SYNC_OBJECT_SIZE)) {
+            return false;
+        }
+    }
+    if (sgx_ldl(s, shared + TRANSFER_NUM_DST_SYNCS) &&
+        !sgx_sync_write_ready(s, shared + TRANSFER_NUM_DST_SYNCS + 4)) {
+        return false;
+    }
+    return sgx_sync_queue_ready(s, shared + TRANSFER_TA_SYNCS) &&
+           sgx_sync_queue_ready(s, shared + TRANSFER_3D_SYNCS);
+}
+
 /* A transfer queue command (SGXMKIF_TRANSFERCMD). */
 static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
 {
@@ -350,6 +446,9 @@ static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
     uint32_t sources = sgx_ldl(s, shared);
     uint32_t dests = sgx_ldl(s, shared + TRANSFER_NUM_DST_SYNCS);
 
+    if (!sgx_transfer_ready(s, cmd)) {
+        return 0;
+    }
     vp4r_sgx_blit(s->client_pd, sgx_ldl(s, cmd),
                   sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT));
     for (unsigned i = 0; i < MIN(sources, 8); i++) {
@@ -366,20 +465,25 @@ static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
 }
 
 /*
- * A kick on a hardware render or transfer context: work through the commands
- * the client has queued in its circular buffer.
+ * Work through the commands a client has queued in the circular buffer of a
+ * hardware render or transfer context. False if the next one has to wait.
  */
-static void sgx_client_queue(Vp4rSgxState *s, uint32_t context,
-                             uint32_t (*run)(Vp4rSgxState *, uint32_t))
+static bool sgx_client_queue(Vp4rSgxState *s, uint32_t context, uint32_t kick,
+                             bool *worked)
 {
     uint32_t base = sgx_ldl(s, context + CONTEXT_CCB);
     uint32_t ctl = sgx_ldl(s, context + CONTEXT_CCB_CTL);
     uint32_t write = sgx_ldl(s, ctl), read = sgx_ldl(s, ctl + 4);
 
+    s->client_pd = sgx_ldl(s, context + CONTEXT_PD) & ~0xfffu;
     for (int n = 0; read != write && n < 256; n++) {
-        uint32_t size = run(s, base + read);
+        uint32_t size = kick == KICK_TRANSFER ? sgx_transfer(s, base + read)
+                                              : sgx_render(s, base + read);
 
-        if (!size || size > 0x1000) {
+        if (!size) {
+            return false;
+        }
+        if (size > 0x1000) {
             qemu_log_mask(LOG_GUEST_ERROR, "sgx: bad command size 0x%x\n",
                           size);
             read = write;
@@ -387,10 +491,57 @@ static void sgx_client_queue(Vp4rSgxState *s, uint32_t context,
             read = (read + size) & (CLIENT_CCB_SIZE - 1);
         }
         sgx_stl(s, ctl + 4, read);
+        *worked = true;
+    }
+    return true;
+}
+
+/* Keep a context whose command waits, or forget one that no longer does. */
+static void sgx_set_waiting(Vp4rSgxState *s, uint32_t context, uint32_t kick,
+                            bool waits)
+{
+    int slot = -1;
+
+    for (int i = 0; i < MAX_WAITING; i++) {
+        if (s->waiting[i] == context) {
+            slot = i;
+            break;
+        }
+        if (!s->waiting[i] && slot < 0) {
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        qemu_log_mask(LOG_UNIMP, "sgx: too many waiting contexts\n");
+    } else if (waits) {
+        if (s->waiting[slot] != context) {
+            qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
+        }
+        s->waiting[slot] = context;
+        s->waiting_kick[slot] = kick;
+    } else if (s->waiting[slot] == context) {
+        s->waiting[slot] = 0;
     }
 }
 
-static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8])
+static void sgx_run_context(Vp4rSgxState *s, uint32_t context, uint32_t kick,
+                            bool *worked)
+{
+    sgx_set_waiting(s, context, kick,
+                    !sgx_client_queue(s, context, kick, worked));
+}
+
+/* The driver kicks again (PROCESS_QUEUES) when the CPU has finished with one */
+static void sgx_retry_waiting(Vp4rSgxState *s, bool *worked)
+{
+    for (int i = 0; i < MAX_WAITING; i++) {
+        if (s->waiting[i]) {
+            sgx_run_context(s, s->waiting[i], s->waiting_kick[i], worked);
+        }
+    }
+}
+
+static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
 {
     uint32_t client_pd = 0;
 
@@ -400,17 +551,14 @@ static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8])
     if (cmd[0] == KICK_TRANSFER || cmd[0] == KICK_TA) {
         client_pd = sgx_ldl(s, cmd[3] + CONTEXT_PD) & ~0xfffu;
     }
-    s->client_pd = client_pd;
     sgx_capture(s, cmd, client_pd);
     switch (cmd[0]) {
     case KICK_GETMISCINFO:
         sgx_misc_info(s, cmd[3]);
         break;
     case KICK_TRANSFER:
-        sgx_client_queue(s, cmd[3], sgx_transfer);
-        break;
     case KICK_TA:
-        sgx_client_queue(s, cmd[3], sgx_render);
+        sgx_run_context(s, cmd[3], cmd[0], worked);
         break;
     case KICK_CLEANUP:
         /* nothing is ever in use here; the driver polls for this */
@@ -452,11 +600,12 @@ static void sgx_ukernel(void *opaque)
         for (int i = 0; i < 8; i++) {
             cmd[i] = sgx_ldl(s, s->ccb + read * sizeof(cmd) + i * 4);
         }
-        sgx_command(s, cmd);
+        sgx_command(s, cmd, &worked);
         read = (read + 1) & CCB_MASK;
         sgx_stl(s, s->ccb_ctl + 4, read);
         worked = true;
     }
+    sgx_retry_waiting(s, &worked);
     if (worked) {
         sgx_signal_host(s);
     }
@@ -510,8 +659,8 @@ static const MemoryRegionOps sgx_ops = {
 
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_VP4R_SGX,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rSgxState, SGX_SIZE / 4),
         VMSTATE_UINT32(pd, Vp4rSgxState),
@@ -520,6 +669,8 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32(ccb_ctl, Vp4rSgxState),
         VMSTATE_UINT32(edm_tasks, Vp4rSgxState),
         VMSTATE_UINT32(captures, Vp4rSgxState),
+        VMSTATE_UINT32_ARRAY(waiting, Vp4rSgxState, MAX_WAITING),
+        VMSTATE_UINT32_ARRAY(waiting_kick, Vp4rSgxState, MAX_WAITING),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -530,6 +681,7 @@ static void sgx_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->pd = s->ccb = 0;
+    memset(s->waiting, 0, sizeof(s->waiting));
     qemu_set_irq(s->irq, 0);
 }
 

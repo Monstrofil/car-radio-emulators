@@ -1,18 +1,22 @@
 /*
  * What the SGX544 is asked to draw, as far as it can be done without running
- * its programs: transfer queue copies, fills and composites, and the textured
- * rectangles of the boot splash.
+ * its programs: transfer queue copies, fills and composites, and renders whose
+ * vertex and fragment programs are recognised (those of the boot splash and of
+ * GtfStatic's first frames).
  *
  * On the chip all of these are renders. A pixel event program writes the tile
  * buffer out; its target, stride and rectangle are read from the immediates it
- * loads. Sources come from the texture words in the PDS data of a transfer,
- * rectangles from the vertex data of a render. Anything else is logged and
- * left undrawn. See docs/graphics.md.
+ * loads. Sources come from the texture words in the PDS data of a transfer. For
+ * a render the control stream, state blocks, vertex fetch and viewport are
+ * decoded, and a program identified by a hash of its code is replaced by the
+ * same operation here. Anything else is logged and left undrawn. See
+ * docs/graphics.md.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "exec/address-spaces.h"
 #include "vp4r_sgx.h"
@@ -57,41 +61,74 @@
 #define MAX_WIDTH           4096
 
 /*
- * A render's vertex data stream (VDM). Words with this top nibble are PDS
- * references: state updates before a draw, the vertex fetch after it.
+ * A render's vertex data stream (VDM). A PDS reference in it is followed by a
+ * word telling what it is for, except the vertex fetch of a draw.
  */
 #define VDM_END             0xc0000000
-#define VDM_STATE_KIND      0x4         /* 0x4f......, 0x1a...... */
+#define VDM_REF_KIND        0x4         /* 0x4f......: a state reference */
 #define VDM_STATE_TAG       0x1a        /* top byte of the word after it */
-#define VDM_UNIFORMS_TAG    0x18        /* the same, before a draw */
-#define VDM_FETCH_KIND      0x9         /* 0x9f...... */
-#define VDM_INDICES         0x81c00000  /* | count; the list's address next */
+#define VDM_CONSTANTS_TAG   0x10        /* top nibble 1, other than 0x1a */
+#define VDM_LIST            0x81c0      /* | count: a triangle list */
+#define VDM_STRIP           0x91c0      /* | count: a triangle strip */
+#define VDM_FETCH_AT        4           /* words from the list to its fetch */
 #define VDM_MAX_WORDS       1024
-/* in a state block: the reference to the fragment program's texture data */
-#define STATE_TEXTURE_KIND  0x17
-#define TEXTURE_DATA_WORDS  0x10        /* {control 0, control 1, address} */
+#define MAX_INDICES         96
 
 /*
- * The vertex of the one program recognised, the splash screen's: position,
- * normal, texture coordinate, colour, seven unused components. Each draw has
- * its translation in the program's constants. The translated position is mapped
- * to the screen by (3x/2, 2y): the constants' matrix layout is not recovered,
- * but with this every rectangle is exactly its texture's size.
+ * A state block is {address of its words, their number minus one}. The first
+ * word says which groups follow; only these bits are used here.
  */
-#define VERTEX_WORDS        19
-#define VERTEX_X            0
-#define VERTEX_Y            1
-#define VERTEX_U            6
-#define VERTEX_V            7
-#define QUAD_INDICES        6
-#define QUAD_VERTICES       4
-#define NDC_PER_X           1.5f
-#define NDC_PER_Y           2.0f
-/* words of the constants; the second identifies the program they belong to */
-#define UNIFORM_SIGNATURE_AT 2
-#define UNIFORM_SIGNATURE    0x3c008081 /* 2/255 */
-#define UNIFORM_TRANSLATE_X  56
-#define UNIFORM_TRANSLATE_Y  57
+#define STATE_ISP_A         0x001       /* one word each */
+#define STATE_ISP_B         0x002
+#define STATE_PDS           0x040       /* secondary data, size, primary data */
+#define STATE_CLIP          0x080       /* two words */
+#define STATE_VIEWPORT      0x100       /* x centre, x scale, y centre, ... */
+#define STATE_MAX_WORDS     32
+#define STATE_HEAP          0xf2
+
+/* primary data of a textured program: {control 0, control 1, address} */
+#define TEXTURE_DATA_AT     0x10
+/* USE code base of vertex programs */
+#define USE_VERTEX_CODE     0xfe000000
+#define PROGRAM_HASH_BYTES  24
+
+/*
+ * The programs recognised, by the FNV-1a hash of their first three
+ * instructions. What each does is inferred from what it was given and from the
+ * picture, not from its instructions; see docs/graphics.md.
+ */
+#define FRAG_CLEAR          0xc23f61be  /* the vertex colour */
+#define FRAG_SOLID          0x852b1689  /* a colour from the constants */
+#define FRAG_COPY           0x59b803c4  /* a texture */
+#define FRAG_IMAGE          0x480819a7  /* a texture, blended */
+#define FRAG_TEXT           0x6836087e  /* 8-bit coverage, white */
+#define VERT_SCREEN         0xd8aff790  /* {x, y, z, colour} in pixels */
+#define VERT_ORTHO          0x2c55c83b  /* {x, y}, a matrix in the constants */
+#define VERT_TEXTURED       0xbc659826  /* {x, y, u, v}, already projected */
+
+/* the constants of FRAG_SOLID: four floats */
+#define SOLID_COLOUR_AT     10
+/* the constants of VERT_ORTHO */
+#define ORTHO_SCALE_Y       11
+#define ORTHO_SCALE_X       14
+#define ORTHO_OFFSET_X      18
+#define ORTHO_OFFSET_Y      19
+
+/*
+ * The splash screen's vertex program is recognised by its vertex instead:
+ * position, normal, texture coordinate, colour, seven unused components, and a
+ * translation in the constants. The translated position is mapped to the screen
+ * by (3x/2, 2y): the constants' matrix layout is not recovered, but with this
+ * every rectangle is exactly its texture's size.
+ */
+#define SPLASH_WORDS        19
+#define SPLASH_U            6
+#define SPLASH_NDC_PER_X    1.5f
+#define SPLASH_NDC_PER_Y    2.0f
+#define SPLASH_SIGNATURE_AT 2
+#define SPLASH_SIGNATURE    0x3c008081  /* 2/255 */
+#define SPLASH_TRANSLATE_X  56
+#define SPLASH_TRANSLATE_Y  57
 
 typedef struct {
     uint32_t address, width, height;
@@ -266,6 +303,14 @@ void vp4r_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event)
                   sources > 1 ? src[1].address : 0,
                   sources > 1 ? blit_physical(pd, src[1].address) : 0, colour);
 
+    /* a composite reads its own target: that source is what is below */
+    if (sources > 1 && src[1].address == address) {
+        Surface layer = src[0];
+
+        src[0] = src[1];
+        src[1] = layer;
+    }
+
     for (uint32_t line = 0; line < height; line++) {
         uint32_t count = width;
 
@@ -300,7 +345,24 @@ void vp4r_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event)
 
 typedef struct {
     float x, y, u, v;
-} Corner;
+    uint32_t colour;
+} Vertex;
+
+/* What the state updates of a render have selected so far */
+typedef struct {
+    uint32_t secondary, primary;    /* PDS data of the fragment programs */
+    uint32_t constants;             /* PDS data loading vertex constants */
+    float view[4];                  /* x centre, x scale, y centre, y scale */
+    bool has_view;
+} DrawState;
+
+/* What the fragment program of a draw does */
+typedef struct {
+    uint32_t hash;
+    uint32_t colour;                /* FRAG_SOLID */
+    uint32_t width, height, bytes;  /* of the texture, if any */
+    uint8_t *texels;                /* rows of width * bytes */
+} Shade;
 
 static float blit_float(uint32_t word)
 {
@@ -309,116 +371,329 @@ static float blit_float(uint32_t word)
     return u.f;
 }
 
-/*
- * One rectangle: a texture, blended with its alpha over the target. An 8-bit
- * texture is coverage, drawn white (the colour of the vertices seen).
- */
-static void draw_quad(uint32_t pd, const Target *t, const Corner c[],
-                      const Surface *tex)
+static float blit_ldf(uint32_t pd, uint32_t va)
 {
-    g_autofree uint8_t *texels = g_malloc(MAX_WIDTH * 4);
-    g_autofree uint8_t *row = g_malloc(MAX_WIDTH * 4);
-    float x0 = c[0].x, x1 = c[0].x, y0 = c[0].y, y1 = c[0].y;
-    float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
-    int left, right, top, bottom;
+    return blit_float(blit_ldl(pd, va));
+}
 
-    for (int i = 1; i < QUAD_VERTICES; i++) {
-        x0 = MIN(x0, c[i].x), x1 = MAX(x1, c[i].x);
-        y0 = MIN(y0, c[i].y), y1 = MAX(y1, c[i].y);
+static uint32_t program_hash(uint32_t pd, uint32_t address)
+{
+    uint8_t code[PROGRAM_HASH_BYTES] = { 0 };
+    uint32_t hash = 0x811c9dc5;
+
+    for (int i = 0; i < PROGRAM_HASH_BYTES; i += 4) {
+        stl_le_p(code + i, blit_ldl(pd, address + i));
     }
-    for (int i = 0; i < QUAD_VERTICES; i++) {
-        if (c[i].x == x0) {
-            u0 = c[i].u;
-        } else {
-            u1 = c[i].u;
-        }
-        if (c[i].y == y0) {
-            v0 = c[i].v;
-        } else {
-            v1 = c[i].v;
-        }
+    for (int i = 0; i < PROGRAM_HASH_BYTES; i++) {
+        hash = (hash ^ code[i]) * 0x01000193;
     }
-    left = MAX((int)(x0 + 0.5f), (int)t->x);
-    right = MIN((int)(x1 + 0.5f), (int)(t->x + t->width));
-    top = MAX((int)(y0 + 0.5f), (int)t->y);
-    bottom = MIN((int)(y1 + 0.5f), (int)(t->y + t->height));
-    if (right <= left || bottom <= top || tex->width > MAX_WIDTH) {
+    return hash;
+}
+
+/* The code a PDS program's DOUTU word "d" starts, from the code base "base" */
+static uint32_t program_address(uint32_t base, uint32_t d)
+{
+    return base + ((d & 0xfffff0) >> 1);
+}
+
+static void draw_state(uint32_t pd, uint32_t block, DrawState *st)
+{
+    uint32_t at = blit_ldl(pd, block), count = blit_ldl(pd, block + 4) + 1;
+    uint32_t w[STATE_MAX_WORDS] = { 0 };
+    unsigned i = 1;
+
+    if (at >> 24 != STATE_HEAP) {
+        return;                 /* not a state block of this kind */
+    }
+    for (unsigned n = 0; n < MIN(count, STATE_MAX_WORDS); n++) {
+        w[n] = blit_ldl(pd, at + n * 4);
+    }
+    i += !!(w[0] & STATE_ISP_A) + !!(w[0] & STATE_ISP_B);
+    if (w[0] & STATE_PDS) {
+        st->secondary = PDS_REF(w[i]);
+        st->primary = PDS_REF(w[i + 2]);
+        i += 3;
+    }
+    if (w[0] & STATE_CLIP) {
+        i += 2;
+    }
+    if (w[0] & STATE_VIEWPORT) {
+        for (int n = 0; n < 4; n++) {
+            st->view[n] = blit_float(w[i + n]);
+        }
+        st->has_view = true;
+    }
+}
+
+static uint32_t colour_from_floats(uint32_t pd, uint32_t va)
+{
+    uint32_t c[4];
+
+    for (int i = 0; i < 4; i++) {
+        float f = blit_ldf(pd, va + i * 4);
+
+        c[i] = f <= 0 ? 0 : f >= 1 ? 255 : (uint32_t)(f * 255 + 0.5f);
+    }
+    return c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2];
+}
+
+/* Identify the fragment program and fetch what it reads. */
+static bool draw_shade(uint32_t pd, const DrawState *st, Shade *sh)
+{
+    uint32_t code = program_address(USE_CODE, blit_ldl(pd, st->primary));
+    uint32_t c0, c1, address, stride;
+
+    sh->hash = program_hash(pd, code);
+    switch (sh->hash) {
+    case FRAG_CLEAR:
+        return true;
+    case FRAG_SOLID:
+        /* the secondary data first loads the constants from here */
+        address = blit_ldl(pd, st->secondary);
+        sh->colour = colour_from_floats(pd, address + SOLID_COLOUR_AT * 4);
+        return true;
+    case FRAG_COPY:
+    case FRAG_IMAGE:
+    case FRAG_TEXT:
+        c0 = blit_ldl(pd, st->primary + TEXTURE_DATA_AT);
+        c1 = blit_ldl(pd, st->primary + TEXTURE_DATA_AT + 4);
+        address = blit_ldl(pd, st->primary + TEXTURE_DATA_AT + 8);
+        sh->bytes = TEX_FORMAT(c1) == TEX_FORMAT_U8888 ? 4 : 1;
+        if (TEX_TYPE(c1) != TEX_TYPE_LINEAR ||
+            (sh->bytes == 1 && TEX_FORMAT(c1) != TEX_FORMAT_U8) ||
+            (sh->bytes == 1) != (sh->hash == FRAG_TEXT)) {
+            qemu_log_mask(LOG_UNIMP, "sgx: texture %08x %08x of program "
+                          "%08x not recognised\n", c0, c1, sh->hash);
+            return false;
+        }
+        sh->width = TEX_WIDTH(c1);
+        sh->height = TEX_HEIGHT(c1);
+        stride = ROUND_UP(sh->width, 32) * sh->bytes;
+        if (sh->width > MAX_WIDTH) {
+            return false;
+        }
+        sh->texels = g_malloc(sh->width * sh->height * sh->bytes);
+        for (uint32_t y = 0; y < sh->height; y++) {
+            if (!blit_access(pd, address + y * stride,
+                             sh->texels + y * sh->width * sh->bytes,
+                             sh->width * sh->bytes, false)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        qemu_log_mask(LOG_UNIMP, "sgx: fragment program %08x at 0x%08x not "
+                      "recognised\n", sh->hash, code);
+        return false;
+    }
+}
+
+static void shade_pixel(const Shade *sh, uint8_t *d, float u, float v,
+                        uint32_t colour)
+{
+    const uint8_t *s;
+    int tx, ty;
+    unsigned a;
+
+    if (sh->hash == FRAG_CLEAR) {
+        stl_le_p(d, colour);
         return;
     }
-    qemu_log_mask(LOG_UNIMP, "sgx: quad %d,%d-%d,%d with 0x%08x %ux%u (%u "
-                  "bytes/texel) into 0x%08x\n", left, top, right, bottom,
-                  tex->address, tex->width, tex->height, tex->bytes,
-                  t->address);
+    if (sh->hash == FRAG_SOLID) {
+        stl_le_p(d, sh->colour);
+        return;
+    }
+    tx = CLAMP((int)(u * sh->width), 0, (int)sh->width - 1);
+    ty = CLAMP((int)(v * sh->height), 0, (int)sh->height - 1);
+    s = sh->texels + (ty * sh->width + tx) * sh->bytes;
+    if (sh->hash == FRAG_COPY) {
+        memcpy(d, s, 4);        /* no blending in this program */
+        return;
+    }
+    a = sh->bytes == 4 ? s[3] : s[0];
+    for (int i = 0; i < 3; i++) {
+        unsigned c = sh->bytes == 4 ? s[i] : 255;
+
+        d[i] = (c * a + d[i] * (255 - a) + 127) / 255;
+    }
+    d[3] = a + (d[3] * (255 - a) + 127) / 255;
+}
+
+static float edge(const Vertex *a, const Vertex *b, float x, float y)
+{
+    return (b->x - a->x) * (y - a->y) - (b->y - a->y) * (x - a->x);
+}
+
+/* an edge that owns the pixels centred on it, for a clockwise-on-screen face */
+static bool top_left_edge(const Vertex *a, const Vertex *b)
+{
+    return b->y < a->y || (b->y == a->y && b->x > a->x);
+}
+
+/* One triangle, sampled at pixel centres, attributes interpolated linearly */
+static void draw_triangle(uint32_t pd, const Target *t, const Vertex *a,
+                          const Vertex *b, const Vertex *c, const Shade *sh)
+{
+    g_autofree uint8_t *row = g_malloc(MAX_WIDTH * 4);
+    float area = edge(a, b, c->x, c->y);
+    int left, right, top, bottom;
+    bool own[3];
+
+    if (area < 0) {
+        const Vertex *swap = b;
+
+        b = c;
+        c = swap;
+        area = -area;
+    }
+    if (!(area > 0)) {          /* also rejects NaN */
+        return;
+    }
+    left = MAX(floorf(MIN(a->x, MIN(b->x, c->x))), (float)t->x);
+    right = MIN(ceilf(MAX(a->x, MAX(b->x, c->x))), (float)(t->x + t->width));
+    top = MAX(floorf(MIN(a->y, MIN(b->y, c->y))), (float)t->y);
+    bottom = MIN(ceilf(MAX(a->y, MAX(b->y, c->y))),
+                 (float)(t->y + t->height));
+    if (right <= left || bottom <= top) {
+        return;
+    }
+    own[0] = top_left_edge(b, c);
+    own[1] = top_left_edge(c, a);
+    own[2] = top_left_edge(a, b);
 
     for (int y = top; y < bottom; y++) {
-        float v = v0 + (v1 - v0) * (y + 0.5f - y0) / (y1 - y0);
-        int ty = CLAMP((int)(v * tex->height), 0, (int)tex->height - 1);
         uint32_t line = t->address + (y * t->stride + left) * 4;
+        bool drawn = false;
 
-        if (!blit_access(pd, tex->address + ty * tex->stride,
-                         texels, tex->width * tex->bytes, false) ||
-            !blit_access(pd, line, row, (right - left) * 4, false)) {
+        if (!blit_access(pd, line, row, (right - left) * 4, false)) {
             return;
         }
         for (int x = left; x < right; x++) {
-            float u = u0 + (u1 - u0) * (x + 0.5f - x0) / (x1 - x0);
-            int tx = CLAMP((int)(u * tex->width), 0, (int)tex->width - 1);
-            const uint8_t *s = texels + tx * tex->bytes;
-            uint8_t *d = row + (x - left) * 4;
-            unsigned a = tex->bytes == 4 ? s[3] : s[0];
+            float px = x + 0.5f, py = y + 0.5f;
+            float wa = edge(b, c, px, py), wb = edge(c, a, px, py);
+            float wc = edge(a, b, px, py);
 
-            for (int i = 0; i < 3; i++) {
-                unsigned colour = tex->bytes == 4 ? s[i] : 255;
-
-                d[i] = (colour * a + d[i] * (255 - a) + 127) / 255;
+            if (wa < 0 || wb < 0 || wc < 0 || (wa == 0 && !own[0]) ||
+                (wb == 0 && !own[1]) || (wc == 0 && !own[2])) {
+                continue;
             }
-            d[3] = a + (d[3] * (255 - a) + 127) / 255;
+            shade_pixel(sh, row + (x - left) * 4,
+                        (wa * a->u + wb * b->u + wc * c->u) / area,
+                        (wa * a->v + wb * b->v + wc * c->v) / area,
+                        a->colour);
+            drawn = true;
         }
-        if (!blit_access(pd, line, row, (right - left) * 4, true)) {
+        if (drawn &&
+            !blit_access(pd, line, row, (right - left) * 4, true)) {
             return;
         }
     }
 }
 
-/* The texture a state block selects, if it selects one. */
-static void draw_state(uint32_t pd, uint32_t block, Surface *tex)
+/*
+ * Run the vertex program on vertex "index": the result is in pixels of the
+ * target. False if the program is not recognised.
+ */
+static bool draw_vertex(uint32_t pd, const DrawState *st, uint32_t fetch,
+                        uint32_t index, Vertex *v)
 {
-    uint32_t at = blit_ldl(pd, block), words = blit_ldl(pd, block + 4);
+    uint32_t stream = blit_ldl(pd, fetch), stride = blit_ldl(pd, fetch + 8);
+    uint32_t at = stream + index * stride;
+    uint32_t constants = blit_ldl(pd, st->constants);
+    uint32_t hash;
+    float x = blit_ldf(pd, at), y = blit_ldf(pd, at + 4);
 
-    /* the second word of the block: the number of state words, minus one */
-    for (uint32_t i = 0; i <= MIN(words, 31); i++) {
-        uint32_t ref = blit_ldl(pd, at + i * 4);
-
-        if (ref >> 24 != STATE_TEXTURE_KIND) {
-            continue;
+    memset(v, 0, sizeof(*v));
+    if (stride == SPLASH_WORDS * 4) {
+        if (blit_ldl(pd, constants + SPLASH_SIGNATURE_AT * 4) !=
+            SPLASH_SIGNATURE || !st->has_view) {
+            return false;
         }
-        for (int w = 0; w < TEXTURE_DATA_WORDS - 2; w++) {
-            uint32_t data = PDS_REF(ref) + w * 4;
-            uint32_t c0 = blit_ldl(pd, data), c1 = blit_ldl(pd, data + 4);
-            uint32_t address = blit_ldl(pd, data + 8);
+        x += blit_ldf(pd, constants + SPLASH_TRANSLATE_X * 4);
+        y += blit_ldf(pd, constants + SPLASH_TRANSLATE_Y * 4);
+        x *= SPLASH_NDC_PER_X;
+        y *= SPLASH_NDC_PER_Y;
+        v->u = blit_ldf(pd, at + SPLASH_U * 4);
+        v->v = blit_ldf(pd, at + SPLASH_U * 4 + 4);
+    } else {
+        /*
+         * The word that starts the program follows one fetch descriptor of
+         * four words, or two (then the fifth word is the second's address).
+         */
+        uint32_t doutu = blit_ldl(pd, fetch + 16), code;
 
-            if (TEX_TYPE(c1) != TEX_TYPE_LINEAR || !address || address & 15 ||
-                (TEX_FORMAT(c1) != TEX_FORMAT_U8888 &&
-                 TEX_FORMAT(c1) != TEX_FORMAT_U8) || c0 >> 24 != 0x07) {
-                continue;
-            }
-            *tex = (Surface) {
-                address, TEX_WIDTH(c1), TEX_HEIGHT(c1),
-                ROUND_UP(TEX_WIDTH(c1), 32) *
-                (TEX_FORMAT(c1) == TEX_FORMAT_U8888 ? 4 : 1),
-                TEX_FORMAT(c1) == TEX_FORMAT_U8888 ? 4 : 1,
-            };
+        if (doutu >> 24) {
+            doutu = blit_ldl(pd, fetch + 32);
+        }
+        code = program_address(USE_VERTEX_CODE, doutu);
+        hash = program_hash(pd, code);
+        switch (hash) {
+        case VERT_SCREEN:
+            v->x = x;
+            v->y = y;
+            v->colour = blit_ldl(pd, at + 12);
+            return true;
+        case VERT_ORTHO:
+            x = x * blit_ldf(pd, constants + ORTHO_SCALE_X * 4) +
+                blit_ldf(pd, constants + ORTHO_OFFSET_X * 4);
+            y = y * blit_ldf(pd, constants + ORTHO_SCALE_Y * 4) +
+                blit_ldf(pd, constants + ORTHO_OFFSET_Y * 4);
+            break;
+        case VERT_TEXTURED:
+            v->u = blit_ldf(pd, at + 8);
+            v->v = blit_ldf(pd, at + 12);
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "sgx: vertex program %08x at 0x%08x, "
+                          "stride %u, not recognised\n", hash, code, stride);
+            return false;
+        }
+        if (!st->has_view) {
+            return false;
+        }
+    }
+    v->x = st->view[0] + st->view[1] * x;
+    v->y = st->view[2] + st->view[3] * y;
+    return true;
+}
+
+static void draw(uint32_t pd, const Target *t, const DrawState *st,
+                 bool strip, uint32_t indices, uint32_t count, uint32_t fetch)
+{
+    Vertex v[MAX_INDICES];
+    Shade sh = { 0 };
+
+    if (count < 3 || count > MAX_INDICES) {
+        qemu_log_mask(LOG_UNIMP, "sgx: draw of %u indices not done\n", count);
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t pair = blit_ldl(pd, indices + (i & ~1u) * 2);
+
+        if (!draw_vertex(pd, st, fetch, i & 1 ? pair >> 16 : pair & 0xffff,
+                         &v[i])) {
             return;
         }
     }
+    if (draw_shade(pd, st, &sh)) {
+        qemu_log_mask(LOG_UNIMP, "sgx: draw %08x, %u indices, %.0f,%.0f to "
+                      "%.0f,%.0f into 0x%08x (PA 0x%08x), colour %08x\n",
+                      sh.hash, count, v[0].x, v[0].y, v[count - 1].x,
+                      v[count - 1].y, t->address,
+                      blit_physical(pd, t->address),
+                      sh.hash == FRAG_CLEAR ? v[0].colour : sh.colour);
+        for (uint32_t i = 0; i + 2 < count; i += strip ? 1 : 3) {
+            draw_triangle(pd, t, &v[i], &v[i + 1], &v[i + 2], &sh);
+        }
+    }
+    g_free(sh.texels);
 }
 
 void vp4r_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event)
 {
     g_autofree uint32_t *w = g_new(uint32_t, VDM_MAX_WORDS);
-    Surface tex = { 0 };
-    uint32_t uniforms = 0;
-    unsigned words = 0, skipped = 0;
+    DrawState st = { 0 };
+    unsigned words = 0;
     Target t;
 
     while (words < VDM_MAX_WORDS &&
@@ -431,64 +706,19 @@ void vp4r_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event)
         return;
     }
     for (unsigned i = 0; i + 1 < words; i++) {
-        uint32_t indices, count;
-        Corner c[QUAD_VERTICES];
-        float tx, ty;
-        uint32_t fetch = 0, stream, stride;
+        uint32_t kind = w[i] >> 16;
 
-        if (w[i] >> 28 == VDM_STATE_KIND && w[i + 1] >> 24 == VDM_STATE_TAG) {
-            draw_state(pd, PDS_REF(w[i]), &tex);
-            continue;
-        }
-        if (w[i] >> 28 == VDM_STATE_KIND &&
-            w[i + 1] >> 24 == VDM_UNIFORMS_TAG) {
-            uniforms = blit_ldl(pd, PDS_REF(w[i]));
-            continue;
-        }
-        if ((w[i] & 0xffff0000) != VDM_INDICES) {
-            continue;
-        }
-        count = w[i] & 0xffff;
-        indices = w[i + 1];
-        for (unsigned j = i + 2; j < MIN(i + 6, words); j++) {
-            if (w[j] >> 28 == VDM_FETCH_KIND) {
-                fetch = PDS_REF(w[j]);
-                break;
+        if (w[i] >> 28 == VDM_REF_KIND) {
+            if (w[i + 1] >> 24 == VDM_STATE_TAG) {
+                draw_state(pd, PDS_REF(w[i]), &st);
+            } else if ((w[i + 1] & 0xf0000000) == VDM_CONSTANTS_TAG << 24) {
+                st.constants = PDS_REF(w[i]);
             }
+        } else if ((kind == VDM_LIST || kind == VDM_STRIP) &&
+                   i + VDM_FETCH_AT < words) {
+            draw(pd, &t, &st, kind == VDM_STRIP, w[i + 1], w[i] & 0xffff,
+                 PDS_REF(w[i + VDM_FETCH_AT]));
+            i += VDM_FETCH_AT;
         }
-        stream = fetch ? blit_ldl(pd, fetch) : 0;
-        stride = fetch ? blit_ldl(pd, fetch + 8) : 0;
-        if (count != QUAD_INDICES || !stream || !tex.address ||
-            stride != VERTEX_WORDS * 4 ||
-            blit_ldl(pd, uniforms + UNIFORM_SIGNATURE_AT * 4) !=
-            UNIFORM_SIGNATURE) {
-            skipped++;
-            continue;
-        }
-        /* the list is 0,1,3,3,2,0: the first four vertices, in any order */
-        if (blit_ldl(pd, indices) != 0x00010000 ||
-            blit_ldl(pd, indices + 4) != 0x00030003) {
-            skipped++;
-            continue;
-        }
-        tx = blit_float(blit_ldl(pd, uniforms + UNIFORM_TRANSLATE_X * 4));
-        ty = blit_float(blit_ldl(pd, uniforms + UNIFORM_TRANSLATE_Y * 4));
-        for (int v = 0; v < QUAD_VERTICES; v++) {
-            uint32_t at = stream + v * stride;
-
-            c[v].x = t.width / 2.0f *
-                     (1 + NDC_PER_X *
-                      (tx + blit_float(blit_ldl(pd, at + VERTEX_X * 4))));
-            c[v].y = t.height / 2.0f *
-                     (1 - NDC_PER_Y *
-                      (ty + blit_float(blit_ldl(pd, at + VERTEX_Y * 4))));
-            c[v].u = blit_float(blit_ldl(pd, at + VERTEX_U * 4));
-            c[v].v = blit_float(blit_ldl(pd, at + VERTEX_V * 4));
-        }
-        draw_quad(pd, &t, c, &tex);
-    }
-    if (skipped) {
-        qemu_log_mask(LOG_UNIMP, "sgx: render into 0x%08x: %u draws not "
-                      "recognised\n", t.address, skipped);
     }
 }

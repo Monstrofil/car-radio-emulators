@@ -50,6 +50,11 @@ microcode; it plays the microkernel:
 4. it completes the client commands (sync objects, status writes, read offset);
 5. it raises the SW event interrupt.
 
+A client command whose sync objects are not ready (a CPU-side operation is
+pending) is not completed: the context waits and is retried on every later kick.
+Before this, `GtfStatic` failed with "PVRSRVModifyCompleteSyncOps: Bad
+Synchronisation State" after its first frames; with it the error is gone.
+
 The watchdog of the driver reads 0xB10/0xB1C and resets the GPU if they stop
 changing, so 0xB10 counts reads.
 
@@ -151,29 +156,46 @@ ISP state: assumed unique. Copies are unscaled; the second layer is blended
 premultiplied over the first (**order not recovered**; 8-bit sources are copied
 as they are).
 
-**Splash renders.** The TA command's +0x4d0 is the VDM control stream (ends with
-0xc0000000). Before a draw it holds `{PDS ref, 0x1a......}` state updates and
-`{PDS ref, 0x18......}` for the vertex constants; a draw is `{0x81c00000 |
-count, index list, ...}` followed by the vertex fetch `0x9f......`.
+**Renders (work in progress, see "State of GtfStatic" below).** The TA command's
++0x4d0 is the VDM control stream (ends with 0xc0000000). It holds
+`{PDS ref, 0x1a......}` state updates, `{PDS ref, 0x1.......}` for the vertex
+constants, and draws `{0x81c0|count` (list) or `0x91c0|count` (strip)`, index
+list, ...}` with the vertex fetch reference 4 words further on.
 
-- State block: `{state words address, count - 1}`. A state word `0x17......`
-  refers to the fragment data, which holds `{control 0, control 1, address}`.
-- Vertex fetch data: `{stream, ?, stride}`. Splash stride 0x4c: position, normal,
-  texture coordinate, colour, seven unused.
-- Constants: the second-word reference points to them; word 2 is 2/255 (used to
-  recognise the program), words 56 and 57 are the draw's x and y translation.
-- Screen position: `((x + tx) * 3/2, (y + ty) * 2)` in normalised device
-  coordinates. **Assumed**: the matrix layout in the constants is not recovered.
-  With this, all five rectangles are exactly as large as their textures.
-- Only the index list 0,1,3,3,2,0 is accepted, drawn as an axis-aligned
-  rectangle, nearest sample, source alpha over. U8 is coverage of white.
+- State block: `{state words address, count - 1}`. Bits of the first word select
+  the groups that follow: ISP A and B (0x1, 0x2), PDS data (0x40: secondary,
+  size, primary), clip (0x80), viewport (0x100: x centre, x scale, y centre,
+  y scale).
+- Vertex fetch data: `{stream, ?, stride, ...}`, then the DOUTU word of the
+  vertex program (USE code base 0xfe000000).
+- Fragment programs: USE code base 0xf9000000; a textured one has
+  `{control 0, control 1, address}` at +0x10 of the primary PDS data.
 
-**Not drawn, and logged:** the one-triangle draws of each render ("1 draws not
-recognised": presumably the clear), everything with another vertex stride
-(`GtfStatic`), blending modes, depth, clipping, any other shader.
+A program is identified by the FNV-1a hash of its first three instructions and
+replaced by the same operation in C. What each does is **inferred** from its
+inputs, not decoded from its instructions.
 
-**Not recovered:** ISP/TSP state words beyond the above, PDS programs, USSE code
-other than load-immediate, twiddled and tiled textures.
+| Hash | Stage | Taken to be | Seen in |
+|---|---|---|---|
+| 0xc23f61be | fragment | vertex colour (clear) | splash, HMI |
+| 0x852b1689 | fragment | constant colour, 4 floats at word 10 | HMI |
+| 0x59b803c4 | fragment | texture copy, no blending | HMI |
+| 0x480819a7 | fragment | texture, source alpha over | splash |
+| 0x6836087e | fragment | 8-bit coverage of white | splash |
+| 0xd8aff790 | vertex | `{x, y, z, colour}` in pixels | splash, HMI (clear) |
+| 0x2c55c83b | vertex | `{x, y}` times a matrix (scale words 14, 11; offset 18, 19) | HMI |
+| 0xbc659826 | vertex | `{x, y, u, v}`, then the viewport | HMI |
+
+The splash's own vertex program is still recognised by its data: stride 0x4c,
+constants word 2 = 2/255, translation in words 56 and 57, mapping
+`((x + tx) * 3/2, (y + ty) * 2)`. **Assumed**: that matrix layout is not
+recovered; with it all rectangles are as large as their textures.
+
+Unknown programs, texture types and formats are logged (`-d unimp`) and not
+drawn.
+
+**Not recovered:** ISP/TSP state words (blend, depth, scissor), PDS programs,
+USSE code other than load-immediate, twiddled and tiled textures.
 
 ## Capturing command streams
 
@@ -182,9 +204,9 @@ VP4R_SGX_CAPTURE=1 ./vp4r-vm run            # into the log folder
 VP4R_SGX_CAPTURE=/tmp/cap ./vp4r-vm run     # on ext4, much faster; create the folder
 ```
 
-leaves `cmdNN.bin` per kick (at most 64): 8 command words, the 64 KiB register
+leaves `cmdNN.bin` per kick (at most 64, or `VP4R_SGX_CAPTURE_MAX`): 8 command words, the 64 KiB register
 file, then `{address, PTE, 4096 bytes}` for every mapped page of the kernel
-directory. For a render or transfer kick, `cmdNN.client` has the same records
+directory (a page of zeros is written as its address with bit 0 set and no data). For a render or transfer kick, `cmdNN.client` has the same records
 for the client's directory (physical address at context +0x08), 11-25 MB each.
 The guest clock is stopped while they are written; without that, the stall made
 `screen` clients crash. The files hold firmware code and data: never commit
@@ -198,8 +220,43 @@ them. They are taken before the command is completed.
 3. It renders five rectangles into one of two window buffers.
 4. `screen` composes by transfer: a fill, then a composite of two layers into the
    frame buffer.
-5. `GtfStatic` renders into its own buffers (stride and programs differ from the
-   splash): not drawn, so its layer stays empty.
+5. `GtfStatic` renders into an offscreen surface (0x1034b000, 1024x576) and its
+   window (0x100a0000, 1024x768); see below.
+
+## State of GtfStatic (2026-12-23, unfinished)
+
+**Seen in captures and logs.** `GtfStatic` does not crash; it logs "Enter into
+HMI_DISCLAIMER" and "ACCEPT_button_displayed". Its GPU work arrives at the model
+(9 TA kicks in one run, then it idles). Each frame is an optional clear
+triangle and one 4-index strip: into the offscreen surface a full-surface quad of
+constant colour 0,0,0,1; into the window a quad that samples the offscreen
+surface. No image or glyph textures and no button geometry were seen, so **the
+disclaimer with ACCEPT is not in any GPU command seen so far**: what it draws is
+black. Some renders are empty.
+
+**Seen on the display (before the render rewrite).** DISPC kept scanning the
+splash buffer (GFX BA0 0xdf800000) and never changed to `HMI_main`, although that
+window is visible, full screen, order 1500, with 3 updates posted. The root
+framebuffer buffers were black.
+
+**Unexplained.** The `HMI_main` window buffer read from
+`/dev/screen/<pid>/win-4/*.bmp` showed the splash picture. Do not take this as
+drawn by `GtfStatic`; the buffer may reuse the splash's memory, or reading the
+bmp may convert another surface.
+
+**Built, not verified.** The generic render path above (it compiles; in one run
+of about 3 minutes the splash and HMI draws were all recognised and logged, but
+no screenshot was taken and neither `test` nor `test --resume` was run, although
+the vmstate of the GPU changed to version 2). The composite order fix (a source
+that is also the destination is the lower layer; before, `screen`'s composites
+came out black).
+
+**Next.** Take a screenshot with this build and check the splash is unchanged;
+run both tests. Then find why `screen` does not present `HMI_main` (flip, vsync
+and frame-done handling in `machine/vp4r_dss.c`, the pending sync at
+0xef000668, `screen`'s thread states), and why `GtfStatic` issues no draws for
+the disclaimer's contents (it may be waiting for an event or a buffer swap; its
+main thread and thread 2 were REPLY-blocked on `screen`).
 
 ## Provenance and licences
 
@@ -222,13 +279,10 @@ decoder matches the SGX544 code here is unchecked.
 
 ## Next steps
 
-1. `GtfStatic`'s draws (renders into 0x100a0000 and 0x1034b000): vertex formats,
-   constants, textures, scissor and blend state. Its index lists have 3 and 6
-   entries with state changes between them. This is the next picture: the HMI.
-2. Replace the assumed vertex mapping by reading the matrices, once a second
-   program shows their layout.
-3. Perspective, depth and arbitrary triangles (the navigation map and animations
-   will need them).
+1. Finish the above: verify the new render path, then get the first HMI screen.
+2. Replace the splash's assumed vertex mapping by reading the matrices.
+3. Perspective, depth and arbitrary blend states (the navigation map and
+   animations will need them).
 4. Touch: `graphics_5s.conf` configures mtouch `atmel-vp4` (I2C address 0x4a on
    `/dev/pasi2c4`, interrupt 1073, 1024x768). Model that controller on the I2C
    bus and feed it from the QEMU pointer.
