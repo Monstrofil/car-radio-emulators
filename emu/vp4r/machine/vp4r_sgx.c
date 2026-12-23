@@ -69,7 +69,8 @@
 
 /* SGXMKIF_CMDTA and its shared part (SGXMKIF_CMDTA_SHARED) */
 #define CMDTA_FLAGS           0x04
-#define CMDTA_LAST_KICK       (1u << 1) /* bit 0: the first one of a scene */
+#define CMDTA_FIRST_KICK      (1u << 0) /* of the kicks of one scene */
+#define CMDTA_LAST_KICK       (1u << 1)
 #define CMDTA_HW_SYNC_LIST    0x3c
 #define CMDTA_SHARED_OFFSET   0x50
 #define CMDTA_TATQ_SYNCS      0x0c
@@ -101,6 +102,7 @@
 
 #define SYNC_OBJECT_SIZE      24
 #define MAX_KICKED            16        /* contexts with kicks to answer */
+#define MAX_SCENES            8         /* renders under way */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rSgxState, VP4R_SGX)
 
@@ -112,8 +114,12 @@ struct Vp4rSgxState {
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
     uint32_t client_pd;                 /* of the command being run */
+    uint32_t commands;                  /* seen, for VP4R_SGX_CAPTURE_SKIP */
     /* client contexts, their kind of kick, and how many are not answered */
     uint32_t kicked[MAX_KICKED], kick_kind[MAX_KICKED], kicks[MAX_KICKED];
+    /* what the scenes under way hand on from kick to kick */
+    Vp4rSgxScene scenes[MAX_SCENES];
+    uint32_t next_scene;
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
@@ -170,21 +176,24 @@ static void sgx_capture_space(FILE *f, uint32_t pd)
 }
 
 /*
- * With VP4R_SGX_CAPTURE=DIR, the first VP4R_SGX_CAPTURE_MAX (64) commands leave cmdNN.bin with its eight
- * words, the registers and the kernel address space, and for a render or
- * transfer kick cmdNN.client with the address space of the client, for offline
- * study. They hold firmware content: keep them out of the repository.
+ * With VP4R_SGX_CAPTURE=DIR, the first VP4R_SGX_CAPTURE_MAX (64) commands,
+ * after VP4R_SGX_CAPTURE_SKIP (0) others, leave cmdNN.bin with its eight words,
+ * the registers and the kernel address space, and for a render or transfer kick
+ * cmdNN.client with the address space of the client, for offline study. They
+ * hold firmware content: keep them out of the repository.
  */
 static void sgx_capture(Vp4rSgxState *s, const uint32_t cmd[8],
                         uint32_t client_pd)
 {
     const char *dir = getenv("VP4R_SGX_CAPTURE");
     const char *max = getenv("VP4R_SGX_CAPTURE_MAX");
+    const char *skip = getenv("VP4R_SGX_CAPTURE_SKIP");
     g_autofree char *name = NULL;
     g_autofree char *client = NULL;
     FILE *f;
 
-    if (!dir || s->captures >= (max ? strtoul(max, NULL, 0) : 64)) {
+    if (!dir || s->commands++ < (skip ? strtoul(skip, NULL, 0) : 0) ||
+        s->captures >= (max ? strtoul(max, NULL, 0) : 64)) {
         return;
     }
     name = g_strdup_printf("%s/cmd%02u.bin", dir, s->captures);
@@ -407,20 +416,60 @@ static bool sgx_render_ready(Vp4rSgxState *s, uint32_t cmd)
     return true;
 }
 
+/*
+ * The scene a kick belongs to, known by the block of 3D registers that the
+ * client holds from the first kick of the scene to its last. One context can
+ * have scenes for several targets under way, with their kicks interleaved.
+ */
+static Vp4rSgxScene *sgx_scene(Vp4rSgxState *s, uint32_t regs, bool first)
+{
+    Vp4rSgxScene *scene = NULL;
+
+    for (int i = 0; i < MAX_SCENES && !scene; i++) {
+        if (s->scenes[i].regs == regs) {
+            scene = &s->scenes[i];
+        }
+    }
+    if (scene && scene->under_way && !first) {
+        return scene;
+    }
+    if (!first) {
+        qemu_log_mask(LOG_UNIMP, "sgx: scene 0x%08x goes on, but its start is "
+                      "not known: no scissor\n", regs);
+    }
+    for (int i = 0; i < MAX_SCENES && !scene; i++) {
+        if (!s->scenes[i].under_way) {
+            scene = &s->scenes[i];
+        }
+    }
+    if (!scene) {
+        scene = &s->scenes[s->next_scene++ % MAX_SCENES];
+        qemu_log_mask(LOG_UNIMP, "sgx: too many scenes: the scissor of "
+                      "0x%08x is lost\n", scene->regs);
+    }
+    *scene = (Vp4rSgxScene) {
+        .regs = regs, .under_way = true,
+        .right = INT32_MAX, .bottom = INT32_MAX,
+    };
+    return scene;
+}
+
 /* A render command (SGXMKIF_CMDTA). */
 static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
 {
     uint32_t shared = cmd + CMDTA_SHARED_OFFSET;
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
     uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
-    uint32_t regs3d;
+    uint32_t regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
+    Vp4rSgxScene *scene;
 
     if (!sgx_render_ready(s, cmd)) {
         return 0;
     }
+    scene = sgx_scene(s, regs3d,
+                      sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_FIRST_KICK);
     vp4r_sgx_render(s->client_pd, sgx_ldl(s, cmd + CMDTA_VDM_BASE),
-                    sgx_ldl(s, sgx_ldl(s, cmd + CMDTA_3D_REGS) +
-                            REGS3D_PIXEL_EVENT));
+                    sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT), scene);
     sgx_write_status(s, shared + CMDTA_TA_STATUS, sgx_ldl(s, shared + 4), 32);
     sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8), 4);
     sgx_sync_queue_done(s, shared + CMDTA_TATQ_SYNCS);
@@ -433,6 +482,7 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     if (!(sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_LAST_KICK)) {
         return sgx_ldl(s, cmd);         /* more of this scene is to come */
     }
+    scene->under_way = false;
     if (list) {                 /* SGXMKIF_HWDEVICE_SYNC_LIST: destinations */
         uint32_t count = sgx_ldl(s, list + 4);
 
@@ -441,7 +491,6 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
         }
         sgx_release(s, sgx_ldl(s, list + SYNC_LIST_ACCESS));
     }
-    regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
     if (regs3d) {
         sgx_release(s, sgx_ldl(s, regs3d + REGS3D_ACCESS));
     }
@@ -685,10 +734,25 @@ static const MemoryRegionOps sgx_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static const VMStateDescription sgx_scene_vmstate = {
+    .name = TYPE_VP4R_SGX "/scene",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(regs, Vp4rSgxScene),
+        VMSTATE_BOOL(under_way, Vp4rSgxScene),
+        VMSTATE_INT32(left, Vp4rSgxScene),
+        VMSTATE_INT32(top, Vp4rSgxScene),
+        VMSTATE_INT32(right, Vp4rSgxScene),
+        VMSTATE_INT32(bottom, Vp4rSgxScene),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_VP4R_SGX,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rSgxState, SGX_SIZE / 4),
         VMSTATE_UINT32(pd, Vp4rSgxState),
@@ -700,6 +764,9 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32_ARRAY(kicked, Vp4rSgxState, MAX_KICKED),
         VMSTATE_UINT32_ARRAY(kick_kind, Vp4rSgxState, MAX_KICKED),
         VMSTATE_UINT32_ARRAY(kicks, Vp4rSgxState, MAX_KICKED),
+        VMSTATE_STRUCT_ARRAY(scenes, Vp4rSgxState, MAX_SCENES, 1,
+                             sgx_scene_vmstate, Vp4rSgxScene),
+        VMSTATE_UINT32(next_scene, Vp4rSgxState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -711,6 +778,7 @@ static void sgx_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->pd = s->ccb = 0;
     memset(s->kicks, 0, sizeof(s->kicks));
+    memset(s->scenes, 0, sizeof(s->scenes));
     qemu_set_irq(s->irq, 0);
 }
 

@@ -20,10 +20,21 @@
 bool vp4r_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa);
 
 /*
+ * What a scene's kicks hand on to each other: the pixels that draws may change,
+ * from left/top up to but not including right/bottom.
+ */
+typedef struct {
+    uint32_t regs;                      /* its block of 3D registers */
+    bool under_way;                     /* its last kick is still to come */
+    int32_t left, top, right, bottom;
+} Vp4rSgxScene;
+
+/*
  * A transfer command and a render, in the client's directory. "event" is the
  * address of the pixel event's PDS data, "vdm" of the vertex data stream.
  */
 void vp4r_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event);
-void vp4r_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event);
+void vp4r_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event,
+                     Vp4rSgxScene *scene);
 
 #endif
