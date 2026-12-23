@@ -285,6 +285,13 @@ static const Station *heard(Si476x *s, double offset, double *level)
     return s->tuned ? best : NULL;
 }
 
+/* Signal to noise ratio of a station as tuned; none if its carrier is outside the channel [assumed] */
+static int heard_snr(const Si476x *s, const Station *t)
+{
+    double off = t ? fabs(t->khz - tuned_khz(s)) : 0;
+    return t && off < (t->am ? 5 : 50) ? MAX(t->snr - lrint(off_channel(t->am, off)), 0) : 0;
+}
+
 /* ------------------------------------------------------------------ RDS */
 
 /* Groups of a station: 0A (name) in every second place, 2A (text) between. No errors. */
@@ -327,8 +334,8 @@ static const Station *rds_station(Si476x *s, uint64_t *groups)
     const Station *t = heard(s, 0, &level);
 
     *groups = 0;
-    if (s->func != F_FM || !(s->prop[P_RDS_CONFIG] & 1) || !t || t->pi < 0 ||
-        fabs(t->khz - tuned_khz(s)) > 20 || t->snr < 10) {      /* limits [assumed] */
+    if (s->func != F_FM || !(s->prop[P_RDS_CONFIG] & 1) || !t || t->pi < 0 || heard_snr(s, t) < 10) {
+        /* limit [assumed] */
         return NULL;
     }
     *groups = (now_ns() - s->rds_start) / GROUP_NS;
@@ -352,8 +359,7 @@ static void rsq(Si476x *s, bool am)
     double level, side[2];
     const Station *t = heard(s, 0, &level);
     double off = t ? t->khz - tuned_khz(s) : 0;
-    double limit = am ? 5 : 50;
-    int snr = t && fabs(off) < limit ? MAX(t->snr - lrint(off_channel(am, fabs(off))), 0) : 0;
+    int snr = heard_snr(s, t);
     int raw;
 
     /* The units follow from the calibration block of the radio's tuner configuration [driver]: FM offset
@@ -395,7 +401,7 @@ static void acf(Si476x *s, bool am)
     }
     s->resp[4] = 100;
     s->resp[5] = s->resp[6] = 150;              /* high cut and high blend in 100 Hz [assumed] */
-    s->resp[7] = t && t->stereo && t->snr >= 15 ? 0x80 | 100 : 0;
+    s->resp[7] = t && t->stereo && heard_snr(s, t) >= 15 ? 0x80 | 100 : 0;
 }
 
 static void rds_status(Si476x *s, uint8_t arg)
@@ -751,6 +757,7 @@ static void dump_timer(void *opaque)
     s->dump_t = now_ns();
     to = muldiv64(s->dump_t, PCM_RATE, NANOSECONDS_PER_SECOND);
     t = s->func == F_FM || s->func == F_AM ? heard(s, 0, &level) : NULL;
+    t = heard_snr(s, t) ? t : NULL;
     tx = t ? t->pre_us * 1e-6 * k : 0;
     rx = s->func == F_FM ? (s->prop[P_DEEMPHASIS] & 1 ? 50e-6 : 75e-6) * k : 0;
     for (uint64_t f = from; f < to; f++) {
