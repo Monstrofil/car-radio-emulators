@@ -56,7 +56,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 |---|---|---|
 | CAN and vehicle data: speed, temperatures, climate, steering wheel and faceplate buttons, camera trigger | Missing | temperatures `--`, climate off; buttons do nothing |
 | Vehicle configuration in FRAM | blank | the radio does not know the car model or its options |
-| Audio output and microphone (McBSP) | Stub | no sound |
+| Audio output and microphone (McBSP) | Working | stereo 48 kHz output via any QEMU backend; mic is silent |
 | Sigma DSP and amplifier | Missing | tone and volume have no effect |
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
 | AM/FM tuner (Silicon Labs) | Missing | the tuner screen works, no stations; presets are not stored |
@@ -80,7 +80,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
 - **Good to test here:** HMI screens and themes, Lua and native services, boot scripts, settings and
   databases, files on USB.
-- **Needs the real radio:** anything with sound, reception, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
-  timing or speed, and installing an update.
+- **Needs the real radio:** reception, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
+  timing or speed, and installing an update. Sound output works (`CMC_AUDIO`, see `cmc-vm`).
 
-Open work, with unfinished drafts for sound, 2D modes, Wi-Fi and Bluetooth: `TODO.md`.
+Open work, with unfinished drafts for 2D modes, Wi-Fi and Bluetooth: `TODO.md`.

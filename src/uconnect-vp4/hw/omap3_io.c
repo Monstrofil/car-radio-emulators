@@ -705,7 +705,7 @@ static void i2c_start_xfer(Omap3I2c *s)
     s->left = s->cnt;
     s->con &= ~1;
     if (i2c_start_transfer(s->bus, s->sa & 0x7f, s->recv)) {
-        qemu_log_mask(LOG_UNIMP, "omap3-i2c %s: no device at %02x\n",
+        qemu_log_mask(LOG_TRACE, "omap3-i2c %s: no device at %02x\n",
                       DEVICE(s)->id ?: "", s->sa);
         s->active = false;
         s->stat |= I2C_NACK;
@@ -947,7 +947,8 @@ static void spi_shift(Omap3Mcspi *s, int n, uint32_t v)
     uint32_t r = 0;
 
     for (int left = QEMU_ALIGN_UP(bits, 8); left > 0; left -= 8) {
-        r = (r << 8) | (ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff);
+        /* only chip select 0 has a device; SPI3's other one is the Sigma DSP, which reads 0 */
+        r = (r << 8) | (n ? 0 : ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff);
     }
     if (extract32(c->conf, 12, 2) != 2) {
         if (c->n < 64) {

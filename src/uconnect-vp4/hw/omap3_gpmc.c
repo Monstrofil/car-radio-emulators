@@ -62,7 +62,7 @@ static void nand_load(Omap3Gpmc *s)
 static void nand_program(Omap3Gpmc *s)
 {
     uint8_t old[PAGE_RAW];
-    qemu_log_mask(LOG_UNIMP, "nand: program page %u, %02x %02x .. %02x %02x\n", s->row, s->page[0],
+    qemu_log_mask(LOG_TRACE, "nand: program page %u, %02x %02x .. %02x %02x\n", s->row, s->page[0],
                   s->page[1], s->page[2048], s->page[2049]);
     if (!s->blk || s->row >= PAGES_BLOCK * BLOCKS ||
         blk_pread(s->blk, (int64_t)s->row * PAGE_RAW, PAGE_RAW, old, 0) < 0) {
@@ -81,7 +81,7 @@ static void nand_erase(Omap3Gpmc *s)
 {
     g_autofree uint8_t *ff = g_malloc(PAGE_RAW * PAGES_BLOCK);
     uint32_t block = s->row / PAGES_BLOCK;
-    qemu_log_mask(LOG_UNIMP, "nand: erase block %u\n", block);
+    qemu_log_mask(LOG_TRACE, "nand: erase block %u\n", block);
     memset(ff, 0xff, PAGE_RAW * PAGES_BLOCK);
     if (!s->blk || block >= BLOCKS ||
         blk_pwrite(s->blk, (int64_t)block * PAGES_BLOCK * PAGE_RAW,

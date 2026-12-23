@@ -8,6 +8,7 @@
  *   -drive if=sd,index=0             eMMC (MMC2); index=1 is a card on MMC1
  *   -serial                          1st: UART3 (console), then UART1, UART2, UART4
  *   -chardev ...,id=ioc              messages of the V850 companion controller, see cmc_ioc.c
+ *   -M ...,audiodev=ID                sound of McBSP2 (the amplifier path); without it none
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -110,6 +111,11 @@ static void cmc_init(MachineState *m)
     static const struct { hwaddr base; int irq, tx, rx; } mmcs[] = {
         { 0x4809c000, 83, 61, 62 }, { 0x480b4000, 86, 47, 48 }, { 0x480ad000, 94, 77, 78 },
     };
+    static const struct { int n, irq, tx, rx, fifo; hwaddr base; } mcbsps[] = {
+        { 1, 16, 31, 32, 128, 0x48074000 }, { 2, 17, 33, 34, 1280, 0x49022000 },
+        { 3, 22, 17, 18, 128, 0x49024000 }, { 4, 23, 19, 20, 128, 0x49026000 },
+        { 5, 27, 21, 22, 128, 0x48096000 },
+    };
     static const struct { hwaddr base; int irq, chans, tx[4]; } spis[] = {
         { 0x48098000, 65, 4, { 35, 37, 39, 41 } }, { 0x4809a000, 66, 2, { 43, 45 } },
         { 0x480b8000, 91, 2, { 15, 23 } }, { 0x480ba000, 48, 1, { 70 } },
@@ -203,6 +209,21 @@ static void cmc_init(MachineState *m)
             qdev_connect_gpio_out_named(d, "dma-tx", k, qdev_get_gpio_in(sdma, spis[i].tx[k]));
             qdev_connect_gpio_out_named(d, "dma-rx", k, qdev_get_gpio_in(sdma, spis[i].tx[k] + 1));
         }
+    }
+
+    for (i = 0; i < ARRAY_SIZE(mcbsps); i++) {
+        g_autofree char *name = g_strdup_printf("mcbsp%d", mcbsps[i].n);
+        d = qdev_new(TYPE_OMAP3_MCBSP);
+        object_property_add_child(OBJECT(m), name, OBJECT(d));
+        qdev_prop_set_uint32(d, "fifo-words", mcbsps[i].fifo);
+        if (mcbsps[i].n == 2 && m->audiodev) {
+            qdev_prop_set_string(d, "audiodev", m->audiodev);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, mcbsps[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(mcbsps[i].irq));
+        qdev_connect_gpio_out_named(d, "dma-tx", 0, qdev_get_gpio_in(sdma, mcbsps[i].tx));
+        qdev_connect_gpio_out_named(d, "dma-rx", 0, qdev_get_gpio_in(sdma, mcbsps[i].rx));
     }
 
     d = qdev_new(TYPE_CMC_IOC);
@@ -311,6 +332,7 @@ static void cmc_machine_init(MachineClass *mc)
     mc->default_ram_id = "cmc.ram";
     mc->block_default_type = IF_SD;
     mc->max_cpus = 1;
+    machine_add_audiodev_property(mc);
 }
 
 DEFINE_MACHINE("harman-cmc", cmc_machine_init)

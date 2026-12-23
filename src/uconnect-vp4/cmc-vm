@@ -14,6 +14,7 @@
 # CMC_QEMU     qemu-system-arm          (what build.sh made, else emu/uconnect-vp4/vm/native/qemu)
 # QNX_SDK, QNX_LIBS   for create: QNX SDK and 32-bit libraries for its mkqnx6fsimg
 # CMC_DISPLAY  QEMU display             (a window; without a desktop vnc=127.0.0.1:5, port 5905)
+# CMC_AUDIO    audio backend            (wav,path=out.wav; or none to disable; default: try pa then wav)
 # CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
 set -e
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -61,15 +62,26 @@ run)
         CMC_DISPLAY=vnc=127.0.0.1:5
         [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
     fi
-    echo "screen: $CMC_DISPLAY   console: this terminal, Ctrl-A X quits" >&2
-    exec "$qemu" -M harman-cmc -bios "$vm/ipl.bin" \
+    audio=(); mach=harman-cmc
+    if [ "${CMC_AUDIO:-auto}" != none ]; then
+        if [ "$CMC_AUDIO" ]; then
+            audio=(-audiodev "$CMC_AUDIO,id=snd"); mach="$mach,audiodev=snd"
+        elif [ -n "$PULSE_SERVER$XDG_RUNTIME_DIR" ] && [ -e "${XDG_RUNTIME_DIR:-/run/user/0}/pulse" ]; then
+            audio=(-audiodev pa,id=snd); mach="$mach,audiodev=snd"
+        else
+            audio=(-audiodev "wav,id=snd,path=$vm/audio.wav"); mach="$mach,audiodev=snd"
+        fi
+    fi
+    echo "screen: $CMC_DISPLAY   audio: ${audio[*]:-(none)}   console: this terminal, Ctrl-A X quits" >&2
+    exec "$qemu" -M "$mach" -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
         -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
         -name "Uconnect VP4" -display "$CMC_DISPLAY" -serial mon:stdio -parallel none \
         -monitor unix:"$sock.mon",server=on,wait=off \
         -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
-        -accel tcg,tb-size=256 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" "$@" ;;
+        -accel tcg,tb-size=256 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
+        "${audio[@]}" "$@" ;;
 shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
 touch)
     python3 -I - "$sock.ioc" "$1" "$2" <<'P'

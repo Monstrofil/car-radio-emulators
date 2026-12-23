@@ -11,15 +11,13 @@ middle and **not reviewed**. They were copied while the speed changes were being
 `hw/` here before merging. All of them change `cmc.c`, `omap3.h` or `meson.build` a little; merge one at a time.
 `BRIEF.md` there has the working rules.
 
-### Sound output: nearly done (`audio/`, new `hw/omap3_mcbsp.c`)
-- Seen: a 40 s two-tone WAV on a USB stick, played by the stock media player (`mmecli`), came out of QEMU's
-  `wav` backend as 48 kHz stereo: 440 Hz left, 1000 Hz right, 40.06 s, one 13 ms gap at the very end.
-  An earlier run with several test programs had about 50 gaps; whether pauses between tests or dropouts was not settled.
-- Left: review and merge; real playback (PulseAudio of WSLg, or SDL) was never tried; a switch in `cmc-vm`;
-  boot with and without a sound device; the Bluetooth ports McBSP4/5; the microphone delivers silence.
-- The Sigma DSP is not emulated, so volume, tone and balance are not expected to work. Its SPI traffic was
-  recorded in `audio/test/spi.txt`, not evaluated here.
-- Tools: `audio/test/an.py` (frequency, level, gaps of a WAV), `audio/test/tones.c` (tone per voice, in the radio).
+### Sound output: merged (`hw/omap3_mcbsp.c`)
+- Merged into `hw/`: all five McBSP ports, McBSP2 drives QEMU audio output. `cmc-vm` auto-detects
+  PulseAudio, falls back to WAV, or `CMC_AUDIO=none` to disable. Boot works with and without audio.
+- Tested: `tones 0,0 2 10 440 880` (QNX ARM binary on USB) → WAV output, 440 Hz / 880 Hz, correct peak, no dropouts.
+- The Sigma DSP is not emulated, so volume, tone and balance are not expected to work.
+- Left: Bluetooth McBSP4/5; microphone delivers silence; real-time PulseAudio/SDL playback not tried yet.
+- Tools: `drafts/audio/test/an.py` (frequency, level, gaps of a WAV), `drafts/audio/test/tones.c` (tone per voice, in the radio).
 
 ### 2D graphics modes: mostly done (`sgx2d/`, `hw/omap3_sgx.c`, `hw/omap3_dss.c`)
 - A test program (`test/blt.c`, run in the radio with the stock PVR2D library) compares each mode with its own

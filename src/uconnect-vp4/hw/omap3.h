@@ -28,6 +28,7 @@
 #define TYPE_OMAP3_STUB   "omap3-stub"
 #define TYPE_OMAP3_USB    "omap3-usb"
 #define TYPE_OMAP3_SGX    "omap3-sgx"
+#define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
