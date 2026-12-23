@@ -934,6 +934,48 @@ static void select_c10(Dec *d, Operand *o)
     }
 }
 
+/*
+ * Once the factors are known. Minimum and maximum take the sources themselves,
+ * as the blend equations of OpenGL do: the driver's sixteen programs for the
+ * colour masks are all "s1 * 0 max s1 * 0" and have to give s1. An operand that
+ * counts for nothing may be in any bank: the driver leaves zeros there.
+ */
+static void finish_sop(Dec *d)
+{
+    Part *p = &d->insn->part[0];
+    bool read[3] = { false };
+
+    for (int half = 0; half < 2; half++) {
+        SopHalf *h = half ? &d->insn->alpha : &d->insn->colour;
+
+        if (!(p->mask & (half ? 8 : 7))) {
+            continue;
+        }
+        for (int n = 0; n < 2; n++) {
+            SopTerm *t = &h->term[n];
+
+            if (h->op >= 2) {
+                if (t->factor != F_ZERO) {
+                    fail(d, "SOP: minimum or maximum with a factor not known");
+                }
+                t->complement = true;
+            }
+            if (t->factor != F_ZERO) {
+                read[(t->factor - F_SRC0) % 3] = true;
+            }
+            read[n + 1] |= t->factor != F_ZERO || t->complement;
+        }
+    }
+    select_c10(d, &p->dst);
+    for (int n = 0; n < 3; n++) {
+        if (!read[n]) {
+            p->src[n] = (Operand) { .bank = USSE_IMMEDIATE, .type = T_U8 };
+        } else {
+            select_c10(d, &p->src[n]);
+        }
+    }
+}
+
 static void decode_sop2(Dec *d)
 {
     static const Factor colour[8] = { F_ZERO, F_SRC1, F_SRC2, F_SRC1A, F_SRC2A };
@@ -952,9 +994,6 @@ static void decode_sop2(Dec *d)
     p->dst = dest(d, F('q'), F('t'), F('d'), false, 7, T_U8);
     p->src[1] = src1(d, F('z'), F('k'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('A'), F('j'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('g') > 4 || F('h') > 4 || F('a') > 2 || F('l') > 2) {
         fail(d, "SOP2: factors %u %u, %u %u not known", F('g'), F('h'), F('a'),
              F('l'));
@@ -966,6 +1005,7 @@ static void decode_sop2(Dec *d)
     in->complement1[0] = F('u');
     in->complement1[1] = F('x');
     need(d, 'y', 0, "destination modifier");
+    finish_sop(d);
 }
 
 static Factor sop_factor(Dec *d, unsigned n)
@@ -1000,15 +1040,13 @@ static void decode_sop2m(Dec *d)
     p->dst = dest(d, F('u'), F('t'), F('d'), false, 7, T_U8);
     p->src[1] = src1(d, F('h'), F('k'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('i'), F('g'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('l') == 4 || F('l') == 5 || F('f') == 4 || F('f') == 5) {
         fail(d, "SOP2M: factors %u, %u not known", F('l'), F('f'));
     }
     in->colour = (SopHalf) { { { a, F('m') }, { b, F('o') } }, F('c') };
     in->alpha = (SopHalf) { { { alpha_of(a), F('m') },
                               { alpha_of(b), F('o') } }, F('a') };
+    finish_sop(d);
 }
 
 static void decode_sop3(Dec *d)
@@ -1028,16 +1066,13 @@ static void decode_sop3(Dec *d)
     p->src[0] = src0(d, F('v'), F('k'), 0, false, 7, T_U8);
     p->src[1] = src1(d, F('w'), F('j'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('x'), F('q'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[0]);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('o') > 1 || F('g') > 1) {
         fail(d, "SOP3: operations %u, %u not known", F('o'), F('g'));
     }
     in->colour = (SopHalf) { { { a, F('c') }, { b, F('m') } }, F('o') };
     in->alpha = (SopHalf) { { { alpha[F('l')], F('a') },
                               { alpha_of(b), F('m') } }, F('g') };
+    finish_sop(d);
     need(d, 'f', 0, "destination modifier");
 }
 
@@ -1179,6 +1214,10 @@ static void decode_smp(Dec *d)
     p->src[2] = src2(d, F('v'), F('j'), F('e'), true, 8, types[F('g')]);
     in->smp.dim = F('d') + 1;
     in->smp.lod = F('l');
+    if (!F('l')) {
+        p->nsrc = 2;            /* and src[2] is any bank */
+        p->src[2] = (Operand) { .bank = USSE_IMMEDIATE, .type = T_U32 };
+    }
     in->smp.mode = F('b');
     in->smp.convert = F('f');
     if (F('g') > 1) {
@@ -1243,6 +1282,13 @@ static void decode_special(Dec *d)
     case FMT_NOP:
         in->kind = K_NOP;
         in->end = F('e');
+        break;
+    case FMT_WDF:
+        /*
+         * "Wait for the data fence": seen three times, always between SMP or
+         * LD and the first use of what they fetch. Here they are done at once.
+         */
+        in->kind = K_NOP;
         break;
     case FMT_BR:
         in->kind = K_BRANCH;

@@ -4,8 +4,9 @@
  *
  * The bit strings are those of Vita3K (vita3k/shader/src/
  * usse_translator_entry.cpp, for the SGX543), except EMIT, which is from
- * captures of the SGX544 driver. '?' marks bits whose meaning is not known but
- * that are seen set: the decoder reports them.
+ * captures of the SGX544 driver, as is WDF, whose name only is from Vita3K. '?'
+ * marks bits whose meaning is not known but that are seen set: the decoder
+ * reports them.
  *
  * Copyright (c) 2026 vp4r project
  * Portions copyright (C) 2026 Vita3K team
@@ -38,6 +39,7 @@ X(BR,      "11111ppps000e-----wynba00r----------------iloooooooooooooooooooo") \
 X(SMLSI,   "11111010--01-n--ttttppppssssdrcieeeeeeeeaaaaaaaabbbbbbbbffffffff") \
 X(SMBO,    "11111011--01-n--ddddddddddddssssssssssssrrrrrrrrrrrrcccccccccccc") \
 X(KILL,    "11111001--11000000000pp0000001101111----------------------------") \
+X(WDF,     "11111001001000000000n0000000000000000000000000000000000000000000") \
 X(LIMM,    "11111100sn10deiiiiiipppmmmmm--tt----uuuuuuuvvvvvvvvvvvvvvvvvvvvv") \
 X(DEPTHF,  "11111011s-11recb----npp---tffa--kkddggggggghhhhhhhiiiiiiijjjjjjj") \
 X(EMIT,    "11111011--10recb?ttt?????????a??kkddmmmmmmmhhhhhhhiiiiiiijjjjjjj") \

@@ -102,6 +102,7 @@ typedef struct {
     uint8_t components;
     UsseFormat format;      /* as written to the register */
     bool projected;         /* divide by w first */
+    bool cube;              /* a cube: three coordinates, not divided */
     bool linear;            /* not corrected for perspective */
     bool flat;
     bool sampled;           /* the value is that of texture "unit" */
@@ -156,7 +157,8 @@ typedef struct {
  *                  words at i * primary_words, i = gl_VertexIndex
  * set 0 binding 2  readonly buffer { uint sa[]; }  fragment: its secondary
  *                  attributes, which are others than the vertex program's
- * set 1 binding u  sampler2D of unit u, see UsseTexture
+ * set 1 binding u  sampler2D of unit u, see UsseTexture; samplerCube if it is
+ *                  that of an input with "cube"
  * set 2 binding 0  the pixel, see UssePixel
  * push constants   vertex: { vec4 scale; vec4 offset; }
  *

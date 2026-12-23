@@ -13,6 +13,12 @@
 #include <vulkan/vulkan.h>
 
 typedef struct {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+} Image;
+
+typedef struct {
     VkInstance instance;
     VkPhysicalDevice physical;
     VkDevice device;
@@ -21,6 +27,8 @@ typedef struct {
     VkCommandBuffer cmd;
     char name[256];
     bool interlock;
+    Image plane, cube;      /* the textures of test_sample */
+    VkSampler sampler;
 } Gpu;
 
 typedef struct {
@@ -42,7 +50,22 @@ VkShaderModule gpu_shader(Gpu *g, const uint32_t *words, size_t count);
 VkCommandBuffer gpu_begin(Gpu *g);
 void gpu_submit(Gpu *g);
 
-/* Run a module of usse_emit(test) on "states" states */
+/* 6 layers make a cube */
+void image_open(Gpu *g, Image *m, unsigned size, unsigned layers,
+                VkFormat format, VkImageUsageFlags usage);
+void image_close(Gpu *g, Image *m);
+void image_barrier(Gpu *g, const Image *m, VkImageLayout from,
+                   VkImageLayout to);
+
+/*
+ * What the texture of the tests has at "at" (3 floats for the cube): 4x4 texels, or six faces of them,
+ * all different in all components, nearest texel, clamped. False: so near to
+ * an edge between texels that a GPU may take either.
+ */
+bool test_sample(bool cube, const float *at, float texel[4]);
+
+/* Run a module of usse_emit(test) on "states" states; every unit has the
+ * texture of test_sample */
 void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
                     Memory *state, unsigned states);
 

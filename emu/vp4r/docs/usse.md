@@ -39,6 +39,15 @@ needs neither QEMU nor Vulkan; `usse.h` is the interface for the renderer.
 - C10x4: 40 bits in two registers, x lowest; 1.0 is 255.
 - F16: the first component is the low half of a register.
 - `s[idx * 2 + n]`: an index register counts in units of the operand as well.
+- **Minimum and maximum in SOP ignore the factors.** The driver writes the pixel
+  under a colour mask with "maximum" and factors of zero, one program for each of
+  the sixteen masks. Vita3K multiplies, which makes the navigation black; without
+  the factors its screens are right. All those programs have twice the same source,
+  so that operation 3 is the maximum, and 2 the minimum, is Vita3K's word. Other
+  factors with them are an error.
+- `f9200000` with bit 11 for "nosched" is WDF, "wait for the data fence". It is in
+  three places of all captured code: once between SMP and the first use of the
+  texel, twice after LD.
 - With all this the corners of all splash and HMI rectangles looked at (48
   vertices) fall on whole pixels of 1024x768.
 
@@ -70,12 +79,32 @@ destination, both not premultiplied unless said otherwise.
 | bc659826 | vertex | position `(x, y, 0, 1)`, texture coordinates | nothing |
 | 256af8ae | vertex | splash and HMI, 75 instructions: position by a matrix that the vertex selects, then a second one, to clip coordinates; colour times a constant colour in C10 | the matrices, the depth and the constant colour were guessed |
 
+| 475d46e9 | fragment | `d = colour`, from F16x4 | nothing |
+| 3e21e14b | vertex | `x * c14..17 + y * c10..13 + c18..21`, texture coordinates | was not known |
+
+The navigation has these, each with a vertex program of its own (up to 63
+instructions: matrices, light, fog):
+
+| Hash | What the code does |
+|---|---|
+| 2d3461a2 | texel, blended as 852b1689, alpha of the pixel kept |
+| 7ee63679 | the same, alpha written |
+| ee8ec864 | constant colour, blended likewise, alpha kept |
+| 8103d142 | texel of a cube, opaque, alpha kept (the sky) |
+| 6c84693d | colour times (texel plus a constant), opaque |
+| 6c5591ea | bends the coordinate by a normal from two textures (F16x4), samples at it, adds a colour (water) |
+| dbb85249 | constant colour, alpha from the distance to the middle of the coordinates; blended |
+| c1784e10 | colour plus a constant times a second one, opaque |
+| 0d793e5b, db25de56 | interpolated colour, opaque |
+| 00faebf7 | interpolated colour times a constant, blended |
+| e48ebcec, 8e44a842 | colour, two texels (F16x4), constants; the second blended |
+| 147c5554 | texel or colour (F32) times a constant, blended |
+
 - All blended programs take a source that is **not premultiplied**.
 - `e2ba14a5` is not a program: it is the hash of 24 zero bytes. The word that
   starts the splash's program was looked for in the wrong place, since its fetch
   has four descriptors; it stands in the four words before the first PDS
   instruction, 0x67800072. That program is 256af8ae.
-- `475d46e9` and `3e21e14b` are in none of the captures: **not decoded**.
 - Secondary programs: ccc0f9fc (splash: products of matrices), 73d95b10 (limits
   the point size), 6a99371a (packs the colour of 852b1689), 822831b2 (empty).
 - The pixel event programs load six words and emit them. What EMIT's bits 27:21
@@ -100,7 +129,7 @@ host GPU.
 
 Errors, in the interpreter as in the translator: I8MAD; VPCK with O8; VMOV of 8
 and 16 bits and by U8 test; loads and stores of memory; DEPTHF; SMP other than 2D
-with an F16 or F32 result; VDP to clip planes; saturating I16MAD and I32MAD; tests
+with an F16 or F32 result (an input may be a cube, see `UsseInput.cube`); VDP to clip planes; saturating I16MAD and I32MAD; tests
 of bytes; procedure calls; global registers; indexed access outside of the
 secondary attributes. The interpreter does no derivatives.
 
@@ -123,6 +152,9 @@ A device must be chosen, so that no test runs on a real GPU by accident.
   root, logarithm and exponential; then programs with loops, predicates, discard,
   phases, register increments and bases.
 - `usse-draw`: rectangles over each other, drawn through the renderer's interface,
-  with four different components; every pixel compared.
+  with four different components; every pixel compared. Where interpreter and
+  translator could share an error of the decoder, the colour is worked out by hand.
 - `usse-replay CAPTURE.bin...`: every program of captures with its own constants
-  and vertices (fragment inputs are random).
+  and vertices (fragment inputs are random, textures those of the test). Programs
+  with a reciprocal or square root may differ in the last digits; the table says
+  how often they do.

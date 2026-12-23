@@ -42,6 +42,9 @@ typedef struct {
     uint32_t code;          /* of the first instruction */
     uint32_t base;          /* of the code */
     uint32_t data;          /* PDS data that starts the program */
+    uint32_t reference;     /* fragment: the same, as the stream gives it, with
+                             * the size of the data in the top bits;
+                             * vertex: that size, in words */
     uint32_t secondary;     /* fragment: PDS data of the constants */
     uint32_t constants;     /* vertex: the same */
     const uint32_t *stream; /* vertex: the draw's words */
@@ -57,14 +60,6 @@ bool capture_programs(const Capture *c, CaptureFn *fn, void *opaque);
  */
 bool capture_constants(const Capture *c, uint32_t data, uint32_t base,
                        uint32_t *sa, unsigned words, UsseError *error);
-
-/* The primary attributes of a vertex; returns how many words, 0: not mapped */
-unsigned capture_vertex(const Capture *c, uint32_t data, unsigned index,
-                        uint32_t pa[USSE_MAX_REGS]);
-
-/* What the fragment data loads into primary attributes */
-unsigned capture_inputs(const Capture *c, uint32_t data,
-                        UsseInput input[USSE_MAX_INPUTS]);
 
 /* UsseRead on the client's memory; opaque is a CaptureSpace */
 bool capture_code(void *opaque, uint32_t address, uint32_t *word);

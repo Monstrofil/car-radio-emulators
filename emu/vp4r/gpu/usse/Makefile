@@ -21,7 +21,7 @@ $(BUILD)/usse-fuzz: tests/fuzz.c $(addsuffix .c,$(LIB)) isa.h usse.h table.h num
 $(BUILD)/usse-random: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) random.o vk.o)
 	$(CC) $(LDFLAGS) -o $@ $^ $(VULKAN_LIBS) -lm
 
-$(BUILD)/usse-replay: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) replay.o vk.o capture.o)
+$(BUILD)/usse-replay: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) replay.o vk.o capture.o front.o)
 	$(CC) $(LDFLAGS) -o $@ $^ $(VULKAN_LIBS) -lm
 
 $(BUILD)/usse-draw: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) draw.o vk.o)
@@ -31,6 +31,9 @@ $(addprefix $(BUILD)/,vk.o random.o draw.o replay.o): CFLAGS += $(VULKAN_CFLAGS)
 
 $(BUILD)/usse-programs: $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)) programs.o capture.o)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
+
+$(BUILD)/front.o: ../vk/front.c | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<

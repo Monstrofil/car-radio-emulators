@@ -21,21 +21,20 @@
 #define VERTEX_CODE     0xfe000000u
 #define FRAGMENT_CODE   0xf9000000u
 #define VERTEX_WORDS    8       /* x y z w, u v, colour, 0 */
-#define TEXELS          4
 #define CLEARED         0x04030201u
 
 typedef struct {
     const char *name;
-    uint64_t code[4];
+    uint64_t code[5];
     unsigned inputs;
     UsseInput input[2];
     bool reads;
     uint32_t colour[2];     /* of the two rectangles, one on the other */
+    uint32_t first;         /* the first pixel, worked out by hand; 0: not */
 } Case;
 
 static Gpu gpu;
 static uint64_t vertex_code[2];
-static uint32_t texels[TEXELS * TEXELS];
 static const char *keep;
 
 static bool read_vertex(void *opaque, uint32_t address, uint32_t *word)
@@ -52,8 +51,8 @@ static bool read_fragment(void *opaque, uint32_t address, uint32_t *word)
     const Case *c = opaque;
     unsigned n = (address - FRAGMENT_CODE) / 4;
 
-    *word = n < 8 ? c->code[n / 2] >> (n % 2 * 32) : 0;
-    return n < 8;
+    *word = n < 10 ? c->code[n / 2] >> (n % 2 * 32) : 0;
+    return n < 10;
 }
 
 static uint32_t *translate(const UsseConfig *config, const char *name,
@@ -81,78 +80,24 @@ static uint32_t *translate(const UsseConfig *config, const char *name,
     return words;
 }
 
-/* ---- images ---- */
-
-typedef struct {
-    VkImage image;
-    VkDeviceMemory memory;
-    VkImageView view;
-} Image;
-
-static void image_open(Image *m, unsigned size, VkFormat format,
-                       VkImageUsageFlags usage)
-{
-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D, .format = format,
-        .extent = { size, size, 1 }, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage };
-    VkMemoryRequirements need;
-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-
-    VK(vkCreateImage(gpu.device, &ici, NULL, &m->image));
-    vkGetImageMemoryRequirements(gpu.device, m->image, &need);
-    mai.allocationSize = need.size;
-    mai.memoryTypeIndex = gpu_memory_type(&gpu, need.memoryTypeBits,
-                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VK(vkAllocateMemory(gpu.device, &mai, NULL, &m->memory));
-    VK(vkBindImageMemory(gpu.device, m->image, m->memory, 0));
-    vci.image = m->image;
-    VK(vkCreateImageView(gpu.device, &vci, NULL, &m->view));
-}
-
-static void image_close(Image *m)
-{
-    vkDestroyImageView(gpu.device, m->view, NULL);
-    vkDestroyImage(gpu.device, m->image, NULL);
-    vkFreeMemory(gpu.device, m->memory, NULL);
-}
-
-static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from,
-                    VkImageLayout to)
-{
-    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        .oldLayout = from, .newLayout = to, .image = image,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
-                         NULL, 1, &b);
-}
-
 /* ---- what is expected ---- */
 
 static bool sample(Cpu *cpu, int state, const float at[2], int lod, float level,
                    float texel[4])
 {
-    unsigned x = at[0] * TEXELS, y = at[1] * TEXELS;
-
-    (void)cpu;
     (void)level;
-    for (int k = 0; k < 4; k++) {
-        texel[k] = f32_from_scaled(texels[y * TEXELS + x] >> (8 * k) & 0xff, 0,
-                                   1 / 255.0f);
+    if (!test_sample(false, at, texel)) {
+        *(bool *)cpu->opaque = true;
     }
     return state == 0 && lod == 0;
 }
 
 static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
-                         unsigned x, unsigned y)
+                         unsigned x, unsigned y, bool *edge)
 {
+    /* slot 0, and slot 1: the position as a direction */
+    float uv[3] = { (x + 0.5f) / SIZE, (y + 0.5f) / SIZE, 0 };
+    float way[3] = { uv[0] * 2 - 1, uv[1] * 2 - 1, 0.5f };
     uint32_t pixel = CLEARED, constants[4];
     UsseError e;
 
@@ -163,28 +108,30 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
 
         for (unsigned n = 0; n < c->inputs; n++) {
             const UsseInput *in = &c->input[n];
-            uint32_t v = in->sampled
-                         ? texels[y * TEXELS / SIZE * TEXELS + x * TEXELS / SIZE]
-                         : c->colour[layer];
+            float f[4] = { uv[0], uv[1] };
 
-            if (in->format == USSE_F32) {       /* a texture coordinate */
-                pa[in->reg] = bits_from_f32((x + 0.5f) / SIZE);
-                pa[in->reg + 1] = bits_from_f32((y + 0.5f) / SIZE);
-                continue;
+            for (int k = 0; k < 4 && in->slot == USSE_SLOT_COLOUR; k++) {
+                f[k] = f32_from_scaled(c->colour[layer] >> (8 * k) & 0xff, 0,
+                                       1 / 255.0f);
             }
-            for (int k = 0; k < 4; k++) {
-                float f = f32_from_scaled(v >> (8 * k) & 0xff, 0, 1 / 255.0f);
+            if (in->sampled &&
+                !test_sample(in->cube, in->slot ? way : uv, f)) {
+                *edge = true;
+            }
+            for (int k = 0; k < in->components; k++) {
                 uint32_t *to = &pa[in->reg];
 
                 if (in->format == USSE_U8) {
-                    to[0] = v;
+                    to[0] |= scaled_from_f32(f[k], 0, 1, 255) << (8 * k);
                 } else if (in->format == USSE_F16) {
-                    to[k / 2] |= f16_from_f32(f) << (k % 2 * 16);
-                } else if (k < 3) {
-                    to[0] |= (v >> (8 * k) & 0xff) << (10 * k);
+                    to[k / 2] |= f16_from_f32(f[k]) << (k % 2 * 16);
+                } else if (in->format == USSE_F32) {
+                    to[k] = bits_from_f32(f[k]);
                 } else {
-                    to[0] |= v >> 24 << 30;
-                    to[1] = v >> 26;
+                    uint32_t v = scaled_from_f32(f[k], 0, 1, 255);
+
+                    to[0] |= v << (10 * k);
+                    to[1] |= k == 3 ? v >> 2 : 0;
                 }
             }
         }
@@ -195,6 +142,7 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
         cpu.sa = constants;
         cpu.sa_words = 4;
         cpu.sample = sample;
+        cpu.opaque = edge;
         if (!usse_run(p, &cpu, &e)) {
             fprintf(stderr, "%s: %s\n", c->name, e.reason);
             exit(3);
@@ -207,8 +155,7 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
 /* ---- drawing ---- */
 
 static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
-                     Memory *copy, Image *target, Image *texture,
-                     VkSampler sampler)
+                     Memory *copy, Image *target)
 {
     VkDescriptorSetLayoutBinding regs[3] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL },
@@ -248,7 +195,8 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     VkDescriptorBufferInfo bi[3] = { { vertices->buffer, 0, VK_WHOLE_SIZE },
                                      { vertices->buffer, 0, VK_WHOLE_SIZE },
                                      { constants->buffer, 0, VK_WHOLE_SIZE } };
-    VkDescriptorImageInfo ti = { sampler, texture->view,
+    VkDescriptorImageInfo ti = { gpu.sampler, c->input[0].cube
+                                              ? gpu.cube.view : gpu.plane.view,
                                  VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo pi = { VK_NULL_HANDLE, target->view,
                                  VK_IMAGE_LAYOUT_GENERAL };
@@ -262,8 +210,8 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     VkFramebuffer framebuffer;
     UsseConfig vc = { .stage = USSE_VERTEX, .address = VERTEX_CODE,
                       .code_base = VERTEX_CODE, .read = read_vertex,
-                      .primary_words = VERTEX_WORDS, .varyings = 2,
-                      .varying = { { 0, 4, 2, USSE_F32 },
+                      .primary_words = VERTEX_WORDS, .varyings = 3,
+                      .varying = { { 0, 4, 2, USSE_F32 }, { 1, 0, 3, USSE_F32 },
                                    { USSE_SLOT_COLOUR, 6, 4, USSE_U8 } } };
     UsseConfig fc = { .stage = USSE_FRAGMENT, .address = FRAGMENT_CODE,
                       .code_base = FRAGMENT_CODE, .read = read_fragment,
@@ -312,7 +260,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     UsseReflection r;
     VkCommandBuffer cmd;
     size_t count;
-    unsigned wrong = 0;
+    unsigned wrong = 0, edges = 0;
     Program program;
     UsseError e;
 
@@ -366,11 +314,11 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
                                  &pipeline));
 
     cmd = gpu_begin(&gpu);
-    barrier(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED,
+    image_barrier(&gpu, target, VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL);
     vkCmdClearColorImage(cmd, target->image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1,
                          &all);
-    barrier(cmd, target->image, VK_IMAGE_LAYOUT_GENERAL,
+    image_barrier(&gpu, target, VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL);
     rbi.renderPass = pass;
     rbi.framebuffer = framebuffer;
@@ -382,7 +330,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
                        viewport_constants);
     vkCmdDraw(cmd, 12, 1, 0, 0);        /* both rectangles in one draw */
     vkCmdEndRenderPass(cmd);
-    barrier(cmd, target->image, VK_IMAGE_LAYOUT_GENERAL,
+    image_barrier(&gpu, target, VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL);
     vkCmdCopyImageToBuffer(cmd, target->image, VK_IMAGE_LAYOUT_GENERAL,
                            copy->buffer, 1, &region);
@@ -394,21 +342,28 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     }
     for (unsigned y = 0; y < SIZE; y++) {
         for (unsigned x = 0; x < SIZE; x++) {
-            uint32_t want = expected(c, &program, constants->map, x, y);
+            bool edge = false;
+            uint32_t want = expected(c, &program, constants->map, x, y, &edge);
 
-            if (got[y * SIZE + x] != want && !wrong++) {
+            edges += edge;
+            if (!edge && got[y * SIZE + x] != want && !wrong++) {
                 printf("%s: pixel %u,%u is %08x, not %08x\n", c->name, x, y,
                        got[y * SIZE + x], want);
             }
         }
+    }
+    if (c->first && got[0] != c->first) {
+        printf("%s: first pixel %08x, not %08x\n", c->name, got[0], c->first);
+        wrong++;
     }
     /* without blending the vertex colour must arrive as it is, byte by byte */
     if (!c->reads && c->inputs && c->colour[1] && got[0] != c->colour[1]) {
         printf("%s: components reordered\n", c->name);
         wrong++;
     }
-    printf("%-10s first pixel %08x, %u of %u pixels wrong\n", c->name, got[0],
-           wrong, SIZE * SIZE);
+    printf("%-10s first pixel %08x, %u of %u pixels wrong, %u at "
+           "edges of texels left out\n", c->name, got[0], wrong,
+           SIZE * SIZE - edges, edges);
     usse_unload(&program);
     vkDestroyPipeline(gpu.device, pipeline, NULL);
     vkDestroyShaderModule(gpu.device, stages[0].module, NULL);
@@ -431,7 +386,8 @@ int main(int argc, char **argv)
      * the bank of the destination, k and j those of the sources, z and A their
      * numbers, 64 more for C10; g and h the colour factors, 1 and 2 source 1
      * and 2, 3 source 1's alpha; m and i take 1 - factor; a and l the alpha
-     * factors, f 1 - factor.
+     * factors, f 1 - factor. SOP2M: t, k and g are the banks; c and a the
+     * operations, 3 maximum; w the mask, bit 0 is alpha.
      */
     uint64_t copy = assemble("VBW", "o2 b1 k1 f2 g2 x1 e1");
     uint64_t blend = assemble("SOP2", "t1 k2 j1 g3 h3 m1 a0 f1 l1 i1 e1");
@@ -458,20 +414,32 @@ int main(int argc, char **argv)
         { "sample", { assemble("SMP", "d1 f3 k1 i3"),
                       assemble("VPCK", "f6 t0 m15 h1 b1 w1 i1 j2 o3 e1") }, 1,
           { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
-          false, { 0, 0 } },
+          false, { 0, 0 }, 0 },
+        /* the same with the coordinates exchanged by the program, in r2 and r3,
+         * the texel as F16, and a fence */
+        { "dependent", { assemble("VBW", "o2 b1 j2 f2 m1 g2 x1"),
+                         assemble("VBW", "o2 b1 j3 f2 m0 g2 x1"),
+                         assemble("SMP", "d1 f2 q1 i3"), assemble("WDF", "n1"),
+                         assemble("VPCK", "f5 t0 m15 h1 b1 i1 j2 o3 e1") }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          false, { 0, 0 }, 0 },
+        /* a colour mask: red, green and blue of the source, not its alpha */
+        { "mask", { assemble("SOP2M", "t1 k2 g2 c3 a3 w14 e1") }, 1,
+          { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
+              .format = USSE_U8 } }, true, { 0x44332211, 0x88776655 },
+          0x04776655 },
+        /* the source times one, and an immediate times zero */
+        { "unread", { assemble("SOP2M", "t1 k2 m1 g2 b1 w15 e1") }, 1,
+          { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
+              .format = USSE_U8 } }, false, { 0x44332211, 0x88776655 }, 0 },
+        { "cube", { copy }, 1,
+          { { .slot = 1, .reg = 0, .components = 4, .format = USSE_U8,
+              .sampled = true, .unit = 0, .cube = true } }, false, { 0, 0 },
+          0 },
     };
     static const uint32_t constant[4] = { 0x0c0b0a09, 0xd4c3b2a1, 0, 0 };
-    Memory vertices, constants, readback, upload;
-    Image target, texture;
-    VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE };
-    VkSampler sampler;
-    VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { TEXELS, TEXELS, 1 } };
-    VkCommandBuffer cmd;
+    Memory vertices, constants, readback;
+    Image target;
     unsigned wrong = 0;
 
     if (argc == 3 && !strcmp(argv[1], "-o")) {
@@ -479,9 +447,6 @@ int main(int argc, char **argv)
     }
     vertex_code[0] = assemble("VBW", "o2 b1 k1 f2 g2 x1 a7");  /* pa0..7 */
     vertex_code[1] = assemble("EMIT", "t5 e1 k2 d2 c1 b1");
-    for (unsigned n = 0; n < TEXELS * TEXELS; n++) {
-        texels[n] = 0x10203040u + n * 0x0b070305u;
-    }
     gpu_open(&gpu);
     printf("device: %s\n", gpu.name);
     if (!gpu.interlock) {
@@ -496,34 +461,17 @@ int main(int argc, char **argv)
     memcpy(constants.map, constant, sizeof(constant));
     memory_open(&gpu, &readback, SIZE * SIZE * 4,
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    memory_open(&gpu, &upload, sizeof(texels), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    memcpy(upload.map, texels, sizeof(texels));
-    image_open(&target, SIZE, VK_FORMAT_R32_UINT,
+    image_open(&gpu, &target, SIZE, 1, VK_FORMAT_R32_UINT,
                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    image_open(&texture, TEXELS, VK_FORMAT_R8G8B8A8_UNORM,
-               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    VK(vkCreateSampler(gpu.device, &sci, NULL, &sampler));
-    cmd = gpu_begin(&gpu);
-    barrier(cmd, texture.image, VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_GENERAL);
-    vkCmdCopyBufferToImage(cmd, upload.buffer, texture.image,
-                           VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    barrier(cmd, texture.image, VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL);
-    gpu_submit(&gpu);
 
     for (unsigned n = 0; n < sizeof(cases) / sizeof(*cases); n++) {
-        wrong += draw(&cases[n], &vertices, &constants, &readback, &target,
-                      &texture, sampler);
+        wrong += draw(&cases[n], &vertices, &constants, &readback, &target);
     }
-    vkDestroySampler(gpu.device, sampler, NULL);
-    image_close(&target);
-    image_close(&texture);
+    image_close(&gpu, &target);
     memory_close(&gpu, &vertices);
     memory_close(&gpu, &constants);
     memory_close(&gpu, &readback);
-    memory_close(&gpu, &upload);
     gpu_close(&gpu);
     return wrong != 0;
 }

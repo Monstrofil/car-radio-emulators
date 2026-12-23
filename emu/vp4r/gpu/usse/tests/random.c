@@ -88,8 +88,12 @@ static uint64_t random_code(Format f)
     for (int i = 0; i < 64; i++) {
         v = v << 1 | (bits[i] == '1' ||
                       (bits[i] != '0' && bits[i] != '-' && (rnd() & 1)));
+        if (f == FMT_SMP && strchr("dbamgfci", bits[i])) {
+            v &= ~UINT64_C(1);          /* too few of all are done */
+        }
     }
-    return v;
+    return f == FMT_SMP ? v | assemble("SMP", rnd() & 1 ? "d1 f2 i3"
+                                                       : "d1 f3 i3 g1") : v;
 }
 
 static bool approximate(const Insn *in)
@@ -192,6 +196,20 @@ static void from_cpu(const Cpu *cpu, uint32_t *state)
 }
 
 static uint32_t expect[STATES][STATE_WORDS];
+static bool at_edge[STATES];
+
+static bool sample(Cpu *cpu, int texture, const float at[2], int lod,
+                   float level, float texel[4])
+{
+    (void)texture;                      /* all are the same, with one level */
+    (void)lod;
+    (void)level;
+    if (!test_sample(false, at, texel)) {
+        *(bool *)cpu->opaque = true;
+    }
+    return true;
+}
+
 static Memory sa, state;
 static Gpu gpu;
 static const char *keep;
@@ -222,7 +240,7 @@ static int compare(const char *name, unsigned number, bool random_format)
     }
     in = &p.insn[p.entry];
     if ((random_format && strcmp(name, usse_format_name[in->format])) ||
-        in->kind == K_SAMPLE || derivative(in) ||
+        derivative(in) ||
         /* the test of a result that is not exact may go either way */
         (in->kind != K_FLOAT && (approximate(in) || no_number(in))) ||
         !usse_emit(&config, &p, true, &words, &count, &used, &e)) {
@@ -261,6 +279,9 @@ static int compare(const char *name, unsigned number, bool random_format)
         cpu.pa_words = USSE_MAX_REGS;
         cpu.sa = sa.map;
         cpu.sa_words = SA_WORDS;
+        at_edge[n] = false;
+        cpu.sample = sample;
+        cpu.opaque = &at_edge[n];
         if (!usse_run(&p, &cpu, &e)) {
             usse_disassemble(in, text, sizeof(text));
             printf("INTERPRETER: %s %s: %s\n", name, text, e.reason);
@@ -287,7 +308,7 @@ static int compare(const char *name, unsigned number, bool random_format)
         Type d = at >= STATE_I && at < STATE_IDX ? T_F32
                  : in->part[0].dst.type;
 
-        if (!same_word(a, b, d) && !(rough && close_to(a, b, d))) {
+        if (!at_edge[n / STATE_WORDS] && !same_word(a, b, d) && !(rough && close_to(a, b, d))) {
             usse_disassemble(in, text, sizeof(text));
             printf("DIFFERENT: %s %016" PRIx64 " %s: state %d word %u: %08x, "
                    "translated %08x\n", name, code[0], text, n / STATE_WORDS,
@@ -335,6 +356,8 @@ static const struct {
                  { "VBW", "o3 a3 k1 f2 g3 q20" },
                  { "SMBO", "" },
                  { "VBW", "o2 b1 a1 k2 f1 m9 g2 x1 e1" } } },
+    { "extremes", { { "SOP2M", "t2 k2 g2 i1 c3 a2 w15" },
+                    { "SOP2", "t1 k2 j2 z66 A3 v2 w3 u1 e1" } } },
     /* the end of the first phase leads to another place */
     { "phases", { { "PHAS", "i1 e1 o4 d2" },
                   { "NOP", "" },

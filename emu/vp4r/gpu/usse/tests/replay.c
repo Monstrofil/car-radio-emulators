@@ -1,6 +1,8 @@
 /*
  * Translate every vertex and fragment program of GPU captures, and compare the
  * translation with the interpreter on the captured constants and vertices.
+ * What the PDS programs load is read by the renderer's own front end. The
+ * textures are replaced by the one of vk.h.
  *
  *   usse-replay [-o DIRECTORY] [-v] CAPTURE.bin...
  *
@@ -18,6 +20,7 @@
 #include "../isa.h"
 #include "../numeric.h"
 #include "../tools/capture.h"
+#include "../../vk/front.h"
 #include "vk.h"
 
 #define SA_WORDS        USSE_MAX_SECONDARY
@@ -28,7 +31,7 @@
 static struct {
     UsseStage stage;
     uint32_t hash;
-    unsigned draws, translated, compared, matched;
+    unsigned draws, translated, compared, matched, close;
     bool reads_pixel;
 } entry[MAX_PROGRAMS];
 static unsigned entries;
@@ -36,7 +39,7 @@ static Gpu gpu;
 static Memory sa, state;
 static const char *keep;
 static bool verbose;
-static unsigned failures, events, left_out;
+static unsigned failures, events, left_out, edges;
 static uint32_t noise = 1;
 
 static uint32_t rnd(void)
@@ -80,6 +83,121 @@ static void complain(const char *what, uint32_t hash, const UsseError *e)
 }
 
 /* What the rasteriser and the textures could give */
+static unsigned input_words(const UsseInput *in)
+{
+    return in->format == USSE_U8 ? 1 : in->format == USSE_F32 ? in->components
+           : (in->components + 1) / 2;
+}
+
+static bool sample(Cpu *cpu, int texture, const float at[2], int lod,
+                   float level, float texel[4])
+{
+    (void)texture;
+    (void)level;
+    if (!test_sample(false, at, texel)) {
+        *(bool *)cpu->opaque = true;
+    }
+    return lod != 1;            /* derivatives: only by drawing */
+}
+
+static bool read_front(void *opaque, uint32_t va, void *buf, size_t len)
+{
+    const Capture *c = opaque;
+
+    for (size_t n = 0; n < len; n += 4) {
+        if (!capture_read(&c->client, va + n, (uint32_t *)((char *)buf + n))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void front_message(void *opaque, SgxLogLevel level, const char *text)
+{
+    (void)level;
+    printf("%s: %s\n", ((const Capture *)opaque)->name, text);
+}
+
+/* The renderer's reading of the PDS program, into one of pp and vp */
+static bool pds_program(const Capture *c, const CaptureProgram *cp,
+                        PixelProgram *pp, VertexProgram *vp)
+{
+    SgxHost host = { (void *)c, read_front, NULL, front_message };
+    uint32_t base[SGX_CODE_BASES];
+    static uint64_t said[FRONT_MAX_SAID];
+    Front front = { &host, base, said, 0, false };
+
+    for (int n = 0; n < SGX_CODE_BASES; n++) {
+        base[n] = cp->base >> 6;
+    }
+    if (vp) {
+        return front_vertex_program(&front, (cp->data & 0xfffffff) >> 4,
+                                    cp->reference, vp) && vp->code == cp->code;
+    }
+    return front_pixel_program(&front, cp->reference, pp) &&
+           pp->code == cp->code;
+}
+
+static bool vertex_words(const Capture *c, const VertexProgram *vp,
+                         unsigned index, uint32_t pa[USSE_MAX_REGS])
+{
+    for (unsigned a = 0; a < vp->attributes; a++) {
+        uint32_t from = vp->attribute[a].address;
+
+        from += vp->attribute[a].constant ? 0 : index * vp->attribute[a].stride;
+        if (!read_front((void *)c, from, &pa[vp->attribute[a].to],
+                        vp->attribute[a].words * 4)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Is there an instruction whose result Vulkan does not give exactly? */
+static bool rough(const Program *p)
+{
+    for (unsigned n = 0; n < p->count; n++) {
+        for (unsigned k = 0; k < p->insn[n].parts; k++) {
+            Op op = p->insn[n].part[k].op;
+
+            if (op == OP_RCP || op == OP_RSQ || op == OP_LOG || op == OP_EXP) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Nearly the same, read as a float, two halves or four bytes */
+static bool near(uint32_t a, uint32_t b)
+{
+    float x = f32_from_bits(a), y = f32_from_bits(b);
+    bool half = true, byte = true;
+
+    if (fabsf(x - y) <= 1e-4f * fmaxf(1, fmaxf(fabsf(x), fabsf(y)))) {
+        return true;
+    }
+    for (int k = 0; k < 32; k += 16) {
+        x = f32_from_f16(a >> k & 0xffff);
+        y = f32_from_f16(b >> k & 0xffff);
+        half &= fabsf(x - y) <= 4e-3f * fmaxf(1, fmaxf(fabsf(x), fabsf(y)));
+    }
+    for (int k = 0; k < 32; k += 8) {
+        byte &= abs((int)(a >> k & 255) - (int)(b >> k & 255)) <= 1;
+    }
+    return half || byte;
+}
+
+static bool close(const uint32_t *a, const uint32_t *b)
+{
+    for (int k = 0; k < STATE_WORDS; k++) {
+        if (a[k] != b[k] && !near(a[k], b[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static uint32_t input_word(const UsseInput *in)
 {
     float a = (rnd() & 0xffff) / 65535.0f, b = (rnd() & 0xffff) / 65535.0f;
@@ -102,7 +220,7 @@ static bool same(const uint32_t *a, const uint32_t *b)
 /*
  * Vulkan lets a GPU take denormal numbers for zero, and some do. Reading 64
  * vertices from the start of each draw also reads what lies behind its last
- * one; where that is not a float it often is such a number. Those are left out.
+ * one; where that is not a float it often is such a number. A difference does not count then.
  */
 static bool denormal(const uint32_t *pa, unsigned words)
 {
@@ -118,12 +236,15 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
 {
     static uint32_t start[STATES][STATE_WORDS], expect[STATES][STATE_WORDS];
     static Cpu cpu;
+    bool at_edge[STATES];
     bool vertex = cp->stage == USSE_VERTEX;
     UsseConfig config = { .stage = cp->stage, .address = cp->code,
                           .code_base = cp->base, .read = capture_code,
                           .opaque = (void *)&c->client,
                           .pixel = USSE_PIXEL_INTERLOCK };
     UsseReflection used;
+    PixelProgram pp;
+    VertexProgram vp;
     UsseError e;
     Program p;
     uint32_t hash, *words, constants[SA_WORDS] = { 0 };
@@ -163,13 +284,20 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
         usse_unload(&p);
         return;
     }
+    if (!pds_program(c, cp, &pp, vertex ? &vp : NULL)) {
+        printf("%s: what %08x loads is not known\n", c->name, hash);
+        failures++;
+        usse_unload(&p);
+        return;
+    }
     if (vertex) {
-        config.primary_words = capture_vertex(c, cp->data, 0, pa);
+        config.primary_words = vp.words;
         config.varyings = 2;
         config.varying[0] = (UsseVarying) { 0, 4, 4, USSE_F32 };
         config.varying[1] = (UsseVarying) { 1, 8, 2, USSE_F32 };
     } else {
-        config.inputs = capture_inputs(c, cp->data, config.input);
+        config.inputs = pp.inputs;
+        memcpy(config.input, pp.input, sizeof(config.input));
     }
     if (i == entries) {
         entries++;
@@ -207,18 +335,15 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
     for (; states < STATES; states++) {
         memset(start[states], 0, sizeof(start[states]));
         if (vertex) {
-            if (!capture_vertex(c, cp->data, states,
-                                &start[states][STATE_PA])) {
+            if (!vertex_words(c, &vp, states, &start[states][STATE_PA])) {
                 break;
             }
             continue;
         }
         for (unsigned n = 0; n < config.inputs; n++) {
             const UsseInput *in = &config.input[n];
-            unsigned size = in->format == USSE_U8 ? 1
-                            : in->format == USSE_F32 ? 4 : 2;
 
-            for (unsigned k = 0; k < size; k++) {
+            for (unsigned k = 0; k < input_words(in); k++) {
                 start[states][STATE_PA + in->reg + k] = input_word(in);
             }
         }
@@ -232,6 +357,9 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
         cpu.pa_words = USSE_MAX_REGS;
         cpu.sa = constants;
         cpu.sa_words = SA_WORDS;
+        at_edge[n] = false;
+        cpu.sample = sample;
+        cpu.opaque = &at_edge[n];
         if (!usse_run(&p, &cpu, &e)) {
             complain("interpreter", hash, &e);
             usse_unload(&p);
@@ -273,13 +401,22 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
         memcpy(state.map, start, sizeof(start));
         gpu_run_states(&gpu, words, count, &sa, &state, STATES);
         for (unsigned n = 0; n < states; n++) {
-            if (vertex && denormal(&start[n][STATE_PA], config.primary_words)) {
-                left_out++;
+            if (at_edge[n]) {
+                edges++;
                 continue;
             }
             entry[i].compared++;
             if (same(expect[n], actual[n])) {
                 entry[i].matched++;
+                continue;
+            }
+            if (rough(&p) && close(expect[n], actual[n])) {
+                entry[i].close++;
+                continue;
+            }
+            if (vertex && denormal(&start[n][STATE_PA], config.primary_words)) {
+                entry[i].compared--;
+                left_out++;
                 continue;
             }
             failures++;
@@ -324,15 +461,17 @@ int main(int argc, char **argv)
         capture_programs(&c, program, NULL);
         capture_close(&c);
     }
-    printf("stage    program   draws translated  states matched  reads pixel\n");
+    printf("stage    program   draws translated  states matched  close  reads pixel\n");
     for (unsigned n = 0; n < entries; n++) {
-        printf("%-8s %08x %6u %10s %7u %7u  %s\n",
+        printf("%-8s %08x %6u %10s %7u %7u %6u  %s\n",
                entry[n].stage == USSE_VERTEX ? "vertex" : "fragment",
                entry[n].hash, entry[n].draws,
                entry[n].translated ? "yes" : "NO", entry[n].compared,
-               entry[n].matched, entry[n].reads_pixel ? "yes" : "no");
+               entry[n].matched, entry[n].close,
+               entry[n].reads_pixel ? "yes" : "no");
     }
-    printf("%u vertices with denormal numbers left out\n", left_out);
+    printf("%u vertices with denormal numbers differ and are left out\n", left_out);
+    printf("%u states that sample at an edge between texels left out\n", edges);
     printf("%u pixel event programs run\n%u failures\n", events, failures);
     memory_close(&gpu, &sa);
     memory_close(&gpu, &state);

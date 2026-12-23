@@ -304,7 +304,7 @@ void usse_disassemble(const Insn *in, char *text, size_t size)
             put(o, "smbo dst %u s0 %u s1 %u s2 %u", in->set.base[0],
                 in->set.base[1], in->set.base[2], in->set.base[3]);
         } else {
-            put(o, "nop");
+            put(o, in->format == FMT_WDF ? "wdf" : "nop");
         }
         break;
     }

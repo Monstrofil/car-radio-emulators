@@ -1064,27 +1064,29 @@ static void do_sop(Spv *s)
 
 /* ---- textures ---- */
 
-static Id sampled_type(Spv *s)
+static Id texture(Spv *s, unsigned unit, bool cube)
 {
-    return TYPE(OpTypeSampledImage,
-                TYPE(OpTypeImage, s->t_f32, 1, 0, 0, 0, 1, 0));
-}
+    enum { Dim2D = 1, DimCube = 3 };
+    Id type = TYPE(OpTypeSampledImage,
+                   TYPE(OpTypeImage, s->t_f32, cube ? DimCube : Dim2D, 0, 0, 0,
+                        1, 0));
 
-static Id texture(Spv *s, unsigned unit)
-{
     if (!s->texture[unit]) {
-        s->texture[unit] = variable(s, ClassUniformConstant, sampled_type(s));
+        s->texture[unit] = variable(s, ClassUniformConstant, type);
         bind(s, s->texture[unit], USSE_SET_TEXTURES, unit);
     }
-    return OP(OpLoad, sampled_type(s), s->texture[unit]);
+    return OP(OpLoad, type, s->texture[unit]);
 }
 
-static void sample(Spv *s, unsigned unit, Id x, Id y, int lod, Id level,
-                   Id texel[4])
+static void sample(Spv *s, unsigned unit, bool cube, const Id xyz[3], int lod,
+                   Id level, Id texel[4])
 {
     enum { Bias = 1, Lod = 2 };
-    Id v4 = vec(s, s->t_f32, 4), image = texture(s, unit), v;
-    Id at = OP(OpCompositeConstruct, vec(s, s->t_f32, 2), x, y);
+    Id v4 = vec(s, s->t_f32, 4), image = texture(s, unit, cube), v;
+    Id at = cube ? OP(OpCompositeConstruct, vec(s, s->t_f32, 3), xyz[0], xyz[1],
+                      xyz[2])
+                 : OP(OpCompositeConstruct, vec(s, s->t_f32, 2), xyz[0],
+                      xyz[1]);
 
     if (lod == 2 || s->test || s->config->stage == USSE_VERTEX) {
         v = OP(OpImageSampleExplicitLod, v4, image, at, Lod,
@@ -1105,16 +1107,16 @@ static void do_sample(Spv *s)
     const Part *p = &in->part[0];
     unsigned state = p->src[1].num + usse_step(in, &p->src[1], 0), unit = 0;
     Operand dst = p->dst;
-    Id texel[4], x, y;
+    Id texel[4], at[3] = { 0 };
 
     for (unsigned t = 0; t < s->r->textures; t++) {
         if (s->r->texture[t].reg == state) {
             unit = s->r->texture[t].unit;
         }
     }
-    x = load_float(s, &p->src[0], 0);
-    y = load_float(s, &p->src[0], 1);
-    sample(s, unit, x, y, in->smp.lod,
+    at[0] = load_float(s, &p->src[0], 0);
+    at[1] = load_float(s, &p->src[0], 1);
+    sample(s, unit, false, at, in->smp.lod,
            in->smp.lod ? load_float(s, &p->src[2], 0) : 0, texel);
     dst.type = in->smp.convert == 2 ? T_F16 : T_F32;
     for (unsigned c = 0; c < 4; c++) {
@@ -1564,7 +1566,7 @@ static void fragment_input(Spv *s, const UsseInput *in, Id slot)
         f[c] = f_op(s, OpFDiv, f[c], f[3]);
     }
     if (in->sampled) {
-        sample(s, in->unit, f[0], f[1], 0, 0, f);
+        sample(s, in->unit, in->cube, f, 0, 0, f);
     }
     for (unsigned c = 0; c < in->components; c++) {
         if (in->format == USSE_U8) {
@@ -1814,7 +1816,8 @@ static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
 
         if (!size || in->reg + size > USSE_MAX_REGS ||
             in->slot >= USSE_MAX_VARYINGS ||
-            (in->sampled && in->unit >= USSE_MAX_TEXTURES)) {
+            (in->sampled && in->unit >= USSE_MAX_TEXTURES) ||
+            (in->cube && (!in->sampled || in->projected))) {
             return refuse(e, p, "input not possible");
         }
         for (unsigned k = 0; k < n; k++) {
@@ -1822,6 +1825,10 @@ static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
                 (c->input[k].flat != in->flat ||
                  c->input[k].linear != in->linear)) {
                 return refuse(e, p, "a varying interpolated in two ways");
+            }
+            if (in->sampled && c->input[k].sampled &&
+                c->input[k].unit == in->unit && c->input[k].cube != in->cube) {
+                return refuse(e, p, "a texture as a cube and as an image");
             }
         }
         used |= in->sampled ? 1u << in->unit : 0;
