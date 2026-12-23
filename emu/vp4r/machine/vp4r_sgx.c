@@ -68,6 +68,8 @@
 #define CLIENT_CCB_SIZE       0x10000
 
 /* SGXMKIF_CMDTA and its shared part (SGXMKIF_CMDTA_SHARED) */
+#define CMDTA_FLAGS           0x04
+#define CMDTA_LAST_KICK       (1u << 1) /* bit 0: the first one of a scene */
 #define CMDTA_HW_SYNC_LIST    0x3c
 #define CMDTA_SHARED_OFFSET   0x50
 #define CMDTA_TATQ_SYNCS      0x0c
@@ -78,6 +80,14 @@
 #define CMDTA_3D_STATUS       0x448
 #define CMDTA_3D_REGS         0x38      /* kernel address of the 3D registers */
 #define CMDTA_VDM_BASE        0x4d0
+/*
+ * Two structures of a scene are lent to the microkernel until it is rendered.
+ * The client library has three of each. It sets a word to 1 when it takes one,
+ * and with none left waits in SGXKickTA until a word is 0 again: without the
+ * release a client can render three times. The GPU address of the word is at:
+ */
+#define SYNC_LIST_ACCESS      0x00      /* sAccessDevAddr of the sync list */
+#define REGS3D_ACCESS         0xf8      /* the same in the 3D registers */
 #define REGS3D_PIXEL_EVENT    0x84      /* its pixel event data address */
 /* and of SGXMKIF_TRANSFERCMD */
 #define TRANSFER_PIXEL_EVENT  0x24
@@ -341,6 +351,14 @@ static void sgx_write_status(Vp4rSgxState *s, uint32_t va, unsigned count,
     }
 }
 
+/* Give a structure back to the client library: clear its access word. */
+static void sgx_release(Vp4rSgxState *s, uint32_t address)
+{
+    if (address) {
+        sgx_stl(s, address, 0);
+    }
+}
+
 /* One PVRSRV_DEVICE_SYNC_OBJECT that was read from (source) */
 static void sgx_sync_read_done(Vp4rSgxState *s, uint32_t va)
 {
@@ -395,6 +413,7 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     uint32_t shared = cmd + CMDTA_SHARED_OFFSET;
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
     uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
+    uint32_t regs3d;
 
     if (!sgx_render_ready(s, cmd)) {
         return 0;
@@ -411,12 +430,20 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
         sgx_sync_read_done(s, shared + CMDTA_NUM_SRC_SYNCS + 4 +
                            i * SYNC_OBJECT_SIZE);
     }
+    if (!(sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_LAST_KICK)) {
+        return sgx_ldl(s, cmd);         /* more of this scene is to come */
+    }
     if (list) {                 /* SGXMKIF_HWDEVICE_SYNC_LIST: destinations */
         uint32_t count = sgx_ldl(s, list + 4);
 
         for (unsigned i = 0; i < MIN(count, 8); i++) {
             sgx_sync_write_done(s, list + 8 + i * SYNC_OBJECT_SIZE);
         }
+        sgx_release(s, sgx_ldl(s, list + SYNC_LIST_ACCESS));
+    }
+    regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
+    if (regs3d) {
+        sgx_release(s, sgx_ldl(s, regs3d + REGS3D_ACCESS));
     }
     return sgx_ldl(s, cmd);             /* ui32Size */
 }
