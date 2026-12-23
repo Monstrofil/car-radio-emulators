@@ -31,6 +31,8 @@
 #include "imx6_gc.h"
 #include "imx6_gpmi.h"
 #include "imx6_iomuxc.h"
+#include "imx6_ipu.h"
+#include "cmu_panel.h"
 #include "nand_onfi.h"
 
 #define TYPE_MAZDA_CMU MACHINE_TYPE_NAME("mazda-cmu")
@@ -40,6 +42,7 @@ struct MazdaCmuState {
     MachineState parent_obj;
     FslIMX6State *soc;
     BlockBackend *nor;
+    DeviceState *iomuxc;
 };
 
 #define NOR_SIZE    (8 * MiB)
@@ -57,8 +60,6 @@ static const struct {
     { "gpv0", FSL_IMX6_GPV_0_PL301_CFG_ADDR, FSL_IMX6_GPV_0_PL301_CFG_SIZE },
     { "gpv1", FSL_IMX6_GPV_1_PL301_CFG_ADDR, FSL_IMX6_GPV_1_PL301_CFG_SIZE },
     { "sata", FSL_IMX6_SATA_ADDR, FSL_IMX6_SATA_SIZE },
-    { "ipu1", FSL_IMX6_IPU_1_ADDR, FSL_IMX6_IPU_1_SIZE },
-    { "ipu2", FSL_IMX6_IPU_2_ADDR, FSL_IMX6_IPU_2_SIZE },
     { "spdif", FSL_IMX6_SPDIF_ADDR, FSL_IMX6_SPDIF_SIZE },
     { "esai", FSL_IMX6_ESAI_ADDR, FSL_IMX6_ESAI_SIZE },
     { "ssi1", FSL_IMX6_SSI1_ADDR, FSL_IMX6_SSI1_SIZE },
@@ -115,7 +116,7 @@ static BlockBackend *flash_drive(int unit)
 static void create_nor(MazdaCmuState *m)
 {
     FslIMX6State *soc = m->soc;
-    DeviceState *mux = qdev_new(TYPE_IMX6_IOMUXC);
+    DeviceState *mux = m->iomuxc = qdev_new(TYPE_IMX6_IOMUXC);
     DeviceState *flash = qdev_new("s25sl064p");
     BusState *bus = qdev_get_child_bus(DEVICE(&soc->spi[0]), "spi");
 
@@ -190,6 +191,30 @@ static void create_caam(MazdaCmuState *m)
     }
 }
 
+static void create_display(MazdaCmuState *m)
+{
+    static const hwaddr base[] = { FSL_IMX6_IPU_1_ADDR, FSL_IMX6_IPU_2_ADDR };
+    DeviceState *panel = qdev_new(TYPE_CMU_PANEL);
+
+    for (int i = 0; i < 2; i++) {
+        DeviceState *ipu = qdev_new(TYPE_IMX6_IPU);
+        SysBusDevice *sbd = SYS_BUS_DEVICE(ipu);
+
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, base[i] + 0x200000);
+        for (int n = 0; n < 2; n++) {   /* synchronous, error */
+            sysbus_connect_irq(sbd, n,
+                               qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
+                                                6 + i * 2 - n));
+        }
+        object_property_set_link(OBJECT(panel), i ? "ipu2" : "ipu1",
+                                 OBJECT(ipu), &error_fatal);
+    }
+    object_property_set_link(OBJECT(panel), "iomuxc", OBJECT(m->iomuxc),
+                             &error_fatal);
+    qdev_realize_and_unref(panel, NULL, &error_fatal);
+}
+
 static void create_gpus(MazdaCmuState *m)
 {
     static const struct { uint32_t model; hwaddr base; int irq; } core[] = {
@@ -239,6 +264,7 @@ static void mazda_cmu_init(MachineState *machine)
     create_caam(m);
     create_gpus(m);
     create_nor(m);
+    create_display(m);
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
 }

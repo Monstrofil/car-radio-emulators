@@ -57,6 +57,7 @@ struct NandOnfiState {
     uint8_t addr[8];
     unsigned naddr;
     uint32_t column, row;
+    bool cache_read;            /* a cache read has put out a page */
     unsigned table_len, table_pos;
     enum output out;
 };
@@ -188,6 +189,7 @@ void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
             s->row = s->addr[2] | s->addr[3] << 8 | s->addr[4] << 16;
         }
         load_page(s);
+        s->cache_read = false;
         s->out = OUT_ARRAY;
         s->status = STATUS_READY;
         break;
@@ -200,13 +202,13 @@ void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
             s->naddr = 0;
         }
         break;
-    case 0x31:                  /* read cache, next page */
-        s->row++;
-        s->column = 0;
-        load_page(s);
-        s->out = OUT_ARRAY;
-        break;
-    case 0x3f:                  /* read cache, last page: still in register */
+    case 0x31:                  /* read cache: put out the page that the */
+    case 0x3f:                  /* array has loaded, 0x31 loads one more */
+        if (s->cache_read) {
+            s->row++;
+            load_page(s);
+        }
+        s->cache_read = cmd == 0x31;
         s->column = 0;
         s->out = OUT_ARRAY;
         break;

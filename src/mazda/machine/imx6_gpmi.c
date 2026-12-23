@@ -164,7 +164,8 @@ static void bch_page(Imx6GpmiState *s, bool encode)
     }
     raw = g_malloc(l.page + 16);
     memset(raw, 0xff, l.page + 16);
-    if (!encode) {
+    if (!encode) {                      /* a shorter count: fewer chunks */
+        l.page = MIN(l.page, ctrl0 & 0xffff);
         nand_onfi_read(s->nand, raw, l.page);
     } else if (mask != 0x1ff) {
         qemu_log_mask(LOG_UNIMP, "bch: encode with buffer mask 0x%x\n", mask);
@@ -179,6 +180,9 @@ static void bch_page(Imx6GpmiState *s, bool encode)
         unsigned pbits = code ? bch_parity_bits(code) : 0;
 
         if (bit + len * 8 + pbits > l.page * 8) {
+            if (i && !encode && mask == 0x100) {
+                break;                  /* only the metadata was wanted */
+            }
             qemu_log_mask(LOG_GUEST_ERROR, "bch: layout exceeds the page\n");
             break;
         }
@@ -278,7 +282,6 @@ static void gpmi_run(Imx6GpmiState *s)
     unsigned mode = ctrl0 >> 24 & 3, line = ctrl0 >> 17 & 3;
 
     s->gpmi[GPMI_CTRL0] &= ~(1u << 29);
-    s->pending = 0;
     s->filled = 0;
     if ((ctrl0 >> 20 & 7) != 0) {
         qemu_log_mask(LOG_UNIMP, "gpmi: chip select %u has no chip\n",
@@ -310,6 +313,9 @@ static void gpmi_dma(Imx6GpmiState *s, uint32_t addr, uint32_t len,
 {
     bool reading = (s->gpmi[GPMI_CTRL0] >> 24 & 3) == 1;
 
+    if (s->gpmi[GPMI_ECCCTRL] & (1u << 12)) {
+        return;                         /* no requests: the BCH moves it */
+    }
     if (len > s->pending || to_memory != reading) {
         qemu_log_mask(LOG_GUEST_ERROR, "gpmi: DMA of %u bytes, transfer has "
                       "%u left\n", len, s->pending);
