@@ -69,6 +69,26 @@ static const uint32_t pwrstctrl[] = {
     0x4ae07600, 0x4ae07700, 0x4ae07a00,             /* L3INIT, CUSTEFUSE, EMU */
 };
 
+/*
+ * Reset lines of the DSP, IPU and IVA: RM_x_RSTCTRL, all asserted after reset.
+ * RM_x_RSTST is the next word: a bit is set when its line is released, and
+ * cleared by writing 1. The processors themselves are not there.
+ */
+static const struct {
+    uint32_t addr, lines;
+} rstctrl[] = {
+    { 0x4ae06410, 0x3 }, { 0x4ae06910, 0x7 }, { 0x4ae07210, 0x7 },
+};
+
+/*
+ * The two DSI PLLs, which make the pixel clocks: DSI_CLK_CTRL reports the
+ * commanded PLL power state, and DSI_PLL_GO locks a powered PLL at once.
+ */
+static const uint32_t dss_pll[] = { 0x58004000, 0x58005000 };
+#define DSI_CLK_CTRL          0x054         /* command 31:30, status 29:28 */
+#define DSI_PLL_STATUS        0x304         /* bit 0 reset done, 1 lock */
+#define DSI_PLL_GO            0x308
+
 #define COUNTER_32K_CR        0x4ae04030    /* "ti,omap-counter32k" */
 #define PRM_IRQSTATUS_MPU_2   0x4ae06014    /* bit 7: ABB_MPU_DONE */
 #define PRM_IRQSTATUS_MPU     0x4ae06010    /* bit 31: ABB_MM_DONE */
@@ -195,6 +215,15 @@ static uint64_t regs_read(void *opaque, hwaddr offset, unsigned size)
         /* power state reached; logic (bit 2) and memory banks follow it */
         value = state == 3 ? 0x3ff7 : state;
     }
+    for (int i = 0; i < ARRAY_SIZE(dss_pll); i++) {
+        uint32_t power = regs_get(s, dss_pll[i] + DSI_CLK_CTRL) >> 30;
+
+        if (addr == dss_pll[i] + DSI_CLK_CTRL) {
+            value = deposit32(value, 28, 2, power);
+        } else if (addr == dss_pll[i] + DSI_PLL_STATUS) {
+            value = power ? 1 | value : 0;
+        }
+    }
     for (int i = 0; i < ARRAY_SIZE(ready); i++) {
         if (addr == ready[i].addr) {
             value |= ready[i].value;
@@ -223,6 +252,23 @@ static void regs_write(void *opaque, hwaddr offset, uint64_t value,
     for (int i = 0; i < ARRAY_SIZE(soft_reset); i++) {
         if (addr == soft_reset[i].addr) {
             word &= ~soft_reset[i].reset;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(rstctrl); i++) {
+        uint32_t status = regs_get(s, rstctrl[i].addr + 4);
+
+        if (addr == rstctrl[i].addr) {
+            regs_set(s, addr + 4, status | (old & ~word & rstctrl[i].lines));
+        } else if (addr == rstctrl[i].addr + 4) {
+            word = status & ~word;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(dss_pll); i++) {
+        if (addr == dss_pll[i] + DSI_PLL_GO && (word & 1)) {
+            regs_set(s, dss_pll[i] + DSI_PLL_STATUS, 2);
+            word &= ~1;
+        } else if (addr == dss_pll[i] + DSI_CLK_CTRL && !(word >> 30)) {
+            regs_set(s, dss_pll[i] + DSI_PLL_STATUS, 0);
         }
     }
     switch (addr) {
@@ -341,6 +387,9 @@ static void regs_init(Object *obj)
     s->values = g_hash_table_new(NULL, NULL);
     s->presets = g_hash_table_new(NULL, NULL);
     s->seen = g_hash_table_new(NULL, NULL);
+    for (int i = 0; i < ARRAY_SIZE(rstctrl); i++) {
+        omap5_regs_preset(DEVICE(obj), rstctrl[i].addr, rstctrl[i].lines);
+    }
     memory_region_init_io(&s->iomem, obj, &regs_ops, s, TYPE_OMAP5_REGS,
                           OMAP5_REGS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
