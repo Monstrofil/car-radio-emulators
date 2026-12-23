@@ -25,7 +25,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap5MmchsState, OMAP5_MMCHS)
 enum {
     R_HL_REV = 0x000, R_HL_HWINFO = 0x004, R_HL_SYSCONFIG = 0x010,
     R_SYSCONFIG = 0x110, R_SYSSTATUS = 0x114, R_CON = 0x12c,
-    R_BLK = 0x204, R_ARG = 0x208, R_CMD = 0x20c, R_RSP10 = 0x210,
+    R_SDMASA = 0x200, R_BLK = 0x204, R_ARG = 0x208, R_CMD = 0x20c, R_RSP10 = 0x210,
     R_RSP76 = 0x21c, R_DATA = 0x220, R_PSTATE = 0x224, R_HCTL = 0x228,
     R_SYSCTL = 0x22c, R_STAT = 0x230, R_IE = 0x234, R_ISE = 0x238,
     R_AC12 = 0x23c, R_CAPA = 0x240, R_ADMAES = 0x254, R_ADMASAL = 0x258,
@@ -207,6 +207,11 @@ static void mmchs_command(Omap5MmchsState *s, uint32_t cmd)
     if (REG(s, R_CON) & CON_INIT) {                     /* 80 clocks, no command */
         mmchs_raise(s, STAT_CC);
         return;
+    }
+    if ((cmd & CMD_DP) && CMD_ACEN(cmd) == 2) {         /* automatic CMD23 */
+        SDRequest count = { .cmd = 23, .arg = REG(s, R_SDMASA) };
+
+        sdbus_do_command(&s->sdbus, &count, response, sizeof(response));
     }
     len = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
     if (CMD_RSP(cmd) == 1 && len == 16) {               /* 136 bits, with CRC */
