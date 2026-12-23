@@ -12,6 +12,7 @@ OBJ = $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)))
 GLSLANG ?= glslangValidator
 
 all: $(BUILD)/sgx-replay
+tests: $(BUILD)/test-texture $(BUILD)/test-gpu
 
 $(BUILD)/libsgxgpu.a: $(OBJ)
 	rm -f $@
@@ -30,12 +31,34 @@ $(BUILD)/usse-%.o: ../usse/%.c | $(BUILD)
 $(BUILD):
 	mkdir -p $@
 
+$(BUILD)/test-texture: $(addprefix $(BUILD)/,test-texture.o texture.o front.o)
+	$(CC) $(LDFLAGS) -o $@ $^
+
+$(BUILD)/test-gpu: $(BUILD)/test-gpu.o $(BUILD)/libsgxgpu.a
+	$(CC) $(LDFLAGS) -o $@ $^ -lm -ldl
+
+$(BUILD)/%.o: tests/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-override-init -c -o $@ $<
+
+# on lavapipe; "make check DEVICE=gpu" for the GPU. The validation layer is
+# used if the Vulkan loader finds it.
+DEVICE ?= cpu
+ROUNDS ?= 2000
+check: tests
+	$(BUILD)/test-texture
+	$(BUILD)/test-gpu $(DEVICE) $(ROUNDS)
+
+GLSL = $(GLSLANG) -V --target-env vulkan1.3 -x
 shaders:
-	for s in shaders/*.vert; do \
-	    $(GLSLANG) -V --target-env vulkan1.3 -x -o $$s.inc $$s || exit 1; done
+	$(GLSL) -o shaders/quad.vert.inc shaders/quad.vert
+	$(GLSL) -o tests/pass.vert.inc tests/pass.vert
+	$(GLSL) -o tests/solid.frag.inc tests/colour.frag
+	$(GLSL) -DBLEND -o tests/blend.frag.inc tests/colour.frag
+	$(GLSL) -DTEXTURE -o tests/texture.frag.inc tests/colour.frag
+	$(GLSL) -DCOPY -o tests/copy.frag.inc tests/colour.frag
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all shaders clean
+.PHONY: all tests check shaders clean
 -include $(wildcard $(BUILD)/*.d)
