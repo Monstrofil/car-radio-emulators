@@ -8,6 +8,7 @@
 #define HW_ARM_VP4R_SGX_H
 
 #include "hw/sysbus.h"
+#include "gpu/vk/sgx_gpu.h"
 
 #define TYPE_VP4R_SGX     "vp4r-sgx"
 #define VP4R_SGX_BASE     0x56000000
@@ -18,6 +19,13 @@
 
 /* Physical address of a device virtual address in the page directory pd. */
 bool vp4r_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa);
+
+/*
+ * The renderer that runs the guest's shaders with Vulkan; *client_pd is the
+ * page directory of the client whose command it is given. NULL: there is none,
+ * and the functions below stand in, which know a few programs by their hash.
+ */
+SgxGpu *vp4r_sgx_gpu_open(uint32_t *client_pd);
 
 /*
  * What a scene's kicks hand on to each other: the pixels that draws may change,

@@ -2,8 +2,8 @@
  * PowerVR SGX544: registers, MMU and a stand-in for the microkernel.
  *
  * The microcode the driver loads is not executed. A kick runs the kernel
- * command queue here. Commands complete at once; what of them can be drawn is
- * in vp4r_sgx_draw.c. See docs/graphics.md.
+ * command queue here. A command completes when it is drawn, by the renderer in
+ * gpu/vk, or as far as vp4r_sgx_draw.c can without one. See docs/graphics.md.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -26,6 +26,7 @@
 #define CR_EVENT_KICK2        0x0ac0
 #define CR_EVENT_KICKER       0x0ac4
 #define CR_EVENT_KICK         0x0ac8
+#define CR_USE_CODE_BASE_0    0x0a0c    /* 16 of them */
 #define CR_BIF_DIR_LIST_BASE7 0x0c50    /* the context of the microkernel */
 #define CR_EDM_TASKS0         0x0b10    /* sampled with 0x0b1c by SGXOSTimer */
 #define CR_EVENT_STATUS       0x012c
@@ -71,6 +72,7 @@
 #define CMDTA_FLAGS           0x04
 #define CMDTA_FIRST_KICK      (1u << 0) /* of the kicks of one scene */
 #define CMDTA_LAST_KICK       (1u << 1)
+#define CMDTA_BACKGROUND      0x08      /* PDS words of the background object */
 #define CMDTA_HW_SYNC_LIST    0x3c
 #define CMDTA_SHARED_OFFSET   0x50
 #define CMDTA_TATQ_SYNCS      0x0c
@@ -90,7 +92,9 @@
 #define SYNC_LIST_ACCESS      0x00      /* sAccessDevAddr of the sync list */
 #define REGS3D_ACCESS         0xf8      /* the same in the 3D registers */
 #define REGS3D_PIXEL_EVENT    0x84      /* its pixel event data address */
+#define REGS3D_BACKGROUND_DEPTH 0x68
 /* and of SGXMKIF_TRANSFERCMD */
+#define TRANSFER_WINDOW       0x18      /* its control stream is in there */
 #define TRANSFER_PIXEL_EVENT  0x24
 
 /* SGXMKIF_TRANSFERCMD_SHARED */
@@ -120,6 +124,8 @@ struct Vp4rSgxState {
     /* what the scenes under way hand on from kick to kick */
     Vp4rSgxScene scenes[MAX_SCENES];
     uint32_t next_scene;
+    SgxGpu *gpu;                        /* NULL: none, or not opened yet */
+    bool gpu_tried;
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
@@ -454,6 +460,67 @@ static Vp4rSgxScene *sgx_scene(Vp4rSgxState *s, uint32_t regs, bool first)
     return scene;
 }
 
+/* Opened by the first command: many runs never draw */
+static SgxGpu *sgx_gpu(Vp4rSgxState *s)
+{
+    if (!s->gpu_tried) {
+        s->gpu_tried = true;
+        /* starting Vulkan takes long: the guest's clock must not see it */
+        cpu_disable_ticks();
+        s->gpu = vp4r_sgx_gpu_open(&s->client_pd);
+        cpu_enable_ticks();
+    }
+    return s->gpu;
+}
+
+static void sgx_draw_render(Vp4rSgxState *s, uint32_t cmd, uint32_t regs3d,
+                            uint32_t flags)
+{
+    uint32_t vdm = sgx_ldl(s, cmd + CMDTA_VDM_BASE);
+    uint32_t event = sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT);
+    SgxGpu *gpu = sgx_gpu(s);
+    Vp4rSgxScene *scene;
+
+    if (gpu) {
+        SgxRender r = {
+            .scene = regs3d, .first = flags & CMDTA_FIRST_KICK,
+            .last = flags & CMDTA_LAST_KICK, .vdm = vdm, .pixel_event = event,
+        };
+        uint32_t depth = sgx_ldl(s, regs3d + REGS3D_BACKGROUND_DEPTH);
+
+        for (int i = 0; i < ARRAY_SIZE(r.background); i++) {
+            r.background[i] = sgx_ldl(s, cmd + CMDTA_BACKGROUND + i * 4);
+        }
+        memcpy(&r.background_depth, &depth, 4);
+        memcpy(r.code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
+               sizeof(r.code_base));
+        sgx_gpu_render(gpu, &r);
+        return;
+    }
+    scene = sgx_scene(s, regs3d, flags & CMDTA_FIRST_KICK);
+    vp4r_sgx_render(s->client_pd, vdm, event, scene);
+    scene->under_way = !(flags & CMDTA_LAST_KICK);
+}
+
+static void sgx_draw_transfer(Vp4rSgxState *s, uint32_t cmd)
+{
+    uint32_t event = sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT);
+    SgxGpu *gpu = sgx_gpu(s);
+
+    if (gpu) {
+        SgxTransfer t = {
+            .flags = sgx_ldl(s, cmd), .pixel_event = event,
+            .stream_window = sgx_ldl(s, cmd + TRANSFER_WINDOW),
+        };
+
+        memcpy(t.code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
+               sizeof(t.code_base));
+        sgx_gpu_transfer(gpu, &t);
+    } else {
+        vp4r_sgx_blit(s->client_pd, sgx_ldl(s, cmd), event);
+    }
+}
+
 /* A render command (SGXMKIF_CMDTA). */
 static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
 {
@@ -461,15 +528,12 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
     uint32_t sources = sgx_ldl(s, shared + CMDTA_NUM_SRC_SYNCS);
     uint32_t regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
-    Vp4rSgxScene *scene;
+    uint32_t flags = sgx_ldl(s, cmd + CMDTA_FLAGS);
 
     if (!sgx_render_ready(s, cmd)) {
         return 0;
     }
-    scene = sgx_scene(s, regs3d,
-                      sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_FIRST_KICK);
-    vp4r_sgx_render(s->client_pd, sgx_ldl(s, cmd + CMDTA_VDM_BASE),
-                    sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT), scene);
+    sgx_draw_render(s, cmd, regs3d, flags);
     sgx_write_status(s, shared + CMDTA_TA_STATUS, sgx_ldl(s, shared + 4), 32);
     sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8), 4);
     sgx_sync_queue_done(s, shared + CMDTA_TATQ_SYNCS);
@@ -479,10 +543,9 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
         sgx_sync_read_done(s, shared + CMDTA_NUM_SRC_SYNCS + 4 +
                            i * SYNC_OBJECT_SIZE);
     }
-    if (!(sgx_ldl(s, cmd + CMDTA_FLAGS) & CMDTA_LAST_KICK)) {
+    if (!(flags & CMDTA_LAST_KICK)) {
         return sgx_ldl(s, cmd);         /* more of this scene is to come */
     }
-    scene->under_way = false;
     if (list) {                 /* SGXMKIF_HWDEVICE_SYNC_LIST: destinations */
         uint32_t count = sgx_ldl(s, list + 4);
 
@@ -525,8 +588,7 @@ static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
     if (!sgx_transfer_ready(s, cmd)) {
         return 0;
     }
-    vp4r_sgx_blit(s->client_pd, sgx_ldl(s, cmd),
-                  sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT));
+    sgx_draw_transfer(s, cmd);
     for (unsigned i = 0; i < MIN(sources, 8); i++) {
         sgx_sync_read_done(s, shared + 4 + i * SYNC_OBJECT_SIZE);
     }
@@ -749,10 +811,25 @@ static const VMStateDescription sgx_scene_vmstate = {
     }
 };
 
+/*
+ * What the renderer holds of scenes under way is not in a snapshot: their next
+ * kick starts from the target's contents.
+ */
+static int sgx_post_load(void *opaque, int version_id)
+{
+    Vp4rSgxState *s = opaque;
+
+    if (s->gpu) {
+        sgx_gpu_reset(s->gpu);
+    }
+    return 0;
+}
+
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_VP4R_SGX,
     .version_id = 3,
     .minimum_version_id = 3,
+    .post_load = sgx_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rSgxState, SGX_SIZE / 4),
         VMSTATE_UINT32(pd, Vp4rSgxState),
@@ -779,6 +856,9 @@ static void sgx_reset(DeviceState *dev)
     s->pd = s->ccb = 0;
     memset(s->kicks, 0, sizeof(s->kicks));
     memset(s->scenes, 0, sizeof(s->scenes));
+    if (s->gpu) {
+        sgx_gpu_reset(s->gpu);
+    }
     qemu_set_irq(s->irq, 0);
 }
 
