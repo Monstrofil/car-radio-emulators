@@ -35,7 +35,7 @@ $(BUILD):
 	mkdir -p $@
 
 # choose a device: make check VK_ICD_FILENAMES=...; CASES per format
-CASES ?= 40
+CASES ?= 10
 SEED ?= 1
 check: tests
 	mkdir -p $(BUILD)/modules

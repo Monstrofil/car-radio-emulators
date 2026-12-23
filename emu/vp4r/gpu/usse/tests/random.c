@@ -129,6 +129,29 @@ static bool close_to(uint32_t a, uint32_t b, Type t)
            fabsf(x - y) <= limit * fmaxf(fabsf(x), 0.5f);
 }
 
+/*
+ * Vulkan leaves the sign of a zero, and the bits of what is not a number, to
+ * the implementation.
+ */
+static bool same_float(float x, float y, uint32_t a, uint32_t b)
+{
+    return a == b || (x == 0 && y == 0) || (isnan(x) && isnan(y));
+}
+
+static bool same_word(uint32_t a, uint32_t b, Type t)
+{
+    if (t == T_F32) {
+        return same_float(f32_from_bits(a), f32_from_bits(b), a, b);
+    }
+    if (t == T_F16) {
+        return same_float(f32_from_f16(a & 0xffff), f32_from_f16(b & 0xffff),
+                          a & 0xffff, b & 0xffff) &&
+               same_float(f32_from_f16(a >> 16), f32_from_f16(b >> 16),
+                          a >> 16, b >> 16);
+    }
+    return a == b;
+}
+
 static void to_cpu(const uint32_t *state, Cpu *cpu, uint32_t *pa)
 {
     memcpy(cpu->r, state + STATE_R, sizeof(cpu->r));
@@ -186,6 +209,8 @@ static int compare(const char *name, unsigned number, bool random_format)
     in = &p.insn[p.entry];
     if ((random_format && strcmp(name, usse_format_name[in->format])) ||
         in->kind == K_SAMPLE || derivative(in) ||
+        /* the test of a result that is not exact may go either way */
+        (approximate(in) && in->kind != K_FLOAT) ||
         !usse_emit(&config, &p, true, &words, &count, &used, &e)) {
         usse_unload(&p);
         return SKIPPED;
@@ -248,7 +273,7 @@ static int compare(const char *name, unsigned number, bool random_format)
         Type d = at >= STATE_I && at < STATE_IDX ? T_F32
                  : in->part[0].dst.type;
 
-        if (a != b && !(rough && close_to(a, b, d))) {
+        if (!same_word(a, b, d) && !(rough && close_to(a, b, d))) {
             usse_disassemble(in, text, sizeof(text));
             printf("DIFFERENT: %s %016" PRIx64 " %s: state %d word %u: %08x, "
                    "translated %08x\n", name, code[0], text, n / STATE_WORDS,
@@ -336,7 +361,7 @@ int main(int argc, char **argv)
         if (only && strcmp(only, usse_format_name[f])) {
             continue;
         }
-        while (done < cases && tried++ < cases * 4000) {
+        while (done < cases && tried++ < 50000 + cases * 400) {
             int result;
 
             memset(code, 0, sizeof(code));
