@@ -243,6 +243,7 @@ int main(int argc, char **argv)
                 CaptureKind kind;
                 uint32_t event;
                 Target target;
+                SgxStats before, after;
                 double start;
                 bool ok;
 
@@ -271,15 +272,21 @@ int main(int argc, char **argv)
                         fix_program(&front, o.primary);
                     }
                 }
+                sgx_gpu_stats(gpu, &before);
                 start = now();
                 ok = kind == CAPTURE_RENDER ? sgx_gpu_render(gpu, &r) :
                                               sgx_gpu_transfer(gpu, &t);
                 start = now() - start;
+                sgx_gpu_stats(gpu, &after);
                 done++;
                 right += ok;
-                printf("%s/%.5s %s %s %7.2f ms", name, file,
+                printf("%s/%.5s %s %s %7.2f ms (%.2f + %.2f + %.2f)", name,
+                       file,
                        kind == CAPTURE_RENDER ? "render  " : "transfer",
-                       ok ? "ok    " : "FAILED", start);
+                       ok ? "ok    " : "FAILED", start,
+                       (after.seconds_front - before.seconds_front) * 1000,
+                       (after.seconds_gpu - before.seconds_gpu) * 1000,
+                       (after.seconds_write - before.seconds_write) * 1000);
                 if (kind == CAPTURE_RENDER) {
                     printf("  scene %08x%s%s", r.scene, r.first ? " first" : "",
                            r.last ? " last" : "");
