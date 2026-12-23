@@ -1,64 +1,60 @@
 #!/bin/bash
 #
-# Ford SYNC 3 Emulator — boots the unmodified QNX 6.5.0 IFS in QEMU.
+# Run the unmodified SYNC 3 firmware in QEMU (-M sync3).
 #
-# Machine: -M sync3 (custom OMAP5432 board in QEMU 10.0.16)
-# Firmware: original QNX-IFS from /root/radios/emu/ford/SYNC3/build_26057/
+#   EMMC      eMMC image made by mkemmc.py; never written to
+#   STATE     overlay that takes the guest's writes; empty = throw them away
+#   LOGS      directory for the serial and register logs
+#   QEMU      emulator binary made by build_qemu.sh
+#   DISPLAY_MODE  sdl, gtk or none (default: sdl when DISPLAY is set)
+#   VARIANT   board variant straps (see README), default 3
+#   TRACE=1   log each unmodelled register once to $LOGS/registers.log
+#   GDB=1     wait for a debugger on 127.0.0.1:$GDB_PORT (1234)
 #
+# Everything that listens does so on 127.0.0.1 or a UNIX socket only.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG_DIR="$SCRIPT_DIR/logs"
-mkdir -p "$LOG_DIR"
+here=$(cd "$(dirname "$0")" && pwd)
+EMMC=${EMMC:-$here/images/emmc.img}
+STATE=${STATE-$here/images/state.qcow2}
+LOGS=${LOGS:-$here/logs}
+QEMU=${QEMU:-/srv/ford-build/build/qemu-system-arm}
+SYSROOT=${SYSROOT:-/srv/vp4r/cache/sysroot}
+export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-$SYSROOT/usr/lib/x86_64-linux-gnu}
 
-# QEMU binary (custom build with -M sync3 support)
-QEMU="${QEMU:-/srv/ford-build/build/qemu-system-arm}"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/srv/vp4r/cache/sysroot/usr/lib/x86_64-linux-gnu}"
+[ -x "$QEMU" ] || { echo "No emulator at $QEMU: run build_qemu.sh" >&2; exit 1; }
+[ -f "$EMMC" ] || { echo "No eMMC image at $EMMC: run mkemmc.py" >&2; exit 1; }
+mkdir -p "$LOGS"
 
-# Firmware IFS — MUST be the original, unmodified file
-IFS_FILE="${IFS_FILE:-/root/radios/emu/ford/SYNC3/build_26057/QNX-IFS}"
-
-if [ ! -x "$QEMU" ]; then
-    echo "ERROR: QEMU binary not found at $QEMU"
-    echo "Build it: cd /srv/ford-build/build && ninja qemu-system-arm"
-    exit 1
-fi
-if [ ! -f "$IFS_FILE" ]; then
-    echo "ERROR: QNX IFS not found at $IFS_FILE"
-    exit 1
-fi
-
-# Display: prefer SDL/GTK when DISPLAY is set, otherwise headless
 if [ -n "${DISPLAY:-}" ]; then
-    DISPLAY_FLAG="${DISPLAY_MODE:-sdl}"
+    display=${DISPLAY_MODE:-sdl}
 else
-    DISPLAY_FLAG="none"
+    display=${DISPLAY_MODE:-none}
 fi
 
-SERIAL_LOG="$LOG_DIR/serial.log"
-: > "$SERIAL_LOG"
+drive=if=sd,format=raw,file=$EMMC,snapshot=on
+if [ -n "$STATE" ]; then
+    if [ ! -f "$STATE" ]; then
+        "$(dirname "$QEMU")/qemu-img" create -q -f qcow2 -F raw \
+            -b "$(realpath "$EMMC")" "$STATE"
+    fi
+    drive=if=sd,format=qcow2,file=$STATE
+fi
 
-echo "Ford SYNC 3 Emulator"
-echo "  SoC:     TI OMAP5432 (QEMU -M sync3)"
-echo "  OS:      QNX 6.5.0 Neutrino"
-echo "  IFS:     $IFS_FILE"
-echo "  Serial:  $SERIAL_LOG"
-echo "  Display: $DISPLAY_FLAG"
-echo
-
-QEMU_ARGS=(
-    -M sync3 -smp 2 -m 1G
-    -kernel "$IFS_FILE"
-    -serial "file:$SERIAL_LOG"
-    -serial mon:stdio
-    -display "$DISPLAY_FLAG"
-    -monitor telnet:127.0.0.1:4444,server,nowait
+args=(
+    -M "sync3,variant=${VARIANT:-3}"
+    -drive "$drive"
+    -display "$display"
+    -serial "file:$LOGS/console.log"
+    -monitor "unix:$LOGS/monitor.sock,server=on,wait=off"
 )
-
-# Optional GDB
-if [ "${GDB:-0}" = "1" ]; then
-    QEMU_ARGS+=(-gdb "tcp::${GDB_PORT:-1234}" -S)
-    echo "GDB: waiting on port ${GDB_PORT:-1234}"
+if [ "${TRACE:-0}" = 1 ]; then
+    args+=(-d unimp,guest_errors -D "$LOGS/registers.log")
+fi
+if [ "${GDB:-0}" = 1 ]; then
+    args+=(-gdb "tcp:127.0.0.1:${GDB_PORT:-1234}" -S)
+    echo "GDB: waiting on 127.0.0.1:${GDB_PORT:-1234}"
 fi
 
-exec "$QEMU" "${QEMU_ARGS[@]}"
+echo "console: $LOGS/console.log"
+exec "$QEMU" "${args[@]}" "$@"

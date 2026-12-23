@@ -1,59 +1,57 @@
 #!/bin/sh
-# Build QEMU 10.0.16 with the SYNC 3 machine model (-M sync3).
-# Reuses the VP4R sysroot and patches; builds in /srv/ford-build/.
+# Build QEMU 10.0.16 with the SYNC 3 machine (-M sync3).
+#
+#   BUILD_TREE   QEMU source tree to build in; created from QEMU_BASE if missing
+#   QEMU_BASE    configured, unpatched QEMU 10.0.16 tree
+#   SYSROOT      libraries and build tools (bwrap, ninja) for the build sandbox
+#   JOBS         parallel jobs, default 4 (the build host is shared)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 
-VP4R_HOME=${VP4R_HOME:-/srv/vp4r/cache}
-VP4R_REPO=${VP4R_REPO:-/srv/vp4r/repo/emu/vp4r}
 BUILD_TREE=${BUILD_TREE:-/srv/ford-build}
-root=$VP4R_HOME/sysroot
-libs=$root/usr/lib/x86_64-linux-gnu
+QEMU_BASE=${QEMU_BASE:-/srv/vp4r/cache/base}
+SYSROOT=${SYSROOT:-/srv/vp4r/cache/sysroot}
+libs=$SYSROOT/usr/lib/x86_64-linux-gnu
 
-if [ ! -d "$root" ]; then
-    echo "VP4R sysroot not found at $root."
-    echo "Run: cd $VP4R_REPO && ./vp4r-vm build"
+if [ ! -x "$SYSROOT/usr/bin/bwrap" ]; then
+    echo "No build sysroot at $SYSROOT (set SYSROOT)." >&2
     exit 1
 fi
 
-# Create build tree from VP4R base (with QNX patches) if missing
-base=$VP4R_HOME/base
-if [ ! -d "$BUILD_TREE" ]; then
-    echo "Creating SYNC 3 build tree at $BUILD_TREE ..."
-    cp -a "$base" "$BUILD_TREE"
-    for p in "$VP4R_REPO/patches"/*.patch; do
-        [ -f "$p" ] && patch -d "$BUILD_TREE" -p1 < "$p"
+if [ ! -f "$BUILD_TREE/meson.build" ]; then
+    echo "Creating the build tree $BUILD_TREE from $QEMU_BASE ..."
+    mkdir -p "$BUILD_TREE"
+    cp -a "$QEMU_BASE/." "$BUILD_TREE/"
+    for p in "$here"/patches/*.patch; do
+        patch -d "$BUILD_TREE" -p1 < "$p"
     done
 fi
 
-# Install machine files
-dest=$BUILD_TREE/hw/arm/vp4r
-mkdir -p "$dest"
-cp "$here/machine/sync3.c"        "$dest/"
-cp "$here/machine/dra7_devices.c"  "$dest/"
-cp "$here/machine/dra7_devices.h"  "$dest/"
-cp "$VP4R_REPO/machine/vp4r_bootrom.h" "$dest/"
+# Machine sources. The base tree may carry the VP4R machine: take it out.
+arm=$BUILD_TREE/hw/arm
+mkdir -p "$arm/sync3"
+for f in "$here"/machine/*.c "$here"/machine/*.h; do
+    cmp -s "$f" "$arm/sync3/$(basename "$f")" || cp "$f" "$arm/sync3/"
+done
+sources=$(cd "$here/machine" && ls ./*.c | sed "s|^\./\(.*\)|'sync3/\1'|" | paste -sd, -)
+line="arm_ss.add(when: 'CONFIG_SYNC3', if_true: files($sources))"
+if ! grep -qxF "$line" "$arm/meson.build"; then
+    sed -i "/CONFIG_SYNC3\|CONFIG_VP4R/d" "$arm/meson.build"
+    sed -i "/^hw_arch += {'arm': arm_ss}/i $line" "$arm/meson.build"
+fi
+if ! grep -q '^config SYNC3' "$arm/Kconfig"; then
+    cat "$here/machine/Kconfig" >> "$arm/Kconfig"
+fi
 
-# Ensure meson.build and Kconfig include SYNC3
-grep -q CONFIG_SYNC3 "$BUILD_TREE/hw/arm/meson.build" || \
-    sed -i "/hw_arch += {'arm': arm_ss}/i arm_ss.add(when: 'CONFIG_SYNC3', if_true: files('vp4r/sync3.c'))" \
-        "$BUILD_TREE/hw/arm/meson.build"
-
-grep -q 'config SYNC3' "$BUILD_TREE/hw/arm/Kconfig" || \
-    cat "$here/machine/Kconfig" >> "$BUILD_TREE/hw/arm/Kconfig"
-
-echo "Building QEMU (bwrap sandbox) ..."
-"$root/usr/bin/bwrap" \
+nice "$SYSROOT/usr/bin/bwrap" \
     --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
     --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
     --proc /proc --dev /dev --tmpfs /tmp \
-    --ro-bind "$root" "$root" --bind "$BUILD_TREE" /src \
+    --ro-bind "$SYSROOT" "$SYSROOT" --bind "$BUILD_TREE" /src \
     --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
-    --setenv PATH "$root/usr/bin:$root/usr/lib/ccache:/usr/bin:/bin" \
+    --setenv PATH "$SYSROOT/usr/bin:$SYSROOT/usr/lib/ccache:/usr/bin:/bin" \
     --chdir /src/build \
-    -- ninja -j"${JOBS:-$(nproc)}" qemu-system-arm
+    -- ninja -j"${JOBS:-4}" qemu-system-arm
 
-echo
 echo "Built: $BUILD_TREE/build/qemu-system-arm"
-"$BUILD_TREE/build/qemu-system-arm" -M help 2>/dev/null | grep -i sync || true
