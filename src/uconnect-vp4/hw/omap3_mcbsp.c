@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -19,7 +20,12 @@
 #define MCBSP_CLKS      12288000
 #define MCBSP_MAX_FIFO  1280                    /* McBSP2; the others have 128 words */
 #define MCBSP_PERIOD_NS (2 * SCALE_MS)
-#define MCBSP_MAX_LAG   8                       /* periods made up after a stall of the host */
+/*
+ * Periods made up after a stall of the host. The guest stood still too, perhaps with a DMA interrupt not yet
+ * served. If the sound ran on to the next one, both would become one, and io-audio, which counts them,
+ * would write behind the reader for the rest of the track. Its fragments last 8 periods.
+ */
+#define MCBSP_MAX_LAG   2
 #define RING_FRAMES     16384
 #define PREFILL_MS      40                      /* absorbs the jitter of a busy host */
 
@@ -29,6 +35,22 @@ enum {
     RCERA = 0x38, RCERB = 0x3c, XCERA = 0x40, XCERB = 0x44, SYSCONFIG = 0x8c,
     THRSH2 = 0x90, THRSH1 = 0x94, IRQSTATUS = 0xa0, IRQENABLE = 0xa4, XCCR = 0xac,
     RCCR = 0xb0, XBUFFSTAT = 0xb4, RBUFFSTAT = 0xb8, REGS_END = 0x100,
+};
+
+/* Bits the model acts on; any other one that the guest sets is reported once. Registers that are
+ * not here are not modelled at all, among them the pin control (0x48) and the sidetone. */
+static const uint32_t modelled[REGS_END / 4] = {
+    [DXR / 4] = ~0u,
+    [SPCR2 / 4] = 0x0081,               /* frame sync generator, transmitter on */
+    [SPCR1 / 4] = 0x0001,
+    [RCR2 / 4] = 0xff00, [RCR1 / 4] = 0x7f00,   /* phases, words per frame */
+    [XCR2 / 4] = 0xff00, [XCR1 / 4] = 0x7fe0,   /* and the word length of the transmitter */
+    [SRGR2 / 4] = 0x0fff, [SRGR1 / 4] = 0x00ff, /* frame period, clock divider */
+    [MCR2 / 4] = 0x0003, [MCR1 / 4] = 0x0001,
+    [RCERA / 4] = 0xffff, [RCERB / 4] = 0xffff, [XCERA / 4] = 0xffff, [XCERB / 4] = 0xffff,
+    [SYSCONFIG / 4] = 0x0002, [THRSH2 / 4] = 0x07ff, [THRSH1 / 4] = 0x07ff,
+    [IRQSTATUS / 4] = ~0u, [IRQENABLE / 4] = 0x0d2a,
+    [XCCR / 4] = 0x0001, [RCCR / 4] = 0x0001,
 };
 
 #define IRQ_RSYNC       (1 << 1)
@@ -45,6 +67,8 @@ struct Omap3Mcbsp {
     qemu_irq irq, drq_tx, drq_rx;
     uint32_t fifo_words;                        /* property */
     uint32_t regs[REGS_END / 4];
+    uint32_t reported[REGS_END / 4];            /* unmodelled bits already in the log */
+    DECLARE_BITMAP(read_reported, REGS_END / 4);
 
     uint32_t tx[MCBSP_MAX_FIFO], tx_rd, tx_n, rx_n;
     bool tx_drq, rx_drq, tx_on, rx_on, busy;
@@ -127,6 +151,7 @@ static void mcbsp_voice_start(Omap3Mcbsp *s)
         struct audsettings as = { .freq = rate, .nchannels = 2, .fmt = AUDIO_FORMAT_S16 };
         s->voice_rate = rate;
         s->head = s->tail = 0;
+        s->playing = false;                     /* a reopened voice starts switched off */
         s->voice = AUD_open_out(&s->card, s->voice, "cmc.mcbsp", s, mcbsp_audio_cb, &as);
     }
     if (s->voice && !s->playing) {
@@ -280,6 +305,8 @@ static void mcbsp_update(Omap3Mcbsp *s)
         if (tx) {
             mcbsp_voice_start(s);
         }
+    } else if (tx && s->voice && mcbsp_rate(s) != s->voice_rate) {
+        mcbsp_voice_start(s);
     }
     if (rx != s->rx_on) {
         s->rx_on = rx;
@@ -301,6 +328,17 @@ static void mcbsp_reset(DeviceState *dev)
     timer_del(s->timer);
     mcbsp_update(s);
     mcbsp_irq(s);
+}
+
+static void mcbsp_unmodelled(Omap3Mcbsp *s, hwaddr a, uint32_t v)
+{
+    uint32_t bits = v & ~modelled[a / 4] & ~s->reported[a / 4];
+
+    if (bits && qemu_loglevel_mask(LOG_UNIMP)) {
+        s->reported[a / 4] |= bits;
+        qemu_log("omap3-mcbsp %08x: register %02x = %08x, no effect of bits %08x\n",
+                 (unsigned)s->mmio.addr, (unsigned)a, v, bits);
+    }
 }
 
 static uint64_t mcbsp_read(void *opaque, hwaddr a, unsigned size)
@@ -332,6 +370,11 @@ static uint64_t mcbsp_read(void *opaque, hwaddr a, unsigned size)
     case XBUFFSTAT: return s->fifo_words - s->tx_n;
     case RBUFFSTAT: return s->rx_n;
     }
+    if (!modelled[a / 4] && qemu_loglevel_mask(LOG_UNIMP) &&
+        !test_and_set_bit(a / 4, s->read_reported)) {
+        qemu_log("omap3-mcbsp %08x: read of register %02x, gives the last value written\n",
+                 (unsigned)s->mmio.addr, (unsigned)a);
+    }
     return R(s, a);
 }
 
@@ -343,6 +386,7 @@ static void mcbsp_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         qemu_log_mask(LOG_UNIMP, "omap3-mcbsp: write %03x\n", (unsigned)a);
         return;
     }
+    mcbsp_unmodelled(s, a, v);
     switch (a) {
     case DXR:
         if (s->tx_n < s->fifo_words) {
