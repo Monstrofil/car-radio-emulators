@@ -1,0 +1,55 @@
+imx6_ccm: temperature sensor
+
+--- a/hw/misc/imx6_ccm.c	2026-12-23 22:32:04.697395171 +0100
++++ b/hw/misc/imx6_ccm.c	2026-12-23 22:32:04.720395134 +0100
+@@ -583,6 +583,23 @@
+     return (uint64_t)value;
+ }
+ 
++#define TEMPSENSE0 (0x180 / 4)
++
++/*
++ * Temperature sensor: a measurement ends at once. The count falls with the
++ * temperature; the scale depends on the calibration fuse of the chip. The
++ * fuse in the machine's OCOTP model says 1402 at 25 degrees, and there this
++ * count is 40 degrees.
++ */
++static void imx6_analog_measure_temp(IMX6CCMState *s)
++{
++    uint32_t *r = &s->analog[TEMPSENSE0];
++
++    if (!(*r & 1) && (*r & 2)) {
++        *r = deposit32(*r, 8, 12, 1375) | 4;
++    }
++}
++
+ /* The LOCK bits are read-only: a PLL is locked while it has power */
+ static void imx6_analog_update_lock(IMX6CCMState *s)
+ {
+@@ -696,6 +713,26 @@
+          * We will do a better implementation later. In particular some bits
+          * cannot be written to.
+          */
++        if (index >= TEMPSENSE0 && index < TEMPSENSE0 + 8) {
++            uint32_t *r = &s->analog[index & ~3];
++
++            switch (index & 3) {
++            case 0:
++                *r = value;
++                break;
++            case 1:
++                *r |= value;
++                break;
++            case 2:
++                *r &= ~value;
++                break;
++            case 3:
++                *r ^= value;
++                break;
++            }
++            imx6_analog_measure_temp(s);
++            break;
++        }
+         s->analog[index] = value;
+         break;
+     }

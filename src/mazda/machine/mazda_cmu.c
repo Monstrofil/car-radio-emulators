@@ -76,13 +76,10 @@ static const struct {
     { "kpp", FSL_IMX6_KPP_ADDR, FSL_IMX6_KPP_SIZE },
     { "dcic1", FSL_IMX6_DCIC1_ADDR, FSL_IMX6_DCIC1_SIZE },
     { "dcic2", FSL_IMX6_DCIC2_ADDR, FSL_IMX6_DCIC2_SIZE },
-    { "sdma", FSL_IMX6_SDMA_ADDR, FSL_IMX6_SDMA_SIZE },
-    { "caam", FSL_IMX6_CAAM_ADDR, FSL_IMX6_CAAM_SIZE },
     { "coresight", FSL_IMX6_DAP_ROM_TABLE_ADDR, 0x3c000 },
     { "mlb", FSL_IMX6_MLB150_ADDR, FSL_IMX6_MLB150_SIZE },
     { "romcp", FSL_IMX6_ROMCP_ADDR, FSL_IMX6_ROMCP_SIZE },
     { "eim", FSL_IMX6_EIM_ADDR, FSL_IMX6_EIM_SIZE },
-    { "ocotp", FSL_IMX6_OCOTPCTRL_ADDR, FSL_IMX6_OCOTPCTRL_SIZE },
     { "csu", FSL_IMX6_CSU_ADDR, FSL_IMX6_CSU_SIZE },
     { "tzasc1", FSL_IMX6_TZASC1_ADDR, FSL_IMX6_TZASC1_SIZE },
     { "tzasc2", FSL_IMX6_TZASC2_ADDR, FSL_IMX6_TZASC2_SIZE },
@@ -177,6 +174,20 @@ static void create_sd(MazdaCmuState *m, int unit, int controller)
     qdev_realize_and_unref(card, bus, &error_fatal);
 }
 
+static void create_caam(MazdaCmuState *m)
+{
+    DeviceState *dev = qdev_new("imx6-caam");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, FSL_IMX6_CAAM_ADDR);
+    for (int i = 0; i < 2; i++) {
+        sysbus_connect_irq(sbd, i,
+                           qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
+                                            FSL_IMX6_CAAM0_IRQ + i));
+    }
+}
+
 static void create_gpus(MazdaCmuState *m)
 {
     static const struct { uint32_t model; hwaddr base; int irq; } core[] = {
@@ -219,6 +230,11 @@ static void mazda_cmu_init(MachineState *machine)
         cmu_regfile_create(storage[i].name, storage[i].base, storage[i].size);
     }
     sysbus_create_simple("imx6-gpc", FSL_IMX6_GPC_ADDR, NULL);
+    sysbus_create_simple("imx6-ocotp", FSL_IMX6_OCOTPCTRL_ADDR, NULL);
+    sysbus_create_simple("imx6-sdma", FSL_IMX6_SDMA_ADDR,
+                         qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
+                                          FSL_IMX6_SDMA_IRQ));
+    create_caam(m);
     create_gpus(m);
     create_nor(m);
     create_nand(m);
