@@ -12,6 +12,8 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --shell                   # the same with a root shell on the console
 ./vp4r-vm run --net                     # with a USB Ethernet adapter, see Network below
 ./vp4r-vm run --vnc                     # the head unit's screen on 127.0.0.1:5900
+./vp4r-vm run --sdl                     # the same in a window; the mouse is the finger
+./vp4r-vm tap 512 471                   # second terminal: touch the screen
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
 ./vp4r-vm phone pair                    # second terminal: drive the virtual phone
@@ -53,19 +55,17 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - Bluetooth: a virtual controller and phone, see below;
 - a display controller with a QEMU console, and TILER page remapping (checked
   with a test picture);
-- `screen` and its PowerVR driver start against a stand-in for the GPU's
-  microkernel.
+- `screen` and its PowerVR driver run against a stand-in for the GPU's
+  microkernel, which draws the splash and the HMI;
+- the HMI (`GtfStatic`) on the unmodified image: the disclaimer about a minute
+  after the start, then the home screen; it reacts to touches.
 
 ## What does not
 
-- **The picture stops at the boot splash.** The GPU stand-in draws the splash
-  (flag, logo, disclaimer, "Loading...") and does the transfer queue; the HMI's
-  renders complete without drawing. See [docs/graphics.md](docs/graphics.md).
-- **The HMI does not react to touches.** They arrive: `screen` delivers them to
-  the `HMI_main` window. `GtfStatic`'s main thread is blocked in a call to
-  `screen` (its buffer thread logs `PVRSRVModifyCompleteSyncOps: Bad
-  Synchronisation State` against the GPU stand-in), so the disclaimer's ACCEPT
-  button cannot be pressed yet. See [Touch](#touch).
+- **The GPU stand-in draws what the HMI has shown so far, not everything it
+  could.** It recognises shader programs instead of running them. Unknown ones are
+  logged and left out; the navigation map will need more. See
+  [docs/graphics.md](docs/graphics.md).
 - **Secure storage cannot be decrypted.** Its keys are wrapped with a key fused
   into the unit's processor and used only by the secure world, which here answers
   every call with success and does nothing. `vs_can`, `Positioning.exe`,
@@ -92,28 +92,25 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 
 ## What is missing
 
-Work stopped on 2026-12-23. The unmodified firmware boots, runs its services and
-shows its boot splash; it cannot be operated yet. The unfinished parts are on
+The unmodified firmware boots, runs its services and shows its HMI, which can be
+operated by touch (2026-12-23). The unfinished parts are on
 their own branches, **not merged and not covered by `test` unless stated**.
 
 | part | branch | works there | missing |
 |---|---|---|---|
-| HMI screen | `qemu-vm-hmi` | GPU waits for its sync objects; a more general render path. Neither checked with a screenshot, `test` or `test --resume` | `screen` never puts the HMI's window on the display, and `GtfStatic` only asks the GPU for black areas: no text, no button |
-| Touch | `qemu-vm-touch` | `vp4r-vm tap X Y`; the stock driver reads the taps and `screen` counts them for the HMI. `test` passed once; `test --resume` was not completed | the HMI does not react: its main thread was blocked in a call to `screen` in all samples but the first |
+| HMI and touch | `qemu-vm-ui` | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; three images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
 | Secure storage | `qemu-vm-secure` | stand-in with keys of the VM; `nv_navigation`, `af_app_manager` and `Positioning.exe` make new keys and go on. `test` and `test --resume` were not run | `vs_can`, `nw_phone_book` and `BtStack` still log errors on the second boot; services 0x404 and 0x40a to 0x40e; an option to start without the old key files |
 | Navigation | `qemu-vm-secure` | no longer aborts on secure storage | aborts on its own 120 s watchdog, cause unknown; whether a reset request still follows is not known |
-| Bluetooth pairing | merged | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen, so it needs the HMI and touch |
+| Bluetooth pairing | merged | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | RH850 | merged | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Others | - | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
 
 Suggested order:
 
-1. Find out why `screen` does not present the window `HMI_main` and what
-   `GtfStatic` waits for (flip, vsync and frame-done in `machine/vp4r_dss.c`,
-   the threads of `screen`). The HMI, touch and pairing depend on this.
-2. Take a screenshot with `qemu-vm-hmi`, run `test` and `test --resume`, merge.
-3. Run `test --resume` on `qemu-vm-touch`, merge, then tap ACCEPT.
-4. Run both tests on `qemu-vm-secure`, then a long second boot on the same disk.
+1. Merge `qemu-vm-ui`. It contains `qemu-vm-hmi` and `qemu-vm-touch`.
+2. Run both tests on `qemu-vm-secure`, then a long second boot on the same disk.
+3. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
+4. Shader programs beyond the recognised ones, for the navigation map.
 
 How secure storage works: `docs/secure-storage.md`.
 
@@ -143,7 +140,10 @@ startup header where the IPL puts it. It never loads the NOR copy, which the rea
 IPL prefers, and it does not check the boot IFS signature.
 
 `--vnc` serves the display on `127.0.0.1` only (port 5900, or
-`VP4R_VM_VNC_PORT`). `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
+`VP4R_VM_VNC_PORT`). `--sdl` opens a window on the X display of the caller; it
+needs a QEMU that was configured with the SDL 2 development files installed
+(`libsdl2-dev`), which `build` does not fetch. It was run with SDL's dummy driver only,
+so the window and the mouse in it are untested. `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
 memory in the log folder; those files hold firmware content.
 
 `--board-info` sets the strap word: `model_year<<24 | build_status<<16 |
@@ -220,12 +220,15 @@ finger:
 ```sh
 ./vp4r-vm tap 512 600            # pixels of the VM's picture, of a running VM
 ./vp4r-vm tap 512 600 --hold 1.5 # a long press
-./vp4r-vm run --vnc              # the left mouse button is the finger
+./vp4r-vm run --vnc              # the left mouse button is the finger (also --sdl)
 ```
 
 QMP `input-send-event` works the same way, and so do the monitor's `mouse_move`
 (relative, in sensor units of 1024x768) and `mouse_button`. `run` serves QMP for
 `tap` on a socket inside the sandbox.
+
+In the first minutes the HMI is busy: a page can take 10 to 20 s to appear after
+the tap. The disclaimer goes away by itself after about 10 s.
 
 The guest side to look at is `screen`'s own view over SSH:
 `cat /dev/screen/<pid of GtfStatic>/win-*/win-*` counts the input events of the
@@ -286,8 +289,8 @@ The details and their sources are in
   (reason `0x0e`). This is the stock policy, not a fault of the model:
   `nw_bluetooth` accepts a new phone only while its requested scan mode is
   "inquiry and page", and only the HMI's "add phone" request
-  (`SetDiscoveryModeRequest`) sets that. The HMI cannot be operated here yet
-  ([Touch](#touch)). Past that step, `nw_bluetooth` would also wait for the user to confirm
+  (`SetDiscoveryModeRequest`) sets that. The HMI can be operated now
+  ([Touch](#touch)), but this was not tried. Past that step, `nw_bluetooth` would also wait for the user to confirm
   the pairing code, and rejects it after about 30 s.
 - With `--rh850=--no-startup` the radio never gets past waiting for its
   companion controller, and `nw_bluetooth` does not take these decisions. The

@@ -134,6 +134,8 @@ def qemu_command(args, disk=STATE, discard=False):
             "-device", "usb-asix,netdev=net,bus=usb-bus.0"]
     if args.gdb:
         command += ["-gdb", "tcp:127.0.0.1:1234"]
+    if args.sdl:
+        command[command.index("-display") + 1] = "sdl"
     if args.vnc:
         # the network is the host's: the display stays on this machine
         port = int(os.environ.get("VP4R_VM_VNC_PORT", "5900"))
@@ -355,10 +357,10 @@ def run_resume_test(command, shell, rh850_options):
     return 1 if failed else 0
 
 
-def log_contains(path, pattern):
+def log_contains(path, pattern, times=1):
     try:
         with open(path, errors="replace") as log:
-            return any(re.search(pattern, line) for line in log)
+            return sum(bool(re.search(pattern, line)) for line in log) >= times
     except OSError as error:
         if error.errno != errno.ENODATA:
             raise
@@ -370,7 +372,13 @@ def render_kicked():
 
 
 def splash_drawn():
-    return log_contains("/work/devices.log", "^sgx: quad ")
+    return log_contains("/work/devices.log", "^sgx: draw 480819a7")
+
+
+def hmi_goes_on():
+    # every scene starts with a clear; the client stops after three if the GPU
+    # does not give its render structures back
+    return log_contains("/work/devices.log", "^sgx: draw c23f61be", 8)
 
 
 def heartbeat_answered():
@@ -438,7 +446,8 @@ def run_test(command, shell, net, rh850_options):
         for name, reached in (("Bluetooth chip init", bt_boot.chip_initialised),
                               ("RH850 heartbeat answered", heartbeat_answered),
                               ("GPU takes render kicks", render_kicked),
-                              ("boot splash drawn", splash_drawn)):
+                              ("boot splash drawn", splash_drawn),
+                              ("HMI goes on drawing", hmi_goes_on)):
             if failed:
                 break
             while not reached():
@@ -487,6 +496,7 @@ def main():
                         help="seconds after the system manager before the "
                              "snapshot is taken")
     parser.add_argument("--vnc", action="store_true")
+    parser.add_argument("--sdl", action="store_true")
     parser.add_argument("--board-info")
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--rh850", action="append", default=[],

@@ -24,8 +24,8 @@ bt=$home/bt                                     # Python venv with Bumble
 usage() {
     cat <<USAGE
 usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
-       vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--dump NAME]
-                   [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
+       vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--sdl]
+                   [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
                                       boot to the system manager, then discard
@@ -147,12 +147,21 @@ enter() {
     [ -f "$bt/.complete" ] || {
         echo "run '$0 build' first (no Bumble in $bt)" >&2; exit 1; }
     mkdir -p "$logs" "$disks" "$state/tmp"
+    sdl=
+    for word; do [ "$word" != --sdl ] || sdl=1; done
+    set -- --setenv TMPDIR /disks --chdir /work -- "$@"
+    if [ "$sdl" ]; then             # a window on the X display of the caller
+        [ -n "$DISPLAY" ] || { echo "vp4r-vm: --sdl needs an X display" >&2; exit 1; }
+        cookie=${XAUTHORITY:-$HOME/.Xauthority}
+        set -- --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
+            --ro-bind-try "$cookie" /xauthority --setenv XAUTHORITY /xauthority "$@"
+    fi
     sandbox "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
         --ro-bind "$bt" /opt/bt \
         --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
         --ro-bind "$VP4R_DUMPS/$dump/raw" /dump --bind "$disks" /disks \
         --bind "$logs" /work \
-        --setenv TMPDIR /disks --chdir /work -- "$@"
+        "$@"
 }
 
 case "$command" in
