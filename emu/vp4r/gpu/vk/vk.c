@@ -157,7 +157,8 @@ struct Vk {
     Canvas *unused;
 };
 
-static void say(Vk *vk, SgxLogLevel level, const char *format, ...)
+static void __attribute__((format(printf, 3, 4)))
+say(Vk *vk, SgxLogLevel level, const char *format, ...)
 {
     char text[600];
     va_list args;

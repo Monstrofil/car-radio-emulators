@@ -7,7 +7,7 @@ unmodified image.
 |---|---|
 | 1. DISPC scanout, console, VNC | done: test picture (`vp4r-vm test`), VNC handshake, and the splash below |
 | 2. SGX init, `screen` stays up | done |
-| 3. 3D rendering | the transfer queue and everything the HMI's pages looked at so far submit; programs are recognised, not run |
+| 3. 3D rendering | the guest's shaders run on the host with Vulkan, see [gpu-renderer.md](gpu-renderer.md); checked with captures, **not yet in the running VM**. The pictures described below are from the stand-in that knows programs by their hash |
 | 4. Touch | done: the HMI reacts to taps |
 
 **What is on the screen.** About a minute into `vp4r-vm run` (idle host) the
@@ -138,10 +138,12 @@ Sync object, 24 bytes: `{read pending, read complete address, write pending,
 write complete address, read2 pending, read2 complete address}` (S). Completion
 writes pending+1 to the complete address.
 
-## How a picture is made
+## How a picture is made without Vulkan
 
-`machine/vp4r_sgx_draw.c`. It runs no SGX program; it reads what the programs
-were given. All of this is from captures (C) of this build; names follow the DDK
+The renderer proper is described in [gpu-renderer.md](gpu-renderer.md), which also
+has what is known by now of the state words. This section is about the stand-in,
+`machine/vp4r_sgx_draw.c`, used with `VP4R_GPU=old` or without a Vulkan driver. It
+runs no SGX program; it reads what the programs were given. All of this is from captures (C) of this build; names follow the DDK
 where one exists. "Assumed" marks what is inferred and only checked by the
 picture.
 
@@ -243,9 +245,11 @@ recovered; with it all rectangles are as large as their textures.
 Unknown programs, texture types and formats are logged (`-d unimp`) and not
 drawn.
 
-**Not recovered:** the rest of the ISP/TSP state words (blend, depth), PDS
-programs, USSE code other than load-immediate, texture filtering (the nearest
-texel is taken), twiddled textures that are not square.
+**Known to be wrong here:** layout 1 of the back end and layout 4 of textures are
+tiles of 32x32 pixels, not rows. As both are taken for rows, the pictures are right
+as long as only the GPU touches such a surface. Depth, blending and filtering are not
+modelled. The HMI's Apps ring and the arrows of Nav are orange, which the image
+program does with its vertex colour; the stand-in shows them grey and white.
 
 ## Capturing command streams
 
@@ -306,8 +310,8 @@ layout needs a capture before it is relied on.
 
 [Vita3K](https://github.com/Vita3K/Vita3K) (`vita3k/shader`) translates USSE
 shaders of the SGX543 to SPIR-V. Its licence is GPL-2.0-or-later (`COPYING.txt`
-and file headers, checked 2026-12-23), compatible with QEMU. Nothing has been
-borrowed. It starts from GXM shader programs, so it helps with USSE decoding but
+and file headers, checked 2026-12-23), compatible with QEMU. What was taken
+from it is listed in [usse.md](usse.md) and [gpu-renderer.md](gpu-renderer.md). It starts from GXM shader programs, so it helps with USSE decoding but
 not with the hardware control stream, ISP/TSP state or PDS; whether its USSE2
 decoder matches the SGX544 code here is unchecked.
 
@@ -321,6 +325,7 @@ decoder matches the SGX544 code here is unchecked.
 
 ## Next steps
 
-1. Replace the assumed vertex mapping (0xe2ba14a5) by reading the matrices.
-2. Perspective, depth and arbitrary blend states: the navigation map needs them.
-   A USSE/PDS interpreter would replace the table of recognised programs.
+1. Run the VM with the renderer, on a GPU and with `VP4R_GPU=cpu`, and compare its
+   pages with those of `VP4R_GPU=old`; then delete `machine/vp4r_sgx_draw.c`.
+2. Captures of the navigation map: perspective, depth, new formats and programs.
+3. Render in a thread, so that a scene does not hold QEMU's lock.
