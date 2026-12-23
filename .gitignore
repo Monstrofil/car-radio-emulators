@@ -1,4 +1,8 @@
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
+# Firmware binaries (too large for git)
+emu/**/*.up
+emu/**/*.zip
+emu/**/*.dat.gz
+emu/**/*.dat
+emu/**/*.img
+emu/**/*.bin
+emu/**/*.ifs
