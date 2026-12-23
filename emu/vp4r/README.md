@@ -16,6 +16,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
 ./vp4r-vm phone pair                    # second terminal: drive the virtual phone
 ./vp4r-vm reset                         # forget everything the guest wrote
+./vp4r-vm fresh-secrets                 # the same, and also the VM's keys and snapshots
 ```
 
 Ctrl-A X quits. `--dump NAME` picks another folder of `firmware/` that has
@@ -62,13 +63,18 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   (flag, logo, disclaimer, "Loading...") and does the transfer queue; the HMI's
   renders complete without drawing. No touch. See
   [docs/graphics.md](docs/graphics.md).
-- **Data a radio encrypted stays unreadable** (work in progress). The secure
-  world is a stand-in with keys of the VM, so most services replace their key
-  files on the first boot; `vs_can`, `nw_phone_book` and `BtStack` still log
-  errors on the second one.
-- **The system manager may still ask for a reset.** `nv_navigation` now aborts
-  from its own 120 s navigation watchdog. See
-  [the findings](docs/secure-storage-interface.md).
+- **Data a radio encrypted stays unreadable.** The secure world is a stand-in with
+  keys of the VM, so most services replace their key files. `vs_can` and
+  `nw_phone_book` never do and log an error on every boot; that is how the
+  firmware is written. See
+  [docs/secure-storage.md](docs/secure-storage.md).
+- **Navigation does not start.** Its core stalls and its own 120 s watchdog aborts
+  it, four times; then the system manager logs "System will reset", but in a
+  14-minute boot no request reached the RH850. Not caused by secure storage. See
+  [the findings](docs/secure-storage-interface.md#the-navigation-watchdog).
+- **QEMU itself aborted once in six cold boots**, after 20 s, with an assertion in
+  its own page table walk (`S1_ptw_translate`, `target/arm/ptw.c`). The same disk
+  booted the next time; the cause is not known.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -95,8 +101,8 @@ their own branches, **not merged and not covered by `test` unless stated**.
 |---|---|---|---|
 | HMI screen | `qemu-vm-hmi` | GPU waits for its sync objects; a more general render path. Neither checked with a screenshot, `test` or `test --resume` | `screen` never puts the HMI's window on the display, and `GtfStatic` only asks the GPU for black areas: no text, no button |
 | Touch | `qemu-vm-touch` | `vp4r-vm tap X Y`; the stock driver reads the taps and `screen` counts them for the HMI. `test` passed once; `test --resume` was not completed | the HMI does not react: its main thread was blocked in a call to `screen` in all samples but the first |
-| Secure storage | `qemu-vm-secure` | stand-in with keys of the VM; `nv_navigation`, `af_app_manager` and `Positioning.exe` make new keys and go on. `test` and `test --resume` were not run | `vs_can`, `nw_phone_book` and `BtStack` still log errors on the second boot; services 0x404 and 0x40a to 0x40e; an option to start without the old key files |
-| Navigation | `qemu-vm-secure` | no longer aborts on secure storage | aborts on its own 120 s watchdog, cause unknown; whether a reset request still follows is not known |
+| Secure storage | `qemu-vm-secure` | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot. `test` and `test --resume` passed | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
+| Navigation | `qemu-vm-secure` | no longer aborts on secure storage | its core stalls after the phase "Startup" and its 120 s watchdog aborts it; cause unknown |
 | Bluetooth pairing | merged | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen, so it needs the HMI and touch |
 | RH850 | merged | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Others | - | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
@@ -108,7 +114,7 @@ Suggested order:
    the threads of `screen`). The HMI, touch and pairing depend on this.
 2. Take a screenshot with `qemu-vm-hmi`, run `test` and `test --resume`, merge.
 3. Run `test --resume` on `qemu-vm-touch`, merge, then tap ACCEPT.
-4. Run both tests on `qemu-vm-secure`, then a long second boot on the same disk.
+4. Merge `qemu-vm-secure`, then find out what the navigation core waits for.
 
 How secure storage works: `docs/secure-storage.md`.
 
