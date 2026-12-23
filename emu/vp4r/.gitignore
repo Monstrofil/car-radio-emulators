@@ -1,0 +1,6 @@
+# firmware, logs and anything else that comes from a radio
+firmware/
+scratch/
+*.img
+*.ifs
+die-id

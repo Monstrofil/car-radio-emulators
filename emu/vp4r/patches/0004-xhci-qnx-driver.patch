@@ -1,0 +1,125 @@
+xhci: what devu-hcd-omap5-xhci needs beyond what Linux does.
+
+CRCR.RCS is honoured: the driver starts its command ring with cycle state 0, and
+with the hard-coded 1 no command ever completes.
+
+The stages of a control transfer may be queued one at a time: the driver rings
+the doorbell after the Setup Stage TD and waits for its event.
+
+--- a/hw/usb/hcd-xhci.c	2026-12-23 15:44:06.115538600 +0200
++++ b/hw/usb/hcd-xhci.c	2026-12-23 15:44:06.190100400 +0200
+@@ -283,6 +283,10 @@
+     uint32_t state;
+     uint32_t kick_active;
+ 
++    /* a control transfer whose stages arrive one doorbell at a time */
++    XHCITRB setup;
++    enum { CTL_WHOLE, CTL_SETUP_SEEN, CTL_DATA_DONE } ctl_stage;
++
+     /* streams */
+     unsigned int max_pstreams;
+     bool         lsa;
+@@ -308,6 +312,7 @@
+ static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
+                                 unsigned int epid);
+ static void xhci_xfer_report(XHCITransfer *xfer);
++static int xhci_fire_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer);
+ static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v);
+ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v);
+ static USBEndpoint *xhci_epid_to_usbep(XHCIEPContext *epctx);
+@@ -782,7 +787,8 @@
+         le32_to_cpus(&trb.control);
+ 
+         if ((trb.control & TRB_C) != ccs) {
+-            return -length;
++            /* a Setup Stage TD is complete without the later stages */
++            return control_td_set && length == 1 ? 1 : -length;
+         }
+ 
+         type = TRB_TYPE(trb);
+@@ -1463,6 +1469,7 @@
+         sctx = NULL;
+         xhci_ring_init(xhci, &epctx->ring, dequeue & ~0xF);
+         epctx->ring.ccs = dequeue & 1;
++        epctx->ctl_stage = CTL_WHOLE;
+     }
+ 
+     xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
+@@ -1605,6 +1612,57 @@
+     }
+ }
+ 
++/*
++ * Setup, Data and Status Stage are separate TDs, and a driver may queue each
++ * only after the event for the one before it (devu-hcd-omap5-xhci does). The
++ * device model needs request and data in one packet: acknowledge the Setup
++ * Stage, run the request when the next stage arrives, and acknowledge a Status
++ * Stage that follows a Data Stage. Returns false for a transfer that came whole.
++ */
++static bool xhci_split_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
++{
++    XHCIEPContext *epctx = xfer->epctx;
++    TRBType first = TRB_TYPE(xfer->trbs[0]);
++    unsigned int n = xfer->trb_count;
++
++    if (first == TR_SETUP) {
++        if (n > 1) {
++            epctx->ctl_stage = CTL_WHOLE;
++            return false;
++        }
++        epctx->setup = xfer->trbs[0];
++        epctx->ctl_stage = CTL_SETUP_SEEN;
++    } else if (epctx->ctl_stage == CTL_WHOLE) {
++        return false;
++    } else if (first == TR_STATUS && epctx->ctl_stage == CTL_DATA_DONE) {
++        epctx->ctl_stage = CTL_WHOLE;
++    } else {
++        bool data = first == TR_DATA;
++
++        /* put the Setup Stage in front and, after data, a Status Stage */
++        xfer->trbs = g_renew(XHCITRB, xfer->trbs, n + 2);
++        memmove(xfer->trbs + 1, xfer->trbs, n * sizeof(XHCITRB));
++        xfer->trbs[0] = epctx->setup;
++        xfer->trbs[0].control &= ~TRB_TR_IOC;   /* reported already */
++        xfer->trbs[0].addr = xfer->trbs[1].addr;
++        xfer->trb_count = n + 1;
++        if (data) {
++            xfer->trbs[n + 1] = (XHCITRB) {
++                .control = TR_STATUS << TRB_TYPE_SHIFT,
++                .addr = xfer->trbs[n].addr,
++            };
++            xfer->trb_count++;
++        }
++        epctx->ctl_stage = data ? CTL_DATA_DONE : CTL_WHOLE;
++        xhci_fire_ctl_transfer(xhci, xfer);
++        return true;
++    }
++    xfer->status = CC_SUCCESS;
++    xfer->complete = true;
++    xhci_xfer_report(xfer);
++    return true;
++}
++
+ static void xhci_stall_ep(XHCITransfer *xfer)
+ {
+     XHCIEPContext *epctx = xfer->epctx;
+@@ -2020,7 +2078,9 @@
+         xfer->streamid = streamid;
+ 
+         if (epctx->epid == 1) {
+-            xhci_fire_ctl_transfer(xhci, xfer);
++            if (!xhci_split_ctl_transfer(xhci, xfer)) {
++                xhci_fire_ctl_transfer(xhci, xfer);
++            }
+         } else {
+             xhci_fire_transfer(xhci, xfer, epctx);
+         }
+@@ -3034,6 +3094,8 @@
+         } else {
+             dma_addr_t base = xhci_addr64(xhci->crcr_low & ~0x3f, val);
+             xhci_ring_init(xhci, &xhci->cmd_ring, base);
++            /* the consumer cycle state is the driver's choice */
++            xhci->cmd_ring.ccs = xhci->crcr_low & CRCR_RCS;
+         }
+         xhci->crcr_low &= ~(CRCR_CA | CRCR_CS);
+         break;

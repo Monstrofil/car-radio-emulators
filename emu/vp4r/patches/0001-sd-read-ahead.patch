@@ -1,0 +1,49 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -140,6 +140,9 @@
+     uint8_t spec_version;
+     uint64_t boot_part_size;
+     BlockBackend *blk;
++    /* read-ahead: one aligned chunk of the image, UINT64_MAX when empty */
++    uint8_t *ahead;
++    uint64_t ahead_base;
+     uint8_t boot_config;
+ 
+     const SDProto *proto;
+@@ -1025,10 +1028,28 @@
+     },
+ };
+ 
++#define SD_AHEAD_SIZE (256 * KiB)
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_bootpart_offset(sd);
++    if (sd->blk && addr % SD_AHEAD_SIZE + len <= SD_AHEAD_SIZE) {
++        uint64_t base = QEMU_ALIGN_DOWN(addr, SD_AHEAD_SIZE);
++
++        if (!sd->ahead) {
++            sd->ahead = g_malloc(SD_AHEAD_SIZE);
++            sd->ahead_base = UINT64_MAX;
++        }
++        if (sd->ahead_base != base) {
++            sd->ahead_base = blk_pread(sd->blk, base, SD_AHEAD_SIZE,
++                                       sd->ahead, 0) < 0 ? UINT64_MAX : base;
++        }
++        if (sd->ahead_base == base) {
++            memcpy(sd->data, sd->ahead + (addr - base), len);
++            return;
++        }
++    }
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+@@ -1038,6 +1059,7 @@
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_bootpart_offset(sd);
++    sd->ahead_base = UINT64_MAX;
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }

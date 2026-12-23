@@ -1,0 +1,9 @@
+
+config VP4R
+    bool
+    default y
+    depends on TCG && ARM
+    select A15MPCORE
+    select I2C
+    select SDHCI
+    select USB_XHCI_SYSBUS

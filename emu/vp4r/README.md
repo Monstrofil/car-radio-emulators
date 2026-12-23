@@ -1,0 +1,359 @@
+# qemu-vm: the VP4R firmware in QEMU
+
+A QEMU machine (`-M vp4r`) for the head unit's TI DRA74x SoC. It boots the stock
+QNX boot IFS from an eMMC dump, and the firmware mounts its own partitions and
+starts its own services. No radio is needed.
+
+```sh
+./vp4r-vm build                         # first build downloads and compiles QEMU, a few minutes
+./vp4r-vm run                           # unmodified firmware, console on the terminal
+./vp4r-vm run --shell                   # the same with a root shell on the console
+./vp4r-vm run --net                     # with a USB Ethernet adapter, see Network below
+./vp4r-vm run --vnc                     # the head unit's screen on 127.0.0.1:5900
+./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
+./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
+./vp4r-vm phone pair                    # second terminal: drive the virtual phone
+./vp4r-vm reset                         # forget everything the guest wrote
+```
+
+Ctrl-A X quits. `--dump NAME` picks another folder of `firmware/` that has
+`raw/emmc_sd1.img`; `--gdb` opens a gdb stub on `localhost:1234`; `--snapshot`
+throws away this run's writes. Logs go to `scratch/qemu-vm/<dump>-<name>/`: `console.log`,
+`devices.log` with the first access to each register that has no model, and
+`rh850.log` with what was said on the RH850 links.
+
+The VM shows the chip identity of the dumped unit (DIE_ID and MAC fuses) if
+`firmware/<dump>/die-id` exists.
+
+`VP4R_VM_NAME=foo` gives a separate QEMU build, disks and log folder, so several
+copies can be developed and run side by side. `VP4R_VM_JOBS` limits the compiler
+jobs (default 4). `./vp4r-vm exec COMMAND` runs a command beside a running VM: it
+sees the same `/tmp` (sockets), `/work` (logs) and `/src` (QEMU source and build).
+
+Everything runs directly in WSL or Linux (built on Ubuntu 22.04), without Docker and
+without root: the build tools are unpacked into `~/.cache/vp4r-vm`, and `bubblewrap`
+gives QEMU a file system that holds only what it needs, the dump read-only. The
+network is the host's, so every port a device opens must be bound to `127.0.0.1`.
+
+## What works
+
+Checked with `USA-ASO-8.4-QR-40.1.0`:
+
+- QNX startup, SMP kernel on two Cortex-A15, 2 GiB RAM, the stock boot script;
+- the eMMC driver, all nine partitions (also the encrypted `/secure_storage`) and
+  the hash-verified component IFS chain;
+- `startup_4s_my18.sh` through `*** Launch System Manager ***`, then PAS services;
+- both USB 3 (xHCI) controllers with the stock `io-usb-otg`, and with `--net`
+  a USB Ethernet adapter, see Network below;
+- a virtual RH850 (below): the clock is set from the host (UTC), the door status
+  is answered, `ss_power` gets its startup confirmation, power request, ignition,
+  voltage and heartbeats, and answers the heartbeats;
+- Bluetooth: a virtual controller and phone, see below;
+- a display controller with a QEMU console, and TILER page remapping (checked
+  with a test picture);
+- `screen` and its PowerVR driver start against a stand-in for the GPU's
+  microkernel.
+
+## What does not
+
+- **The picture stops at the boot splash.** The GPU stand-in draws the splash
+  (flag, logo, disclaimer, "Loading...") and does the transfer queue; the HMI's
+  renders complete without drawing. No touch. See
+  [docs/graphics.md](docs/graphics.md).
+- **Secure storage cannot be decrypted.** Its keys are wrapped with a key fused
+  into the unit's processor and used only by the secure world, which here answers
+  every call with success and does nothing. `vs_can`, `Positioning.exe`,
+  `af_app_manager`, `af_aggregator` and others log "Could not decryp with CEK".
+- **The system manager asks for a reset** a few minutes after it starts (reason
+  0x10, FatalError): `nv_navigation` aborts on that error at every start until no
+  relaunch remains. A real RH850 would reset the J6; the virtual one only logs it
+  (`--rh850=--honour-reset` ends the VM instead).
+- **Most of the RH850's protocol is missing.** Requests from `vs_can`,
+  `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
+- **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
+  `quickci_app` wait less than a second, in guest time, which runs with the
+  host's clock. In some boots `quickci_app` starts its door update and never
+  completes it, with no error on the console; the cause is not known (9 of 10
+  consecutive `test` boots completed it).
+- **The console went silent in one `--shell` run** while the guest went on
+  running; the cause is not known.
+- No Wi-Fi, tuner, audio DSP or NOR flash. USB has only the Ethernet adapter
+  and what QEMU itself offers; device (gadget) mode is not modelled. I2C buses
+  exist but are empty.
+- Flashloader mode (`--boot-mode 1`) and other dumps are untested.
+- The tiled (8/16/32-bit) TILER views are plain RAM; only page mode remaps.
+- Timing is not the radio's. Do not measure performance here.
+
+## How it fits together
+
+| File | Purpose |
+|---|---|
+| `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
+| `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
+| `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
+| `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
+| `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
+| `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
+| `guest/scanout_test.py` | display check without firmware, part of `test` |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs |
+| `ifs-shell.py` | derives the `--shell` boot IFS |
+| `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
+| `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
+| `guest/boot.py` | runs in the sandbox: disks, QEMU command line, smoke test |
+| `guest/bt_*.py` | the virtual Bluetooth controller and phone |
+
+The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word
+0x2B from the eMMC, loads boot area A or B, and writes the strap word into the
+startup header where the IPL puts it. It never loads the NOR copy, which the real
+IPL prefers, and it does not check the boot IFS signature.
+
+`--vnc` serves the display on `127.0.0.1` only (port 5900, or
+`VP4R_VM_VNC_PORT`). `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
+memory in the log folder; those files hold firmware content.
+
+`--board-info` sets the strap word: `model_year<<24 | build_status<<16 |
+area_code<<8 | display`. The default `0x02000003` is a USA unit; a European dump
+needs `0x02000303`, because the area code selects the hash key of one component IFS.
+
+`--shell` changes the boot IFS in memory: `ifs-shell.py` replaces a comment in the
+startup script with `ksh` on the console. That image has no valid signature and is
+only for the VM.
+
+The dump is mounted read-only. Guest writes go to `state.qcow2` in
+`~/.cache/vp4r-vm/vm/<name>/disks/<dump>/`, next to a cache of the dump blocks
+already read. They are outside the workspace because QEMU is several times slower on
+the Windows drive. They hold firmware content and the unit's identity, so do not
+share them.
+
+## Network
+
+`run --net` plugs a USB ASIX AX88772 (`0b95:7720`) into the first controller,
+behind QEMU user networking. The guest's port 22 is on `127.0.0.1:2222`
+(`VP4R_VM_SSH_PORT` changes it); nothing else is reachable, and `restrict=on`
+keeps the guest from connecting to the host or anywhere else.
+
+```sh
+./vp4r-vm run --net
+ssh -p 2222 -i <unit key> -oHostKeyAlgorithms=+ssh-dss \
+    -oPubkeyAcceptedAlgorithms=+ssh-rsa -oStrictHostKeyChecking=no \
+    -oUserKnownHostsFile=/dev/null root@127.0.0.1
+./vp4r-vm test --net          # also waits for the SSH banner
+```
+
+`--net` cannot be combined with `--resume`: `usb-asix` saves no device state.
+
+**What this needs from the dump.** The image is unmodified, but the interface is
+brought up by the vp4r layer that the dump already holds (`/datastore/vp4r401`):
+
+| Stock firmware | vp4r layer in this dump |
+|---|---|
+| `io-usb-otg` and its xHCI driver enumerate the adapter | `devnp-asix.so` |
+| `usblauncher` has a rule for `0b95:7720` | a second `io-pkt` (`-i1 prefix=/alt`) with `ax0` at `192.168.2.8/24` |
+| `ssh` client; no `sshd` and no `devnp-asix.so` found | `sshd` and its keys, `pf` disabled |
+
+So a stock dump gets no interface: its rule would mount a `devnp-asix.so` that was
+found neither in its file systems nor in the 40.1 update segments 1-4. This was
+concluded from the files, not run. Stock does have `devnp-usbnet`/`ncm`/`ecm`
+drivers, with rules for the TBM modem (`2be9:0110`) and a Sierra modem
+(`1199:68c0`); neither device is modelled here, and stock would still have no
+`sshd`.
+
+In the guest, `ax0` belongs to the second stack: `SOCK=/alt ifconfig ax0`.
+
+**Limits.**
+
+- `usblauncher_otg` crashes (SIGSEGV in `pp-dvd.so`) in about half of the boots
+  with the xHCI controllers, with and without `--net`; the stock USB hotplug rules
+  do not run then. The vp4r layer does not depend on it. The cause is not known.
+- **The whole guest sometimes hangs** after about a minute: both CPUs loop at
+  `0xfc409984` with interrupts off, console and RH850 traffic stop. Seen in
+  1 of 8 `test --net` runs on an idle host (more often on a loaded one); the cause
+  is not known, nor whether it needs the USB controllers (no hang in 12 runs of
+  110 s without them and 8 with them, too few to tell).
+
+Measured on an idle host, 2026-12-23: `run --net` answered SSH in 12 of 12 boots,
+20 to 33 s after the start.
+
+## Bluetooth
+
+The radio's Bluetooth chip (Qualcomm ROME family, as in the QCA6174) is
+emulated on the host side, inside the VM's sandbox. Nothing on the host or in the
+guest is needed: no adapter, no passthrough, no file in the image.
+
+```
+devc-seromap_hci-qcabt, BtStack      stock, in the guest
+  | UART8 0x48422000                 -chardev socket, id vp4r-bt
+bt_vm.py   vendor commands (bt_qca.py) -> Bumble controller (bt_controller.py)
+                                             | virtual air (Bumble LocalLink)
+                                 virtual phone (bt_phone.py, Bumble host)
+```
+
+[Bumble](https://github.com/google/bumble) (Apache-2.0; `build` installs a pinned version
+into `~/.cache/vp4r-vm/bt`, bound at `/opt/bt`)
+supplies the controller's paging, pairing and data paths and the whole phone.
+Inquiry, encryption, the vendor commands and the commands the stock stack needs
+on top are ours. BlueZ `btvirt` (GPL) would still have needed a separate phone
+stack.
+
+The HCI traffic is in `bt-hci.log` and `bt-hci.btsnoop` (Wireshark) next to
+`console.log`. With a VM running:
+
+```sh
+./vp4r-vm phone status | inquiry | name | pair | disconnect
+./vp4r-vm phone force on     # page the radio although its page scan is off
+./vp4r-vm phone io none      # a phone without screen: "just works" pairing
+./vp4r-vm phone services     # SDP query of the radio
+```
+
+How the firmware drives the chip:
+
+| | |
+|---|---|
+| UART | UART8 `0x48422000`, IRQ 103 (`devc-seromap_hci-qcabt -u8`, `/dev/serbt8`) |
+| Framing | H4; no in-band sleep bytes were seen and the driver does not parse them |
+| Baud | 115200, then 3000000 (`-B`), changed by vendor command `0xFC48` |
+| Flow control | hardware (RTS/CTS) on the radio; the socket's back pressure here |
+| Enable | GPIO6_10 (`-g 0x4805d000,170`), low 50 ms to reset; not modelled |
+| Chip init | HCI Reset, `FC48`, SoC version, rampatch and NVM from `/etc/bluetooth`, HCI Reset |
+
+The details and their sources are in
+`docs/bluetooth-uart.md`.
+
+**What the stock firmware does with it** (unmodified image, the dump above):
+
+- The driver finishes chip initialisation; its log ends with `BT initialization
+  complete`, and BtStack reaches `ME_GetStackInitState():INITIALIZED`.
+  `nw_bluetooth` then enables the profiles (name `Uconnect`, their SDP records).
+- **A phone cannot pair.** The radio is neither discoverable nor connectable
+  (scan enable `00`), and with `phone force on` it rejects the connection
+  (reason `0x0e`). This is the stock policy, not a fault of the model:
+  `nw_bluetooth` accepts a new phone only while its requested scan mode is
+  "inquiry and page", and only the HMI's "add phone" request
+  (`SetDiscoveryModeRequest`) sets that. The HMI cannot be operated here (no
+  touch). Past that step, `nw_bluetooth` would also wait for the user to confirm
+  the pairing code, and rejects it after about 30 s.
+- With `--rh850=--no-startup` the radio never gets past waiting for its
+  companion controller, and `nw_bluetooth` does not take these decisions. The
+  stack then accepts and pairs by itself. This is a test of the controller and
+  the pairing path, **not** how a radio behaves; it has no profiles:
+
+```sh
+./vp4r-vm run --rh850=--no-startup
+./vp4r-vm phone force on      # second terminal: page although page scan is off
+./vp4r-vm phone io none
+./vp4r-vm phone pair          # paired with 02:56:50:34:52:00/P, link encrypted
+```
+
+The addresses and the evidence are in
+`docs/bluetooth-uart.md`.
+
+**Limits.**
+
+- The stack is up minutes after the start (3 to 7 in the runs so far, depending
+  on host load). The radio does not answer before that.
+- The radio cannot start an inquiry or pairing: nothing in the VM asks for it.
+- Profiles (hands-free, audio, phonebook) and SCO audio are untested; the phone
+  offers none.
+- In one run of the unmodified image on a loaded host, the firmware switched
+  Bluetooth off and on every few seconds from 83 s to 330 s. Not reproduced, the
+  cause is not known.
+- The radio's address is `02:56:50:34:52:00` unless its NVM settings carry
+  another one (the file has a placeholder; the real chip has it in OTP).
+- The SoC version answered is 3.2 (`bt_vm.py serve --soc`); which one the radio
+  has, and the chip's feature bits, are not recovered.
+- BT_EN (GPIO) and the baud rate do not affect the model.
+
+## Snapshots
+
+`--resume` (with `run` or `test`, alone or with `--shell`) does not boot: it loads
+the RAM and device state saved after an earlier boot. The first use makes the
+snapshot, which takes one boot plus `--settle` seconds (default 30) after the system
+manager. It is made again when the QEMU binary (so any change to `machine/` or
+`patches/`), `boot.py`, the options or the dump change. It has its own disk; what the
+guest writes after resuming is discarded, and `state.qcow2` is neither used nor
+changed. The guest clock continues from the moment of the snapshot. It takes up to a
+few GB next to the other disks and holds firmware content and the unit's identity.
+
+A device model with state needs a `VMStateDescription`, or resuming loses it.
+The Bluetooth controller and phone run outside QEMU and are not saved: Bluetooth does
+not work after `--resume`. The virtual RH850 starts anew and reconnects.
+
+## Boot time
+
+Unmodified image to the system manager, `vp4r-vm run`, WSL2 on a 24-thread host at
+load 6 to 8, three back-to-back pairs (2026-12-23, before the display, GPU and
+Bluetooth models were added):
+
+| seconds after QEMU starts | before | now |
+|---|---|---|
+| eMMC root mounted | 1.6 1.5 1.4 | 1.4 1.5 1.5 |
+| `startup_4s_my18.sh` running | 36.4 24.2 25.4 | 3.6 4.1 5.0 |
+| system manager launched | 75.0 63.6 68.4 | 32.4 35.3 34.7 |
+| QEMU CPU seconds | 89 90 97 | 25 30 30 |
+
+With the display, GPU and Bluetooth models merged: system manager at 36.1, 34.1 and
+33.9 s (31 to 34 CPU seconds).
+
+What was slow:
+
+- the SD model asked the block layer on every byte of every transfer
+  (`patches/0002`);
+- two guest drivers spun on soft-reset bits that never cleared. The mailbox one had no
+  timeout: it was 92 of the 105 million MMIO reads of a boot and kept a CPU busy for
+  ever. McSPI gave up after 12 million reads, and `spi-dm814xslave` then crashed;
+- `cps`, which the QNX kernel runs in its spin loops, rebuilt QEMU's translation
+  flags each time (`patches/0003`).
+
+What remains is mostly the firmware waiting: from `startup_4s_my18.sh` to the system
+manager each CPU is idle about two thirds of the time, in steps of about 5 s at
+`Error in Execution cmd = 49`, waits for the screen and other missing hardware.
+
+A loaded host is much slower, and the load average does not predict by how much:
+the same build took from 39 to 221 s at load 25 to 40. Compare two builds only back
+to back, several times. The first boot of a new `VP4R_VM_NAME` also fills the block
+cache (about 6 s more). LTO was tried: no clear gain, and every relink took 9 minutes.
+
+`ipc`, the link to the DSP and IPU cores, now gets past its mailbox reset and then
+dies with `SIGBUS`; before, it spun. Those cores are not modelled.
+
+## The virtual RH850
+
+The RH850 companion controller is not emulated; `guest/rh850.py` imitates what it
+says. Two links, each a unix socket between QEMU and that process:
+
+- **UART4**, early boot. `UpdateRTC` asks for the time, `quickci_app` for the
+  doors. Frame `a5 38 <~sum> <len> payload`.
+- **McSPI1**, the IPC behind `ps_ipc`. The J6 is the SPI slave and EDMA moves the
+  64-byte frames. The GPIO handshake lines are not modelled: the master clocks a
+  frame once the slave is armed.
+
+What it answers is in `UART_REPLIES` and `IPC_REPLIES`; add an entry there for a
+new request. `grep UNKNOWN rh850.log` shows what is still unanswered. The message
+layouts come from the firmware's own parsers (addresses are in the comments);
+fields marked "not recovered" are guesses or zero.
+
+### CAN
+
+`--rh850=--can=FILE` follows a candump-style file, which `can-emu` writes without
+any adapter. `FILE` is a path in the sandbox; the log folder is `/work` there.
+
+```sh
+./vp4r-vm run --rh850=--can=/work/can.log
+# second terminal
+cd ../can-emu
+python3 -m vp4r_canemu run --iface log:<log folder>/can.log --seconds 0
+```
+
+Only two things are translated (`CAN_SIGNALS`): ignition (0x122 `CmdIgnStat`),
+sent to `ss_power` as ignition status, and the door-ajar bits (0x2FA), used in the
+door answer of early boot. `vs_can` takes its signals in IPC message 0x97 (signal
+number, length, value); `--rh850=--signal=3=01000000` sends number 3
+(`USMetricSts`, 1 = metric) every 10 s. The CAN frames behind the signal numbers
+are not mapped, so no CAN frame reaches `vs_can` yet.
+
+## Adding a device
+
+Boot with `--shell`, find the last lines of `devices.log` when the guest hangs, and
+look at the program counter with `--gdb`. Most drivers only wait for a reset-done or
+lock bit: preset it in `vp4r_init()`. A real device gets a model in
+`dra7_devices.c`.

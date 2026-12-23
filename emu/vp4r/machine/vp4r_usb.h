@@ -1,0 +1,15 @@
+/*
+ * USB host controllers of the DRA74x as used by the VP4R firmware.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef HW_ARM_VP4R_USB_H
+#define HW_ARM_VP4R_USB_H
+
+#include "hw/qdev-core.h"
+
+/* Create both host controllers; their interrupts go into the GIC. */
+void vp4r_usb_init(DeviceState *gic);
+
+#endif

@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""The virtual RH850: the companion controller's side of its two links to the J6.
+
+It imitates the protocol, not the V850 CPU. Both links are unix sockets that QEMU
+connects to:
+
+  UART4 (921600 baud)  early boot: UpdateRTC asks for the time, quickci_app for
+                       the doors. Frame: a5 38 <~sum(payload)> <length> payload
+  SPI (McSPI1)         the IPC used by ps_ipc and everything behind it. The
+                       RH850 is the master and clocks 64-byte frames, see
+                       machine/rh850_spi.c for the socket format.
+
+What the RH850 says is in the tables UART_REPLIES and IPC_REPLIES. A request that
+is in no table is logged as UNKNOWN and left unanswered. CAN_SIGNALS says what a
+CAN frame changes; the frames come from a candump-style file, as written by
+can-emu's "--iface log:FILE" (no CAN adapter or interface is involved).
+
+Where each layout comes from, and what is "not recovered", is noted at the entry.
+"""
+import argparse
+import collections
+import datetime
+import json
+import os
+import selectors
+import socket
+import struct
+import sys
+import time
+
+UART_SYNC, UART_KIND = 0xA5, 0x38
+
+FRAME_SIZE = 64
+PAYLOAD_MAX = 50
+FRAME_DATA, FRAME_INIT = 0x00, 0x01
+IDLE_SEQUENCE = 1
+FIRST_DATA_SEQUENCE, LAST_SEQUENCE = 2, 0x7FFF
+# The real master's timing is not recovered. These keep the link responsive
+# without loading the emulated CPU.
+BUSY_DELAY, IDLE_DELAY = 0.005, 0.050
+SIGNAL_PERIOD = 10              # seconds, for --signal
+
+MODULE_CAN = 6                  # vs_can
+MODULE_POWER = 8                # ss_power
+MODULE_NAMES = {6: "vs_can", 8: "ss_power", 0x12: "software download", 0x17: "vs diag",
+                0x19: "ss_logger", 0x29: "nw_connection_manager"}
+
+
+# what a VM snapshot needs besides the guest's side of the link
+LINK_STATE = ("sequence", "last_j6_sequence", "send_init", "started")
+
+
+class Log:
+    def __init__(self, path):
+        self.file = open(path, "w", buffering=1) if path else None
+        self.start = time.monotonic()
+
+    def __call__(self, text, show=False):
+        line = "%9.3f %s" % (time.monotonic() - self.start, text)
+        if self.file:
+            print(line, file=self.file)
+        if show or not self.file:
+            sys.stderr.write("\r\n[rh850] %s\r\n" % line)
+
+
+def hexdump(data):
+    return data.hex(" ") or "-"
+
+
+# --------------------------------------------------------------------------
+# UART4
+
+def rtc_reply(rh850):
+    """UpdateRTC takes day, month, year, second, minute and hour from fields 3-8
+    and sets the clock with mktime(). Field 2 is skipped; not recovered."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return "&RTCBM|0|%d|%d|%d|%d|%d|%d|" % (now.day, now.month, now.year % 100,
+                                            now.second, now.minute, now.hour)
+
+
+def door_reply(rh850):
+    """quickci_app reads three one-digit values named DOOR, DDP and DDS; all 0
+    is taken as every door closed. The meaning of DDP and DDS is not recovered."""
+    return "&DOOR|%d|DDP|0|DDS|0|" % bool(rh850.vehicle.doors_open)
+
+
+# request string -> reply (None: an acknowledgement, nothing to send)
+UART_REPLIES = {
+    "UpdateRTC_RTC_APP_READY": rtc_reply,
+    "UpdateRTC_RTC_DATA_ACK": None,
+    "QuickCI_DOOR_APP_READY": door_reply,
+    "QuickCI_DOOR_DATA_ACK": None,
+}
+
+
+class Uart:
+    def __init__(self, rh850):
+        self.rh850 = rh850
+        self.buffer = bytearray()
+        self.stray = 0                  # bytes outside any frame
+
+    def skip(self, count):
+        if count and not self.stray:
+            self.rh850.log("UNKNOWN uart4 bytes outside a frame (only the "
+                           "first are shown): %s"
+                           % hexdump(self.buffer[:min(count, 16)]))
+        self.stray += count
+        del self.buffer[:count]
+
+    def receive(self, data):
+        self.buffer += data
+        while True:
+            start = self.buffer.find(UART_SYNC)
+            if start < 0:
+                self.skip(len(self.buffer))
+                return
+            self.skip(start)
+            if len(self.buffer) < 4 or len(self.buffer) < 4 + self.buffer[3]:
+                return
+            kind, checksum, length = self.buffer[1:4]
+            payload = bytes(self.buffer[4:4 + length])
+            if checksum != ~sum(payload) & 0xFF:
+                self.skip(1)
+                continue
+            del self.buffer[:4 + length]
+            if kind == UART_KIND:
+                self.message(payload)
+            else:
+                self.rh850.log("UNKNOWN uart4 frame kind 0x%02x: %s"
+                               % (kind, hexdump(payload.rstrip(b"\0"))))
+
+    def message(self, payload):
+        # byte 0 is a type number (1, 2, 4, 8), then a C string
+        text = payload[1:].split(b"\0")[0].decode("latin-1")
+        log = self.rh850.log
+        if payload[:1] == b"&":
+            log("uart4 <- echo of a reply (the port is not yet in raw mode)")
+            return
+        if text not in UART_REPLIES:
+            log("UNKNOWN uart4 request type %d %r" % (payload[0], text))
+            return
+        log("uart4 <- %s" % text)
+        if UART_REPLIES[text]:
+            reply = UART_REPLIES[text](self.rh850)
+            body = reply.encode()
+            log("uart4 -> %s" % reply)
+            self.rh850.send_uart(bytes((UART_SYNC, UART_KIND,
+                                        ~sum(body) & 0xFF, len(body))) + body)
+
+
+# --------------------------------------------------------------------------
+# IPC messages over SPI. Names and ids of the RH850 -> J6 messages are the
+# callback table of ss_power (USA 40.1, built at 0x806aa90).
+
+STARTUP_CONFIRMATION = 0x37
+POWER_REQUEST = 0x78
+HEARTBEAT_REQUEST = 0x20
+VOLTAGE_TEMPERATURE_FAN = 0xC1
+IGNITION_STATUS = 0x55
+BOOT_MODE_RESPONSE = 0xFE
+# to vs_can (OnRecvIPCMessageCB): u16 signal number, u8 length, the value
+VEHICLE_SIGNAL = 0x97
+
+
+def startup_confirmation(rh850):
+    """13 bytes (OnIPCStartupConfirmationRxd, 0x8069ddc)."""
+    boot_mode, wakeup_type = 0, 1           # as logged by a running unit
+    hardware_version, matched_hardware = 1, 1
+    software_type, image_type = 0, 0
+    version = (22, 16, 1)                   # BootMicroVersion.txt of QR40.1
+    return bytes((boot_mode << 4 | wakeup_type, 0, hardware_version,
+                  matched_hardware, software_type, 0xFF, 0xF0 | image_type,
+                  *version, *version))
+
+
+def power_request(rh850):
+    """9 bytes (OnIPCPowerRequestRxd, 0x80699d0). Offset 2 startup reason and
+    6 user mode as seen on a unit, 7 power mode, 8 shutdown trigger. Offsets
+    0-1 and 3-5 are not read by this handler: not recovered."""
+    startup_reason, user_mode, power_mode, shutdown_trigger = 2, 1, 0, 0
+    return bytes((0, 0, startup_reason, 0, 0, 0, user_mode, power_mode,
+                  shutdown_trigger))
+
+
+def voltage_temperature_fan(rh850):
+    """3 bytes (OnIPCVoltageTempFanDataMsgRxd, 0x806a19c): volts * 10, degrees
+    Celsius (offset of the scale not recovered), fan states in two nibbles."""
+    return bytes((round(rh850.vehicle.battery_volts * 10),
+                  rh850.vehicle.board_temperature, 0))
+
+
+def ignition_status(rh850):
+    """2 bytes (OnIgnStatusRxd, 0x8064de8). The first is the ignition state; that
+    it carries the CAN signal CmdIgnStat unchanged (4 = run) is not
+    confirmed."""
+    return bytes((rh850.vehicle.ignition_status, 0))
+
+
+def on_startup_notification(rh850, payload):
+    if rh850.no_startup:
+        rh850.log("--no-startup: the notification is left unanswered", True)
+        return
+    for message_id, build in ((STARTUP_CONFIRMATION, startup_confirmation),
+                              (POWER_REQUEST, power_request),
+                              (IGNITION_STATUS, ignition_status),
+                              (VOLTAGE_TEMPERATURE_FAN,
+                               voltage_temperature_fan)):
+        rh850.send(MODULE_POWER, message_id, build(rh850))
+    rh850.started = True
+
+
+def on_set_boot_mode(rh850, payload):
+    rh850.send(MODULE_POWER, BOOT_MODE_RESPONSE, payload[:1])
+
+
+def on_reset_request(rh850, payload):
+    """A real RH850 resets the J6 after payload[1] seconds (the field meanings
+    follow ss_power's SendResetRequestToBootMicro; units not confirmed). Only
+    logged unless --honour-reset, which ends this process and with it the VM."""
+    reason, delay = payload[0], payload[1]
+    if rh850.honour_reset:
+        rh850.log("ss_power asks for a reset (reason 0x%02x): in %d s"
+                  % (reason, delay), True)
+        rh850.reset_at = time.monotonic() + delay
+    else:
+        rh850.log("ss_power asks for a reset (reason 0x%02x, %d s): NOT done, "
+                  "see --honour-reset" % (reason, delay), True)
+
+
+def on_heartbeat_response(rh850, payload):
+    rh850.heartbeats_answered += 1
+    rh850.log("heartbeat answered (%d of %d): %s"
+              % (rh850.heartbeats_answered, rh850.heartbeats_sent,
+                 hexdump(payload)))
+
+
+# (sender module, message id) -> (name, handler or None: noted, no answer known
+# or needed)
+IPC_REPLIES = {
+    (MODULE_POWER, 0x27): ("startup notification", on_startup_notification),
+    (MODULE_POWER, 0x30): ("heartbeat response", on_heartbeat_response),
+    (MODULE_POWER, 0x42): ("acknowledgement", None),
+    (MODULE_POWER, 0xFD): ("set boot mode", on_set_boot_mode),
+    (MODULE_POWER, 0xFF): ("reset request", on_reset_request),
+}
+
+
+class Vehicle:
+    """The signals the RH850 reports. Constant unless CAN frames change them."""
+    ignition_status = 4
+    doors_open = 0              # bits: driver, passenger, left rear
+    battery_volts = 13.8
+    board_temperature = 35
+
+
+# CAN id -> (Vehicle attribute, value from the 8 data bytes). Ids and bit
+# positions are those of a bench CAN emulator (PNET CBC_I4 and CBC_I2).
+CAN_SIGNALS = {
+    0x122: ("ignition_status", lambda data: data[0] & 7),
+    0x2FA: ("doors_open", lambda data: data[0] & 7),
+}
+
+
+class CanLog:
+    """Follows a candump-style file: "(time) iface ID [dlc] xx xx ..."."""
+
+    def __init__(self, path):
+        self.path = path
+        self.position = 0
+        self.partial = b""
+
+    def frames(self):
+        try:
+            with open(self.path, "rb") as file:
+                if os.fstat(file.fileno()).st_size < self.position:
+                    self.position, self.partial = 0, b""    # writer restarted
+                file.seek(self.position)
+                new = file.read()
+        except OSError:
+            return      # not there yet, or (on a Windows drive) being rewritten
+        self.position += len(new)
+        lines = (self.partial + new).split(b"\n")
+        self.partial = lines.pop()
+        for line in lines:
+            words = line.split(b")", 1)[-1].split()
+            try:
+                yield int(words[1], 16), bytes(int(w, 16) for w in words[3:])
+            except (IndexError, ValueError):
+                pass
+
+
+def checksum(frame):
+    return ~sum(struct.unpack("<32H", frame)) & 0xFFFF
+
+
+def make_frame(sequence, info, message=None):
+    frame = bytearray(FRAME_SIZE)
+    struct.pack_into("<HB", frame, 0, sequence, info)
+    if message:
+        module, message_id, payload = message
+        struct.pack_into("<BBHBB", frame, 8, module, 2, message_id,
+                         len(payload), 0)
+        frame[14:14 + len(payload)] = payload
+    struct.pack_into("<H", frame, 6, checksum(bytes(frame)))
+    return bytes(frame)
+
+
+class Rh850:
+    def __init__(self, log, heartbeat_period, honour_reset=False,
+                 no_startup=False):
+        self.log = log
+        self.no_startup = no_startup
+        self.honour_reset = honour_reset
+        self.reset_at = None
+        self.signals = ()               # (vs_can signal id, data bytes)
+        self.vehicle = Vehicle()
+        self.heartbeat_period = heartbeat_period
+        self.uart_socket = None
+        self.spi_socket = None
+        self.spi_buffer = bytearray()
+        self.queue = collections.deque()
+        self.clock_at = None            # when to clock the armed slave
+        self.restart_link()
+
+    def restart_link(self):
+        self.queue.clear()
+        self.signal_at = None           # when to (re)send the vs_can signals
+        self.send_init = True
+        self.sequence = FIRST_DATA_SEQUENCE
+        self.last_j6_sequence = None
+        self.started = False
+        self.heartbeats_sent = self.heartbeats_answered = 0
+        self.heartbeat_at = self.status_at = None
+
+    def can_frame(self, can_id, data):
+        if can_id not in CAN_SIGNALS or len(data) < 1:
+            return
+        attribute, value_of = CAN_SIGNALS[can_id]
+        value = value_of(data)
+        if value == getattr(self.vehicle, attribute):
+            return
+        setattr(self.vehicle, attribute, value)
+        self.log("can %03x: %s = %d" % (can_id, attribute, value), True)
+        if attribute == "ignition_status" and self.started:
+            self.send(MODULE_POWER, IGNITION_STATUS, ignition_status(self))
+
+    def send_uart(self, data):
+        self.uart_socket.sendall(data)
+
+    def send(self, module, message_id, payload):
+        assert len(payload) <= PAYLOAD_MAX
+        self.queue.append((module, message_id, payload))
+        if self.clock_at is not None:
+            self.clock_at = min(self.clock_at, time.monotonic() + BUSY_DELAY)
+
+    def clock(self):
+        """Exchange one frame with the armed slave."""
+        self.clock_at = None
+        if self.send_init:
+            frame = make_frame(IDLE_SEQUENCE, FRAME_INIT)
+            self.send_init = False
+            self.log("spi -> init")
+        elif self.queue:
+            message = self.queue.popleft()
+            frame = make_frame(self.sequence, FRAME_DATA, message)
+            self.log("spi -> module 0x%02x id 0x%02x: %s seq %d"
+                     % (message[0], message[1], hexdump(message[2]),
+                        self.sequence),
+                     False)
+            self.sequence = (self.sequence + 1 if self.sequence < LAST_SEQUENCE
+                             else FIRST_DATA_SEQUENCE)
+        else:
+            frame = make_frame(IDLE_SEQUENCE, FRAME_DATA)
+        self.spi_socket.sendall(struct.pack("<H", len(frame)) + frame)
+
+    def spi_receive(self, data):
+        self.spi_buffer += data
+        while len(self.spi_buffer) >= 2:
+            length = struct.unpack_from("<H", self.spi_buffer)[0]
+            if len(self.spi_buffer) < 2 + length:
+                return
+            frame = bytes(self.spi_buffer[2:2 + length])
+            del self.spi_buffer[:2 + length]
+            if not length:              # the slave is armed
+                busy = self.send_init or self.queue
+                self.clock_at = time.monotonic() + (BUSY_DELAY if busy
+                                                    else IDLE_DELAY)
+            elif length == FRAME_SIZE:
+                self.frame(frame)
+            else:
+                self.log("UNKNOWN spi frame size %d" % length, True)
+
+    def frame(self, frame):
+        sequence, info = struct.unpack_from("<HB", frame)
+        if not any(frame):
+            return                      # nothing was queued for sending
+        if sum(struct.unpack("<32H", frame)) & 0xFFFF != 0xFFFF:
+            self.log("spi <- bad checksum: %s" % hexdump(frame), True)
+            return
+        if info == FRAME_INIT:
+            self.log("spi <- init")
+            if self.last_j6_sequence is not None:   # ps_ipc restarted
+                self.restart_link()
+            return
+        if info != FRAME_DATA:
+            self.log("spi <- frame info 0x%02x seq %d" % (info, sequence))
+            return
+        module, _, message_id, length = struct.unpack_from("<BBHB", frame, 8)
+        if not message_id and not length:
+            return                      # idle
+        if sequence != IDLE_SEQUENCE and sequence == self.last_j6_sequence:
+            return                      # repeated
+        self.last_j6_sequence = sequence
+        self.message(module, message_id, frame[14:14 + min(length, PAYLOAD_MAX)])
+
+    def message(self, module, message_id, payload):
+        if module == MODULE_CAN and self.signal_at is None and self.signals:
+            # vs_can is talking, but registers its handlers later
+            self.signal_at = time.monotonic() + SIGNAL_PERIOD
+        entry = IPC_REPLIES.get((module, message_id))
+        sender = MODULE_NAMES.get(module, "module")
+        if not entry:
+            self.log("UNKNOWN request from %s 0x%02x id 0x%02x: %s"
+                     % (sender, module, message_id, hexdump(payload)))
+            return
+        name, handler = entry
+        self.log("spi <- %s 0x%02x id 0x%02x %s: %s"
+                 % (sender, module, message_id, name, hexdump(payload)))
+        if handler:
+            handler(self, payload)
+
+    def periodic(self, now):
+        """What the RH850 sends by itself once ss_power has started (and the
+        vs_can signals, repeated like the cyclic CAN frames behind them)."""
+        if self.signal_at is not None and now >= self.signal_at:
+            self.signal_at = now + SIGNAL_PERIOD
+            for signal, data in self.signals:
+                self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
+                self.send(MODULE_CAN, VEHICLE_SIGNAL,
+                          struct.pack("<HB", signal, len(data)) + data)
+        if not self.started:
+            return
+        if self.status_at is None:
+            self.status_at = now + 1
+            self.heartbeat_at = now + self.heartbeat_period
+        if now >= self.status_at:
+            self.status_at = now + 1
+            self.send(MODULE_POWER, VOLTAGE_TEMPERATURE_FAN,
+                      voltage_temperature_fan(self))
+        if now >= self.heartbeat_at:
+            self.heartbeat_at = now + self.heartbeat_period
+            self.heartbeats_sent += 1
+            self.send(MODULE_POWER, HEARTBEAT_REQUEST,
+                      bytes((self.heartbeats_sent & 0xFF,)))
+
+
+def listen(path):
+    if os.path.exists(path):
+        os.unlink(path)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen(1)
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--uart", required=True, help="socket path for UART4")
+    parser.add_argument("--spi", required=True, help="socket path for McSPI1")
+    parser.add_argument("--log")
+    parser.add_argument("--heartbeat", type=float, default=5.0,
+                        help="seconds between heartbeat requests")
+    parser.add_argument("--honour-reset", action="store_true",
+                        help="end the emulator when ss_power asks for a reset")
+    parser.add_argument("--no-startup", action="store_true",
+                        help="leave ss_power's startup notification unanswered: "
+                             "a radio that never starts, for diagnosis")
+    parser.add_argument("--can", metavar="FILE",
+                        help="candump-style file of the vehicle's CAN frames")
+    parser.add_argument("--signal", action="append", default=[],
+                        metavar="ID=HEXBYTES",
+                        help="send vs_can this signal, repeatedly, once it is "
+                             "up (3=01000000: metric units)")
+    parser.add_argument("--save-state", metavar="FILE",
+                        help="when the emulator ends, write the state of the "
+                             "IPC link for --load-state")
+    parser.add_argument("--load-state", metavar="FILE",
+                        help="continue the link of a VM snapshot: the guest "
+                             "drops frames that do not follow the last one")
+    args = parser.parse_args()
+
+    rh850 = Rh850(Log(args.log), args.heartbeat, args.honour_reset,
+                  args.no_startup)
+    if args.load_state:
+        with open(args.load_state) as f:
+            for name, value in json.load(f).items():
+                setattr(rh850, name, value)
+    for signal in args.signal:
+        signal_id, data = signal.split("=")
+        rh850.signals += ((int(signal_id, 0), bytes.fromhex(data)),)
+    can = CanLog(args.can) if args.can else None
+    servers = {"uart": listen(args.uart), "spi": listen(args.spi)}
+    print("ready", flush=True)
+    selector = selectors.DefaultSelector()
+    for name, server in servers.items():
+        connection = server.accept()[0]
+        setattr(rh850, name + "_socket", connection)
+        selector.register(connection, selectors.EVENT_READ, name)
+    uart = Uart(rh850)
+    handlers = {"uart": uart.receive, "spi": rh850.spi_receive}
+    while True:
+        now = time.monotonic()
+        if can:
+            for can_id, data in can.frames():
+                rh850.can_frame(can_id, data)
+        rh850.periodic(now)
+        if rh850.reset_at is not None and now >= rh850.reset_at:
+            rh850.log("reset: closing the links", True)
+            return
+        if rh850.clock_at is not None and now >= rh850.clock_at:
+            rh850.clock()
+        wait = 0.2
+        if rh850.clock_at is not None:
+            wait = max(0, min(wait, rh850.clock_at - now))
+        for key, _ in selector.select(wait):
+            data = key.fileobj.recv(4096)
+            if not data:                # QEMU is gone
+                if args.save_state:
+                    with open(args.save_state, "w") as f:
+                        json.dump({name: getattr(rh850, name)
+                                   for name in LINK_STATE}, f)
+                return
+            handlers[key.data](data)
+
+
+if __name__ == "__main__":
+    main()

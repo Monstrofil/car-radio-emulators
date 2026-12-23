@@ -1,0 +1,161 @@
+#!/bin/sh
+# VP4R head unit in QEMU. See README.md.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+VP4R_DUMPS=${VP4R_DUMPS:-$here/firmware}         # <dump>/raw/emmc_sd1.img
+VP4R_SCRATCH=${VP4R_SCRATCH:-$here/scratch}      # logs
+default_dump=USA-ASO-8.4-QR-40.1.0
+
+qemu_version=10.0.16
+bumble_version=0.0.235          # virtual Bluetooth, the last for Python 3.10
+qemu_sha256=6b7fb4f4b68a5c499daf711ef5f73e6a0577f050ab95d49377459e67bbb41812
+packages="bubblewrap ninja-build flex bison m4 libfl-dev libfl2 python3-tomli
+    libpixman-1-dev libpixman-1-0 libslirp-dev libslirp0 libpng-dev libpng16-16
+    libfdt-dev libfdt1 zlib1g-dev"
+
+# VP4R_VM_NAME keeps parallel work apart: own QEMU build, disks and logs
+name=${VP4R_VM_NAME:-default}
+home=${VP4R_VM_HOME:-$HOME/.cache/vp4r-vm}      # on ext4: the Windows drive is slow
+root=$home/sysroot
+base=$home/base                                 # plain QEMU, shared by all names
+source=$home/build/$name
+bt=$home/bt                                     # Python venv with Bumble
+
+usage() {
+    cat <<USAGE
+usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
+       vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--dump NAME]
+                   [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
+                   [--resume [--settle SECONDS]] [-- QEMU ARGS]
+       vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
+                                      boot to the system manager, then discard
+       vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
+       vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
+                                      /tmp (sockets), /work (logs) and /src (QEMU)
+       vp4r-vm reset [--dump NAME]    forget what the guest wrote
+--net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
+Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
+USAGE
+    exit "${1:-2}"
+}
+
+# sandbox SOURCE_TREE [BWRAP ARGS] -- COMMAND: no root and no daemon needed.
+# Only the paths bound here are visible; the network is the host's.
+sandbox() {
+    tree=$1; shift
+    libs=$root/usr/lib/x86_64-linux-gnu
+    "$root/usr/bin/bwrap" --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
+        --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --dev /dev --tmpfs /tmp \
+        --ro-bind "$root" "$root" --bind "$tree" /src \
+        --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
+        --setenv PKG_CONFIG_PATH "$libs/pkgconfig" \
+        --setenv M4 "$root/usr/bin/m4" --setenv BISON_PKGDATADIR "$root/usr/share/bison" \
+        --setenv PYTHONPATH "$root/usr/lib/python3/dist-packages" \
+        --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
+}
+
+prepare_tools() {
+    [ -f "$root/.complete" ] && return
+    rm -rf "$root"; mkdir -p "$home/debs" "$root"
+    # shellcheck disable=SC2086
+    (cd "$home/debs" && apt-get download $packages)
+    for deb in "$home"/debs/*.deb; do dpkg -x "$deb" "$root"; done
+    sed -i "s#^prefix=/usr#prefix=$root/usr#; s#=/usr/#=$root/usr/#" \
+        "$root"/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc
+    touch "$root/.complete"
+}
+
+prepare_base() {
+    [ -f "$base/.complete" ] && return
+    archive=$home/qemu-$qemu_version.tar.xz
+    [ -f "$archive" ] || curl -fsSLo "$archive" "https://download.qemu.org/qemu-$qemu_version.tar.xz"
+    echo "$qemu_sha256  $archive" | sha256sum -c -
+    rm -rf "$base"; mkdir -p "$base/build"
+    # the firmware sources in roms/ are half of the tree and not used
+    tar xf "$archive" -C "$base" --strip-components=1 --exclude='qemu-*/roms/*/*'
+    sandbox "$base" --chdir /src/build -- ../configure --target-list=arm-softmmu \
+        --enable-slirp --enable-vnc --enable-fdt=system --enable-png --disable-docs \
+        --disable-werror --disable-user --disable-containers --extra-cflags="-I$root/usr/include" \
+        --extra-ldflags="-L$root/usr/lib/x86_64-linux-gnu"
+    sandbox "$base" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" qemu-system-arm qemu-img
+    touch "$base/.complete"
+}
+
+prepare_bt() {
+    [ "$(cat "$bt/.complete" 2>/dev/null)" = "$bumble_version" ] && return
+    rm -rf "$bt"; python3 -m venv "$bt"
+    "$bt/bin/pip" install --quiet --no-cache-dir "bumble==$bumble_version"
+    echo "$bumble_version" > "$bt/.complete"
+}
+
+build() {
+    prepare_tools
+    prepare_bt
+    prepare_base
+    # changed patches need a fresh copy of plain QEMU, machine/ is incremental
+    patches=$(cat "$here"/patches/*.patch | sha256sum)
+    if [ "$(cat "$source/.patches" 2>/dev/null)" != "$patches" ]; then
+        rm -rf "$source"; mkdir -p "$home/build"
+        cp -a "$base" "$source"
+        for p in "$here"/patches/*.patch; do patch -d "$source" -p1 < "$p"; done
+        echo "$patches" > "$source/.patches"
+    fi
+    mkdir -p "$source/hw/arm/vp4r"
+    rsync -rc --delete "$here/machine/" "$source/hw/arm/vp4r/"
+    files=$(cd "$here/machine" && printf "'vp4r/%s', " *.c)
+    { cat "$base/hw/arm/Kconfig" "$here/machine/Kconfig"; } > "$source/Kconfig.new"
+    sed "/^hw_arch += {'arm': arm_ss}/i arm_ss.add(when: 'CONFIG_VP4R', if_true: files($files))" \
+        "$base/hw/arm/meson.build" > "$source/meson.new"
+    for pair in Kconfig.new:Kconfig meson.new:meson.build; do
+        cmp -s "$source/${pair%:*}" "$source/hw/arm/${pair#*:}" \
+            || cp "$source/${pair%:*}" "$source/hw/arm/${pair#*:}"
+    done
+    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" qemu-system-arm
+}
+
+command=${1:-}; [ $# -gt 0 ] && shift
+dump=$default_dump
+if [ "$command" != exec ] && [ "$command" != build ]; then
+    n=$#
+    while [ "$n" -gt 0 ]; do        # take --dump out, pass the rest on
+        arg=$1; shift; n=$((n - 1))
+        case "$arg" in
+            --dump) dump=$1; shift; n=$((n - 1)) ;;
+            *) set -- "$@" "$arg" ;;
+        esac
+    done
+fi
+state=$home/vm/$name
+disks=$state/disks/$dump
+logs=$VP4R_SCRATCH/qemu-vm/$dump-$name
+
+enter() {
+    [ -f "$VP4R_DUMPS/$dump/raw/emmc_sd1.img" ] || {
+        echo "no eMMC image: $VP4R_DUMPS/$dump/raw/emmc_sd1.img" >&2
+        echo "(VP4R_DUMPS sets another folder)" >&2
+        exit 1; }
+    [ -x "$source/build/qemu-system-arm" ] || {
+        echo "run '$0 build' first (VP4R_VM_NAME=$name)" >&2; exit 1; }
+    [ -f "$bt/.complete" ] || {
+        echo "run '$0 build' first (no Bumble in $bt)" >&2; exit 1; }
+    mkdir -p "$logs" "$disks" "$state/tmp"
+    sandbox "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
+        --ro-bind "$bt" /opt/bt \
+        --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
+        --ro-bind "$VP4R_DUMPS/$dump/raw" /dump --bind "$disks" /disks \
+        --bind "$logs" /work \
+        --setenv TMPDIR /disks --chdir /work -- "$@"
+}
+
+case "$command" in
+    build) build "$@" ;;
+    run) enter python3 /vm/guest/boot.py "$@" ;;
+    test) enter python3 /vm/guest/boot.py --test "$@" ;;
+    exec) enter "$@" ;;
+    phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
+    reset) rm -f "$disks/state.qcow2" ;;
+    -h|--help) usage 0 ;;
+    *) usage ;;
+esac
