@@ -5,3 +5,4 @@ config SYNC3
     depends on TCG && ARM
     select A15MPCORE
     select I2C
+    select SD

@@ -1,14 +1,12 @@
 /*
- * Ford SYNC 3 head unit: TI OMAP5432 (Jacinto 5), 2 CPUs, 1 GiB RAM.
+ * Ford SYNC 3 head unit: TI OMAP5432 ES2.0, 2 CPUs, 1 or 2 GiB RAM, eMMC.
  *
- * The machine replaces the boot ROM and IPL: it loads the QNX boot IFS from
- * -kernel and jumps to it.  From the QNX startup code onwards everything is
- * unmodified firmware.
+ * The machine stands in for the boot ROM only. The ROM stand-in reads Ford's
+ * first loader (MLO) from the eMMC; MLO sets up the PLLs and voltages and
+ * loads the QNX boot image. All code after the ROM is unmodified firmware.
  *
- * The OMAP5432 is the same TI Jacinto family as the DRA74x used by the VP4R
- * but its CM_CORE register block (DPLLs, clocks) lives at 0x4a004xxx instead
- * of the DRA74x's 0x4a005xxx.  CKGEN_CM2 at 0x4a008xxx and all peripherals
- * (UART, I2C, GPIO, timer) are at the same addresses.
+ * Addresses and interrupt numbers: Linux omap5.dtsi, omap5-l4.dtsi and
+ * omap5-l4-abe.dtsi. QNX counts interrupts as SPI + 32.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -16,66 +14,57 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/arm/boot.h"
 #include "hw/boards.h"
 #include "hw/cpu/a15mpcore.h"
+#include "hw/i2c/i2c.h"
 #include "hw/loader.h"
 #include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
+#include "hw/sd/sd.h"
 #include "exec/address-spaces.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
 #include "system/reset.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
 #include "cpu.h"
-#include "dra7_devices.h"
-#include "vp4r_bootrom.h"
+#include "target/arm/cpregs.h"
+#include "omap5.h"
+#include "sync3_bootrom.h"
 
 #define TYPE_SYNC3_MACHINE MACHINE_TYPE_NAME("sync3")
 OBJECT_DECLARE_SIMPLE_TYPE(Sync3MachineState, SYNC3_MACHINE)
 
-#define SYNC3_CPUS         2
-#define SYNC3_NUM_IRQ      192
-#define EXCVEC_BASE        0x00000000
-#define EXCVEC_SIZE        0x1000
-#define BOOTROM_BASE       0x40000000
-#define BOOTROM_SIZE       0x1000
-#define PERIPHBASE         0x48210000
-#define RAM_BASE           0x80000000
-#define BOOT_IFS_ADDR      0x80100000
-#define STARTUP_HDR_MAGIC  0x00ff7eeb
-#define STARTUP_HDR_OFFSET 8
+#define SYNC3_CPUS       2
+#define SYNC3_NUM_IRQ    192            /* 32 internal + 160 shared */
+#define BOOTROM_BASE     0x40030000
+#define BOOTROM_SIZE     0xc000
+#define BOOTROM_PARAMS   (BOOTROM_BASE + 0x20)
+#define SRAM_BASE        0x40300000
+#define SRAM_SIZE        (128 * KiB)
+#define PERIPHBASE       0x48210000
+#define RAM_BASE         0x80000000
 
-/*
- * ARM exception vectors at address 0.  The QNX startup code triggers an
- * intentional UDF (divide-by-zero) for certain DPLL configurations.  The
- * undefined instruction handler returns to the instruction after the UDF,
- * allowing the startup code to recover gracefully.
- *
- * Layout: Reset=loop, Undef=movs pc lr, SWI=movs pc lr,
- * Prefetch=subs pc lr #4, Data=subs pc lr #8, Rsvd=loop, IRQ/FIQ=subs pc lr #4
- */
-static const uint32_t sync3_excvec[] = {
-    0xeafffffe, /* 0x00 Reset:    b .                       */
-    0xe1b0f00e, /* 0x04 Undef:    movs pc, lr               */
-    0xe1b0f00e, /* 0x08 SWI:      movs pc, lr               */
-    0xe25ef004, /* 0x0C Prefetch: subs pc, lr, #4            */
-    0xe25ef008, /* 0x10 Data:     subs pc, lr, #8            */
-    0xeafffffe, /* 0x14 Reserved: b .                        */
-    0xe25ef004, /* 0x18 IRQ:      subs pc, lr, #4            */
-    0xe25ef004, /* 0x1C FIQ:      subs pc, lr, #4            */
-};
+/* ROM boot parameters: U-Boot struct omap_boot_parameters */
+#define PARAMS_DEVICE    8              /* byte */
+#define PARAMS_RESET     9              /* byte */
+#define PARAMS_ENTRY     12             /* used by our ROM stand-in only */
+#define BOOT_DEVICE_MMC2 6              /* user area of the eMMC */
 
 struct Sync3MachineState {
     MachineState parent_obj;
     A15MPPrivState mpcore;
-    uint8_t *ifs;
-    size_t ifs_size;
+    MemoryRegion bootrom, sram;
+    BlockBackend *emmc;
+    uint8_t variant, revision;
 };
 
-/* OMAP5432 peripheral addresses and their GIC SPI numbers */
 static const struct { hwaddr base; int spi; } sync3_uart[] = {
     { 0x48020000, 74 },     /* UART3: console, first -serial */
     { 0x4806a000, 72 }, { 0x4806c000, 73 }, { 0x4806e000, 70 },
-    { 0x48066000, 105 }, { 0x48068000, 101 },
+    { 0x48066000, 105 }, { 0x48068000, 106 },
 }, sync3_i2c[] = {
     { 0x48070000, 56 }, { 0x48072000, 57 }, { 0x48060000, 61 },
     { 0x4807a000, 62 }, { 0x4807c000, 60 },
@@ -85,9 +74,33 @@ static const struct { hwaddr base; int spi; } sync3_uart[] = {
     { 0x48051000, 35 }, { 0x48053000, 121 },
 }, sync3_timer[] = {
     { 0x4ae18000, 37 }, { 0x48032000, 38 }, { 0x48034000, 39 },
-    { 0x48036000, 40 }, { 0x4803e000, 45 }, { 0x48086000, 46 },
-    { 0x48088000, 47 },
+    { 0x48036000, 40 }, { 0x40138000, 41 }, { 0x4013a000, 42 },
+    { 0x4013c000, 43 }, { 0x4013e000, 44 }, { 0x4803e000, 45 },
+    { 0x48086000, 46 }, { 0x48088000, 47 },
 };
+
+/* SDMA request lines as the firmware uses them (omap5-l4.dtsi has them too) */
+static const struct { hwaddr base; int spi, tx, rx; } sync3_mmc[] = {
+    { 0x4809c000, 83, 61, 62 }, { 0x480b4000, 86, 47, 48 },
+    { 0x480ad000, 94, 77, 78 }, { 0x480d1000, 96, 57, 58 },
+    { 0x480d5000, 59, 59, 60 },
+};
+#define SYNC3_EMMC 1
+
+/*
+ * Board identification: MLO reads GPIO2 pins 3, 4, 6, 7 and 29 as variant bits
+ * 0..4, the hwid tool reads pins 24..26 as board revision (1 = A ... 7 = G).
+ */
+static uint32_t sync3_gpio2_straps(Sync3MachineState *s)
+{
+    static const uint8_t pins[] = { 3, 4, 6, 7, 29 };
+    uint32_t straps = (s->revision & 7) << 24;
+
+    for (int i = 0; i < ARRAY_SIZE(pins); i++) {
+        straps |= ((s->variant >> i) & 1u) << pins[i];
+    }
+    return straps;
+}
 
 static DeviceState *sync3_create(const char *type, hwaddr base, qemu_irq irq)
 {
@@ -101,27 +114,51 @@ static DeviceState *sync3_create(const char *type, hwaddr base, qemu_irq irq)
     return dev;
 }
 
-static void sync3_load_ifs(Sync3MachineState *s)
+/*
+ * The ROM's raw eMMC boot: at sector 0, 0x100, 0x200 or 0x300 there is a
+ * configuration header (CHSETTINGS), and one sector later the GP header (size,
+ * load address) with the image behind it.
+ */
+static void sync3_load_mlo(Sync3MachineState *s)
 {
-    const char *file = MACHINE(s)->kernel_filename;
-    g_autoptr(GError) err = NULL;
+    uint8_t *rom = memory_region_get_ram_ptr(&s->bootrom);
+    uint8_t *params = rom + (BOOTROM_PARAMS - BOOTROM_BASE);
+    uint8_t header[1024];
 
-    if (!file) {
-        error_report("pass the QNX IFS with -kernel FILE");
-        exit(1);
+    for (int copy = 0; copy < 4; copy++) {
+        int64_t offset = copy * 0x100 * 512;
+        uint32_t size, dest;
+
+        if (blk_pread(s->emmc, offset, sizeof(header), header, 0) < 0 ||
+            memcmp(header + 0x14, "CHSETTINGS", 10)) {
+            continue;
+        }
+        size = ldl_le_p(header + 512);
+        dest = ldl_le_p(header + 516);
+        if (dest < SRAM_BASE || size > SRAM_SIZE ||
+            dest - SRAM_BASE > SRAM_SIZE - size) {
+            continue;
+        }
+        if (blk_pread(s->emmc, offset + 520, size,
+                      (uint8_t *)memory_region_get_ram_ptr(&s->sram) +
+                      (dest - SRAM_BASE), 0) < 0) {
+            continue;
+        }
+        params[PARAMS_DEVICE] = BOOT_DEVICE_MMC2;
+        params[PARAMS_RESET] = 1;                       /* cold reset */
+        stl_le_p(params + PARAMS_ENTRY, dest);
+        memory_region_set_dirty(&s->sram, 0, SRAM_SIZE);
+        memory_region_set_dirty(&s->bootrom, 0, BOOTROM_SIZE);
+        return;
     }
-    if (!g_file_get_contents(file, (char **)&s->ifs, &s->ifs_size, &err)) {
-        error_report("cannot read boot IFS: %s", err->message);
-        exit(1);
-    }
-    if (s->ifs_size < 0x108 ||
-        ldl_le_p(s->ifs + STARTUP_HDR_OFFSET) != STARTUP_HDR_MAGIC) {
-        error_report("boot IFS has no QNX startup header at offset 8");
-        exit(1);
-    }
-    info_report("sync3: loading %zu-byte IFS at 0x%08x",
-                s->ifs_size, BOOT_IFS_ADDR);
-    rom_add_blob_fixed("sync3.boot-ifs", s->ifs, s->ifs_size, BOOT_IFS_ADDR);
+    error_report("sync3: no first loader (MLO) on the eMMC image");
+    exit(1);
+}
+
+static void sync3_machine_reset(MachineState *machine, ResetType type)
+{
+    qemu_devices_reset(type);
+    sync3_load_mlo(SYNC3_MACHINE(machine));
 }
 
 static void sync3_cpu_reset(void *opaque)
@@ -129,144 +166,75 @@ static void sync3_cpu_reset(void *opaque)
     ARMCPU *cpu = opaque;
 
     cpu_reset(CPU(cpu));
-    /* Jump to boot ROM; it configures GIC/SCR, parks CPU1, sends CPU0 to IFS */
     cpu_set_pc(CPU(cpu), BOOTROM_BASE);
 }
+
+/* L2 cache tuning: MLO and the QNX startup set it through the ROM's monitor. */
+static const ARMCPRegInfo sync3_cpregs[] = {
+    { .name = "L2ACTLR", .cp = 15, .opc1 = 1, .crn = 15, .crm = 0, .opc2 = 0,
+      .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "L2PFR", .cp = 15, .opc1 = 1, .crn = 15, .crm = 0, .opc2 = 3,
+      .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
+};
 
 static void sync3_init(MachineState *machine)
 {
     Sync3MachineState *s = SYNC3_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *regs, *mp;
+    DriveInfo *drive = drive_get(IF_SD, 0, 0);
+    DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
 
-    /* CPUs */
+    if (!drive) {
+        error_report("sync3: pass the eMMC image with "
+                     "-drive if=sd,format=raw,file=FILE");
+        exit(1);
+    }
+    s->emmc = blk_by_legacy_dinfo(drive);
+
     for (int i = 0; i < machine->smp.cpus; i++) {
         Object *cpu = object_new(machine->cpu_type);
 
         object_property_set_bool(cpu, "has_el2", false, &error_fatal);
         object_property_set_int(cpu, "reset-cbar", PERIPHBASE, &error_fatal);
+        /* r2p2, the revision that MLO expects of an ES2.0 chip */
         object_property_set_int(cpu, "midr", 0x412fc0f2, &error_fatal);
+        /*
+         * The delay loops of MLO and of the QNX startup count 6144 ticks per
+         * millisecond: 19.2 MHz * 8 / 25 of the realtime counter.
+         */
         object_property_set_int(cpu, "cntfrq", 6144000, &error_fatal);
+        define_arm_cp_regs(ARM_CPU(cpu), sync3_cpregs);
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
         qemu_register_reset(sync3_cpu_reset, ARM_CPU(cpu));
     }
 
-    /* RAM */
     memory_region_add_subregion(sysmem, RAM_BASE, machine->ram);
+    memory_region_init_rom(&s->bootrom, NULL, "sync3.bootrom", BOOTROM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, BOOTROM_BASE, &s->bootrom);
+    memcpy(memory_region_get_ram_ptr(&s->bootrom), sync3_bootrom,
+           sizeof(sync3_bootrom));
+    memory_region_init_ram(&s->sram, NULL, "sync3.sram", SRAM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, SRAM_BASE, &s->sram);
 
-    /* Exception vectors at address 0.  The QNX startup code may trigger a
-     * deliberate UDF (divide-by-zero); without vectors the CPU loops on
-     * prefetch aborts.  The undef handler returns past the UDF. */
-    {
-        MemoryRegion *ev = g_new(MemoryRegion, 1);
-        memory_region_init_rom(ev, NULL, "sync3.excvec", EXCVEC_SIZE,
-                               &error_fatal);
-        memory_region_add_subregion(sysmem, EXCVEC_BASE, ev);
-        rom_add_blob_fixed("sync3.excvec", sync3_excvec,
-                           sizeof(sync3_excvec), EXCVEC_BASE);
-    }
-
-    /* Boot ROM: configures GIC security, parks CPU1, drops to non-secure SVC.
-     * Reuses the VP4R boot ROM which is compatible (same PERIPHBASE). */
-    {
-        MemoryRegion *rom = g_new(MemoryRegion, 1);
-        memory_region_init_rom(rom, NULL, "sync3.bootrom", BOOTROM_SIZE,
-                               &error_fatal);
-        memory_region_add_subregion(sysmem, BOOTROM_BASE, rom);
-        rom_add_blob_fixed("sync3.bootrom", vp4r_bootrom,
-                           sizeof(vp4r_bootrom), BOOTROM_BASE);
-    }
-
-    /*
-     * Register file: catch-all for the entire OMAP5 L3/L4 peripheral space.
-     * Reads return the last written value (or preset); DPLL IDLEST and
-     * CLKSTCTRL registers are computed dynamically.
-     */
-    regs = qdev_new(TYPE_DRA7_REGFILE);
+    regs = qdev_new(TYPE_OMAP5_REGS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(regs), &error_fatal);
-    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(regs), 0, 0x40000000, -10);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(regs), 0, OMAP5_REGS_BASE, -10);
+    /*
+     * CTRL_CORE ID_CODE: OMAP5432 ES2.0 (Linux id.c, U-Boot omap.h
+     * OMAP5432_CONTROL_ID_CODE_ES2_0). MLO refuses any other chip.
+     */
+    omap5_regs_preset(regs, 0x4a002204, 0x1b99802f);
+    /*
+     * CM_CLKSEL_SYS: the ROM measures the crystal and writes 4 = 19.2 MHz.
+     * It is the only row of the CORE PLL table in MLO and in the QNX startup
+     * that Ford changed from TI's values.
+     */
+    omap5_regs_preset(regs, 0x4ae06110, 4);
+    /* PRM_RSTST: global cold reset */
+    omap5_regs_preset(regs, 0x4ae07c04, 1);
 
-    /* SYS_CLKSEL: 19.2 MHz input clock (value 4).
-     * The DPLL config tables in the QNX startup code have valid entries only
-     * for SYS_CLKSEL values 1,3,4,5,7.  Values 2 and 6 are reserved on
-     * OMAP5 and their table entries are 0xFFFFFFFF (disabled), causing a
-     * divide-by-zero crash.  19.2 MHz is the standard OMAP5 EVM clock. */
-    dra7_regfile_preset(regs, 0x4ae06110, 4);
-
-    /* OMAP5432 ID: CONTROL_STD_FUSE_OPP_VDD_CORE_x */
-    dra7_regfile_preset(regs, 0x4a002204, 0x0b94402f);  /* OMAP5432 */
-
-    /* OMAP5432 CKGEN_CM1 DPLLs: preset CLKMODE to lock mode so the regfile's
-     * IDLEST logic returns "locked".  The firmware then skips the lock wait. */
-    static const uint32_t omap5_cm1_clkmode[] = {
-        0x4a004120,  /* DPLL_CORE */
-        0x4a004160,  /* DPLL_MPU */
-        0x4a0041a0,  /* DPLL_IVA */
-        0x4a0041e0,  /* DPLL_ABE */
-        0x4a004210,  /* DPLL_USB */
-    };
-    for (int i = 0; i < ARRAY_SIZE(omap5_cm1_clkmode); i++) {
-        dra7_regfile_preset(regs, omap5_cm1_clkmode[i], 7);
-    }
-    /* CKGEN_CM2 DPLLs (same addresses as DRA74x) */
-    static const uint32_t omap5_cm2_clkmode[] = {
-        0x4a008140,  /* DPLL_PER */
-        0x4a008180,  /* DPLL_UNIPRO1 */
-        0x4a008200,  /* DPLL_UNIPRO2 */
-    };
-    for (int i = 0; i < ARRAY_SIZE(omap5_cm2_clkmode); i++) {
-        dra7_regfile_preset(regs, omap5_cm2_clkmode[i], 7);
-    }
-
-    /* DPLL CLKSEL registers (base + 0x0C): multiplier and divider.
-     * The QNX startup reads these to compute current clock rates.  A zero
-     * MULT field causes a divide-by-zero crash in the firmware, so every
-     * DPLL must start with a non-zero CLKSEL.  Format: MULT bits [19:8],
-     * DIV bits [7:0].  Values emulate what the SYNC 3 MLO/IPL configures. */
-    static const struct { uint32_t clksel; uint32_t val; } dpll_clksel[] = {
-        { 0x4a00412c, 0x00010a04 },  /* DPLL_CORE: M=266, N=4 */
-        { 0x4a00416c, 0x00004b00 },  /* DPLL_MPU: M=75, N=0 */
-        { 0x4a0041ac, 0x00004b00 },  /* DPLL_IVA: M=75, N=0 */
-        { 0x4a0041ec, 0x00017700 },  /* DPLL_ABE: M=375, N=0 */
-        { 0x4a00421c, 0x00019000 },  /* DPLL_UNIPRO1: M=400, N=0 */
-        { 0x4a00814c, 0x00001400 },  /* DPLL_PER: M=20, N=0 */
-        { 0x4a00818c, 0x00019007 },  /* DPLL_USB: M=400, N=7 */
-        { 0x4a00820c, 0x00019000 },  /* DPLL_UNIPRO2: M=400, N=0 */
-    };
-    for (int i = 0; i < ARRAY_SIZE(dpll_clksel); i++) {
-        dra7_regfile_preset(regs, dpll_clksel[i].clksel, dpll_clksel[i].val);
-    }
-
-    /* DPLL M2 output dividers (base + 0x10): must be non-zero. */
-    static const uint32_t dpll_m2[] = {
-        0x4a004130,  /* CORE M2 */
-        0x4a004170,  /* MPU M2 */
-        0x4a0041b0,  /* IVA M2 */
-        0x4a0041f0,  /* ABE M2 */
-        0x4a004220,  /* UNIPRO1 M2 */
-        0x4a008150,  /* PER M2 */
-        0x4a008190,  /* USB M2 */
-        0x4a008210,  /* UNIPRO2 M2 */
-    };
-    for (int i = 0; i < ARRAY_SIZE(dpll_m2); i++) {
-        dra7_regfile_preset(regs, dpll_m2[i], 1);
-    }
-
-    /* McSPI SYSCONFIG: reset-done */
-    dra7_regfile_preset(regs, 0x48098114, 1);
-    dra7_regfile_preset(regs, 0x4809a114, 1);
-
-    /* OCP2SCP reset-done */
-    dra7_regfile_preset(regs, 0x4a080014, 1);
-    dra7_regfile_preset(regs, 0x4a090014, 1);
-
-    /* SATA/USB3 PHY PLL lock status (bit 1 = locked) */
-    dra7_regfile_preset(regs, 0x4a084c04, 0x02);
-
-    /* PRM_RSTST: cold reset occurred */
-    dra7_regfile_preset(regs, 0x4ae07d04, 1);
-
-    /* GIC: Cortex-A15 MP core */
     object_initialize_child(OBJECT(machine), "mpcore", &s->mpcore,
                             TYPE_A15MPCORE_PRIV);
     mp = DEVICE(&s->mpcore);
@@ -283,9 +251,8 @@ static void sync3_init(MachineState *machine)
                            qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
     }
 
-    /* UARTs */
     for (int i = 0; i < ARRAY_SIZE(sync3_uart); i++) {
-        DeviceState *dev = qdev_new(TYPE_DRA7_UART);
+        DeviceState *dev = qdev_new(TYPE_OMAP5_UART);
 
         qdev_prop_set_chr(dev, "chardev", serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -293,32 +260,76 @@ static void sync3_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(mp, sync3_uart[i].spi));
     }
-
-    /* GPIO */
     for (int i = 0; i < ARRAY_SIZE(sync3_gpio); i++) {
-        DeviceState *dev = qdev_new(TYPE_DRA7_GPIO);
+        DeviceState *dev = qdev_new(TYPE_OMAP5_GPIO);
 
-        qdev_prop_set_uint32(dev, "straps", 0);
+        qdev_prop_set_uint32(dev, "straps", i == 1 ? sync3_gpio2_straps(s) : 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_gpio[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(mp, sync3_gpio[i].spi));
     }
-
-    /* I2C */
-    for (int i = 0; i < ARRAY_SIZE(sync3_i2c); i++) {
-        sync3_create(TYPE_DRA7_I2C, sync3_i2c[i].base,
-                     qdev_get_gpio_in(mp, sync3_i2c[i].spi));
-    }
-
-    /* Timers */
     for (int i = 0; i < ARRAY_SIZE(sync3_timer); i++) {
-        sync3_create(TYPE_DRA7_TIMER, sync3_timer[i].base,
+        sync3_create(TYPE_OMAP5_TIMER, sync3_timer[i].base,
                      qdev_get_gpio_in(mp, sync3_timer[i].spi));
     }
+    for (int i = 0; i < ARRAY_SIZE(sync3_i2c); i++) {
+        i2c[i] = sync3_create(TYPE_OMAP5_I2C, sync3_i2c[i].base,
+                              qdev_get_gpio_in(mp, sync3_i2c[i].spi));
+    }
+    pmic = DEVICE(i2c_slave_create_simple(
+        I2C_BUS(qdev_get_child_bus(i2c[0], "i2c")), TYPE_PALMAS, 0x48));
+    omap5_regs_set_pmic(regs, pmic);
 
-    /* Boot IFS */
-    sync3_load_ifs(s);
+    sdma = sync3_create(TYPE_OMAP5_SDMA, 0x4a056000, qdev_get_gpio_in(mp, 12));
+    for (int i = 1; i < 4; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(sdma), i,
+                           qdev_get_gpio_in(mp, 12 + i));
+    }
+    for (int i = 0; i < ARRAY_SIZE(sync3_mmc); i++) {
+        DeviceState *dev = sync3_create(TYPE_OMAP5_MMCHS, sync3_mmc[i].base,
+                                        qdev_get_gpio_in(mp, sync3_mmc[i].spi));
+
+        qdev_connect_gpio_out_named(dev, "dma-tx", 0,
+                                    qdev_get_gpio_in(sdma, sync3_mmc[i].tx));
+        qdev_connect_gpio_out_named(dev, "dma-rx", 0,
+                                    qdev_get_gpio_in(sdma, sync3_mmc[i].rx));
+        if (i == SYNC3_EMMC) {
+            DeviceState *card = qdev_new(TYPE_EMMC);
+
+            qdev_prop_set_drive_err(card, "drive", s->emmc, &error_fatal);
+            qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
+                                   &error_fatal);
+        }
+    }
+}
+
+static void sync3_get_u8(Object *obj, Visitor *v, const char *name,
+                         void *opaque, Error **errp)
+{
+    Sync3MachineState *s = SYNC3_MACHINE(obj);
+    uint8_t value = strcmp(name, "variant") ? s->revision : s->variant;
+
+    visit_type_uint8(v, name, &value, errp);
+}
+
+static void sync3_set_u8(Object *obj, Visitor *v, const char *name,
+                         void *opaque, Error **errp)
+{
+    Sync3MachineState *s = SYNC3_MACHINE(obj);
+    uint8_t value;
+
+    if (visit_type_uint8(v, name, &value, errp)) {
+        *(strcmp(name, "variant") ? &s->revision : &s->variant) = value;
+    }
+}
+
+static void sync3_instance_init(Object *obj)
+{
+    Sync3MachineState *s = SYNC3_MACHINE(obj);
+
+    s->variant = 3;             /* MY17, no navigation, 1 GiB RAM, 8 GB eMMC */
+    s->revision = 1;
 }
 
 static void sync3_class_init(ObjectClass *oc, void *data)
@@ -327,20 +338,31 @@ static void sync3_class_init(ObjectClass *oc, void *data)
 
     mc->desc = "Ford SYNC 3 head unit (TI OMAP5432)";
     mc->init = sync3_init;
+    mc->reset = sync3_machine_reset;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a15");
     mc->max_cpus = SYNC3_CPUS;
     mc->default_cpus = SYNC3_CPUS;
     mc->default_ram_size = 1 * GiB;
     mc->default_ram_id = "sync3.ram";
+    mc->block_default_type = IF_SD;
     mc->no_parallel = 1;
     mc->no_floppy = 1;
     mc->no_cdrom = 1;
+    object_class_property_add(oc, "variant", "uint8", sync3_get_u8,
+                              sync3_set_u8, NULL, NULL);
+    object_class_property_set_description(oc, "variant",
+        "board variant straps 0..31 (3: MY17 non-nav 1 GiB, 8 GB eMMC)");
+    object_class_property_add(oc, "revision", "uint8", sync3_get_u8,
+                              sync3_set_u8, NULL, NULL);
+    object_class_property_set_description(oc, "revision",
+        "board revision straps 1..7 (A..G)");
 }
 
 static const TypeInfo sync3_machine = {
     .name = TYPE_SYNC3_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(Sync3MachineState),
+    .instance_init = sync3_instance_init,
     .class_init = sync3_class_init,
 };
 
