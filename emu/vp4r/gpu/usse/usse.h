@@ -19,12 +19,19 @@
  *
  *     x = bits 7:0,  y = bits 15:8,  z = bits 23:16,  w = bits 31:24
  *
- * and x is byte 0 of the word in memory. This header never says "red": which
- * component is red is decided by the texture's and the target's format words,
- * which the program does not see. The renderer therefore must not swizzle by
- * guess: it gives texels in memory byte order (a view of R8G8B8A8_UNORM on the
- * bytes as they are, unless the texture word asks for something else) and
- * takes the colour output as the raw word that goes to memory.
+ * and the colour output of a fragment program is such a register. The programs
+ * in the captures do not reorder components (measured: every select, swizzle
+ * and pack in them is the identity): what the application calls red is x
+ * from the vertex colour or constant to the output. Red and blue change places
+ * outside of the program, by the swizzles in the texture word and in the
+ * format word of the pixel back end (bits 21:20: 1 in the renders, 0 in the
+ * transfers). So the renderer
+ *
+ * - applies the texture word's swizzle in the image view, and
+ * - keeps the colour attachment in the order above. It applies the back end's
+ *   swizzle when it writes the attachment to guest memory, and the inverse
+ *   when it loads the attachment from there. A program that reads the pixel
+ *   must get exactly the word that a program before it has put out.
  */
 
 typedef enum {
@@ -40,7 +47,8 @@ typedef enum {
     USSE_INDEXED_1, USSE_INDEXED_2, USSE_PREDICATE, USSE_BANKS
 } UsseBank;
 
-#define USSE_MAX_REGS       128     /* of a bank */
+#define USSE_MAX_REGS       128     /* of a bank, except: */
+#define USSE_MAX_SECONDARY  1024
 #define USSE_MAX_VARYINGS   12
 #define USSE_MAX_INPUTS     16
 #define USSE_MAX_TEXTURES   16
@@ -60,6 +68,12 @@ typedef enum {
     USSE_F32,               /* one register per component */
     USSE_F16,               /* two components per register */
     USSE_U8,                /* x, y, z, w in one register, 0 to 255 */
+    /*
+     * 40 bits in two registers: x = bits 9:0, y = 19:10, z = 29:20, w = 39:30,
+     * that is, w has its low two bits in the first register. Signed; 1.0 is
+     * 255. Measured: the driver stores opaque white as cff3fcff, ......3f.
+     */
+    USSE_C10,
 } UsseFormat;
 
 /* Vertex: output registers that make a varying (from the MTE state) */
@@ -73,6 +87,12 @@ typedef struct {
 /*
  * Fragment: what the PDS program puts into primary attributes before the code
  * starts: an iterated varying, or a texture sampled at one.
+ *
+ * In the captures an iterator word has the format in bits 29:28 (0 F32, but U8
+ * for the colours; 1 C10; 2 F16), the slot in 15:12 (15: none), and in 3:0 the
+ * slot of the texture coordinate (15: none). A texel is F16x4 if the fourth
+ * texture word is 0xe0002000 and U8x4 if it is 0x00002000; which of the three
+ * bits decides is not known. The iterated value comes first, then the texel.
  */
 typedef struct {
     uint8_t slot;           /* the varying, or the texture coordinate */
@@ -80,6 +100,7 @@ typedef struct {
     uint8_t components;
     UsseFormat format;      /* as written to the register */
     bool projected;         /* divide by w first */
+    bool linear;            /* not corrected for perspective */
     bool flat;
     bool sampled;           /* the value is that of texture "unit" */
     uint8_t unit;           /* set 1, binding "unit" */
@@ -99,6 +120,8 @@ typedef enum {
 typedef struct {
     UsseStage stage;
     uint32_t address;       /* of the first instruction */
+    uint32_t code_base;     /* 0xf9000000 fragment, 0xfe000000 vertex: phases
+                             * are given relative to it */
     UsseRead read;
     void *opaque;
 
@@ -140,7 +163,8 @@ typedef struct {
 
 typedef struct {
     uint64_t primary[2];    /* bit n of word n / 64: register is read */
-    uint64_t secondary[2];
+    uint64_t secondary[USSE_MAX_SECONDARY / 64];
+    bool secondary_indexed; /* reads others too, by an index register */
     uint64_t output[2];     /* register is written */
     unsigned temps;         /* number of temporaries used */
     bool reads_pixel;       /* output 0 is read before it is written */
@@ -164,5 +188,26 @@ typedef struct {
  */
 bool usse_translate(const UsseConfig *config, uint32_t **words, size_t *count,
                     UsseReflection *reflection, UsseError *error);
+
+/*
+ * Before the first draw with new constants the chip runs a "secondary" program
+ * on the secondary attributes that the PDS program has loaded (it computes
+ * products of matrices, packs colours). Run it on "sa", in place.
+ */
+bool usse_run_secondary(uint32_t address, uint32_t code_base, UsseRead read,
+                        void *opaque, uint32_t *sa, unsigned words,
+                        UsseError *error);
+
+/*
+ * What a pixel event program tells the pixel back end: six words (format,
+ * address, stride, one not known, first and last pixel) and flags.
+ */
+typedef struct {
+    uint32_t word[6];
+    uint32_t flags;
+} UssePixelEvent;
+bool usse_run_pixel_event(uint32_t address, uint32_t code_base, UsseRead read,
+                          void *opaque, UssePixelEvent *event,
+                          UsseError *error);
 
 #endif
