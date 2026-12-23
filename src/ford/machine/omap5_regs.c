@@ -54,6 +54,13 @@ static const uint32_t clkstctrl[] = {
     0x4a009600, 0x4a009700, 0x4ae07900, 0x4ae07b00, /* L3INIT, CUSTEFUSE, WKUPAON, EMU */
 };
 #define CLKTRCTRL_SW_SLEEP    1
+/*
+ * The GPU domain has three clocks (L3, core, hyd); pvrsrv.so waits until the
+ * register reads exactly 0x702. For the other domains all bits are set: the
+ * firmware only tests single ones there.
+ */
+#define CM_GPU_CLKSTCTRL      0x4a009500
+#define GPU_CLOCKS_ACTIVE     0x00000700
 
 /* PM_x_PWRSTCTRL; PM_x_PWRSTST is the next word. */
 static const uint32_t pwrstctrl[] = {
@@ -180,7 +187,7 @@ static uint64_t regs_read(void *opaque, hwaddr offset, unsigned size)
                                                             : DPLL_IDLEST_BYPASS;
     } else if (in_table(clkstctrl, ARRAY_SIZE(clkstctrl), addr)) {
         if ((value & 3) != CLKTRCTRL_SW_SLEEP) {
-            value |= 0xffffff00;
+            value |= addr == CM_GPU_CLKSTCTRL ? GPU_CLOCKS_ACTIVE : 0xffffff00;
         }
     } else if (in_table(pwrstctrl, ARRAY_SIZE(pwrstctrl), addr - 4)) {
         uint32_t state = regs_get(s, addr - 4) & 3;
