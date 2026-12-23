@@ -28,6 +28,7 @@
 #include "system/blockdev.h"
 #include "system/reset.h"
 #include "system/system.h"
+#include "imx6_gc.h"
 #include "imx6_gpmi.h"
 #include "imx6_iomuxc.h"
 #include "nand_onfi.h"
@@ -50,9 +51,6 @@ static const struct {
     hwaddr base, size;
 } unmodelled[] = {
     { "hdmi", FSL_IMX6_HDMI_ADDR, FSL_IMX6_HDMI_SIZE },
-    { "gpu3d", FSL_IMX6_GPU_3D_ADDR, FSL_IMX6_GPU_3D_SIZE },
-    { "gpu2d", FSL_IMX6_GPU_2D_ADDR, FSL_IMX6_GPU_2D_SIZE },
-    { "openvg", FSL_IMX6_OPENVG_ADDR, FSL_IMX6_OPENVG_SIZE },
     { "gpv2", FSL_IMX6_GPV_2_PL301_CFG_ADDR, FSL_IMX6_GPV_2_PL301_CFG_SIZE },
     { "gpv3", FSL_IMX6_GPV_3_PL301_CFG_ADDR, FSL_IMX6_GPV_3_PL301_CFG_SIZE },
     { "gpv4", FSL_IMX6_GPV_4_PL301_CFG_ADDR, FSL_IMX6_GPV_4_PL301_CFG_SIZE },
@@ -104,7 +102,6 @@ static const struct {
 } storage[] = {
     { "aipstz1", FSL_IMX6_AIPS1_CFG_ADDR, FSL_IMX6_AIPS1_CFG_SIZE },
     { "aipstz2", FSL_IMX6_AIPS2_CFG_ADDR, FSL_IMX6_AIPS2_CFG_SIZE },
-    { "gpc", FSL_IMX6_GPC_ADDR, FSL_IMX6_GPC_SIZE },
     { "mmdc0", FSL_IMX6_MMDC0_ADDR, FSL_IMX6_MMDC0_SIZE },
     { "mmdc1", FSL_IMX6_MMDC1_ADDR, FSL_IMX6_MMDC1_SIZE },
     { "audmux", FSL_IMX6_AUDMUX_ADDR, FSL_IMX6_AUDMUX_SIZE },
@@ -180,6 +177,26 @@ static void create_sd(MazdaCmuState *m, int unit, int controller)
     qdev_realize_and_unref(card, bus, &error_fatal);
 }
 
+static void create_gpus(MazdaCmuState *m)
+{
+    static const struct { uint32_t model; hwaddr base; int irq; } core[] = {
+        { 0x2000, FSL_IMX6_GPU_3D_ADDR, FSL_IMX6_GPU3D_IRQ },
+        { 0x320, FSL_IMX6_GPU_2D_ADDR, 10 },
+        { 0x355, FSL_IMX6_OPENVG_ADDR, 11 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(core); i++) {
+        DeviceState *dev = qdev_new(TYPE_IMX6_GC);
+
+        qdev_prop_set_uint32(dev, "model", core[i].model);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, core[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
+                                            core[i].irq));
+    }
+}
+
 static void mazda_cmu_init(MachineState *machine)
 {
     MazdaCmuState *m = MAZDA_CMU(machine);
@@ -201,6 +218,8 @@ static void mazda_cmu_init(MachineState *machine)
     for (int i = 0; i < ARRAY_SIZE(storage); i++) {
         cmu_regfile_create(storage[i].name, storage[i].base, storage[i].size);
     }
+    sysbus_create_simple("imx6-gpc", FSL_IMX6_GPC_ADDR, NULL);
+    create_gpus(m);
     create_nor(m);
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
@@ -270,7 +289,7 @@ static void mazda_cmu_class_init(ObjectClass *oc, void *data)
     mc->init = mazda_cmu_init;
     mc->reset = mazda_cmu_reset;
     mc->max_cpus = FSL_IMX6_NUM_CPUS;
-    mc->default_cpus = FSL_IMX6_NUM_CPUS;
+    mc->default_cpus = 2;               /* the most the stock kernels start */
     mc->default_ram_size = 1 * GiB;
     mc->default_ram_id = "cmu.ram";
     mc->ignore_memory_transaction_failures = false;
