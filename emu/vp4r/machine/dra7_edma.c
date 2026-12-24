@@ -27,6 +27,7 @@
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "dra7_edma.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
@@ -68,6 +69,7 @@ struct Dra7EdmaState {
     uint32_t work;                      /* done in this turn of the main loop */
     int64_t spent;                      /* host time for it */
     QEMUBH *more;
+    VMChangeStateEntry *vm_state;
     uint8_t buf[0x10000];               /* one array on its way */
     uint32_t regs[EDMA_SIZE / 4];       /* PaRAM and everything else */
 };
@@ -205,6 +207,9 @@ static void edma_more(void *opaque)
 {
     Dra7EdmaState *s = opaque;
 
+    if (!runstate_is_running()) {       /* edma_vm_state() goes on */
+        return;
+    }
     s->work = s->spent = 0;
     edma_run(s);
 }
@@ -400,6 +405,14 @@ static void edma_reset(DeviceState *dev)
     edma_update(s);
 }
 
+/* A machine that stands still does not go on copying; also after a snapshot. */
+static void edma_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        qemu_bh_schedule(((Dra7EdmaState *)opaque)->more);
+    }
+}
+
 static void edma_init(Object *obj)
 {
     Dra7EdmaState *s = DRA7_EDMA(obj);
@@ -412,10 +425,12 @@ static void edma_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->xbar);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->more = qemu_bh_new(edma_more, s);
+    s->vm_state = qemu_add_vm_change_state_handler(edma_vm_state, s);
 }
 
 static void edma_finalize(Object *obj)
 {
+    qemu_del_vm_change_state_handler(DRA7_EDMA(obj)->vm_state);
     qemu_bh_delete(DRA7_EDMA(obj)->more);
 }
 
@@ -423,7 +438,6 @@ static int edma_post_load(void *opaque, int version_id)
 {
     Dra7EdmaState *s = opaque;
 
-    qemu_bh_schedule(s->more);
     return s->channel < 64 ? 0 : -EINVAL;
 }
 

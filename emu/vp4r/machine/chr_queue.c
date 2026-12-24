@@ -25,11 +25,8 @@ static void chr_queue_write(ChrQueue *q)
 {
     while (!g_queue_is_empty(&q->messages)) {
         GByteArray *message = g_queue_peek_head(&q->messages);
-        int n;
-
-        errno = 0;
-        n = qemu_chr_fe_write(q->chr, message->data + q->sent,
-                              message->len - q->sent);
+        int n = qemu_chr_fe_write(q->chr, message->data + q->sent,
+                                  message->len - q->sent);
 
         if (n > 0) {
             q->sent += n;
@@ -38,11 +35,7 @@ static void chr_queue_write(ChrQueue *q)
             }
             continue;
         }
-        if (n < 0 && errno != EAGAIN) {
-            /*
-             * EPIPE for example: the reader is gone. A watch would report at
-             * once that it can go on, and so for ever.
-             */
+        if (n < 0 && errno != EAGAIN) {         /* the reader has gone */
             chr_queue_closed(q);
             return;
         }

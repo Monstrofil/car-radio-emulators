@@ -367,6 +367,10 @@ static void uart_transmit(Dra7UartState *s)
             fifo8_drop(&s->tx, written);
             continue;
         }
+        if (written < 0 && errno != EAGAIN) {   /* the reader has gone */
+            fifo8_reset(&s->tx);
+            break;
+        }
         if (!s->watch) {
             s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
                                              uart_room, s);
@@ -1394,6 +1398,7 @@ static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
     case 0x2c: case 0x30:
         return s->enable;
     case 0x38:
+        timer_catch_up(s);              /* a single shot clears its start bit */
         return s->tclr;
     case 0x3c:
         return timer_count(s);

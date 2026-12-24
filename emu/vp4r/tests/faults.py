@@ -229,6 +229,26 @@ def test_dmm_chain():
         equal("second area", m.read(VIEW + 0x1000), 0xbeef)
 
 
+# ------------------------------------------------------------------ sandbox
+
+def test_sandbox():
+    """What vp4r-vm puts QEMU in. The files are opened, never written."""
+    for path in "/proc/sys/kernel/core_pattern", "/proc/sys/vm/drop_caches", \
+            "/proc/sysrq-trigger", "/proc/self/oom_score_adj":
+        try:
+            os.close(os.open(path, os.O_WRONLY))
+        except OSError:
+            continue
+        raise AssertionError(path + " can be written")
+    result = subprocess.run(["unshare", "-U", "true"], capture_output=True)
+    assert result.returncode, "a nested user namespace"
+    with open("/proc/self/status") as f:
+        status = dict(line.split(":", 1) for line in f)
+    equal("capabilities", int(status["CapEff"], 16) | int(status["CapBnd"], 16), 0)
+    with open("/proc/net/dev") as f:
+        equal("network interfaces", len(f.readlines()) - 2, 1)      # lo
+
+
 # --------------------------------------------------------------------- EDMA
 
 EDMA, EDMA_SPI = 0x43300000, 49
@@ -282,6 +302,37 @@ def test_edma_copy():
         equal("frames left", m.read(EDMA + 0x4000 + 32 * 40 + 28), 2)
         equal("source, at the frame's start again",
               m.read(EDMA + 0x4000 + 32 * 40 + 4), RAM + 0x1000000)
+
+
+def test_edma_stops_with_the_machine():
+    """After the monitor's `stop` nothing of the machine goes on"""
+    page, pages, target = 4096, 0xffff, RAM + 0x10000000
+    with Machine("subaru-gen3") as m:
+        m.store(RAM, b"\xaa" * page)
+        param(m, 3, 1 << 2 | 1 << 20 | 3 << 12, RAM, page, pages, target,
+              0, page)
+
+        def copied():
+            low, high = 0, pages            # the first page without the pattern
+            while low < high:
+                middle = (low + high) // 2
+                if m.read(target + middle * page) == 0xaaaaaaaa:
+                    low = middle + 1
+                else:
+                    high = middle
+            return low
+        m.write(EDMA + 0x1010, 1 << 3)
+        m.qmp("stop")
+        before = copied()
+        assert before < pages, "the copy ended too early for this test"
+        time.sleep(0.5)
+        equal("pages copied while the machine stood still", copied() - before, 0)
+        m.qmp("cont")
+        for _ in range(1000):
+            if m.read(EDMA + 0x1068) >> 3 & 1:
+                break
+            time.sleep(0.01)
+        equal("pages copied in the end", copied(), pages)
 
 
 def test_edma_huge():
@@ -568,6 +619,22 @@ def test_timer_late_interrupts():
         equal("overflows after a new count", acknowledged(), 1)
 
 
+def test_timer_single_shot():
+    """One overflow, then the timer stands at 0 with its start bit clear"""
+    timer = 0x48032000
+    with Machine("vp4r") as m:
+        m.write(timer + 0x2c, 2)
+        m.write(timer + 0x3c, 0x100000000 - 1000)
+        m.write(timer + 0x38, 1)
+        m.step(10 ** 9)
+        equal("TCLR", m.read(timer + 0x38), 0)
+        equal("TCRR", m.read(timer + 0x3c), 0)
+        equal("status", m.read(timer + 0x28), 2)
+        m.write(timer + 0x28, 2)
+        m.step(10 ** 9)
+        equal("status after the acknowledge", m.read(timer + 0x28), 0)
+
+
 def test_uart_soft_reset():
     uart = 0x48020000
     with Machine("subaru-gen3") as m:
@@ -583,6 +650,27 @@ def uart4(path):
     """The four ports before it have nothing at the other end."""
     return ("-chardev", "socket,id=line,path=" + path,
             *("-serial", "null") * 3, "-serial", "chardev:line")
+
+
+def test_uart_reader_gone():
+    """The reader of the console ends: bytes are dropped, nothing spins"""
+    uart, full = 0x4806e000, 0x44
+    with tempfile.TemporaryDirectory() as directory:
+        os.mkfifo(directory + "/line")
+        reader = os.open(directory + "/line", os.O_RDONLY | os.O_NONBLOCK)
+        with Machine("vp4r", "-chardev", "file,id=line,path=%s/line" % directory,
+                     *("-serial", "null") * 3, "-serial", "chardev:line") as m:
+            os.close(reader)
+            for _ in range(200):
+                m.write(uart, 0x41)
+            equal("FIFO full", m.read(uart + full) & 1, 0)
+
+            def used():
+                with open("/proc/%d/stat" % m.process.pid) as f:
+                    return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+            before = used()
+            time.sleep(1)
+            assert used() - before < 50, "QEMU spins"
 
 
 def test_uart_snapshot():
@@ -1176,6 +1264,25 @@ def test_dmm_refills_in_a_row():
     with Machine("vp4r", program=REFILLS_PROGRAM) as m:
         wait_for("the guest's refills", lambda: m.read(RAM + 0x14) == 1)
         equal("status", m.read(RAM + 0x10), 3)
+
+
+# The first CPU starts the second and counts at RAM + 0x10. The second notes at
+# RAM + 0x14 how many of its rounds (9 instructions) the longest standstill of
+# that count took.
+TURNS_PROGRAM = bytes.fromhex(
+    "0251a0e320108fe250209fe5041082e52000a0e3000082e54ff07ff504f020e3013083e2"
+    "103085e5fcffffea0251a0e30060a0e30070a0e30080a0e3100095e5060050e10060a011"
+    "0070a013017087e2080057e10780a0c1148085c5f6ffffea00182848")
+
+
+def test_icount_turns():
+    """With -icount no CPU goes on for long while the others stand still"""
+    with Machine("vp4r", "-icount", "shift=1", program=TURNS_PROGRAM) as m:
+        wait_for("the second CPU", lambda: m.read(RAM + 0x14))
+        time.sleep(3)
+        assert m.read(RAM + 0x10) > 1000, "the first CPU stands still"
+        rounds = m.read(RAM + 0x14)
+        assert rounds <= 2000 // 9 + 2, "%d instructions in one turn" % (rounds * 9)
 
 
 def test_masters_and_gic():
