@@ -104,6 +104,34 @@ class Sgx(Test):
             self.assertIn("ring dropped", m.logged())
             self.works(m)
 
+    def test_task_counter(self):
+        """It stands still before the first kick and after a reset, and else follows the work and the time"""
+        m = self.machine()
+        count = lambda: m.read(SGX + 0xB10)
+        m.step(10**8)
+        self.assertEqual({count() for _ in range(5)}, {0})
+        self.works(m)
+        time.sleep(.1)
+        before = count()
+        self.assertGreater(before, 0)
+        self.assertEqual({count() for _ in range(5)}, {before})     # reading is no work
+        m.step(10**8)
+        self.assertEqual(count(), before + 100)
+        m.write(SGX + 0x80, 1)
+        before = count()
+        m.step(10**8)
+        self.assertEqual(count(), before)
+
+    def test_unknown_program(self):
+        """What the model does not know is in the default log, once"""
+        m = self.machine()
+        gpu = Gpu(m, layers=1, program=[0x00C0FFEE, 0x00000BAD], commands=5)
+        gpu.kick()
+        self.assertTrue(gpu.finished())
+        time.sleep(.3)
+        self.assertEqual(m.logged().count("pixel program not known"), 1)
+        self.assertIn("00c0ffee 00000bad", m.logged())
+
     def works(self, m):
         gpu = Gpu(m)
         gpu.put(SYNC, 0)

@@ -6,7 +6,11 @@
  * (EVENT_KICK). The model answers the handshake, walks the rings through the GPU page tables and
  * executes the 2D "transfer" commands of the PVR2D library, which is all that the compositor
  * (screen) needs. The operation of a transfer is identified by its small pixel program, compared
- * with those contained in libsrv_um.so. 3D (OpenGL ES) kicks are reported and not drawn.
+ * with those contained in libsrv_um.so. 3D (OpenGL ES) kicks are reported and not drawn. What it does
+ * not know is in the log once, without any -d item for it.
+ *
+ * Answers that are constants of this model and not results: the revision, the version and the structure sizes
+ * that the microkernel reports (sgx_version, those of the driver of firmware 18.45.01), and the entry points.
  *
  * Like the GPU this works beside the CPU, in a thread of its own: a kick returns at once, the interrupt
  * comes when the work is done, and a soft reset ends it. The thread never takes the main lock, for
@@ -59,10 +63,33 @@ struct Omap3Sgx {
     bool kicked, busy, done;
     struct SgxJob { uint32_t pd, kicker, pds, use; } next;      /* registers at the time of the kick */
     bool cancel;                    /* atomic; the thread gives up at the next line of a picture */
+    uint32_t tasks;                 /* atomic: commands and lines of pictures done, runs of the timer task */
+    bool started;                   /* the microkernel runs: from the first kick to the reset */
+    int64_t idle_since;             /* virtual ms */
     /* of the thread; others change it only while that is idle */
     struct SgxJob job;
     uint32_t control;               /* GPU address of the microkernel's control block */
+    struct { const char *what; uint32_t w[4]; } seen[64];
+    unsigned n_seen;
 };
+
+/* Something that is not drawn, or perhaps not as the hardware would: in the log once, whatever -d says */
+static void sgx_unknown(Omap3Sgx *s, const char *what, const uint32_t *w, int n)
+{
+    uint32_t v[4] = { 0 };
+
+    memcpy(v, w, MIN(n, 4) * 4);
+    for (int i = 0; i < s->n_seen; i++) {
+        if (s->seen[i].what == what && !memcmp(s->seen[i].w, v, sizeof(v))) {
+            return;
+        }
+    }
+    if (s->n_seen < ARRAY_SIZE(s->seen)) {
+        s->seen[s->n_seen].what = what;
+        memcpy(s->seen[s->n_seen++].w, v, sizeof(v));
+        qemu_log("sgx: %s: %08x %08x %08x %08x\n", what, v[0], v[1], v[2], v[3]);
+    }
+}
 
 /* --- GPU memory: two level page tables, 4 KiB pages, 28 bit addresses --- */
 
@@ -305,7 +332,7 @@ static bool image_read(Omap3Sgx *s, uint32_t pd, const uint32_t *t, const float 
     im->h = (t[1] & 0x7ff) + 1;
     bpp = tex_bytes(im->fmt);
     if (!bpp || !(t[0] & 0x80000000)) {
-        qemu_log_mask(LOG_UNIMP, "sgx: texture %08x %08x %08x\n", t[0], t[1], t[2]);
+        sgx_unknown(s, "texture not supported, nothing drawn", (uint32_t[]){ t[0], t[1] }, 2);
         return false;
     }
     u0 = MIN(uv[0][0], MIN(uv[1][0], uv[2][0])), u1 = MAX(uv[0][0], MAX(uv[1][0], uv[2][0]));
@@ -379,8 +406,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     }
     for (int i = 0; i < 5; i++) {
         if (!IS_LIMM(code[i * 2 + 1])) {
-            qemu_log_mask(LOG_UNIMP, "sgx: end of tile program %08x %08x\n", code[i * 2],
-                          code[i * 2 + 1]);
+            sgx_unknown(s, "end of tile program not known, nothing drawn", &code[i * 2], 2);
             return;
         }
         pbe[i] = LIMM(code[i * 2], code[i * 2 + 1]);
@@ -390,8 +416,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     int cx1 = (pbe[1] & 0xfff) + 1, cy1 = (pbe[1] >> 12 & 0xfff) + 1;
     uint32_t dst = pbe[3] & ~3u;
     if (!bpp || (pbe[2] >> 26 & 3) || (pbe[3] & 3)) {
-        qemu_log_mask(LOG_UNIMP, "sgx: target %08x %08x %08x %08x %08x\n", pbe[0], pbe[1],
-                      pbe[2], pbe[3], pbe[4]);
+        sgx_unknown(s, "target not supported, nothing drawn", (uint32_t[]){ pbe[2], pbe[3] & 3, pbe[4] }, 3);
         return;
     }
 
@@ -419,10 +444,9 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
         }
     }
     if (op == OP_UNKNOWN) {
-        qemu_log_mask(LOG_UNIMP, "sgx: pixel program %08x %08x %08x %08x, %d layers, constants "
-                      "%08x %08x %08x\n", use[0], use[1], use[2], use[3], layers, sec[0], sec[2],
-                      sec[4]);
         op = layers > 1 ? OP_PREMULT : OP_COPY;
+        sgx_unknown(s, op == OP_COPY ? "pixel program not known, drawn as a copy" :
+                    "pixel program not known, drawn as blending", use, 4);
     }
     ga = sec[0] & 0xff;
     if (op != OP_FILL) {
@@ -492,6 +516,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
             pbe_put(fmt, row, x - bx0, c);
         }
         gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, true);
+        qatomic_inc(&s->tasks);
     }
     g_free(im.px);
 }
@@ -637,10 +662,11 @@ static void sgx_work(Omap3Sgx *s)
             sgx_version(s, pd, c[3]);
             break;
         default:
-            qemu_log_mask(LOG_UNIMP, "sgx: command %x %08x %08x %08x %08x %08x%s\n", c[0], c[1],
-                          c[2], c[3], c[4], c[5], c[0] == UK_TA ? " (3D, not drawn)" : "");
+            qemu_log_mask(LOG_UNIMP, "sgx: command %x %08x %08x %08x %08x %08x\n", c[0], c[1], c[2], c[3], c[4], c[5]);
+            sgx_unknown(s, c[0] == UK_TA ? "3D, not drawn" : "command not known", c, 1);
             break;
         }
+        qatomic_inc(&s->tasks);
         if (qatomic_read(&s->cancel)) {
             return;
         }
@@ -653,6 +679,15 @@ static void sgx_work(Omap3Sgx *s)
     }
 }
 
+/*
+ * The driver resets a GPU whose task counter stands still. It counts here what was done, and the timer task that the
+ * microkernel starts for itself each millisecond while it waits. A thread that hangs shows a counter that stands.
+ */
+static uint32_t sgx_timer_tasks(Omap3Sgx *s)            /* under the lock */
+{
+    return s->started && !s->busy ? qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - s->idle_since : 0;
+}
+
 static void *sgx_thread(void *opaque)
 {
     Omap3Sgx *s = opaque;
@@ -661,11 +696,13 @@ static void *sgx_thread(void *opaque)
     for (;;) {
         WITH_QEMU_LOCK_GUARD(&s->lock) {
             s->busy = false;
+            s->idle_since = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
             qemu_cond_signal(&s->idle);
             while (!s->kicked) {
                 qemu_cond_wait(&s->work, &s->lock);
             }
             s->kicked = false;
+            qatomic_add(&s->tasks, sgx_timer_tasks(s));
             s->busy = true;
             s->job = s->next;
         }
@@ -683,6 +720,8 @@ static void sgx_stop(Omap3Sgx *s)
         while (s->busy) {
             qemu_cond_wait(&s->idle, &s->lock);
         }
+        qatomic_add(&s->tasks, sgx_timer_tasks(s));
+        s->started = false;
         s->done = false;
         s->control = 0;
     }
@@ -712,6 +751,10 @@ static void sgx_kick(Omap3Sgx *s)
     QEMU_LOCK_GUARD(&s->lock);
     s->next = (struct SgxJob) { s->reg[R_PAGE_DIR / 4], s->reg[R_KICKER_BASE / 4], s->reg[R_PDS_BASE / 4],
                                 s->reg[R_USE_BASE / 4] };
+    if (!s->started) {
+        s->started = true;
+        s->idle_since = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    }
     s->kicked = true;
     qemu_cond_signal(&s->work);
 }
@@ -722,8 +765,10 @@ static uint64_t sgx_read(void *opaque, hwaddr a, unsigned size)
     switch (a) {
     case 0x14:                      /* revision 1.2.5 */
         return 0x00010205;
-    case R_TASK_COUNT:              /* the driver resets a GPU whose counters stand still */
-        return s->reg[a / 4]++;
+    case R_TASK_COUNT: {
+        QEMU_LOCK_GUARD(&s->lock);
+        return qatomic_read(&s->tasks) + sgx_timer_tasks(s);
+    }
     }
     return s->reg[a / 4];
 }
