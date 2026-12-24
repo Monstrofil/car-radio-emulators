@@ -54,6 +54,7 @@ args=(
     -serial "file:$LOGS/uart5.log"          # not used: Bluetooth is there
     -serial "file:$LOGS/uart6.log"
     -monitor "unix:$LOGS/monitor.sock,server=on,wait=off"
+    -nic none                               # no way to the host's network
 )
 if [ "${TRACE:-0}" = 1 ]; then
     args+=(-d unimp,guest_errors -D "$LOGS/registers.log")
