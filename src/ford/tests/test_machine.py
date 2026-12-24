@@ -56,7 +56,7 @@ class Gone(Exception):
 
 class Machine:
     def __init__(self, directory, *arguments, options='', log=False,
-                 accel='qtest'):
+                 accel='qtest', loader=b'\xfe\xff\xff\xea'):     # b .
         self.directory = directory
         self.accel = accel
         self.log = os.path.join(directory, 'log')
@@ -80,7 +80,7 @@ class Machine:
                 os.path.join(HERE, '../vehicles/us.conf').replace(',', ',,'),
                 options),
             '-drive', 'if=sd,format=raw,snapshot=on,file=' +
-            image(directory, 'emmc.img', 1),
+            image(directory, 'emmc.img', 1, loader),
             '-qtest', 'unix:' + paths[0], '-qmp', 'unix:' + paths[1]]
         if log:
             command += ['-d', 'unimp,guest_errors', '-D', self.log]
@@ -239,11 +239,13 @@ def pattern(key):
                     for i in range(PATTERN_SIZE // 512))
 
 
-def image(directory, name, key):
+def image(directory, name, key, loader=b''):
+    """an eMMC; "loader": at most 504 bytes of code for 0x40300000"""
     path = os.path.join(directory, name)
     header = bytearray(1024)
     header[0x14:0x1e] = b'CHSETTINGS'
-    struct.pack_into('<III', header, 512, 64, 0x40300000, 0xeafffffe)   # b .
+    struct.pack_into('<II', header, 512, 504, 0x40300000)
+    header[520:520 + len(loader)] = loader
     with open(path, 'wb') as f:
         f.write(header)
         f.seek(PATTERN)
@@ -364,7 +366,12 @@ class Sdma(Case):
                                 (0x20, RAM + 0x20000000), (0x44, 0x55),
                                 (0x00, 1 << 14 | 1 << 16 | 1 << 7)):
             m.write(base + register, value)
-        m.step(1000000)
+        # a run ends after 65536 elements, or sooner on a busy host: 128 runs
+        # at the least for channel 0, and a few for channel 1
+        for _ in range(100):
+            m.step(250000)
+            if m.read(RAM + 0x2000003c) == 0x55:
+                break
         self.assertEqual(m.read(RAM + 0x2000003c), 0x55)
         self.assertEqual(m.read(SDMA + 0x80) >> 7 & 1, 1, 'still busy')
         m.store(RAM + 0x1fffffc, b'last')
@@ -620,6 +627,31 @@ class Dmm(Case):
         self.assertRegex(' '.join(m.limits()), 'refill')
 
 
+    def test_refill_under_a_cpu(self):
+        """a CPU must see the new pages, not those that it has in its TLB"""
+        m = self.machine('-S', accel='tcg', loader=struct.pack(
+            '<7I', 0xe59f000c, 0xe59f100c,      # r0, r1 = the two addresses
+            0xe5902000, 0xe5812000, 0xeafffffc, # copy a word from r0 to r1
+            PAGE_VIEW, RAM + 0x3000))
+
+        def fill(page):
+            m.write(RAM + 0x1000, page)
+            m.write(DMM + 0x504, 0x80008000)    # the view's first page
+            m.write(DMM + 0x50c, RAM + 0x1000)
+            m.write(DMM + 0x508, 1)
+        for i in 1, 2, 3:
+            m.write(RAM + 0x100000 * i, i * 0x11111111)
+        fill(RAM + 0x100000)
+        m.qmp('cont')
+        for i in 1, 2, 3, 1:
+            fill(RAM + 0x100000 * i)
+            for _ in range(200):
+                time.sleep(0.01)
+                if m.read(RAM + 0x3000) == i * 0x11111111:
+                    break
+            self.assertEqual(m.read(RAM + 0x3000), i * 0x11111111)
+
+
 # ---- memory and disk ----
 
 class Limits(Case):
@@ -668,6 +700,48 @@ class Limits(Case):
         self.assertLess(m.seconds() - used, 0.5, 'timer')
         self.assertRegex(' '.join(m.limits()), 'sound link.*timer')
 
+    def test_big_pictures(self):
+        """four of 2048 x 2048, 64 bytes from pixel to pixel: seconds in the
+        main loop, again and again"""
+        size = 2047 << 16 | 2047
+        for name, base in (('nothing', 0x10000000), ('registers', 0x48000000),
+                           ('tiles', 0x60000000), ('pages', PAGE_VIEW)):
+            with self.subTest(name):
+                m = self.machine()
+                m.write(DISPC + 0x7c, size)
+                for pipe in ((0x80, 0x8c, 0x8c, 0xb0, 0xac, 0xa0),
+                             (0xbc, 0xc8, 0xe4, 0xdc, 0xd8, 0xcc),
+                             (0x14c, 0x158, 0x174, 0x16c, 0x168, 0x15c),
+                             (0x308, 0x3a8, 0x394, 0x398, 0x3a4, 0x370)):
+                    for register, value in zip(pipe, (base, size, size, 61, 1,
+                                                      8 << 1 | 1)):
+                        m.write(DISPC + register, value)
+                m.write(DISPC + 0x40, 1)
+                path = os.path.join(m.directory, 'screen.ppm')
+                used = m.seconds()
+                self.assertIn('return', m.qmp('screendump', filename=path))
+                self.assertLess(m.seconds() - used, 1.5)
+
+    def test_picture_of_tiles(self):
+        """the largest that there is, and nothing is said about it"""
+        m = self.machine()
+        slot = RAM + 0x100000
+        m.write(slot, 0x44332211)
+        m.write(RAM + 0x1000, slot)
+        m.write(DMM + 0x504, 0)                 # the first slot
+        m.write(DMM + 0x50c, RAM + 0x1000)
+        m.write(DMM + 0x508, 1)
+        size = 2047 << 16 | 2047
+        for register, value in ((0x7c, size), (0x8c, size), (0xb0, 1),
+                                (0xac, 1), (0x80, 0x70000000),
+                                (0xa0, 8 << 1 | 1), (0x40, 1)):
+            m.write(DISPC + register, value)
+        path = os.path.join(m.directory, 'screen.ppm')
+        self.assertIn('return', m.qmp('screendump', filename=path))
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(20), b'P6\n2048 2048\n255\n\x33\x22\x11')
+        self.assertNotIn('tiles', ' '.join(m.limits()))
+
     def test_unread_uart(self):
         """the Bluetooth controller goes on when nobody reads its answers"""
         m = self.machine()
@@ -712,6 +786,73 @@ class Limits(Case):
             m.step(10000000)
             m.write(TIMER + 0x28, 2)
         self.assertEqual(m.limits(), [])
+
+
+    def test_no_place_for_sound(self):
+        """said once, not at each start of the port"""
+        m = self.machine(options=',audio-capture=/nonexistent/x')
+        for i in range(20):
+            self.port(m, 2 if i % 2 else 5)
+            m.step(1000000)
+        m.errors.seek(0)
+        self.assertEqual(m.errors.read().count('cannot create'), 1)
+
+
+class Timer(Case):
+    LOAD = 0xffffffff - 19199           # 1 ms
+
+    def start(self, m, control, enable=2, load=LOAD):
+        m.write(TIMER + 0x40, load)
+        m.write(TIMER + 0x3c, load)
+        m.write(TIMER + 0x2c, enable)
+        m.write(TIMER + 0x38, control)
+
+    def interrupts(self, m):
+        """How many the guest acknowledges until there is none"""
+        count = 0
+        while m.read(TIMER + 0x24) & 2 and count < 100:
+            m.write(TIMER + 0x28, 2)
+            count += 1
+        return count
+
+    def test_late_guest(self):
+        """gets each interrupt of a clock, or its time would go wrong"""
+        m = self.machine()
+        self.start(m, 3)
+        for _ in range(10):
+            m.step(1000000)
+        self.assertEqual(self.interrupts(m), 10)
+        self.assertEqual(self.interrupts(m), 0)
+
+    def test_what_ends_the_waiting(self):
+        """the chip has one bit; a later single shot got thousands"""
+        for name, offset, value in (('stop', 0x38, 0), ('single', 0x38, 1),
+                                    ('counter', 0x3c, 0), ('trigger', 0x44, 0),
+                                    ('disabled', 0x30, 2)):
+            with self.subTest(name):
+                m = self.machine()
+                self.start(m, 3)
+                for _ in range(10):
+                    m.step(1000000)
+                m.write(TIMER + offset, value)
+                self.assertEqual(self.interrupts(m), 1)
+
+    def test_nobody_wants_them(self):
+        m = self.machine()
+        self.start(m, 3, 0)
+        for _ in range(6000):
+            m.step(1000000)
+        self.assertEqual(self.interrupts(m), 1)
+        self.assertEqual(m.limits(), [])
+
+    def test_counter(self):
+        """goes from its end to the load value, not to 0"""
+        m = self.machine()
+        load = 0xffffffff - 499         # 26 us: less than between two callbacks
+        self.start(m, 3, 0, load)
+        for _ in range(100):
+            m.step(7000)
+            self.assertGreaterEqual(m.read(TIMER + 0x3c), load)
 
 
 # ---- resets ----
@@ -795,6 +936,19 @@ class Reset(Case):
         self.assertEqual(m.read(RSTST), 2)
         m.reset()
         self.assertEqual(m.read(RSTST), 1)
+
+    def test_damaged_loader(self):
+        """an update that goes wrong must not end the emulator"""
+        m = self.machine(accel='tcg')
+        m.qmp('human-monitor-command',
+              **{'command-line': 'qemu-io sd0 "write -P 0 0 1M"'})
+        m.reset()
+        time.sleep(0.2)
+        state = m.qmp('human-monitor-command',
+                      **{'command-line': 'info registers'})['return']
+        self.assertRegex(state, 'R15=40030')
+        m.errors.seek(0)
+        self.assertIn('no first loader', m.errors.read())
 
     def test_snapshot_is_refused(self):
         m = self.machine()
@@ -945,6 +1099,65 @@ class Vmcu(Case):
         self.assertNotEqual(self.reboot_source(m), 0x40)
         m.reset()
         self.assertEqual(self.reboot_source(m), 0x40)
+
+    GROUP = 0x01800000                  # and the frame's identifier
+
+    def filter(self, m, frame):
+        """asks for each new value of a frame"""
+        self.send(m, 0x1c << 2, 0, 5, 0, 1, 0,
+                  *struct.pack('<IB', self.GROUP | frame, 5))
+
+    def values(self, m, frame):
+        return [a[12:20][::-1] for a in self.receive(m)
+                if a[0] == 0x1c << 2 and a[2] == 0x0a and
+                struct.unpack_from('<I', a, 8)[0] == self.GROUP | frame]
+
+    def test_registrations(self):
+        """end with the link that they were made on"""
+        for how in 'reset', 'link':
+            with self.subTest(how):
+                m = self.machine()
+                self.link(m)
+                self.filter(m, 0x3b3)
+                self.assertEqual(self.values(m, 0x3b3), [b'\x40' + bytes(7)])
+                for again in False, True:
+                    if again:
+                        if how == 'reset':
+                            m.reset()
+                        self.link(m)
+                    self.assertIn('return', m.qmp(
+                        'qom-set', path='/chardevs/vmcu', property='can-frame',
+                        value='0x3b3 4%d 00 00 00 00 00 00 00' % (1 + again)))
+                    self.assertEqual(self.values(m, 0x3b3), [] if again else
+                                     [b'\x41' + bytes(7)])
+
+    def test_station(self):
+        """the radio stays on its station when the unit starts again"""
+        m = self.machine()
+        self.link(m)
+        self.filter(m, 0x2d5)
+        first = self.values(m, 0x2d5)[0][4:6]
+        self.send(m, 0x1c << 2, 1 << 1, 2, 0, 1, 0, 1, 0,
+                  *struct.pack('<IB', 0x010000ee, 2))           # seek up
+        second = self.values(m, 0x2d5)[0][4:6]
+        self.assertNotEqual(second, first)
+        m.reset()
+        self.link(m)
+        self.filter(m, 0x2d5)
+        self.assertEqual(self.values(m, 0x2d5)[0][4:6], second)
+
+    def test_clock_after_2038(self):
+        m = self.machine()
+        self.link(m)
+        self.send(m, 8 << 2, 0, 0x82, 0, 0)     # the state is known
+        date = 0x90000000                       # in 2046
+        self.send(m, 8 << 2, 1 << 1, 9, 1, *struct.pack('<I', date))
+        self.receive(m)
+        m.step(1000000000)
+        told = [struct.unpack_from('<I', a, 4)[0] for a in self.receive(m)
+                if a[0] == 8 << 2 and a[2] == 0x0a]
+        self.assertEqual(len(told), 1)
+        self.assertLess(abs(told[0] - date), 60)
 
     def test_waiting_bytes(self):
         """what a chip had to say before a reboot is not said after it"""
@@ -1126,14 +1339,14 @@ class Phone(Case):
         data = struct.pack('<HH', len(data), channel) + data
         return b'\x02' + struct.pack('<HH', 0x2001, len(data)) + data
 
-    def rfcomm(self, dlci, control, data=b''):
+    def rfcomm(self, dlci, control, data=b'', credits=b''):
         head = bytes([dlci << 2 | 3, control, len(data) << 1 | 1])
         crc = 0xff
         for byte in head[:2 if control & 0xef == 0xef else 3]:
             crc ^= byte
             for _ in range(8):
                 crc = crc >> 1 ^ 0xe0 if crc & 1 else crc >> 1
-        return self.acl(0x40, head + data + bytes([0xff - crc]))
+        return self.acl(0x40, head + credits + data + bytes([0xff - crc]))
 
     def session(self, m, frame_size, credits=True):
         self.send(m, b'\x01\x05\x04\x0d\x01\x00\x00\x4e\x45\x02' + bytes(7))
@@ -1180,6 +1393,96 @@ class Phone(Case):
                 self.command(m, b'AT+BRSF=1')
                 self.command(m, b'AT+CLCC')
             self.assertIn('return', m.qmp('query-status'))
+            self.assertRegex(' '.join(m.limits()), 'virtual telephone')
+            got = b''
+            for _ in range(30):                 # now the car takes them
+                self.send(m, self.rfcomm(2, 0xff, credits=b'\x07'))
+                got += self.receive(m)
+            self.assertGreater(got.count(b'OK'), 50)
+
+    # ---- the controller ----
+
+    PEER, OTHER = b'\x01\x00\x00\x4e\x45\x02', b'\x01\x02\x03\x04\x05\x06'
+    CONNECTED = b'\x04\x03\x0b\x00\x01\x00' + PEER + b'\x01\x00'
+
+    def hci(self, m, group, command, data):
+        """returns the events that come at once"""
+        self.send(m, struct.pack('<BHB', 1, group << 10 | command, len(data)) +
+                  data)
+        return self.receive(m)
+
+    def later(self, m, seconds=10):
+        got = b''
+        for _ in range(seconds * 10):
+            m.step(100000000)
+            got += self.receive(m)
+        return got
+
+    def connect(self, m, address=PEER):
+        return self.hci(m, 1, 5, address + bytes(7))
+
+    def test_connection(self):
+        """is there from its event on, not from the command on"""
+        m = self.machine()
+        self.assertEqual(self.connect(m), b'\x04\x0f\x04\x00\x01\x05\x04')
+        role = b'\x04\x0e\x07\x01\x09\x08'
+        self.assertEqual(self.hci(m, 2, 9, b'\x01\x00'),
+                         role + b'\x02\x01\x00\x00')
+        self.assertEqual(self.connect(m)[3], 0x0b)
+        self.assertEqual(self.later(m, 1), self.CONNECTED)
+        self.assertEqual(self.hci(m, 2, 9, b'\x01\x00'),
+                         role + b'\x00\x01\x00\x00')
+        self.assertEqual(self.connect(m)[3], 0x0b)
+
+    def test_connection_cancelled(self):
+        """Core specification, volume 4 part E, 7.1.7"""
+        m = self.machine()
+        done = b'\x04\x0e\x0a\x01\x08\x04'
+        self.assertEqual(self.hci(m, 1, 8, self.PEER), done + b'\x02' + self.PEER)
+        self.connect(m)
+        self.assertEqual(self.hci(m, 1, 8, self.OTHER),
+                         done + b'\x02' + self.OTHER)
+        answer = self.hci(m, 1, 8, self.PEER)
+        self.assertEqual(answer[:13], done + b'\x00' + self.PEER)
+        self.assertEqual(answer[13:17], b'\x04\x03\x0b\x02')
+        self.assertEqual(answer[19:25], self.PEER)
+        self.assertEqual(self.later(m), b'')
+        self.connect(m)
+        self.assertEqual(self.later(m, 1), self.CONNECTED)
+        self.assertEqual(self.hci(m, 1, 8, self.PEER), done + b'\x0b' + self.PEER)
+
+    def test_name_cancelled(self):
+        """7.1.20"""
+        m = self.machine()
+        done = b'\x04\x0e\x0a\x01\x1a\x04'
+        self.assertEqual(self.hci(m, 1, 0x1a, self.OTHER),
+                         done + b'\x12' + self.OTHER)
+        self.hci(m, 1, 0x19, self.PEER + bytes(4))
+        self.hci(m, 1, 0x19, self.OTHER + bytes(4))
+        answer = self.hci(m, 1, 0x1a, self.OTHER)
+        self.assertEqual(answer[:13], done + b'\x00' + self.OTHER)
+        self.assertEqual(answer[13:23], b'\x04\x07\xff\x02' + self.OTHER)
+        self.assertIn(b'\x04\x07\xff\x00' + self.PEER, self.later(m))
+
+    def test_others_go_on(self):
+        """when the connection ends"""
+        m = self.machine()
+        self.connect(m)
+        self.later(m, 1)
+        self.hci(m, 1, 0x19, self.OTHER + bytes(4))
+        self.hci(m, 1, 0x1b, b'\x01\x00')       # features: of the connection
+        self.hci(m, 1, 6, b'\x01\x00\x13')
+        got = self.later(m)
+        self.assertTrue(got.startswith(b'\x04\x05\x04\x00\x01\x00\x16'))
+        self.assertIn(b'\x04\x07\xff\x04' + self.OTHER, got)
+
+    def test_reset_of_the_controller(self):
+        """nothing comes of what was asked before it"""
+        m = self.machine()
+        self.connect(m)
+        self.hci(m, 1, 0x19, self.OTHER + bytes(4))
+        self.assertEqual(self.hci(m, 3, 3, b''), b'\x04\x0e\x04\x01\x03\x0c\x00')
+        self.assertEqual(self.later(m), b'')
 
 
 # ---- the radio chip on SDIO ----
@@ -1225,6 +1528,20 @@ class Wlan(Case):
 
     def window(self, m, start, size=0x1f000):
         self.transfer(m, 0x1ffc0, struct.pack('<II', size, start))
+
+    def test_part_of_a_register(self):
+        """a byte acknowledges the interrupts of its bits, no others"""
+        m = self.machine()
+        self.power(m)
+        self.window(m, 0x802000)
+        self.transfer(m, 4, b'\1\0\0\0')        # the firmware runs
+        self.window(m, 0x805000, 0x1000)
+        self.assertEqual(self.transfer(m, 0xe8, length=4), b'\2\0\0\0')
+        for value, left in (4, 2), (2, 0):
+            m.write(SDIO + 0x230, 0xffffffff)
+            m.write(SDIO + 0x208, 1 << 31 | 2 << 28 | 0xf0 << 9 | value)
+            m.write(SDIO + 0x20c, 52 << 24 | 2 << 16)
+            self.assertEqual(self.transfer(m, 0xe8, length=4)[0], left)
 
     def test_reads_need_no_memory(self):
         m = self.machine()
