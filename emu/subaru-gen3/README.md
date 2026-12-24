@@ -85,7 +85,9 @@ downloaded and no kernel crash. The bench takes 206 to 243 s, the update 1107 to
 Later one cold start with that version ended in a kernel crash after the telephone
 was paired: an entry of a kernel list had been given out again and held a file name.
 With the present version a cold start, pairing and playback went through once, without
-a crash.
+a crash, and later the update as well: 1461 s on a host busy with other virtual
+machines, the same three return values, and the disk that it wrote started to the home
+page.
 
 With `--host-time` on a busy host (load 25 on 20 threads) a start stayed black for
 more than ten minutes; the reason is not known.
