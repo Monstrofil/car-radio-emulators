@@ -2,13 +2,25 @@
  * i.MX6 smart DMA controller, as seen by the driver.
  *
  * The real block is a small RISC core that runs scripts from its own ROM and
- * from RAM. The ROM is not available, so scripts are not executed. Modelled
- * is what the boot script does on channel 0: load program memory, data
- * memory and channel contexts. Starting any other channel is logged.
+ * from RAM. The ROM is not available and the scripts in RAM call routines in
+ * it, so scripts are not executed. Modelled is what two of them do:
+ *
+ *  - the boot script on channel 0: load program memory, data memory and
+ *    channel contexts;
+ *  - mcu_2_ssish, which the stock kernel loads into RAM: memory to the two
+ *    transmit registers of an SSI in turn, one watermark per DMA request. It
+ *    keeps its state in the registers and scratch words of its channel
+ *    context, as the original does. What was read from the script: the
+ *    order of the accesses, the sample sizes, the scratch words. What its
+ *    ROM routines do with a buffer descriptor is taken from the public
+ *    description of the descriptors (reference manual, Linux driver).
+ *
+ * Starting a channel with any other script is logged.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <zlib.h>
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -31,6 +43,7 @@ enum {
 
 #define BD_DONE  0x01
 #define BD_WRAP  0x02
+#define BD_CONT  0x04
 #define BD_INTR  0x08
 
 #define C0_SETDM  0x01
@@ -39,6 +52,27 @@ enum {
 #define C0_GETPM  0x08
 
 #define RAM_WORDS 0x1000                /* from address 0x800 on */
+#define CHANNELS  32
+#define EVENTS    48
+
+/* Words of a channel context, at address 0x800 + 32 * channel */
+enum {
+    CTX_PC = 0, CTX_R4 = 2 + 4, CTX_R6 = 2 + 6, CTX_R7 = 2 + 7,
+    CTX_LEFT = 29, CTX_BUFFER = 30, CTX_WORDS = 32,
+};
+
+/* mcu_2_ssish: entry, the instruction after its "done", end, checksum */
+#define SSISH_ENTRY  6242
+#define SSISH_RESUME 6320
+#define SSISH_END    6331
+#define SSISH_CRC    0x12d9162a
+
+/* The bridge of the shared peripherals, among them the SSIs */
+#define SPBA_BASE    0x02000000u
+#define SPBA_SIZE    0x00040000u
+
+#define TURN_BURSTS  8                  /* per change of a request line */
+#define TURN_BDS     4                  /* descriptors opened per burst */
 
 struct Imx6SdmaState {
     SysBusDevice parent_obj;
@@ -46,6 +80,8 @@ struct Imx6SdmaState {
     qemu_irq irq;
     uint32_t regs[0x300 / 4];
     uint32_t ram[RAM_WORDS];
+    bool request[EVENTS];
+    bool busy;
 };
 
 static void sdma_update_irq(Imx6SdmaState *s)
@@ -108,6 +144,174 @@ static void sdma_channel0(Imx6SdmaState *s)
     sdma_update_irq(s);
 }
 
+static void sdma_stop(Imx6SdmaState *s, int c, const char *why)
+{
+    s->regs[STATSTOP] &= ~(1u << c);
+    if (why) {
+        qemu_log_mask(LOG_UNIMP, "sdma: channel %d stops: %s\n", c, why);
+    }
+}
+
+/* Does the program memory hold the script that is modelled here? */
+static bool sdma_is_ssish(Imx6SdmaState *s)
+{
+    const uint8_t *code = (const uint8_t *)s->ram;      /* as loaded */
+
+    return crc32(0, code + (SSISH_ENTRY - 0x1000) * 2,
+                 (SSISH_END - SSISH_ENTRY) * 2) == SSISH_CRC;
+}
+
+/* Take the next buffer descriptor; false: there is none */
+static bool sdma_open_bd(Imx6SdmaState *s, int c, uint32_t *ctx)
+{
+    hwaddr ccb = s->regs[C0PTR] + c * 16;
+    uint32_t p[2], bd[2];
+
+    if (!ram_read(ccb, p, sizeof(p)) || !ram_read(le32_to_cpu(p[0]) ?:
+                                    le32_to_cpu(p[1]), bd, sizeof(bd))) {
+        sdma_stop(s, c, "no memory at the buffer descriptor");
+        return false;
+    }
+    ctx[CTX_R4] = le32_to_cpu(bd[0]);
+    if (!(ctx[CTX_R4] >> 16 & BD_DONE)) {
+        sdma_stop(s, c, NULL);          /* software is late: underrun */
+        return false;
+    }
+    ctx[CTX_LEFT] = ctx[CTX_R4] & 0xffff;
+    ctx[CTX_BUFFER] = le32_to_cpu(bd[1]);
+    return true;
+}
+
+/* Hand a buffer back and go to the next descriptor */
+static void sdma_close_bd(Imx6SdmaState *s, int c, uint32_t *ctx)
+{
+    hwaddr ccb = s->regs[C0PTR] + c * 16;
+    uint32_t p[2], mode = ctx[CTX_R4] & ~(BD_DONE << 16), at;
+
+    ram_read(ccb, p, sizeof(p));
+    at = le32_to_cpu(p[0]) ?: le32_to_cpu(p[1]);
+    stl_le_p(&ctx[CTX_R4], mode);
+    ram_write(at, &ctx[CTX_R4], 4);
+    ctx[CTX_R4] = mode;
+    p[0] = mode >> 16 & BD_WRAP ? p[1] : cpu_to_le32(at + 12);
+    ram_write(ccb, p, 4);
+    if (mode >> 16 & BD_INTR) {
+        s->regs[INTR] |= 1u << c;
+        sdma_update_irq(s);
+    }
+    if (!(mode >> 16 & BD_CONT)) {
+        sdma_stop(s, c, NULL);
+    }
+}
+
+static void sdma_to_peripheral(uint32_t addr, uint32_t value)
+{
+    uint8_t b[4];
+
+    if (addr < SPBA_BASE || addr > SPBA_BASE + SPBA_SIZE - 4) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sdma: 0x%08x is no shared "
+                      "peripheral\n", addr);
+        return;
+    }
+    stl_le_p(b, value);
+    address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                        b, sizeof(b));
+}
+
+/* One DMA request: up to one watermark, but never past the end of a buffer */
+static void sdma_ssish_burst(Imx6SdmaState *s, int c)
+{
+    uint32_t *ctx = &s->ram[c * CTX_WORDS];
+    uint32_t pc = ctx[CTX_PC] & 0x3fff, size, bytes;
+    uint8_t data[256];
+
+    if (pc == SSISH_ENTRY) {
+        if (!sdma_open_bd(s, c, ctx)) {
+            return;
+        }
+        ctx[CTX_PC] = SSISH_RESUME;
+    }
+    for (int n = 0; ctx[CTX_LEFT] == 0; n++) {
+        sdma_close_bd(s, c, ctx);
+        if (n == TURN_BDS || !(s->regs[STATSTOP] >> c & 1) ||
+            !sdma_open_bd(s, c, ctx)) {
+            ctx[CTX_PC] = SSISH_ENTRY;
+            return;
+        }
+    }
+    switch (extract32(ctx[CTX_R4], 24, 2)) {
+    case 0:
+        size = 4;
+        break;
+    case 2:
+        size = 2;
+        break;
+    default:
+        sdma_stop(s, c, "samples of 8 and 24 bits are not modelled");
+        return;
+    }
+    bytes = MIN(MIN(ctx[CTX_R7], ctx[CTX_LEFT]), sizeof(data));
+    ctx[CTX_LEFT] -= bytes;
+    bytes &= ~(2 * size - 1);           /* the loop moves pairs */
+    ram_read(ctx[CTX_BUFFER], data, bytes);
+    ctx[CTX_BUFFER] += bytes;
+    for (uint32_t i = 0; i < bytes; i += size) {
+        sdma_to_peripheral(ctx[CTX_R6] + (i / size & 1) * 4,
+                           size == 2 ? lduw_le_p(data + i)
+                                     : ldl_le_p(data + i));
+    }
+    if (ctx[CTX_LEFT] == 0) {           /* the interrupt comes at the end */
+        sdma_close_bd(s, c, ctx);
+        ctx[CTX_PC] = SSISH_ENTRY;
+    }
+}
+
+/*
+ * A DMA request line. While it is up, the channels that listen to it run. The
+ * device calls again if it still wants more, so the work per call is limited.
+ */
+static void sdma_request(void *opaque, int event, int level)
+{
+    Imx6SdmaState *s = opaque;
+
+    s->request[event] = level;
+    if (s->busy) {                      /* a transfer moved the line */
+        return;
+    }
+    s->busy = true;
+    for (int n = 0; n < TURN_BURSTS && s->request[event]; n++) {
+        uint32_t run = s->regs[CHNENBL_0 + event] & s->regs[DSPOVR] &
+                       (s->regs[STATSTOP] | s->regs[HOSTOVR]) & ~1u;
+
+        if (!run) {
+            break;
+        }
+        for (int c = 1; c < CHANNELS; c++) {
+            uint32_t pc = s->ram[c * CTX_WORDS + CTX_PC] & 0x3fff;
+
+            if ((run >> c & 1) && s->regs[CHNPRI_0 + c] &&
+                (pc == SSISH_ENTRY || pc == SSISH_RESUME)) {
+                sdma_ssish_burst(s, c);
+            }
+        }
+    }
+    s->busy = false;
+}
+
+static void sdma_start(Imx6SdmaState *s, uint32_t channels)
+{
+    for (int c = 1; c < CHANNELS; c++) {
+        uint32_t pc = s->ram[c * CTX_WORDS + CTX_PC] & 0x3fff;
+
+        if ((channels >> c & 1) &&
+            !((pc == SSISH_ENTRY || pc == SSISH_RESUME) && sdma_is_ssish(s))) {
+            qemu_log_mask(LOG_UNIMP, "sdma: channel %d started with a script "
+                          "at %u that is not modelled\n", c, pc);
+            s->ram[c * CTX_WORDS + CTX_PC] = 0;
+        }
+    }
+}
+
 static void sdma_reset(DeviceState *dev)
 {
     Imx6SdmaState *s = IMX6_SDMA(dev);
@@ -160,10 +364,7 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
         if (value & 1) {
             sdma_channel0(s);
         }
-        if (value & ~1u) {
-            qemu_log_mask(LOG_UNIMP, "sdma: start of channels 0x%08x\n",
-                          (uint32_t)value & ~1u);
-        }
+        sdma_start(s, value);
         break;
     case RESET_:
         if (value & 1) {                /* over at once; the RAM stays */
@@ -199,6 +400,7 @@ static void sdma_init(Object *obj)
     memory_region_init_io(&s->io, obj, &sdma_ops, s, "sdma", 0x4000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->io);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in(DEVICE(obj), sdma_request, EVENTS);
 }
 
 static void sdma_class_init(ObjectClass *oc, void *data)
