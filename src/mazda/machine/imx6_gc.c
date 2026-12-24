@@ -1,14 +1,14 @@
 /*
  * Vivante GPU cores of the i.MX6 Quad: host interface, address translation
- * and the command front end. The 2D engine is in imx6_gc2d.c.
+ * and the command front end. The 2D engine is in imx6_gc2d.c, the 3D engine
+ * in imx6_gc3d.c.
  *
  * There is no public manual. Sources: Freescale's GPL kernel driver
  * (drivers/mxc/gpu-viv, the same 4.6.9 series as in the CMU firmware) and the
  * register database of the etnaviv project (rnndb).
  *
- * Not modelled, and logged as such: the 3D engine of the GC2000 and the
- * vector graphics engine of the GC355. Their front ends run, so that events
- * and semaphores work, but a 3D draw command draws nothing.
+ * Not modelled, and logged as such: the vector graphics engine of the GC355.
+ * Its front end runs, so that the events of the kernel driver work.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,7 +18,9 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "exec/address-spaces.h"
 #include "exec/cpu-common.h"
+#include "exec/memory.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "imx6_gc.h"
@@ -139,6 +141,42 @@ bool gc_write(Imx6GcState *s, uint32_t addr, const void *buf, uint32_t len)
     return gc_access(s, addr, (uint8_t *)buf, len, true);
 }
 
+/*
+ * Host address of guest RAM, valid up to the end of the 4 KiB page. The last
+ * pages are remembered; gc_fe_run() forgets them, as the page table may change.
+ */
+uint8_t *gc_host(Imx6GcState *s, uint32_t addr, bool write)
+{
+    uint32_t page = addr >> 12;
+    struct GcPage *c = &s->page[write][page % ARRAY_SIZE(s->page[0])];
+
+    if (!c->host || c->page != page) {
+        hwaddr phys, xlat, len = 4096;
+        MemoryRegion *mr;
+
+        c->host = NULL;
+        if (!gc_translate(s, page << 12, &phys)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of unmapped 0x%08x\n",
+                          s->model, write ? "write" : "read", addr);
+            return NULL;
+        }
+        RCU_READ_LOCK_GUARD();
+        mr = address_space_translate(&address_space_memory, phys, &xlat, &len,
+                                     write, MEMTXATTRS_UNSPECIFIED);
+        if (!memory_region_is_ram(mr) || len < 4096) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: access to 0x%08x, which is "
+                          "not memory\n", s->model, addr);
+            return NULL;
+        }
+        if (write) {
+            memory_region_set_dirty(mr, xlat, 4096);
+        }
+        c->page = page;
+        c->host = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+    }
+    return c->host + (addr & 0xfff);
+}
+
 /* ---- events ---- */
 
 static void gc_update_irq(Imx6GcState *s)
@@ -159,6 +197,8 @@ static void gc_load_state(Imx6GcState *s, unsigned state, uint32_t value)
     state &= 0xffff;
     if (s->model == 0x320) {
         gc2d_write_state(s, state, value);
+    } else if (s->model == 0x2000) {
+        gc3d_write_state(s, state, value);
     } else {
         s->state[state] = value;
     }
@@ -190,6 +230,7 @@ static void gc_fe_run(void *opaque)
     Imx6GcState *s = opaque;
     uint32_t buf[1024 + 2];
 
+    memset(s->page, 0, sizeof(s->page));
     for (int n = 0; n < FE_SLICE && s->running; n++) {
         uint32_t cmd[4], at = s->fe_addr, h;
 
@@ -253,15 +294,16 @@ static void gc_fe_run(void *opaque)
             break;
         }
         case 5: /* DRAW_PRIMITIVES */
-        case 12: /* DRAW_INSTANCED */
-            qemu_log_mask(LOG_UNIMP, "gc%x: 3D draw 0x%08x 0x%08x 0x%08x "
-                          "0x%08x\n", s->model, h, cmd[1], cmd[2], cmd[3]);
             s->fe_addr = at + 16;
+            if (s->model == 0x2000) {
+                gc3d_draw(s, false, cmd[1], cmd[2], cmd[3], 0);
+            }
             break;
         case 6: /* DRAW_INDEXED_PRIMITIVES */
-            qemu_log_mask(LOG_UNIMP, "gc%x: 3D draw indexed, type %d, "
-                          "%d primitives\n", s->model, cmd[1], cmd[3]);
             s->fe_addr = at + 24;
+            if (s->model == 0x2000 && gc_read(s, at + 16, buf, 4)) {
+                gc3d_draw(s, true, cmd[1], cmd[2], cmd[3], le32_to_cpu(buf[0]));
+            }
             break;
         case 7: /* WAIT */
             s->fe_addr = at + 8;

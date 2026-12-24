@@ -25,15 +25,27 @@ struct Imx6GcState {
     uint32_t wait_addr;         /* the last WAIT, and how often in a row */
     uint32_t wait_count;
     uint32_t call_return;
+    struct GcPage {
+        uint32_t page;
+        uint8_t *host;
+    } page[2][64];              /* used by gc_host(): for reading, writing */
 };
 
 /* Translate and access memory as the GPU does; false: address not mapped */
 bool gc_read(Imx6GcState *s, uint32_t addr, void *buf, uint32_t len);
 bool gc_write(Imx6GcState *s, uint32_t addr, const void *buf, uint32_t len);
 
+/* The same without a copy, valid to the end of the 4 KiB page; or NULL */
+uint8_t *gc_host(Imx6GcState *s, uint32_t addr, bool write);
+
 /* The 2D engine of the GC320 (imx6_gc2d.c). rects: x,y pairs, 2 words each */
 void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,
                const uint32_t *data, unsigned ndata);
 void gc2d_write_state(Imx6GcState *s, unsigned state, uint32_t value);
+
+/* The 3D engine of the GC2000 (imx6_gc3d.c) */
+void gc3d_draw(Imx6GcState *s, bool indexed, unsigned type, uint32_t start,
+               uint32_t prims, uint32_t base);
+void gc3d_write_state(Imx6GcState *s, unsigned state, uint32_t value);
 
 #endif
