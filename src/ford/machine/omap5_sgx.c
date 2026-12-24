@@ -140,10 +140,20 @@ struct Omap5SgxState {
     uint32_t scenes_size;
 };
 
+/* Only RAM: page tables of the guest must not lead to registers. */
+static const MemTxAttrs ram_only = { .memory = 1 };
+
 static uint32_t ldl_phys_le(hwaddr a)
 {
-    return address_space_ldl_le(&address_space_memory, a,
-                                MEMTXATTRS_UNSPECIFIED, NULL);
+    uint32_t value;
+
+    if (address_space_read(&address_space_memory, a, ram_only, &value, 4) !=
+        MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sgx: 0x%08" HWADDR_PRIx " is not RAM\n",
+                      a);
+        return 0;
+    }
+    return le32_to_cpu(value);
 }
 
 /*
@@ -236,8 +246,11 @@ static void sgx_stl(Omap5SgxState *s, uint32_t va, uint32_t value)
         qemu_log_mask(LOG_GUEST_ERROR, "sgx: write of unmapped 0x%08x\n", va);
         return;
     }
-    address_space_stl_le(&address_space_memory, pa, value,
-                         MEMTXATTRS_UNSPECIFIED, NULL);
+    value = cpu_to_le32(value);
+    if (address_space_write(&address_space_memory, pa, ram_only, &value, 4) !=
+        MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sgx: 0x%08x is not RAM\n", pa);
+    }
 }
 
 /*

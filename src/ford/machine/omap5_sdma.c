@@ -24,7 +24,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap5SdmaState, OMAP5_SDMA)
 #define SDMA_CHANNELS 32
 #define SDMA_REQUESTS 128
 #define SDMA_LINES    4
-#define SDMA_BUDGET   (4 * 1024 * 1024)   /* bytes per timer run */
+#define SDMA_BUDGET   65536               /* elements per timer run */
+#define SDMA_PAUSE_NS (250 * SCALE_US)    /* before it goes on: 1 GB/s */
 
 /* channel registers, offsets from 0x80 + channel * 0x60 */
 enum {
@@ -33,6 +34,10 @@ enum {
     C_CSFI = 0x28, C_CDEI = 0x2c, C_CDFI = 0x30, C_CSAC = 0x34, C_CDAC = 0x38,
     C_CCEN = 0x3c, C_CCFN = 0x40, C_COLOR = 0x44, C_SIZE = 0x60,
 };
+
+#define CEN_MASK      0x00ffffffu
+#define CFN_MASK      0x0000ffffu
+#define TYPE_RESERVED 3                   /* in CSDP: 0..2 are 1, 2, 4 bytes */
 
 #define CCR_FS        (1u << 5)
 #define CCR_ENABLE    (1u << 7)
@@ -53,6 +58,7 @@ typedef struct SdmaChannel {
     uint32_t regs[C_SIZE / 4];
     uint32_t src, dst;              /* current addresses */
     uint32_t element, frame;        /* transferred so far */
+    uint64_t burst;                 /* elements left of the last request */
     bool ended;                     /* CCFN still tells the end of a block */
 } SdmaChannel;
 
@@ -68,9 +74,9 @@ struct Omap5SdmaState {
 
 #define CH(c, r) ((c)->regs[(r) / 4])
 
-static void sdma_schedule(Omap5SdmaState *s)
+static void sdma_schedule(Omap5SdmaState *s, int ns)
 {
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
 }
 
 static void sdma_update(Omap5SdmaState *s)
@@ -102,7 +108,12 @@ static void sdma_start(SdmaChannel *c)
 {
     c->src = CH(c, C_CSSA);
     c->dst = CH(c, C_CDSA);
-    c->element = c->frame = 0;
+    c->element = c->frame = c->burst = 0;
+}
+
+static unsigned sdma_type(SdmaChannel *c)
+{
+    return CH(c, C_CSDP) & 3;
 }
 
 /* Address of the element after this one, for an addressing mode of CCR. */
@@ -126,10 +137,11 @@ static bool sdma_element(Omap5SdmaState *s, int n)
 {
     SdmaChannel *c = &s->ch[n];
     uint32_t ccr = CH(c, C_CCR);
-    unsigned size = 1 << (CH(c, C_CSDP) & 3);
+    unsigned size = 1 << sdma_type(c);
     uint32_t value = 0;
     bool frame_end;
 
+    assert(size <= sizeof(value));
     if (ccr & CCR_CONST_FILL) {
         value = CH(c, C_COLOR);
     } else {
@@ -161,7 +173,7 @@ static bool sdma_element(Omap5SdmaState *s, int n)
 }
 
 /* Elements that one request stands for. */
-static uint32_t sdma_burst(SdmaChannel *c)
+static uint64_t sdma_burst(SdmaChannel *c)
 {
     uint32_t ccr = CH(c, C_CCR);
 
@@ -171,16 +183,20 @@ static uint32_t sdma_burst(SdmaChannel *c)
     case CCR_FS:
         return CH(c, C_CEN);
     case CCR_BS:
-        return CH(c, C_CEN) * CH(c, C_CFN);
+        return (uint64_t)CH(c, C_CEN) * CH(c, C_CFN);
     default:                                /* packet: size in the frame index */
         return (ccr & CCR_SRC_SYNC ? CH(c, C_CSFI) : CH(c, C_CDFI)) & 0xffff;
     }
 }
 
+/*
+ * A run ends after SDMA_BUDGET elements, also in the middle of a burst: the
+ * emulator does nothing else meanwhile.
+ */
 static void sdma_run(void *opaque)
 {
     Omap5SdmaState *s = opaque;
-    int64_t budget = SDMA_BUDGET;
+    int budget = SDMA_BUDGET;
     bool again = false;
 
     for (int n = 0; n < SDMA_CHANNELS; n++) {
@@ -188,27 +204,35 @@ static void sdma_run(void *opaque)
 
         while (CH(c, C_CCR) & CCR_ENABLE) {
             int sync = sdma_sync(c);
-            uint32_t burst;
-            bool more = true;
+            bool more = CH(c, C_CEN) && CH(c, C_CFN);
 
-            if (sync && !s->request[sync]) {
+            if (sync && !c->burst && !s->request[sync]) {
                 break;
             }
             if (budget <= 0) {
                 again = true;
                 break;
             }
-            burst = MAX(sync ? sdma_burst(c) : CH(c, C_CEN), 1);
-            budget -= (int64_t)burst << (CH(c, C_CSDP) & 3);
-            if (!CH(c, C_CEN) || !CH(c, C_CFN)) {
-                more = false;
+            if (sdma_type(c) == TYPE_RESERVED) {
+                qemu_log_mask(LOG_GUEST_ERROR, "sdma: channel %d has the "
+                              "reserved data type 3 and is stopped\n", n);
+                CH(c, C_CCR) &= ~CCR_ENABLE;
+                break;
             }
-            for (uint32_t i = 0; i < burst && more; i++) {
-                more = sdma_element(s, n);
+            if (!c->burst) {
+                c->burst = MAX(sync ? sdma_burst(c) : CH(c, C_CEN), 1);
             }
+            do {
+                more = more && sdma_element(s, n);
+                budget--;
+                /* an element may reach registers, also those of its channel */
+            } while (more && c->burst && --c->burst && budget > 0 &&
+                     (CH(c, C_CCR) & CCR_ENABLE) &&
+                     sdma_type(c) != TYPE_RESERVED);
             if (!more) {
                 uint32_t link = CH(c, C_CLNK);
 
+                c->burst = 0;
                 CH(c, C_CCR) &= ~CCR_ENABLE;
                 if (link & CLNK_ENABLE) {
                     SdmaChannel *next = &s->ch[link & 0x1f];
@@ -222,7 +246,7 @@ static void sdma_run(void *opaque)
     }
     sdma_update(s);
     if (again) {
-        sdma_schedule(s);
+        sdma_schedule(s, SDMA_PAUSE_NS);
     }
 }
 
@@ -232,8 +256,22 @@ static void sdma_request(void *opaque, int line, int level)
 
     s->request[line] = level;
     if (level) {
-        sdma_schedule(s);
+        sdma_schedule(s, 0);
     }
+}
+
+/* The request lines are the peripherals', which hold them as they want. */
+static void sdma_reset(DeviceState *dev)
+{
+    Omap5SdmaState *s = OMAP5_SDMA(dev);
+
+    timer_del(s->timer);
+    memset(s->ch, 0, sizeof(s->ch));
+    memset(s->status, 0, sizeof(s->status));
+    memset(s->enable, 0, sizeof(s->enable));
+    s->sysconfig = 0;
+    s->gcr = 0x00010010;
+    sdma_update(s);
 }
 
 static uint64_t sdma_read(void *opaque, hwaddr offset, unsigned size)
@@ -305,7 +343,7 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
             if (value & ~CH(c, C_CCR) & CCR_ENABLE) {
                 sdma_start(c);
                 c->ended = false;
-                sdma_schedule(s);
+                sdma_schedule(s, 0);
             }
             CH(c, C_CCR) = value & ~(CCR_RD_ACTIVE | CCR_WR_ACTIVE);
             break;
@@ -313,6 +351,12 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
             CH(c, C_CSR) &= ~value;
             break;
         case C_CSAC ... C_CCFN:
+            break;
+        case C_CEN:
+            CH(c, C_CEN) = value & CEN_MASK;
+            break;
+        case C_CFN:
+            CH(c, C_CFN) = value & CFN_MASK;
             break;
         default:
             c->regs[offset / 4] = value;
@@ -329,7 +373,7 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 0x2c:
         if (value & 2) {
-            device_cold_reset(DEVICE(s));
+            sdma_reset(DEVICE(s));
         }
         s->sysconfig = value & ~2;
         break;
@@ -344,12 +388,12 @@ static const MemoryRegionOps sdma_ops = {
     .read = sdma_read,
     .write = sdma_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 static int sdma_post_load(void *opaque, int version_id)
 {
-    sdma_schedule(OMAP5_SDMA(opaque));
+    sdma_schedule(OMAP5_SDMA(opaque), 0);
     return 0;
 }
 
@@ -363,6 +407,7 @@ static const VMStateDescription sdma_channel_vmstate = {
         VMSTATE_UINT32(dst, SdmaChannel),
         VMSTATE_UINT32(element, SdmaChannel),
         VMSTATE_UINT32(frame, SdmaChannel),
+        VMSTATE_UINT64(burst, SdmaChannel),
         VMSTATE_BOOL(ended, SdmaChannel),
         VMSTATE_END_OF_LIST()
     }
@@ -384,17 +429,6 @@ static const VMStateDescription sdma_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void sdma_reset(DeviceState *dev)
-{
-    Omap5SdmaState *s = OMAP5_SDMA(dev);
-
-    memset(s->ch, 0, sizeof(s->ch));
-    memset(s->status, 0, sizeof(s->status));
-    memset(s->enable, 0, sizeof(s->enable));
-    s->sysconfig = 0;
-    s->gcr = 0x00010010;
-}
 
 static void sdma_init(Object *obj)
 {

@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "exec/address-spaces.h"
@@ -31,6 +32,8 @@
 #define DMM_PAT_CTRL          0x508
 #define DMM_PAT_DATA          0x50c
 #define DMM_PAT_AREAS         4
+#define IRQ_DONE              0x3       /* descriptor and page list */
+#define IRQ_ERR_INV_DSC       0x4
 
 #define DMM_PAGE_VIEW_SIZE    0x08000000
 #define DMM_TILED_SIZE        0x18000000    /* 8, 16 and 32-bit views */
@@ -39,6 +42,14 @@
 #define LUT_PAGE_VIEW         (LUT_WIDTH * 128)
 #define SLOT_SHIFT            12
 #define LUT_SLOTS             (LUT_WIDTH * 256)
+/*
+ * What one start of an engine may do. The guest waits meanwhile, and so does
+ * the whole emulator; the firmware fills one area at a time.
+ */
+#define REFILL_MAX_LINKS      1024
+#define REFILL_MAX_SLOTS      (2 * LUT_SLOTS)
+/* The DMM sits in front of the memory controllers: it leads nowhere else. */
+#define DRAM_BASE             0x80000000u
 
 #define TYPE_OMAP5_TILER_IOMMU "omap5-tiler-iommu"
 
@@ -53,31 +64,40 @@ struct Omap5DmmState {
     uint32_t lut[LUT_SLOTS];            /* physical page, 0: not filled */
 };
 
-/* Copy the page list of one area into the lookup table. */
-static void dmm_fill(Omap5DmmState *s, uint32_t area, uint32_t data)
+/* Copy the page list of one area into the lookup table; returns its length. */
+static unsigned dmm_fill(Omap5DmmState *s, uint32_t area, uint32_t data)
 {
     unsigned x0 = area & 0xff, y0 = (area >> 8) & 0xff;
     unsigned x1 = (area >> 16) & 0xff, y1 = (area >> 24) & 0xff;
 
     qemu_log_mask(LOG_UNIMP, "dmm: fill (%u,%u)-(%u,%u) from 0x%08x\n",
                   x0, y0, x1, y1, data);
+    if (x1 < x0 || y1 < y0) {
+        return 0;
+    }
     for (unsigned y = y0; y <= y1; y++) {
-        for (unsigned x = x0; x <= x1; x++, data += 4) {
-            unsigned slot = y * LUT_WIDTH + x;
+        uint32_t *slot = &s->lut[y * LUT_WIDTH + x0];
+        unsigned n = x1 - x0 + 1;
 
-            if (slot < LUT_SLOTS) {
-                s->lut[slot] = address_space_ldl_le(&address_space_memory,
-                                   data, MEMTXATTRS_UNSPECIFIED, NULL) &
-                               ~((1u << SLOT_SHIFT) - 1);
+        address_space_read(&address_space_memory, data, MEMTXATTRS_UNSPECIFIED,
+                           slot, n * 4);
+        data += n * 4;
+        for (unsigned i = 0; i < n; i++) {
+            slot[i] = le32_to_cpu(slot[i]) & ~((1u << SLOT_SHIFT) - 1);
+            if (slot[i] && slot[i] < DRAM_BASE) {
+                qemu_log_mask(LOG_GUEST_ERROR, "dmm: slot (%u,%u) leads to "
+                              "0x%08x, which is not memory\n", x0 + i, y,
+                              slot[i]);
+                slot[i] = 0;
             }
         }
     }
+    return (x1 - x0 + 1) * (y1 - y0 + 1);
 }
 
-static void dmm_refill(Omap5DmmState *s, int engine)
+/* Drop the translations that the CPUs have cached. */
+static void dmm_flush(Omap5DmmState *s)
 {
-    hwaddr base = engine * 0x10;
-    uint32_t next = s->regs[(DMM_PAT_DESCR + base) / 4];
     IOMMUTLBEvent event = {
         .type = IOMMU_NOTIFIER_UNMAP,
         .entry = {
@@ -87,20 +107,35 @@ static void dmm_refill(Omap5DmmState *s, int engine)
         },
     };
 
-    dmm_fill(s, s->regs[(DMM_PAT_AREA + base) / 4],
-             s->regs[(DMM_PAT_DATA + base) / 4]);
-    for (int links = 0; next && links < 1024; links++) {
+    memory_region_notify_iommu(&s->view, 0, event);
+}
+
+static void dmm_refill(Omap5DmmState *s, int engine)
+{
+    hwaddr base = engine * 0x10;
+    uint32_t next = s->regs[(DMM_PAT_DESCR + base) / 4];
+    uint32_t status = IRQ_DONE;
+    unsigned slots, links = 0;
+
+    slots = dmm_fill(s, s->regs[(DMM_PAT_AREA + base) / 4],
+                     s->regs[(DMM_PAT_DATA + base) / 4]);
+    while (next) {
         uint32_t descr[4];              /* next, area, ctrl, data */
 
+        if (links++ == REFILL_MAX_LINKS || slots > REFILL_MAX_SLOTS) {
+            qemu_log_mask(LOG_GUEST_ERROR, "dmm: endless chain of descriptors, "
+                          "stopped at 0x%08x\n", next);
+            status = IRQ_ERR_INV_DSC;
+            break;
+        }
         address_space_read(&address_space_memory, next, MEMTXATTRS_UNSPECIFIED,
                            descr, sizeof(descr));
-        dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
+        slots += dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
         next = le32_to_cpu(descr[0]);
     }
-    /* drop the translations the CPUs have cached */
-    memory_region_notify_iommu(&s->view, 0, event);
-    /* the refill finishes at once: descriptor and list filled */
-    s->regs[DMM_PAT_IRQSTATUS_RAW / 4] |= 3u << (engine * 8);
+    dmm_flush(s);
+    /* the refill finishes at once */
+    s->regs[DMM_PAT_IRQSTATUS_RAW / 4] |= status << (engine * 8);
 }
 
 static uint64_t dmm_read(void *opaque, hwaddr offset, unsigned size)
@@ -228,6 +263,7 @@ static void dmm_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->lut, 0, sizeof(s->lut));
+    dmm_flush(s);
 }
 
 static void dmm_init(Object *obj)
