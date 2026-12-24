@@ -158,7 +158,9 @@ the player's own pause of about 720 frames between two repeats, and each of 50
 taps had its effect. (With `ICOUNT=2`, processors of a quarter of the speed, 5 of
 50 had none.) The price is time: the guest runs at about 0.3 to 0.45 of real
 time, the start to the first page takes five to seven minutes, and the sound is
-only right in the file.
+only right in the file. It also helps on a host that is far too busy: at a load
+of 30 to 50, one first start in real time had no picture after 8 minutes; one
+with the counted clock showed the home page after 18.
 
 `accessory-phone` shows what the stock software does with a telephone that knows
 Android's accessory mode: it asks for the protocol, names itself, starts the
