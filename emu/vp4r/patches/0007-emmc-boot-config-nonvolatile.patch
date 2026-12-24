@@ -1,0 +1,80 @@
+sd: keep the eMMC's boot partition setting
+
+BOOT_PARTITION_ENABLE and BOOT_ACK in EXT_CSD are non-volatile on a real part.
+QEMU sets them back to the property at every reset, so a guest that installs a
+boot loader and enables the boot area loses the setting. "nv-file" keeps it
+between runs of QEMU.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -144,6 +144,7 @@
+     uint8_t *ahead;
+     uint64_t ahead_base;
+     uint8_t boot_config;
++    char *nv_file;          /* keeps boot_config between runs, optional */
+ 
+     const SDProto *proto;
+ 
+@@ -1148,6 +1149,28 @@
+     EXT_CSD_ACCESS_MODE_WRITE_BYTE  = 3
+ };
+ 
++/*
++ * BOOT_ACK and BOOT_PARTITION_ENABLE are non-volatile: they survive a reset
++ * and, with an "nv-file", the end of QEMU. PARTITION_ACCESS is not.
++ */
++#define EXT_CSD_PART_CONFIG_NV_MASK 0x78
++
++static void emmc_store_boot_config(SDState *sd, uint8_t value)
++{
++    value &= EXT_CSD_PART_CONFIG_NV_MASK;
++    if (value == sd->boot_config) {
++        return;
++    }
++    sd->boot_config = value;
++    if (sd->nv_file) {
++        g_autoptr(GError) err = NULL;
++
++        if (!g_file_set_contents(sd->nv_file, (char *)&value, 1, &err)) {
++            warn_report("eMMC boot setting not saved: %s", err->message);
++        }
++    }
++}
++
+ static void emmc_function_switch(SDState *sd, uint32_t arg)
+ {
+     uint8_t access = extract32(arg, 24, 2);
+@@ -1180,6 +1203,9 @@
+ 
+     trace_sdcard_ext_csd_update(index, sd->ext_csd[index], b);
+     sd->ext_csd[index] = b;
++    if (index == EXT_CSD_PART_CONFIG) {
++        emmc_store_boot_config(sd, b);
++    }
+ }
+ 
+ static void sd_function_switch(SDState *sd, uint32_t arg)
+@@ -2849,6 +2875,15 @@
+     SDState *sd = SDMMC_COMMON(dev);
+ 
+     sd->spec_version = SD_PHY_SPECv3_01_VERS; /* Actually v4.3 */
++    if (sd->nv_file) {
++        g_autofree char *data = NULL;
++        gsize length;
++
++        if (g_file_get_contents(sd->nv_file, &data, &length, NULL) &&
++            length == 1) {
++            sd->boot_config = data[0] & EXT_CSD_PART_CONFIG_NV_MASK;
++        }
++    }
+ 
+     sd_realize(dev, errp);
+ }
+@@ -2865,6 +2900,7 @@
+ static const Property emmc_properties[] = {
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
++    DEFINE_PROP_STRING("nv-file", SDState, nv_file),
+ };
+ 
+ static void sdmmc_common_class_init(ObjectClass *klass, void *data)

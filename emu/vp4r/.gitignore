@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# firmware, logs and anything else that comes from a radio
+firmware/
+scratch/
+*.img
+*.ifs
+die-id

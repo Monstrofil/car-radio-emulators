@@ -1,0 +1,81 @@
+icount: CPUs take short turns
+
+Only with -icount and more than one CPU.
+
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -177,8 +177,20 @@
+  * elsewhere.
+  */
+ 
++/*
++ * With -icount, the turn of one CPU (in instructions) while the others stand
++ * still. Without a limit it lasts until the next timer. A CPU that is interrupted
++ * by a timer or by the main loop goes on with its turn afterwards; else another
++ * one could have several in a row. QNX's idle loop calls itself again, each time
++ * 128 bytes deeper, until the other CPU has taken a thread that became ready:
++ * nanoseconds on hardware, but turns of 10000 instructions overflowed its stack
++ * of 8 KiB.
++ */
++#define RR_MAX_TURN 2000
++
+ static void *rr_cpu_thread_fn(void *arg)
+ {
++    int64_t turn = 0;           /* instructions that 'cpu' did in its turn */
+     Notifier force_rcu;
+     CPUState *cpu = arg;
+ 
+@@ -256,11 +268,16 @@
+ 
+                 bql_unlock();
+                 if (icount_enabled()) {
+-                    icount_prepare_for_run(cpu, cpu_budget);
+-                }
+-                r = tcg_cpu_exec(cpu);
+-                if (icount_enabled()) {
++                    int64_t before = icount_get_raw();
++
++                    /* less if a timer is due before */
++                    icount_prepare_for_run(cpu, CPU_NEXT(first_cpu) ?
++                                           RR_MAX_TURN - turn : cpu_budget);
++                    r = tcg_cpu_exec(cpu);
+                     icount_process_data(cpu);
++                    turn += icount_get_raw() - before;
++                } else {
++                    r = tcg_cpu_exec(cpu);
+                 }
+                 bql_lock();
+ 
+@@ -272,15 +289,20 @@
+                     cpu_exec_step_atomic(cpu);
+                     bql_lock();
+                     break;
++                } else if (r == EXCP_INTERRUPT && icount_enabled() &&
++                           CPU_NEXT(first_cpu) && turn < RR_MAX_TURN) {
++                    break;
+                 }
+             } else if (cpu->stop) {
+                 if (cpu->unplug) {
+                     cpu = CPU_NEXT(cpu);
++                    turn = 0;
+                 }
+                 break;
+             }
+ 
+             cpu = CPU_NEXT(cpu);
++            turn = 0;
+         } /* while (cpu && !cpu->exit_request).. */
+ 
+         /* Does not need a memory barrier because a spurious wakeup is okay.  */
+@@ -290,6 +312,11 @@
+             qatomic_set_mb(&cpu->exit_request, 0);
+         }
+ 
++        if (cpu && turn >= RR_MAX_TURN) {
++            cpu = CPU_NEXT(cpu);
++            turn = 0;
++        }
++
+         if (icount_enabled() && all_cpu_threads_idle()) {
+             /*
+              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock

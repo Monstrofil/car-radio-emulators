@@ -1,0 +1,1550 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""What a guest must not be able to do to the emulator: hang it, end it, or make
+it grow without a limit; and what a reset has to reset.
+
+Runs the machines without any firmware, and mostly without a CPU (-accel
+qtest): all data and programs here are made up.
+Usage: ./vp4r-vm check [NAME...]
+"""
+import json
+import os
+import random
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "guest"))
+sys.dont_write_bytecode = True
+
+QEMU = os.environ.get("VP4R_QEMU", "qemu-system-arm")
+RAM = 0x80000000
+MIB = 1 << 20
+
+
+class Hang(Exception):
+    pass
+
+
+class Machine:
+    """QEMU under qtest. An access or a monitor command that takes longer than
+    `patience` seconds counts as a hang."""
+    patience = 10
+
+    def __init__(self, name, *options, program=None, kernel=True):
+        """With a program (for the vp4r's first Cortex-A15) the CPUs run."""
+        self.directory = tempfile.TemporaryDirectory()
+        path = self.directory.name
+        listeners = {}
+        for link in ("qtest", "qmp", "rh850"):
+            listeners[link] = socket.socket(socket.AF_UNIX)
+            listeners[link].bind("%s/%s" % (path, link))
+            listeners[link].listen(1)
+            listeners[link].settimeout(60)
+        if name == "vp4r":              # boot image: branch, header, program
+            with open(path + "/ifs", "wb") as f:
+                f.write((struct.pack("<3I", 0xea00003e, 0, 0x00ff7eeb)
+                         .ljust(0x100, b"\0") + (program or b""))
+                        .ljust(0x1000, b"\0"))
+            if kernel:
+                options += ("-kernel", path + "/ifs")
+            options += ("-machine", "rh850=spi",
+                        "-chardev", "socket,id=spi,path=%s/rh850" % path)
+        self.log = open(path + "/log", "w+")
+        self.process = subprocess.Popen(
+            [QEMU, "-M", name, "-accel", "tcg" if program else "qtest",
+             "-display", "none",
+             "-nic", "none", "-qtest", "unix:%s/qtest" % path,
+             "-qmp", "unix:%s/qmp" % path, *options],
+            stdout=self.log, stderr=self.log)
+        try:
+            if name == "vp4r":
+                self.rh850 = listeners["rh850"].accept()[0]
+            self.qtest = listeners["qtest"].accept()[0]
+            self.monitor = listeners["qmp"].accept()[0]
+        except TimeoutError:
+            self.close()
+            sys.exit("QEMU did not start: " + self.output()[-500:])
+        self.lines = self.monitor.makefile("rw")
+        self.lines.readline()
+        self.qmp("qmp_capabilities")
+        self.raised = set()             # interrupt lines into the GIC
+        self.commands("irq_intercept_in /machine/mpcore")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+    def output(self):
+        with open(self.directory.name + "/log", errors="replace") as f:
+            return f.read()
+
+    def qmp(self, command, **arguments):
+        self.monitor.settimeout(self.patience)
+        self.lines.write(json.dumps({"execute": command,
+                                     "arguments": arguments}) + "\n")
+        self.lines.flush()
+        while True:
+            try:
+                reply = json.loads(self.lines.readline())
+            except TimeoutError:
+                raise Hang("the monitor does not answer: %s" % command)
+            if "return" in reply or "error" in reply:
+                return reply
+
+    def commands(self, *lines):
+        """Send them all, then take the answers; return the last one."""
+        self.qtest.settimeout(self.patience)
+        reply, answers = b"", []
+        try:
+            self.qtest.sendall("".join(line + "\n" for line in lines).encode())
+            while len(answers) < len(lines):
+                data = self.qtest.recv(65536)
+                assert data, "QEMU ended (%s) at: %s" % (self.process.wait(),
+                                                         lines[0][:60])
+                *full, reply = (reply + data).split(b"\n")
+                for line in full:
+                    if line.startswith(b"IRQ"):
+                        _, action, number = line.split()
+                        (self.raised.add if action == b"raise"
+                         else self.raised.discard)(int(number))
+                    else:
+                        answers.append(line)
+        except TimeoutError:
+            raise Hang("no end of: " + lines[0][:60])
+        assert answers[-1].startswith(b"OK"), answers[-1][:80]
+        return answers[-1][3:].decode()
+
+    def write(self, address, value):
+        self.commands("writel 0x%x 0x%x" % (address, value & 0xffffffff))
+
+    def read(self, address):
+        return int(self.commands("readl 0x%x" % address), 16)
+
+    def store(self, address, data):
+        self.commands("write 0x%x 0x%x 0x%s" % (address, len(data), data.hex()))
+
+    def load(self, address, size):
+        return bytes.fromhex(self.commands("read 0x%x 0x%x"
+                                           % (address, size))[2:])
+
+    def step(self, ns=1000000):
+        self.commands("clock_step %d" % ns)
+
+    def reset(self):
+        self.qmp("system_reset")
+        time.sleep(0.3)
+        self.qmp("query-status")
+
+    def memory(self):
+        """MiB of host memory in use"""
+        with open("/proc/%d/statm" % self.process.pid) as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") // MIB
+
+    def interrupt(self, spi):
+        self.commands("clock_step 1")
+        return spi in self.raised
+
+
+def wait_for(what, condition, seconds=10):
+    end = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > end:
+            raise AssertionError("does not come: " + what)
+        time.sleep(0.01)
+
+
+def equal(what, value, expected):
+    assert value == expected, "%s: 0x%x, expected 0x%x" % (what, value, expected)
+
+
+# ---------------------------------------------------------------------- DMM
+
+DMM, VIEW = 0x4e000000, 0x78000000
+
+
+def refill(m, area, data, descriptor=0):
+    m.write(DMM + 0x500, descriptor)
+    m.write(DMM + 0x504, area)
+    m.write(DMM + 0x50c, data)
+    m.write(DMM + 0x508, 1)
+
+
+def test_dmm_view_of_itself():
+    """a page slot that leads back into the page view"""
+    with Machine("subaru-gen3") as m:
+        m.write(RAM + 0x1000, VIEW)
+        refill(m, 0, RAM + 0x1000)
+        equal("slot to itself", m.read(VIEW), 0)
+
+
+def test_dmm_view_of_registers():
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<2I", 0x48032000, RAM + 0x5000))
+        refill(m, 0x00010000, RAM + 0x1000)
+        m.write(RAM + 0x5004, 0x12345678)
+        equal("slot to RAM", m.read(VIEW + 0x1004), 0x12345678)
+        m.write(VIEW + 0x40, 0x55)
+        equal("register behind a slot", m.read(0x48032040), 0)
+
+
+def test_dmm_endless_chain():
+    """a descriptor that is its own successor"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0x7fff0000, 0,
+                                          RAM + 0x100000))
+        start = time.monotonic()
+        refill(m, 0x7fff0000, RAM + 0x100000, RAM + 0x1000)
+        took = time.monotonic() - start
+        assert took < 0.2, "one register write took %.2f s" % took
+        m.qmp("query-status")
+        m.write(RAM + 0x2000, RAM + 0x5000)     # a new refill replaces it
+        m.write(RAM + 0x5000, 0xcafe)
+        refill(m, 0, RAM + 0x2000)
+        time.sleep(0.2)
+        equal("after a new refill", m.read(VIEW), 0xcafe)
+
+
+def test_dmm_chain():
+    """two linked refills"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x00010001, 0,
+                                          RAM + 0x2004))
+        m.store(RAM + 0x2000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
+        m.write(RAM + 0x6000, 0xbeef)
+        refill(m, 0, RAM + 0x2000, RAM + 0x1000)
+        equal("status", m.read(DMM + 0x480), 3)
+        equal("second area", m.read(VIEW + 0x1000), 0xbeef)
+
+
+# ------------------------------------------------------------------ sandbox
+
+def test_sandbox():
+    """What vp4r-vm puts QEMU in. The files are opened, never written."""
+    for path in "/proc/sys/kernel/core_pattern", "/proc/sys/vm/drop_caches", \
+            "/proc/sysrq-trigger", "/proc/self/oom_score_adj":
+        try:
+            os.close(os.open(path, os.O_WRONLY))
+        except OSError:
+            continue
+        raise AssertionError(path + " can be written")
+    result = subprocess.run(["unshare", "-U", "true"], capture_output=True)
+    assert result.returncode, "a nested user namespace"
+    with open("/proc/self/status") as f:
+        status = dict(line.split(":", 1) for line in f)
+    equal("capabilities", int(status["CapEff"], 16) | int(status["CapBnd"], 16), 0)
+    with open("/proc/net/dev") as f:
+        equal("network interfaces", len(f.readlines()) - 2, 1)      # lo
+    with open("/proc/1/environ", "rb") as f:    # bubblewrap itself
+        assert not f.read(), "the caller's environment is in sight"
+
+
+# --------------------------------------------------------------------- EDMA
+
+EDMA, EDMA_SPI = 0x43300000, 49
+
+
+def param(m, channel, options, source, a, b, destination, source_b=0,
+          destination_b=0, link=0xffff, reload=0, c=1):
+    m.store(EDMA + 0x4000 + 32 * channel, struct.pack(
+        "<IIHHIhhHHhhI", options, source, a, b, destination, source_b,
+        destination_b, link, reload, 0, 0, c))
+
+
+def test_edma_copy():
+    """copies that fit one turn of the main loop, and one that does not"""
+    with Machine("subaru-gen3") as m:
+        data = os.urandom(4096)
+        m.store(RAM + 0x10000, data)
+        param(m, 3, 1 << 2 | 1 << 20 | 3 << 12, RAM + 0x10000, 16, 256,
+              RAM + 0x20000, 16, 16)
+        m.write(EDMA + 0x1010, 1 << 3)
+        equal("small copy is done at once", m.read(EDMA + 0x1068), 1 << 3)
+        assert m.load(RAM + 0x20000, 4096) == data, "small copy differs"
+        entry = EDMA + 0x4000 + 32 * 7          # as the sound driver writes it
+        m.write(entry, 1 << 2 | 1 << 20 | 7 << 12)
+        m.write(entry + 4, RAM + 0x10000)
+        m.write(entry + 12, RAM + 0x28000)
+        for offset, value in ((8, 16), (10, 256), (16, 16), (18, 16),
+                              (22, 0), (20, 0xffff), (28, 1)):
+            m.commands("writew 0x%x %d" % (entry + offset, value))
+        equal("counts written by halves", m.read(entry + 8), 256 << 16 | 16)
+        m.write(EDMA + 0x1010, 1 << 7)
+        assert m.load(RAM + 0x28000, 4096) == data, "copy set up by halves differs"
+        big = os.urandom(16 * MIB)
+        for i in range(0, len(big), MIB):
+            m.store(RAM + 0x1000000 + i, big[i:i + MIB])
+        param(m, 40, 1 << 2, RAM + 0x1000000, 4096, 4096,
+              RAM + 0x8000000, 4096, 4096, c=3)
+        param(m, 5, 1 << 20 | 5 << 12, RAM + 0x10000, 64, 1, RAM + 0x30000)
+        m.write(EDMA + 0x1014, 1 << 8)
+        m.write(EDMA + 0x1010, 1 << 5)          # may have to wait for it
+        for _ in range(500):
+            if m.read(EDMA + 0x1068) >> 5 & 1:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("the waiting copy does not come")
+        assert m.load(RAM + 0x30000, 64) == data[:64], "waiting copy differs"
+        for i in range(0, len(big), MIB):
+            assert m.load(RAM + 0x8000000 + i, MIB) == big[i:i + MIB], \
+                "large copy differs at %d MiB" % (i // MIB)
+        equal("frames left", m.read(EDMA + 0x4000 + 32 * 40 + 28), 2)
+        equal("source, at the frame's start again",
+              m.read(EDMA + 0x4000 + 32 * 40 + 4), RAM + 0x1000000)
+
+
+def test_edma_stops_with_the_machine():
+    """After the monitor's `stop` nothing of the machine goes on"""
+    page, pages, target = 4096, 0xffff, RAM + 0x10000000
+    with Machine("subaru-gen3") as m:
+        m.store(RAM, b"\xaa" * page)
+        param(m, 3, 1 << 2 | 1 << 20 | 3 << 12, RAM, page, pages, target,
+              0, page)
+
+        def copied():
+            low, high = 0, pages            # the first page without the pattern
+            while low < high:
+                middle = (low + high) // 2
+                if m.read(target + middle * page) == 0xaaaaaaaa:
+                    low = middle + 1
+                else:
+                    high = middle
+            return low
+        m.write(EDMA + 0x1010, 1 << 3)
+        m.qmp("stop")
+        before = copied()
+        assert before < pages, "the copy ended too early for this test"
+        time.sleep(0.5)
+        equal("pages copied while the machine stood still", copied() - before, 0)
+        m.qmp("cont")
+        for _ in range(1000):
+            if m.read(EDMA + 0x1068) >> 3 & 1:
+                break
+            time.sleep(0.01)
+        equal("pages copied in the end", copied(), pages)
+
+
+def test_edma_huge():
+    """64 transfers of 4 GiB, started by two register writes"""
+    with Machine("subaru-gen3") as m:
+        for size in (0xffff, 1):
+            for channel in range(64):
+                param(m, channel, 1 << 2, RAM, size, 0xffff, RAM + 0x100000)
+            start = time.monotonic()
+            m.write(EDMA + 0x1010, 0xffffffff)
+            m.write(EDMA + 0x1014, 0xffffffff)
+            m.qmp("query-status")
+            took = time.monotonic() - start
+            assert took < 0.5, "%d-byte pieces: the emulator stood still for " \
+                "%.1f s" % (size, took)
+            m.reset()
+            equal("parameters after a reset", m.read(EDMA + 0x4008), 0)
+
+
+def test_edma_starts_refills():
+    """65,535 full refills of the page table, each started by 16 bytes"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x7fff0000, 1,
+                                          RAM + 0x100000))
+        param(m, 3, 1 << 2, RAM + 0x1000, 16, 0xffff, DMM + 0x500)
+        start = time.monotonic()
+        m.write(EDMA + 0x1010, 1 << 3)
+        for _ in range(20):
+            m.qmp("query-status")
+        took = time.monotonic() - start
+        assert took < 1, "the emulator stood still for %.1f s" % took
+
+
+def test_edma_starts_card_commands():
+    """65,535 reads of 64 KiB from the card, each started by 12 bytes"""
+    with tempfile.NamedTemporaryFile() as image:
+        image.truncate(64 * MIB)
+        with Machine("subaru-gen3", "-drive",
+                     "if=sd,index=1,format=raw,file=" + image.name) as m:
+            sd_command(m, 7, sd_identify(m))
+            sd_command(m, 16, 512)
+            m.store(RAM + 0x1000, struct.pack("<HHI", 0x23, 0, RAM + 0x100000))
+            m.write(MMC1 + 0x228, 0x10)
+            m.write(MMC1 + 0x258, RAM + 0x1000)
+            m.store(RAM + 0x2000, struct.pack(
+                "<3I", 128 << 16 | 512, 0, 18 << 24 | 1 << 21 | 2 << 16 | 0x37))
+            param(m, 3, 1 << 2, RAM + 0x2000, 12, 0xffff, MMC1 + 0x204)
+            start = time.monotonic()
+            m.write(EDMA + 0x1010, 1 << 3)
+            for _ in range(20):
+                m.step()
+                m.qmp("query-status")
+            took = time.monotonic() - start
+            assert took < 1, "the emulator stood still for %.1f s" % took
+
+
+def test_edma_not_modelled():
+    """What the model leaves out is in the log, once."""
+    with Machine("vp4r", "-d", "unimp") as m:
+        for channel, option in ((3, 1 << 22), (4, 1 << 23), (5, 1)):
+            param(m, channel, option | channel << 12, RAM + 0x1000, 4, 1,
+                  RAM + 0x2000)
+            m.write(EDMA + 0x1010, 1 << channel)
+        m.write(EDMA + 0x108c, 1)
+        text = m.output()
+        for what in ("chaining", "constant address mode", "QDMA"):
+            equal(what, text.count("not modelled: " + what), 1)
+
+
+def test_edma_reset():
+    """the interrupt line falls with a reset"""
+    with Machine("subaru-gen3") as m:
+        param(m, 3, 1 << 20 | 3 << 12, RAM, 4, 1, RAM + 0x100)
+        m.write(EDMA + 0x1060, 1 << 3)
+        m.write(EDMA + 0x1010, 1 << 3)
+        equal("interrupt", m.interrupt(EDMA_SPI), 1)
+        m.reset()
+        equal("interrupt after the reset", m.interrupt(EDMA_SPI), 0)
+
+
+# ---------------------------------------------------------------- SD, eMMC
+
+MMC1, MMC2 = 0x4809c000, 0x480b4000
+
+
+def adma(m, block=512):
+    """Start an ADMA2 read from the table at RAM + 0x1000. The command is one
+    without a response, so that no card is needed."""
+    m.write(MMC2 + 0x228, 0x10)
+    m.write(MMC2 + 0x22c, 5)
+    m.write(MMC2 + 0x258, RAM + 0x1000)
+    m.write(MMC2 + 0x204, block | 1 << 16)
+    m.write(MMC2 + 0x20c, 1 << 21 | 0x33)
+
+
+def test_adma_link_to_itself():
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<HHI", 0x31, 0, RAM + 0x1000))
+        adma(m)
+        equal("table address: it runs", m.read(MMC2 + 0x258), RAM + 0x1000)
+        equal("data line busy", m.read(MMC2 + 0x224) >> 1 & 1, 0)
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+def test_adma_empty():
+    """descriptors that transfer nothing, all over the memory; no block size"""
+    with Machine("subaru-gen3") as m:
+        m.commands("memset 0x%x 0x1000000 0x01" % RAM)
+        adma(m)
+        m.step(1000000)
+        m.qmp("query-status")
+        assert m.read(MMC2 + 0x258) > RAM + 0x1000, "it does not run"
+        m.write(MMC2 + 0x22c, 7 << 24 | 5)
+        m.store(RAM + 0x1000, struct.pack("<HHI", 0x23, 0, RAM + 0x2000))
+        adma(m, block=0x1000)
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+def test_hsmmc_soft_reset():
+    with Machine("subaru-gen3") as m:
+        m.write(MMC2 + 0x208, 0x1234)
+        m.write(MMC2 + 0x12c, 0x600)
+        m.write(MMC2 + 0x110, 2)
+        equal("SD_ARG", m.read(MMC2 + 0x208), 0)
+        equal("SD_CON", m.read(MMC2 + 0x12c), 0)
+        equal("SYSSTATUS", m.read(MMC2 + 0x114), 1)
+
+
+def sd_command(m, number, argument, response=2):
+    """Return the response, or None after a timeout."""
+    m.write(MMC1 + 0x22c, 5)
+    m.write(MMC1 + 0x234, 0x317f8033)
+    m.write(MMC1 + 0x230, 0xffffffff)
+    m.write(MMC1 + 0x208, argument)
+    m.write(MMC1 + 0x20c, number << 24 | response << 16)
+    return None if m.read(MMC1 + 0x230) & 1 << 16 else m.read(MMC1 + 0x210)
+
+
+def sd_identify(m):
+    """Return the card's address."""
+    sd_command(m, 0, 0, 0)
+    equal("CMD8", sd_command(m, 8, 0x1aa), 0x1aa)
+    for _ in range(5):
+        sd_command(m, 55, 0)
+        if sd_command(m, 41, 0x40300000) >> 31:
+            break
+        m.step(100000000)
+    sd_command(m, 2, 0, 1)
+    return sd_command(m, 3, 0) & 0xffff0000
+
+
+def test_hsmmc_reset_keeps_card():
+    """the controller's soft reset is not one of the card"""
+    with tempfile.NamedTemporaryFile() as image:
+        image.truncate(64 * MIB)
+        with Machine("subaru-gen3", "-drive",
+                     "if=sd,index=1,format=raw,file=" + image.name) as m:
+            address = sd_identify(m)
+            before = sd_command(m, 13, address)
+            assert before is not None, "the card does not answer"
+            m.write(MMC1 + 0x110, 2)
+            after = sd_command(m, 13, address)
+            assert after is not None, "the card has lost its address"
+            equal("card status", after, before)
+
+
+# ----------------------------------------------------------- register file
+
+def test_register_memory():
+    """writes to 32 MiB of registers without a model"""
+    with Machine("subaru-gen3") as m:
+        m.patience = 120
+        before = m.memory()
+        for i in range(32):
+            m.commands("memset 0x%x 0x100000 0x5a" % (0x50000000 + i * MIB))
+        grown = m.memory() - before
+        assert grown < 64, "the emulator grew by %d MiB" % grown
+        m.reset()
+        m.write(0x4a002e00, 0xa5a5)
+        equal("a register after a reset", m.read(0x4a002e00), 0xa5a5)
+
+
+# --------------------------------------------------------------------- I2C
+
+I2C4, DIRANA3 = 0x4807a000, 0x1c
+
+
+def i2c_start(m, address):
+    m.write(I2C4 + 0xac, address)
+    m.write(I2C4 + 0x98, 1)
+    m.write(I2C4 + 0xa4, 0x8601)
+    return m.read(I2C4 + 0x24) & 2              # NACK
+
+
+def test_i2c_reset():
+    """a reset in the middle of a transfer frees the bus"""
+    with Machine("vp4r") as m:
+        for name, reset in (("system", m.reset),
+                            ("soft", lambda: m.write(I2C4 + 0x10, 2))):
+            equal("address without a device", i2c_start(m, 0x7a), 2)
+            m.write(I2C4 + 0xa4, 0)
+            equal("the tuner", i2c_start(m, DIRANA3), 0)
+            reset()
+            equal(name + " reset: address without a device",
+                  i2c_start(m, 0x7a), 2)
+            m.write(I2C4 + 0xa4, 0)
+        m.write(I2C4 + 0x10, 2)
+        equal("address register after a soft reset", m.read(I2C4 + 0xac), 0)
+
+
+def test_tuner_trace():
+    """starts without a stop, with the tuner's trace on"""
+    with Machine("vp4r", "-global", "saf775x.trace=on") as m:
+        i2c_start(m, DIRANA3)
+        for _ in range(1000):
+            m.commands(*["writel 0x%x 0x8601" % (I2C4 + 0xa4)] * 100)
+        m.write(I2C4 + 0xa4, 0)
+        longest = max(map(len, m.output().splitlines()))
+        assert "saf775x" in m.output(), "no trace"
+        assert longest < 1000, "a trace line of %d bytes" % longest
+
+
+# ------------------------------------------------------ soft and hard resets
+
+def test_timer_reset():
+    timer, spi = 0x48032000, 38
+    with Machine("subaru-gen3") as m:
+        def run():
+            m.write(timer + 0x2c, 2)
+            m.write(timer + 0x3c, 0xffffff00)
+            m.write(timer + 0x38, 1)
+            m.step(1000000)
+            equal("interrupt", m.interrupt(spi), 1)
+        run()
+        m.reset()
+        equal("interrupt after a reset", m.interrupt(spi), 0)
+        run()
+        m.write(timer + 0x38, 1)
+        m.write(timer + 0x10, 1)
+        equal("TCLR", m.read(timer + 0x38), 0)
+        equal("TCRR", m.read(timer + 0x3c), 0)
+        equal("interrupt enable", m.read(timer + 0x2c), 0)
+
+
+def test_timer_late_interrupts():
+    """Overflows are kept for a late guest, but only while it wants them"""
+    timer, reload = 0x48032000, 0x100000000 - 1000
+    with Machine("vp4r") as m:
+        def acknowledged():
+            times = 0
+            while m.read(timer + 0x24) & 2 and times < 100:
+                m.write(timer + 0x28, 2)
+                times += 1
+            return times
+
+        def run():
+            m.write(timer + 0x40, reload)
+            m.write(timer + 0x3c, reload)
+            m.write(timer + 0x38, 3)
+            m.step(10 ** 9)
+        run()
+        equal("overflows without an interrupt", acknowledged(), 1)
+        m.write(timer + 0x38, 0)
+        m.write(timer + 0x2c, 2)
+        run()
+        assert acknowledged() > 10, "late interrupts are lost"
+        run()
+        m.write(timer + 0x38, 0)
+        equal("overflows after a stop", acknowledged(), 1)
+        run()
+        m.write(timer + 0x3c, 0)
+        equal("overflows after a new count", acknowledged(), 1)
+        run()
+        m.write(timer + 0x38, 1)
+        equal("overflows after a change to one shot", acknowledged(), 1)
+
+
+# 1000 times: starts the timer 64 counts before its overflow, waits until the
+# count has wrapped and writes another reload value at once. How often the count
+# went on from that value goes to RAM + 0x10, then 1 to RAM + 0x14.
+RELOAD_PROGRAM = bytes.fromhex(
+    "0281a0e3000002e3030844e30221a0e30172a0e33f30e0e30050a0e3fa6fa0e30010a0e33810"
+    "80e5402080e53c3080e50310a0e3381080e53c4090e5030054e1fcffff2a407080e53c4090e5"
+    "020054e101508532016056e2f0ffff1a105088e50110a0e3141088e5feffffea")
+
+
+def test_timer_new_reload_value():
+    """It counts from the next overflow on, not for one that has happened"""
+    with Machine("vp4r", program=RELOAD_PROGRAM) as m:
+        wait_for("the guest's timer", lambda: m.read(RAM + 0x14) == 1)
+        equal("overflows with the later value", m.read(RAM + 0x10), 0)
+
+
+def test_timer_single_shot():
+    """One overflow, then the timer stands at 0 with its start bit clear"""
+    timer = 0x48032000
+    with Machine("vp4r") as m:
+        m.write(timer + 0x2c, 2)
+        m.write(timer + 0x3c, 0x100000000 - 1000)
+        m.write(timer + 0x38, 1)
+        m.step(10 ** 9)
+        equal("TCLR", m.read(timer + 0x38), 0)
+        equal("TCRR", m.read(timer + 0x3c), 0)
+        equal("status", m.read(timer + 0x28), 2)
+        m.write(timer + 0x28, 2)
+        m.step(10 ** 9)
+        equal("status after the acknowledge", m.read(timer + 0x28), 0)
+
+
+def test_uart_soft_reset():
+    uart = 0x48020000
+    with Machine("subaru-gen3") as m:
+        m.write(uart + 0x04, 5)
+        m.write(uart + 0x0c, 3)
+        m.write(uart + 0x54, 2)
+        equal("LCR", m.read(uart + 0x0c), 0)
+        equal("IER", m.read(uart + 0x04), 0)
+        equal("SYSS", m.read(uart + 0x58), 1)
+
+
+def uart4(path):
+    """The four ports before it have nothing at the other end."""
+    return ("-chardev", "socket,id=line,path=" + path,
+            *("-serial", "null") * 3, "-serial", "chardev:line")
+
+
+def test_uart_reader_gone():
+    """The reader of the console ends: bytes are dropped, nothing spins"""
+    uart, full = 0x4806e000, 0x44
+    with tempfile.TemporaryDirectory() as directory:
+        os.mkfifo(directory + "/line")
+        reader = os.open(directory + "/line", os.O_RDONLY | os.O_NONBLOCK)
+        with Machine("vp4r", "-chardev", "file,id=line,path=%s/line" % directory,
+                     *("-serial", "null") * 3, "-serial", "chardev:line") as m:
+            os.close(reader)
+            for _ in range(200):
+                m.write(uart, 0x41)
+            equal("FIFO full", m.read(uart + full) & 1, 0)
+
+            def used():
+                with open("/proc/%d/stat" % m.process.pid) as f:
+                    return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+            before = used()
+            time.sleep(1)
+            assert used() - before < 50, "QEMU spins"
+
+
+def test_uart_snapshot():
+    """A snapshot with bytes in the FIFO: they go out, and the interrupt comes."""
+    uart, busy, full, spi = 0x4806e000, 0x68, 0x44, 70
+    with tempfile.TemporaryDirectory() as directory, \
+            socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(directory + "/line")
+        listener.listen(2)
+        state = "file:%s/state" % directory
+        with Machine("vp4r", *uart4(directory + "/line")) as m:
+            unread = listener.accept()[0]
+            m.write(uart + 4, 2)
+            while not m.read(uart + full) & 1:
+                m.write(uart, 0x41)
+            equal("interrupt with a full FIFO", m.interrupt(spi), 0)
+            m.qmp("migrate", uri=state)
+            wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
+                     .get("status") == "completed", 60)
+            unread.close()
+        with Machine("vp4r", *uart4(directory + "/line"), "-incoming",
+                     state) as m:
+            line = listener.accept()[0]
+            line.settimeout(5)
+            wait_for("the start", lambda: m.qmp("query-status")["return"]
+                     ["status"] not in ("inmigrate", "prelaunch"), 60)
+            equal("bytes of the FIFO", len(line.recv(65536)), 64)
+            wait_for("an empty FIFO", lambda: m.read(uart + busy) == 0)
+            wait_for("the interrupt", lambda: m.interrupt(spi))
+
+
+def test_uart_slow_reader():
+    """A program that does not read must not stop the emulator: the port's FIFO
+    fills, the guest sees it, and nothing that it accepted is lost."""
+    uart, busy, full = 0x4806e000, 0x68, 0x44
+    with tempfile.TemporaryDirectory() as directory, \
+            socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(directory + "/line")
+        listener.listen(1)
+        with Machine("vp4r", *uart4(directory + "/line")) as m:
+            line = listener.accept()[0]
+            sent = bytearray()
+            while not m.read(uart + full) & 1:
+                chunk = bytes((len(sent) + i) * 7 & 0xff for i in range(32))
+                for i in range(0, 32):
+                    if m.read(uart + full) & 1:
+                        break
+                    m.write(uart, chunk[i])
+                    sent.append(chunk[i])
+                assert len(sent) < 4 << 20, "the port never gets full"
+            equal("bytes in a full FIFO", m.read(uart + busy), 64)
+            equal("transmitter empty", m.read(uart + 0x14) & 0x60, 0)
+            m.write(uart, 0x55)                     # one too many: not taken
+            assert "return" in m.qmp("query-status")
+            got = bytearray()
+            line.settimeout(5)
+            while len(got) < len(sent):
+                got += line.recv(65536)
+            equal("what the reader got", bytes(got) == bytes(sent), True)
+            wait_for("an empty FIFO", lambda: m.read(uart + busy) == 0)
+            equal("transmitter empty", m.read(uart + 0x14) & 0x60, 0x60)
+
+
+def test_rh850_nobody_reads():
+    """The program at the SPI link has stopped."""
+    spi = 0x48098000
+    with Machine("vp4r") as m:
+        m.write(spi + 0x12c, 3 << 14)
+        for _ in range(400):
+            m.commands(*("writel 0x%x 1" % (spi + 0x134),
+                         "writel 0x%x 0" % (spi + 0x134)) * 100)
+        assert "return" in m.qmp("query-status")
+        got = b""
+        m.rh850.settimeout(1)
+        try:
+            while True:
+                got += m.rh850.recv(65536)
+        except TimeoutError:
+            pass
+        equal("messages dropped", 0 < len(got) < 80000 and not any(got), True)
+        m.write(spi + 0x134, 1)
+        equal("the next one", m.rh850.recv(10), b"\0\0")
+
+
+def spi_frame(m, number):
+    """64 bytes each way through the EDMA; what arrived wrong, if anything"""
+    spi, out, back = 0x48098000, RAM + 0x10000, RAM + 0x20000
+
+    def receive(count):
+        data = b""
+        while len(data) < count:
+            data += m.rh850.recv(count - len(data))
+        return data
+    miso = bytes(number * 3 + i * 7 & 0xff for i in range(64))
+    mosi = bytes(number * 5 + i * 11 + 1 & 0xff for i in range(64))
+    m.store(out, miso)
+    m.store(back, bytes(64))
+    param(m, 34, 34 << 12, out, 1, 64, spi + 0x138, 1, 0)
+    param(m, 35, 1 << 20 | 35 << 12, spi + 0x13c, 1, 64, back, 0, 1)
+    m.write(EDMA + 0x1074, 1 << 3)
+    m.write(EDMA + 0x1034, 3 << 2)
+    m.write(spi + 0x134, 0)
+    m.write(spi + 0x12c, 3 << 14)
+    m.write(spi + 0x134, 1)
+    equal("armed", receive(2), b"\0\0")
+    m.rh850.sendall(struct.pack("<H", 64) + mosi)
+    time.sleep(0.002)
+    m.rh850.settimeout(0.005)
+    for _ in range(1000):
+        m.qmp("query-status")
+        m.step()
+        try:
+            size = receive(2)
+            break
+        except TimeoutError:
+            pass
+    m.rh850.settimeout(10)
+    faults = []
+    if receive(struct.unpack("<H", size)[0]) != miso:
+        faults.append("sent bytes")
+    if m.load(back, 64) != mosi:
+        faults.append("received bytes")
+    if not m.read(EDMA + 0x106c) >> 3 & 1:
+        faults.append("completion")
+    return faults
+
+
+def test_rh850_frames_on_a_busy_host():
+    """The host takes the CPU away from QEMU in the middle of frames."""
+    with Machine("vp4r") as m:
+        done = threading.Event()
+
+        def interrupt():
+            while not done.wait(random.uniform(0.0005, 0.003)):
+                m.process.send_signal(signal.SIGSTOP)
+                time.sleep(0.004)
+                m.process.send_signal(signal.SIGCONT)
+        thread = threading.Thread(target=interrupt)
+        thread.start()
+        try:
+            for number in range(800):
+                faults = spi_frame(m, number)
+                assert not faults, "frame %d: wrong %s" % (number,
+                                                           ", ".join(faults))
+        finally:
+            done.set()
+            thread.join()
+
+
+def test_gpio_soft_reset():
+    gpio = 0x48055000
+    with Machine("subaru-gen3") as m:
+        m.write(gpio + 0x134, 0)
+        m.write(gpio + 0x13c, 0xffff)
+        m.write(gpio + 0x34, 1)
+        m.write(gpio + 0x10, 2)
+        equal("OE", m.read(gpio + 0x134), 0xffffffff)
+        equal("DATAOUT", m.read(gpio + 0x13c), 0)
+        equal("interrupt enable", m.read(gpio + 0x34), 0)
+        equal("SYSCONFIG", m.read(gpio + 0x10) & 2, 0)
+
+
+def test_rh850_link():
+    """McSPI1 as slave: a soft reset disarms it; frames of a bad length"""
+    spi = 0x48098000
+    with Machine("vp4r") as m:
+        m.write(spi + 0x12c, 3 << 14)
+        m.write(spi + 0x134, 1)
+        m.rh850.settimeout(5)
+        equal("armed, bytes", len(m.rh850.recv(2)), 2)
+        m.write(spi + 0x110, 2)
+        equal("CH0CONF", m.read(spi + 0x12c), 0)
+        equal("CH0CTRL", m.read(spi + 0x134), 0)
+        m.rh850.sendall(struct.pack("<H", 512) + bytes(512))    # nobody armed
+        m.rh850.sendall(struct.pack("<H", 0xffff) + bytes(600))
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+# ------------------------------------------------------ the virtual RH850
+
+def rh850():
+    from rh850 import Rh850
+    return Rh850(lambda text, show=False: None, 5.0)
+
+
+def test_rh850_messages():
+    """every message that it knows, in all lengths, with odd contents"""
+    from rh850 import IPC_REPLIES, PAYLOAD_MAX
+    for (module, message), (name, _) in IPC_REPLIES.items():
+        for size in range(PAYLOAD_MAX + 1):
+            odd = [bytes(size), b"\xff" * size, os.urandom(size)]
+            if size:
+                odd += [bytes([kind]) + os.urandom(size - 1)
+                        for kind in range(6)]
+            for payload in odd:
+                r = rh850()
+                try:
+                    r.message(module, message, payload)
+                    r.clock_wanted = True
+                    r.periodic(time.monotonic())
+                    r.wall_clock.message(3)
+                except Exception as error:
+                    raise AssertionError("%s, %d bytes: %r"
+                                         % (name, size, error)) from error
+
+
+def test_rh850_queue():
+    """a guest that asks for more than it fetches"""
+    r = rh850()
+    for _ in range(100000):
+        r.message(8, 0x27, b"")
+    assert len(r.queue) <= 4096, "%d answers wait" % len(r.queue)
+
+
+def test_bluetooth_vendor_commands():
+    """the Qualcomm commands in all short lengths"""
+    from bt_qca import OP_EDL, OP_SET_BAUD, SOC_VERSIONS, QcaVendor
+    for soc in SOC_VERSIONS:
+        for opcode in (OP_EDL, OP_SET_BAUD):
+            chip = QcaVendor(lambda data: None, lambda delay, call: call(),
+                             lambda text: None, soc, lambda address: None)
+            for first in range(256):
+                for size in range(6):
+                    rest = [size - 2] + [0] * (size - 2) if size > 1 else []
+                    chip.command(opcode, bytes([first, *rest][:size]))
+
+
+# -------------------------------------------------------------------- McASP
+
+MCASP3, MCASP3_DATA, DREQ = 0x48468000, 0x46000000, 0x4a002c78
+
+
+def samples(name):
+    """the data of a WAV file with 16-bit samples"""
+    with open(name, "rb") as f:
+        header, data = f.read(44), f.read()
+    assert header[:4] == b"RIFF" and header[36:40] == b"data", "no WAV file"
+    equal("bytes by the header", struct.unpack("<I", header[40:])[0], len(data))
+    return data
+
+
+def ring(m, channel, source, options, buffers, to_port):
+    """two sets that link to each other, 1024 bytes each, 64 with each event"""
+    m.commands("writew 0x%x %d" % (DREQ + channel * 2, source))
+    for i, (entry, buffer) in enumerate(((channel, 0), (100 + channel, 1),
+                                         (164 + channel, 0))):
+        link = 0x4000 + 32 * ((164 if buffer else 100) + channel)
+        if to_port:
+            param(m, entry, options, buffers + buffer * 1024, 2, 32, MCASP3_DATA,
+                  2, 0, link, 32, 16)
+        else:
+            param(m, entry, options, MCASP3_DATA, 2, 32, buffers + buffer * 1024,
+                  0, 2, link, 32, 16)
+
+
+def set_frame_steps(m, channel, source, destination):
+    for entry in (channel, 100 + channel, 164 + channel):
+        m.write(EDMA + 0x4000 + 32 * entry + 24, destination << 16 | source)
+
+
+def test_mcasp():
+    """what the EDMA feeds the port in a ring is in the WAV file, bit for bit"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        data = os.urandom(2048)
+        m.store(RAM + 0x10000, data)
+        m.store(RAM + 0x20000, b"\xff" * 2048)
+        options = 1 << 2 | 1 << 20
+        ring(m, 58, 133, options | 58 << 12, RAM + 0x10000, True)
+        ring(m, 59, 132, options | 59 << 12, RAM + 0x20000, False)
+        set_frame_steps(m, 58, 64, 0)
+        set_frame_steps(m, 59, 0, 64)
+        for half in (0x60, 0xa0):               # I2S, 16 bits in slots of 32
+            m.write(MCASP3 + half + 0x04, 0xffff)
+            m.write(MCASP3 + half + 0x08, 0x80f4)
+            m.write(MCASP3 + half + 0x0c, 0x110)
+            m.write(MCASP3 + half + 0x18, 3)
+        m.write(EDMA + 0x1064, 3 << 26)
+        m.write(MCASP3 + 0x1000, 1 << 16 | 32 << 8 | 1)
+        m.write(MCASP3 + 0x1008, 1 << 16 | 32 << 8 | 1)
+        m.write(MCASP3 + 0x180, 1)
+        m.write(MCASP3 + 0x184, 2)
+        m.write(MCASP3 + 0xa0, 0x400)
+        equal("asks for data", m.read(MCASP3 + 0xc0), 0x20)
+        m.write(EDMA + 0x1034, 1 << 26)         # after the request
+        equal("words in the FIFO", m.read(MCASP3 + 0x1004), 64)
+        equal("has data", m.read(MCASP3 + 0xc0), 0)
+        m.write(EDMA + 0x1034, 1 << 27)
+        m.write(MCASP3 + 0xa0, 0xc00)
+        m.write(MCASP3 + 0x60, 0x0c)
+        completed = 0
+        for _ in range(64):
+            m.step(1000000)
+            pending = m.read(EDMA + 0x106c)
+            equal("completion interrupt", m.interrupt(EDMA_SPI), pending != 0)
+            m.write(EDMA + 0x1074, pending)
+            completed |= pending
+        equal("both completed", completed, 3 << 26)
+        assert m.load(RAM + 0x20000, 2048) == bytes(2048), "received no silence"
+        equal("no underrun", m.read(MCASP3 + 0xc0) & 1, 0)
+        m.write(EDMA + 0x102c, 1 << 26)         # stop: let it run dry
+        m.write(MCASP3 + 0xbc, 1)
+        m.step(5000000)
+        equal("empty FIFO", m.read(MCASP3 + 0x1004), 0)
+        equal("underrun", m.read(MCASP3 + 0xc0), 0x21)
+        m.write(MCASP3 + 0xa0, 0)
+        m.write(MCASP3 + 0x60, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        assert len(sent) > 64 * 192, "%d bytes in 64 ms" % len(sent)
+        assert len(sent) < 75 * 192, "%d bytes in 69 ms" % len(sent)
+        for i in range(0, 64 * 192, 2048):
+            size = min(2048, 64 * 192 - i)
+            assert sent[i:i + size] == data[:size], "differs at %d" % i
+
+
+def test_mcasp_real_time():
+    """the driver's own accesses raise the events; the emulator stands still
+    for a while: nothing is lost and nothing comes at more than the bit rate"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path,
+                 program=struct.pack("<I", 0xeafffffe)) as m:       # b .
+        data = os.urandom(2048)
+        m.store(RAM + 0x10000, data)
+        ring(m, 58, 133, 1 << 2 | 1 << 20 | 58 << 12, RAM + 0x10000, True)
+        set_frame_steps(m, 58, 64, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
+        m.write(EDMA + 0x1034, 1 << 26)         # first the event, then the port
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x1000, 1 << 16 | 32 << 8 | 1),
+                              (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        start = time.monotonic()
+        m.write(MCASP3 + 0xa0, 0x400)
+        m.write(MCASP3 + 0xa0, 0xc00)
+        for _ in range(3):
+            for _ in range(300):
+                m.write(MCASP3 + 0xc0, 0x1)
+                m.write(EDMA + 0x1074, 1 << 26)
+            m.process.send_signal(signal.SIGSTOP)
+            time.sleep(0.3)
+            m.process.send_signal(signal.SIGCONT)
+        for _ in range(300):
+            m.write(MCASP3 + 0xc0, 0x1)
+            m.write(EDMA + 0x1074, 1 << 26)
+        m.write(MCASP3 + 0xa0, 0)
+        most = (time.monotonic() - start) * 192000 + 2048
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        assert 8192 < len(sent) < most, "%d bytes, at most %d fit" % (
+            len(sent), most)
+        for i in range(0, len(sent), 2048):
+            piece = sent[i:i + 2048]
+            assert piece == data[:len(piece)], "differs at %d of %d" % (
+                i, len(sent))
+
+
+def test_mcasp_slow_cpu():
+    """a second block never ends before the CPU has handled the end of the first;
+    without any handling the port goes on after a while"""
+    def sent():
+        return os.path.getsize(path + "/mcasp3-1.wav") - 44
+
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        ring(m, 58, 133, 1 << 2 | 1 << 20 | 58 << 12, RAM + 0x10000, True)
+        set_frame_steps(m, 58, 64, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
+        m.write(EDMA + 0x1034, 1 << 26)
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x1000, 1 << 16 | 32 << 8 | 1),
+                              (0x180, 1), (0xa0, 0x400), (0xa0, 0xc00)):
+            m.write(MCASP3 + offset, value)
+        m.step(6000000)                         # a block takes 5.3 ms
+        equal("first block done", m.read(EDMA + 0x106c), 1 << 26)
+        for mask in (False, True):
+            if mask:                            # pending no more, but masked
+                m.write(EDMA + 0x105c, 1 << 26)
+                m.write(EDMA + 0x1074, 1 << 26)
+            m.step(100000000)
+            equal("arrays left", m.read(EDMA + 0x4000 + 32 * 58 + 28), 1)
+            equal("no underrun", m.read(MCASP3 + 0xc0) & 1, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
+        m.step(1000000)
+        equal("second block done", m.read(EDMA + 0x106c), 1 << 26)
+        for _ in range(500):                    # no more handling
+            m.step(1000000)
+        m.write(MCASP3 + 0xa0, 0)
+        m.qmp("quit")
+        m.process.wait()
+        assert 0.2 * 192000 < sent() < 0.3 * 192000, "%d bytes" % sent()
+
+
+def test_mcasp_restart():
+    """stopped in the middle of a frame: the next start begins with a frame"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        data = b"".join(struct.pack("<H", n + 1) for n in range(1024))
+        m.store(RAM + 0x10000, data)
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        for turn in range(6):
+            ring(m, 58, 133, 1 << 2 | 58 << 12, RAM + 0x10000, True)
+            set_frame_steps(m, 58, 64, 0)
+            m.write(MCASP3 + 0x1000, 1 << 16 | 32 << 8 | 1)
+            m.write(EDMA + 0x1034, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0x400)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(1000000 + turn * 10417)      # one slot more each time
+            m.write(EDMA + 0x102c, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0)
+            m.write(MCASP3 + 0x1000, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        starts = [i for i in range(0, len(sent), 2) if sent[i:i + 2] == data[:2]]
+        equal("starts", len(starts), 6)
+        assert not any(i % 4 for i in starts), "starts at %r" % starts
+        pieces = [sent[i:j] for i, j in zip(starts, starts[1:] + [None])]
+        odd = 0
+        for piece in pieces:
+            whole = piece.rstrip(b"\0")
+            whole += b"\0" * (len(whole) % 2)
+            equal("sent samples", whole, data[:len(whole)])
+            assert len(piece) - len(whole) in (0, 2), "wrong filling"
+            odd += len(whole) % 4 == 2
+        assert odd, "no stop within a frame: nothing tested"
+
+
+def tuner_write(m, *data):
+    m.write(I2C4 + 0xac, DIRANA3)
+    m.write(I2C4 + 0x98, len(data))
+    m.write(I2C4 + 0xa4, 0x8603)
+    for byte in data:
+        m.write(I2C4 + 0x9c, byte)
+    m.write(I2C4 + 0x28, 0xffff)
+
+
+def test_speakers():
+    """input, volume, balance and fader reach the approximated speakers"""
+    port, port_data = 0x48478000, 0x48450000
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        for address, *cells in ((0xf4406d, 0x400), (0xf44084, 0x7ff, 0x200),
+                                (0xf44065, 0x400, 0x200),
+                                (0xf44067, 0x400, 0x100)):
+            tuner_write(m, *address.to_bytes(3, "big"),
+                        *b"".join(c.to_bytes(2, "big") for c in cells))
+        for offset, value in ((0xa4, 0xffffffff), (0xa8, 0x80f0), (0xac, 0x400),
+                              (0xb8, 0xff), (0x180, 1),
+                              (0x1000, 1 << 16 | 8 << 8 | 1)):
+            m.write(port + offset, value)
+        for source in (0x0d, 0x02):             # what plays, and a station
+            tuner_write(m, 0x20, source)
+            for word in [0x40000000, 0xc0000000] + [0x7fffffff] * 6:
+                m.write(port_data, word)
+            m.write(port + 0xa0, 0xc00)
+            m.step(30000)
+            m.write(port + 0xa0, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/speakers-approximation.wav")
+        frames = list(struct.iter_unpack("<4i", sent))
+        volume = 0x400 / 2048 * 0x7ff / 2048 * 0x200 / 2048 * 0x400 / 2048
+        left, right = 0x40000000 * volume * 0.5, -0x40000000 * volume * 0.125
+        equal("music", frames[0], (int(left), int(right),
+                                   int(left / 2), int(right / 2)))
+        assert len(frames) > 1 and not any(map(any, frames[1:])), "%r" % frames
+
+
+def test_mcasp_changed_by_its_event():
+    """the EDMA answers the port's event with writes to the port's registers"""
+    for register, value in ((0x180, 0), (0xa0, 0), (0x1000, 0), (0xb8, 0)):
+        with Machine("vp4r") as m:
+            m.commands("writew 0x%x 133" % (DREQ + 58 * 2))
+            m.write(RAM + 0x1000, value)
+            param(m, 58, 0, RAM + 0x1000, 4, 1, MCASP3 + register)
+            for offset, word in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x1000),
+                                 (0xb8, 0xffffffff), (0x180, 1),
+                                 (0x1000, 1 << 16 | 1 << 8 | 1)):
+                m.write(MCASP3 + offset, word)
+            m.commands(*["writel 0x%x %d" % (MCASP3_DATA, i) for i in range(64)])
+            m.write(EDMA + 0x1034, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(5000000)
+            equal("register 0x%x" % register, m.read(MCASP3 + register), value)
+            m.write(MCASP3 + register, 1)
+            m.step(5000000)
+
+
+def test_mcasp_odd_settings():
+    """no slots, all slots, events of any size: never a standstill"""
+    with Machine("vp4r") as m:
+        param(m, 58, 1 << 2, RAM, 4, 0xffff, MCASP3_DATA, 4, 0, 0x4000 + 32 * 58,
+              0, c=0xffff)
+        m.commands("writew 0x%x 133" % (DREQ + 58 * 2))
+        m.write(EDMA + 0x1034, 1 << 26)
+        for i in range(16):
+            m.write(MCASP3 + 0x180 + 4 * i, 1)
+        for slots in (0, 1, 0x1ff):
+            for event in (0, 1, 64, 255):
+                m.write(MCASP3 + 0xa0, 0)
+                m.write(MCASP3 + 0x1000, 0)
+                m.write(MCASP3 + 0xac, slots << 7)
+                m.write(MCASP3 + 0xb8, 0xffffffff)
+                m.write(MCASP3 + 0x1000, 1 << 16 | event << 8)
+                start = time.monotonic()
+                m.write(MCASP3 + 0xa0, 0x1f00)
+                m.step(20000000)
+                m.qmp("query-status")
+                took = time.monotonic() - start
+                assert took < 0.5, "%d slots, %d words: 20 ms take %.1f s" \
+                    % (slots, event, took)
+
+
+# ----------------------------------------- mailbox, interrupt crossbar, IPU2
+
+MAILBOX6, MPU_LINES, IPU2_LINES = 0x48842000, 0x4a002a48, 0x4a002854
+
+
+def test_mailbox():
+    """a queue of four; the interrupt goes where the crossbar sends it"""
+    field = MPU_LINES + (140 - 8) * 2           # of shared interrupt 140
+    with Machine("vp4r") as m:
+        m.commands("writew 0x%x 254" % field)
+        m.write(MAILBOX6 + 0x118, 1)            # user 1: message in queue 0
+        equal("interrupt, empty queue", m.interrupt(140), 0)
+        for i in range(100):
+            m.write(MAILBOX6 + 0x40, 0x100 + i)
+        equal("waiting messages", m.read(MAILBOX6 + 0xc0), 4)
+        equal("full", m.read(MAILBOX6 + 0x80), 1)
+        equal("interrupt", m.interrupt(140), 1)
+        m.commands("writew 0x%x 0" % field)
+        equal("interrupt, routed away", m.interrupt(140), 0)
+        m.commands("writew 0x%x 0xffff" % field)
+        m.commands("writew 0x%x 254" % field)
+        equal("interrupt, routed again", m.interrupt(140), 1)
+        equal("first message", m.read(MAILBOX6 + 0x40), 0x100)
+        m.write(MAILBOX6 + 0x10, 1)             # soft reset
+        equal("messages after a reset", m.read(MAILBOX6 + 0xc0), 0)
+        equal("interrupt after a reset", m.interrupt(140), 0)
+        equal("read of an empty queue", m.read(MAILBOX6 + 0x40), 0)
+
+
+# str r0, [r0 = 0]; L2ECTLR to RAM + 0x10; clear it; again to RAM + 0x14;
+# ldr r1, [r0]; its data abort writes 1 to RAM + 0x18
+A15_PROGRAM = bytes.fromhex(
+    "0000a0e30251a0e330408fe2104f0cee000080e5701f39ee101085e5700f29ee"
+    "701f39ee141085e5001090e5feffffea00f020e300f020e300f020e300f020e3"
+    "feffffeafeffffeafeffffeafeffffea0110a0e3181085e5feffffea")
+
+
+def test_a15_failed_access():
+    """nothing answers at 0: a store goes on and sets a bit, a load aborts"""
+    with Machine("vp4r", program=A15_PROGRAM) as m:
+        wait_for("the load's abort", lambda: m.read(RAM + 0x18) == 1)
+        equal("L2ECTLR after the store", m.read(RAM + 0x10), 1 << 29)
+        equal("L2ECTLR, cleared", m.read(RAM + 0x14), 0)
+
+
+# Waits for a word at RAM + 0x10, then stores the pairs (address, value) from
+# RAM + 0x100 on, up to an address 0: accesses of the guest itself, which qtest
+# cannot make (it holds the big lock and has no CPU).
+STORES_PROGRAM = bytes.fromhex(
+    "0241a0e3100094e5000050e3fcffff0a015c84e20c00b5e8000052e300308215"
+    "fbffff1a4ff07ff50010a0e3101084e5f3ffffea")
+
+
+def guest_stores(m, *pairs):
+    m.store(RAM + 0x100, b"".join(struct.pack("<2I", *pair) for pair in pairs)
+            + bytes(8))
+    m.write(RAM + 0x10, 1)
+    wait_for("the guest's stores", lambda: m.read(RAM + 0x10) == 0)
+
+
+# Fills half of the page table (area 0x7fff0000, list at RAM + 0x100000) six times
+# in a row and clears the status before each; the status after the last goes to
+# RAM + 0x10, then 1 to RAM + 0x14.
+REFILLS_PROGRAM = bytes.fromhex(
+    "004000e3004e44e3054c84e20251a0e30000a0e3000084e5000000e3ff0f47e3"
+    "040084e5010685e20c0084e50660a0e30110a0e30330a0e3703004e5081084e5"
+    "016056e2fbffff1a802014e5102085e50110a0e3141085e5feffffea")
+
+
+def test_dmm_refills_in_a_row():
+    """a CPU's refills are done when it looks, as the tiler driver expects"""
+    with Machine("vp4r", program=REFILLS_PROGRAM) as m:
+        wait_for("the guest's refills", lambda: m.read(RAM + 0x14) == 1)
+        equal("status", m.read(RAM + 0x10), 3)
+
+
+# The first CPU starts the second and counts its rounds of 3 instructions at
+# RAM + 0x10. The second, with 11 in a round, notes at RAM + 0x14 between which
+# bounds the difference of what both have done moves, in instructions.
+TURNS_PROGRAM = bytes.fromhex(
+    "0251a0e320108fe25c209fe5041082e52000a0e3000082e54ff07ff504f020e3013083e21030"
+    "85e5fcffffea0251a0e3106095e5866086e00070a0e30080a0e3100095e5800080e00b6086e2"
+    "060040e0070050e10070a0c1080050e10080a0b1081047e0141085e5f4ffffea00182848")
+
+
+def test_icount_turns():
+    """With -icount no CPU gets ahead of another by more than one turn"""
+    timer = 0x48032000
+    with Machine("vp4r", "-icount", "shift=1", program=TURNS_PROGRAM) as m:
+        wait_for("the second CPU", lambda: m.read(RAM + 0x14))
+        m.write(timer + 0x38, 1)
+        end = time.monotonic() + 3
+        while time.monotonic() < end:   # each interrupts somebody's turn
+            m.write(timer + 0x3c, 0xffff0000)
+        assert m.read(RAM + 0x10) > 1000, "the first CPU stands still"
+        ahead = m.read(RAM + 0x14)
+        assert ahead <= 2000 + 20, "%d instructions ahead" % ahead
+
+
+def test_masters_and_gic():
+    """DMA into the interrupt controller, from the main loop: an error"""
+    gic, dispc = 0x48212000, 0x58001000
+    with Machine("vp4r", program=STORES_PROGRAM) as m:
+        # 32 MiB before it, so that its turn comes in the main loop
+        param(m, 3, 1 << 2 | 3 << 12, RAM + 0x100000, 0x8000, 1000,
+              RAM + 0x4000000)
+        for channel, source, target in ((4, gic, RAM + 0x2000),
+                                        (5, 0x40000000, RAM + 0x2004),
+                                        (6, RAM + 0x2008, gic + 0x100)):
+            param(m, channel, 1 << 2 | 1 << 20 | channel << 12, source, 4, 1,
+                  target)
+            m.write(RAM + 0x2000 + 4 * (channel - 4), 0x55aa55aa)
+        guest_stores(m, (EDMA + 0x1010, 0xf << 3))
+        wait_for("the transfers", lambda: m.read(EDMA + 0x1068) & 0x70 == 0x70)
+        for word in range(2):
+            assert m.read(RAM + 0x2000 + 4 * word) in (0, 0x55aa55aa), "leaked"
+        # scan-out of the interrupt controller
+        guest_stores(m, (dispc + 0x834, 63 << 16 | 63), (dispc + 0x80, gic),
+                     (dispc + 0x8c, 63 << 16 | 63),
+                     (dispc + 0xa0, 2 << 30 | 8 << 1 | 1), (dispc + 0xac, 1),
+                     (dispc + 0xb0, 1), (dispc + 0x848, 1))
+        m.qmp("screendump", filename=m.directory.name + "/screen")
+        time.sleep(0.2)
+        m.qmp("query-status")
+        guest_stores(m, (RAM + 0x3000, 0x1234))
+        equal("the guest goes on", m.read(RAM + 0x3000), 0x1234)
+
+
+# Each core writes 0x100 + its number to 0x1000 + 4 * number. Core 0 writes
+# 0x77 to 0x9004 and answers messages in mailbox 6, queue 0 (exception 77) with
+# their complement in queue 1. Core 1 reads 0x70000000, which leads nowhere; its
+# HardFault vector is 0, so it locks up.
+M4_PROGRAM = bytes.fromhex(
+    "1048016841f2000201f5807342f8213049b949f20402772313600b484ff00051"
+    "016030bffde74ff0e0400168fee700bf0648016cc94341640121c0f81411bff3"
+    "4f8f7047e0ff0fe004e100e000208448")
+
+
+def test_ipu2():
+    """two Cortex-M4 behind their two MMUs, next to the Cortex-A15"""
+    prm, mmu, ammu = 0x4ae06910, 0x55082000, 0x55080800
+    idle = struct.pack("<I", 0xeafffffe)        # b .
+    with Machine("vp4r", program=idle) as m:
+        table, memory = RAM + 0x4000, RAM + 0x200000
+        vectors = [0x8000, 0x201] + [0] * 78
+        vectors[77] = 0x231
+        m.store(memory, struct.pack("<80I", *vectors))
+        m.store(memory + 0x200, M4_PROGRAM)
+        m.commands("writew 0x%x 254" % (IPU2_LINES + (77 - 23) * 2))
+        m.write(MAILBOX6 + 0x118, 1)
+        for life in range(2):
+            m.write(prm, 7)
+            m.store(memory + 0x1000, bytes(0x2000))
+            m.write(prm, 3)                     # the MMUs, not the cores
+            m.write(table, memory | 2)          # 1 MiB from address 0
+            m.write(table + 0x488 * 4, 0x48800000 | 2)
+            m.write(mmu + 0x4c, table)
+            m.write(mmu + 0x1c, 0xf)
+            m.write(mmu + 0x44, 6)
+            m.write(ammu + 0x120 + 8, 0x9000)   # small page: 0x9000 is 0x2000
+            m.write(ammu + 0x1a0 + 8, 0x2000)
+            m.write(ammu + 0x220 + 8, 1)
+            m.write(prm, 0)
+            wait_for("core 0", lambda: m.read(memory + 0x1000) == 0x100)
+            wait_for("core 1", lambda: m.read(memory + 0x1004) == 0x101)
+            wait_for("a store through the AMMU",
+                     lambda: m.read(memory + 0x2004) == 0x77)
+            wait_for("the MMU's fault", lambda: m.read(mmu + 0x18) == 2)
+            equal("fault address", m.read(mmu + 0x48), 0x70000000)
+            m.write(MAILBOX6 + 0x40, 0x12345678 + life)
+            wait_for("core 0's answer", lambda: m.read(MAILBOX6 + 0xc4) == 1)
+            equal("answer", m.read(MAILBOX6 + 0x44), ~(0x12345678 + life)
+                  & 0xffffffff)
+        m.reset()
+        m.store(memory + 0x1000, bytes(8))
+        time.sleep(0.1)
+        equal("core 0 after a system reset", m.read(memory + 0x1000), 0)
+
+
+# Core 1 allows the interrupt of the other core (exception 19) and sleeps. Then
+# core 0 raises and lowers it with halfword stores to 0x40001002, the way the
+# radio's program does. The handler, at 0x50, writes 0x77 to 0x1014.
+M4_SIGNAL_PROGRAM = bytes.fromhex(
+    "1648006841f2100448b921680129fcd1134a012111800021118030bffde7114a"
+    "0821116062b601212160f6e70000000000000000000000000000000000000000"
+    "0000000000000000000000000000000041f214027721116070470000e0ff0fe0"
+    "0210004000e100e0")
+
+
+def test_ipu2_cores_signal():
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x251
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_SIGNAL_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
+
+
+# As above, but core 0 sends nothing. The handler is at 0x40.
+M4_WAIT_PROGRAM = bytes.fromhex(
+    "1348006841f2000140f2001343ea000341f8203018b10f4a0821116062b630bf"
+    "fde700bfaff30080aff30080aff30080aff30080aff30080aff30080aff30080"
+    "41f2140177220a60034900220a807047e0ff0fe000e100e002100040")
+
+
+def test_ipu2_signal_before_release():
+    """The signal for core 1 is on when that core's reset ends."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_WAIT_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 2)
+        wait_for("core 0", lambda: m.read(memory + 0x1000) == 0x100)
+        m.commands("writew 0x55081002 1")
+        m.write(reset, 0)
+        wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
+
+
+def test_ipu2_fast_reset():
+    """The reset of a core goes on and off again within a few instructions."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    with Machine("vp4r", program=STORES_PROGRAM) as m:
+        m.store(memory, struct.pack("<2I", 0x8000, 0x201).ljust(0x200, b"\0")
+                + M4_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 2)
+
+        def started():
+            return m.read(memory + 0x1000) == 0x100
+        wait_for("core 0", started)
+        for turn in range(50):
+            m.write(memory + 0x1000, 0)
+            guest_stores(m, (reset, 3), (reset, 2))
+            wait_for("core 0, time %d" % turn, started, 5)
+
+
+def test_wav_files_limit():
+    """The guest changes the format again and again."""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        for offset, value in ((0xa4, 0xffffffff), (0xa8, 0x80f0), (0xac, 0x1000),
+                              (0x1000, 1 << 16 | 32 << 8 | 1), (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        for turn in range(450):
+            m.write(MCASP3 + 0xa0, 0)
+            m.write(MCASP3 + 0xb8, 3 if turn & 1 else 15)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(1000000)
+        assert 100 < len(os.listdir(path)) <= 200, len(os.listdir(path))
+
+
+def test_slow_picture():
+    """Four layers of the largest size: one picture may be slow, but then the
+    next ones have to wait for their turn."""
+    dispc = 0x58001000
+    pipes = ((0x080, 0x08c, 0x0a0, 0x0ac, 0x0b0, 0),
+             (0x0bc, 0x0c8, 0x0cc, 0x0d8, 0x0dc, 0x0e4),
+             (0x14c, 0x158, 0x15c, 0x168, 0x16c, 0x174),
+             (0x308, 0x3a8, 0x370, 0x3a4, 0x398, 0x394))
+    with Machine("vp4r") as m:
+        for source in (RAM + 0x100000, 0x4a002000):
+            m.write(dispc + 0x834, 2047 << 16 | 2047)
+            m.write(dispc + 0x848, 1)
+            for base, size, attributes, row, pixel, picture in pipes:
+                m.write(dispc + base, source)
+                m.write(dispc + size, 2047 << 16 | 2047)
+                if picture:
+                    m.write(dispc + picture, 2047 << 16 | 2047)
+                m.write(dispc + row, 1)
+                m.write(dispc + pixel, 5)
+                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1)
+            start = time.monotonic()
+            for _ in range(10):
+                m.qmp("screendump", filename=m.directory.name + "/screen")
+            taken = time.monotonic() - start
+            assert taken < 4, "%.1f s for ten pictures" % taken
+
+
+def test_reboot_reads_boot_area():
+    """The guest switches to the other boot image; its restart starts that."""
+    nvm, areas = 0x1700000, (0xa00000, 0x1100000)
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/emmc", "wb") as f:
+            f.truncate(4 << 30)
+            for number, area in enumerate(areas):
+                f.seek(area)
+                f.write(struct.pack("<4I", 0xea00003e, 0, 0x00ff7eeb, number))
+            f.seek(nvm + 0x2b * 4)
+            f.write(struct.pack("<I", 1))
+        drive = "if=sd,format=raw,file=" + path + "/emmc"
+        with Machine("vp4r", "-drive", drive, kernel=False) as m:
+            word = 0x80100000 + 12
+            equal("first start", m.read(word), 0)
+            m.write(word, 0x55)
+            m.qmp("system_reset")
+            wait_for("the same image", lambda: m.read(word) == 0)
+            # what the guest does through the card
+            m.qmp("human-monitor-command", **{
+                "command-line": 'qemu-io sd0 "write -P 2 %d 1"' % (nvm + 0xac)})
+            m.qmp("system_reset")
+            wait_for("the other image", lambda: m.read(word) == 1)
+            entry = 0x400000e0
+            equal("entry", m.read(entry), 0x80100000)
+            m.qmp("human-monitor-command", **{
+                "command-line": 'qemu-io sd0 "write -P 0 %d 4096"' % areas[1]})
+            m.qmp("system_reset")
+            wait_for("no image: the CPU stays in the ROM",
+                     lambda: m.read(entry) == 0x40000100)
+
+
+def main():
+    tests = {name[5:]: function for name, function in globals().items()
+             if name.startswith("test_")}
+    failed = 0
+    for name in sys.argv[1:] or tests:
+        try:
+            tests[name]()
+            print("ok    " + name, flush=True)
+        except Exception as error:      # any other is a finding too
+            failed += 1
+            print("FAIL  %s: %s" % (name, str(error) or repr(error)), flush=True)
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

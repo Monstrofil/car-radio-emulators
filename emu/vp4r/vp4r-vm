@@ -1,0 +1,291 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# VP4R head unit in QEMU. See README.md.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+VP4R_DUMPS=${VP4R_DUMPS:-$here/firmware}         # <dump>/raw/emmc_sd1.img
+VP4R_SCRATCH=${VP4R_SCRATCH:-$here/scratch}      # logs
+default_dump=USA-ASO-8.4-QR-40.1.0
+
+qemu_version=10.0.16
+qemu_sha256=6b7fb4f4b68a5c499daf711ef5f73e6a0577f050ab95d49377459e67bbb41812
+packages="bubblewrap ninja-build flex bison m4 libfl-dev libfl2 python3-tomli
+    libpixman-1-dev libpixman-1-0 libslirp-dev libslirp0 libpng-dev
+    libfdt-dev libfdt1 zlib1g-dev python3-pip-whl"
+
+# VP4R_VM_NAME keeps parallel work apart: own QEMU build, disks and logs
+name=${VP4R_VM_NAME:-default}
+home=${VP4R_VM_HOME:-$HOME/.cache/vp4r-vm}      # on ext4: the Windows drive is slow
+root=${VP4R_VM_SYSROOT:-$home/sysroot}          # another VM's, only read
+base=${VP4R_VM_BASE:-$home/base}                # plain QEMU, shared by all names
+source=$home/build/$name
+bt=$home/bt                                     # Python venv with Bumble
+
+usage() {
+    cat <<USAGE
+usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
+       vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--sdl]
+                   [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
+                   [--air FILE] [--audio] [--clock counted|host]
+                   [--resume [--settle SECONDS]] [-- QEMU ARGS]
+       vp4r-vm test [--net | --resume] [--shell] [--dump NAME] [--clock counted|host]
+                                      boot to the system manager, then discard
+       vp4r-vm check [NAME...]        what no guest may do to QEMU, and what a reset
+                                      resets: tests/faults.py, needs no firmware
+       vp4r-vm tap X Y [--to X Y] [--hold S]
+                                      touch the screen of a running VM, in the
+                                      pixels of its picture; --to drags
+       vp4r-vm knob volume|tune STEPS turn a knob of the front panel, below 0 to the left
+       vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
+       vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
+                                      /tmp (sockets), /work (logs) and /src (QEMU)
+       vp4r-vm reset [--dump NAME]    forget what the guest wrote
+       vp4r-vm fresh-secrets [--dump NAME]
+                                      the same, and also forget the VM's keys and
+                                      snapshots; refused while this VM runs
+--net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
+--air: the stations that the radio receives, like guest/air-us.ini (default) and
+guest/air-eu.ini; the running radio notices changes of the file, if the editor
+writes to the same file instead of replacing it
+--audio: a WAV file for each serial audio port, in the folder audio beside the logs
+--clock counted (default): the radio's time follows what its processors have done, so
+that a slow or busy computer only makes it slower. --clock host: the computer's time;
+faster on a fast, idle computer, on others the firmware gives up on its programs
+VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
+(what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
+to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
+Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
+USAGE
+    exit "${1:-2}"
+}
+
+# For building: sandbox SOURCE_TREE [BWRAP ARGS] -- COMMAND. No root and no
+# daemon needed. Keeps the host's files as they are; not meant for a guest.
+sandbox() {
+    tree=$1; shift
+    libs=$root/usr/lib/x86_64-linux-gnu
+    "$root/usr/bin/bwrap" --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
+        --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
+        --ro-bind "$root" "$root" --bind "$tree" /src \
+        --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
+        --setenv PKG_CONFIG_PATH "$libs/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig" \
+        --setenv M4 "$root/usr/bin/m4" --setenv BISON_PKGDATADIR "$root/usr/share/bison" \
+        --setenv PYTHONPATH "$root/usr/lib/python3/dist-packages" \
+        --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
+}
+
+# For everything that a guest talks to: cage SOURCE_TREE [BWRAP ARGS] -- COMMAND.
+# If one of these programs is taken over, it finds no network (unless
+# share_net=1), no capabilities, no other user, of /etc only what the libraries
+# read, of the caller's environment only what is named here, and a QEMU that it
+# cannot change.
+cage() {
+    tree=$1; shift
+    libs=$root/usr/lib/x86_64-linux-gnu
+    for f in ld.so.cache alternatives vulkan glvnd drirc fonts localtime; do
+        set -- --ro-bind-try "/etc/$f" "/etc/$f" "$@"
+    done
+    for v in $(env | sed -nE 's/^((VP4R|SGX|VK|LP|SDL)_[A-Za-z0-9_]*|DISPLAY|LANG|TERM|TZ)=.*/\1/p'); do
+        eval "value=\${$v-}"
+        set -- --setenv "$v" "$value" "$@"
+    done
+    if [ "${share_net:-}" ]; then
+        set -- --share-net --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+            --ro-bind-try /mnt/wsl /mnt/wsl "$@"
+    fi
+    # env -i: bubblewrap stays in sight as process 1, with the environment it got
+    set -- env -i "$root/usr/bin/bwrap" --unshare-all --unshare-user --disable-userns \
+        --die-with-parent --new-session \
+        --cap-drop ALL --uid 1000 --gid 1000 --hostname vp4r --clearenv \
+        --tmpfs / --ro-bind /usr /usr \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
+        --ro-bind "$root" "$root" --ro-bind "$tree" /src \
+        --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
+        --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
+    # a limit for the memory of all of them together, where systemd can set it
+    if [ "$(id -u)" = 0 ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; then
+        set -- systemd-run --quiet --scope --collect -p "MemoryMax=${VP4R_VM_MEMORY:-10G}" \
+            -p MemorySwapMax=0 -p TasksMax=500 -- "$@"
+    fi
+    "$@"
+}
+
+# the process that draws, see docs/gpu-renderer.md
+gpu_server=hw/arm/vp4r/gpu/sgx-vulkan
+
+prepare_tools() {
+    [ -f "$root/.complete" ] && return
+    rm -rf "$root" "$home/debs"; mkdir -p "$home/debs" "$root"
+    png=libpng16-16t64                          # its name since Ubuntu 24.04
+    apt-cache show $png >/dev/null 2>&1 || png=libpng16-16
+    # shellcheck disable=SC2086
+    (cd "$home/debs" && apt-get download $packages $png)
+    for deb in "$home"/debs/*.deb; do dpkg -x "$deb" "$root"; done
+    sed -i "s#^prefix=/usr#prefix=$root/usr#; s#=/usr/#=$root/usr/#" \
+        "$root"/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc
+    touch "$root/.complete"
+}
+
+# The Vulkan loader and its headers, also for a sysroot from before they were
+# needed. The drivers are those of the host.
+prepare_vulkan() {
+    [ -f "$root/.vulkan" ] && return
+    mkdir -p "$home/debs"
+    (cd "$home/debs" && apt-get download libvulkan-dev libvulkan1)
+    for deb in "$home"/debs/libvulkan*.deb; do dpkg -x "$deb" "$root"; done
+    touch "$root/.vulkan"
+}
+
+prepare_base() {
+    [ -f "$base/.complete" ] && return
+    archive=$home/qemu-$qemu_version.tar.xz
+    [ -f "$archive" ] || curl -fsSLo "$archive" "https://download.qemu.org/qemu-$qemu_version.tar.xz"
+    echo "$qemu_sha256  $archive" | sha256sum -c -
+    rm -rf "$base"; mkdir -p "$base/build"
+    # the firmware sources in roms/ are half of the tree and not used
+    tar xf "$archive" --no-same-owner -C "$base" --strip-components=1 --exclude='qemu-*/roms/*/*'
+    sandbox "$base" --chdir /src/build -- ../configure --target-list=arm-softmmu \
+        --enable-slirp --enable-vnc --enable-fdt=system --enable-png --disable-docs \
+        --disable-werror --disable-user --disable-containers --extra-cflags="-I$root/usr/include" \
+        --extra-ldflags="-L$root/usr/lib/x86_64-linux-gnu"
+    sandbox "$base" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" qemu-system-arm qemu-img
+    touch "$base/.complete"
+}
+
+prepare_bt() {
+    lock=$(sha256sum < "$here/bumble.lock")
+    [ "$(cat "$bt/.complete" 2>/dev/null)" = "$lock" ] && return
+    # pip from the sysroot: python3-venv need not be installed
+    rm -rf "$bt"; python3 -m venv --without-pip "$bt"
+    pip=$(ls "$root"/usr/share/python-wheels/pip-*.whl)
+    "$bt/bin/python3" "$pip/pip" install --quiet --no-cache-dir --no-deps \
+        --require-hashes -r "$here/bumble.lock"
+    echo "$lock" > "$bt/.complete"
+}
+
+build() {
+    prepare_tools
+    prepare_vulkan
+    prepare_bt
+    prepare_base
+    # changed patches need a fresh copy of plain QEMU, machine/ is incremental
+    patches=$(cat "$here"/patches/*.patch | sha256sum)
+    if [ "$(cat "$source/.patches" 2>/dev/null)" != "$patches" ]; then
+        rm -rf "$source"; mkdir -p "$home/build"
+        cp -a "$base" "$source"
+        for p in "$here"/patches/*.patch; do patch -d "$source" -p1 < "$p"; done
+        echo "$patches" > "$source/.patches"
+    fi
+    mkdir -p "$source/hw/arm/vp4r"
+    rsync -rc --delete --exclude=/gpu "$here/machine/" "$source/hw/arm/vp4r/"
+    rsync -rc --delete --delete-excluded --exclude=build --exclude=tests \
+        --exclude=tools "$here/gpu/" "$source/hw/arm/vp4r/gpu/"
+    files=$(cd "$here/machine" && printf "'vp4r/%s', " *.c)
+    { cat "$base/hw/arm/Kconfig" "$here/machine/Kconfig"; } > "$source/Kconfig.new"
+    sed "/^hw_arch += {'arm': arm_ss}/i subdir('vp4r/gpu')\narm_ss.add(when: 'CONFIG_VP4R', if_true: [files($files), vp4r_gpu])" \
+        "$base/hw/arm/meson.build" > "$source/meson.new"
+    for pair in Kconfig.new:Kconfig meson.new:meson.build; do
+        cmp -s "$source/${pair%:*}" "$source/hw/arm/${pair#*:}" \
+            || cp "$source/${pair%:*}" "$source/hw/arm/${pair#*:}"
+    done
+    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" \
+        qemu-system-arm $gpu_server
+}
+
+command=${1:-}; [ $# -gt 0 ] && shift
+dump=$default_dump
+air=
+if [ "$command" != exec ] && [ "$command" != build ] && [ "$command" != check ]; then
+    n=$#
+    while [ "$n" -gt 0 ]; do        # take --dump out, pass the rest on
+        arg=$1; shift; n=$((n - 1))
+        case "$arg" in
+            --dump) dump=$1; shift; n=$((n - 1)) ;;
+            --air)
+                [ -f "$1" ] || { echo "vp4r-vm: no air file $1" >&2; exit 1; }
+                air=$(realpath "$1"); shift; n=$((n - 1))
+                set -- "$@" --air=/air/stations.ini ;;
+            *) set -- "$@" "$arg" ;;
+        esac
+    done
+fi
+state=$home/vm/$name
+disks=$state/disks/$dump
+logs=$VP4R_SCRATCH/qemu-vm/$dump-$name
+
+enter() {
+    [ -f "$VP4R_DUMPS/$dump/raw/emmc_sd1.img" ] || {
+        echo "no eMMC image: $VP4R_DUMPS/$dump/raw/emmc_sd1.img" >&2
+        echo "(VP4R_DUMPS sets another folder)" >&2
+        exit 1; }
+    [ -x "$source/build/qemu-system-arm" ] || {
+        echo "run '$0 build' first (VP4R_VM_NAME=$name)" >&2; exit 1; }
+    [ -f "$bt/.complete" ] || {
+        echo "run '$0 build' first (no Bumble in $bt)" >&2; exit 1; }
+    mkdir -p "$logs" "$disks" "$state/tmp"
+    sdl= share_net=
+    for word; do
+        case "$word" in
+            --sdl) sdl=1; case "$DISPLAY" in :*) ;; *) share_net=1 ;; esac ;;
+            --net|--vnc|--gdb) share_net=1 ;;       # a TCP port on 127.0.0.1
+        esac
+    done
+    set -- --setenv TMPDIR /disks --chdir /work -- "$@"
+    if [ "$sdl" ]; then             # a window on the X display of the caller
+        [ -n "$DISPLAY" ] || { echo "vp4r-vm: --sdl needs an X display" >&2; exit 1; }
+        cage "$source" -- qemu-system-arm -display help | grep -qx sdl || {
+            echo "vp4r-vm: this QEMU was built without SDL: install libsdl2-dev," >&2
+            echo "remove $base and $source, then '$0 build'" >&2
+            exit 1; }
+        cookie=${XAUTHORITY:-$HOME/.Xauthority}
+        set -- --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
+            --ro-bind-try "$cookie" /xauthority --setenv XAUTHORITY /xauthority "$@"
+    fi
+    # The GPU, only for a VM and if asked for: one device and nothing else of the
+    # host's /dev. The Vulkan drivers and what names them are in /usr and /etc.
+    case "$command:${VP4R_GPU:-auto}" in
+        run:gpu|test:gpu)
+            for node in ${VP4R_GPU_NODE:-/dev/nvidia0 /dev/dri/renderD*}; do
+                [ ! -c "$node" ] || break
+            done
+            [ -c "$node" ] || { echo "vp4r-vm: no GPU: $node" >&2; exit 1; }
+            set -- --dev-bind "$node" "$node" "$@"
+            case "$node" in         # its driver's second node, for all cards
+                /dev/nvidia*) set -- --dev-bind /dev/nvidiactl /dev/nvidiactl "$@" ;;
+            esac ;;
+    esac
+    cage "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
+        --setenv VP4R_GPU_SERVER /src/build/$gpu_server \
+        --setenv VP4R_GPU_CACHE "${VP4R_GPU_CACHE-/disks/gpu-pipelines}" \
+        --ro-bind "$bt" /opt/bt \
+        --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
+        ${air:+--ro-bind "$air" /air/stations.ini} \
+        --ro-bind "$VP4R_DUMPS/$dump/raw" /dump --bind "$disks" /disks \
+        --bind "$logs" /work \
+        "$@"
+}
+
+case "$command" in
+    build) build "$@" ;;
+    run) enter python3 /vm/guest/boot.py "$@" ;;
+    test) enter python3 /vm/guest/boot.py --test "$@" ;;
+    check) cage "$source" --ro-bind "$here" /vm -- python3 /vm/tests/faults.py "$@" ;;
+    exec) enter "$@" ;;
+    tap) enter python3 /vm/guest/tap.py "$@" ;;
+    knob) enter python3 /vm/guest/knob.py "$@" ;;
+    phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
+    fresh-secrets)
+        [ $# -eq 0 ] || usage
+        enter python3 /vm/guest/boot.py --fresh-secrets ;;
+    reset)
+        [ $# -eq 0 ] || usage
+        mkdir -p "$state/tmp"       # boot.py holds this lock while the VM runs
+        flock -n -E 9 "$state/tmp/lock" rm -f "$disks/state.qcow2" || {
+            [ $? -ne 9 ] || echo "vp4r-vm: this VM is running, not reset" >&2
+            exit 1; } ;;
+    -h|--help) usage 0 ;;
+    *) usage ;;
+esac

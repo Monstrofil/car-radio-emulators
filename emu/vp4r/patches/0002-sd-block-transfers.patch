@@ -1,0 +1,109 @@
+--- a/hw/sd/core.c
++++ b/hw/sd/core.c
+@@ -125,6 +125,10 @@
+     if (card) {
+         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+ 
++        if (sc->write_data) {
++            sc->write_data(card, data, length);
++            return;
++        }
+         for (size_t i = 0; i < length; i++) {
+             trace_sdbus_write(sdbus_name(sdbus), data[i]);
+             sc->write_byte(card, data[i]);
+@@ -155,6 +159,10 @@
+     if (card) {
+         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+ 
++        if (sc->read_data) {
++            sc->read_data(card, data, length);
++            return;
++        }
+         for (size_t i = 0; i < length; i++) {
+             data[i] = sc->read_byte(card);
+             trace_sdbus_read(sdbus_name(sdbus), data[i]);
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2557,6 +2557,61 @@
+     return ret;
+ }
+ 
++/*
++ * Whole runs of a block at once: sd_read_byte() and sd_write_byte() ask the
++ * block layer on every call, which dominates the boot time of a large guest.
++ * The first and the last byte of each block still go through them, so state
++ * changes, range checks and errors are exactly as before.
++ */
++static size_t sd_data_run(SDState *sd, uint32_t end, size_t left)
++{
++    if ((sd->card_status & (ADDRESS_ERROR | WP_VIOLATION)) ||
++        sd->data_offset == 0 || sd->data_offset + 1 >= end) {
++        return 0;
++    }
++    return MIN(left, end - 1 - sd->data_offset);
++}
++
++static void sd_read_data(SDState *sd, uint8_t *buf, size_t length)
++{
++    size_t done = 0;
++
++    while (done < length) {
++        uint32_t end = sd->state != sd_sendingdata_state ? 0
++                       : sd->current_cmd == 17 ? sd->data_size
++                       : sd->current_cmd == 18 ? sd_blk_len(sd) : 0;
++        size_t run = sd_data_run(sd, end, length - done);
++
++        if (run) {
++            memcpy(buf + done, sd->data + sd->data_offset, run);
++            sd->data_offset += run;
++            done += run;
++        } else {
++            buf[done++] = sd_read_byte(sd);
++        }
++    }
++}
++
++static void sd_write_data(SDState *sd, const uint8_t *buf, size_t length)
++{
++    size_t done = 0;
++
++    while (done < length) {
++        uint32_t end = sd->state != sd_receivingdata_state ? 0
++                       : sd->current_cmd == 24 ? sd->data_size
++                       : sd->current_cmd == 25 ? sd->blk_len : 0;
++        size_t run = sd_data_run(sd, end, length - done);
++
++        if (run) {
++            memcpy(sd->data + sd->data_offset, buf + done, run);
++            sd->data_offset += run;
++            done += run;
++        } else {
++            sd_write_byte(sd, buf[done++]);
++        }
++    }
++}
++
+ static bool sd_receive_ready(SDState *sd)
+ {
+     return sd->state == sd_receivingdata_state;
+@@ -2829,6 +2884,8 @@
+     sc->do_command = sd_do_command;
+     sc->write_byte = sd_write_byte;
+     sc->read_byte = sd_read_byte;
++    sc->write_data = sd_write_data;
++    sc->read_data = sd_read_data;
+     sc->receive_ready = sd_receive_ready;
+     sc->data_ready = sd_data_ready;
+     sc->get_inserted = sd_get_inserted;
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -124,6 +124,9 @@
+      * Return: byte value read
+      */
+     uint8_t (*read_byte)(SDState *sd);
++    /* optional: same effect as a loop of write_byte() / read_byte() */
++    void (*write_data)(SDState *sd, const uint8_t *buf, size_t length);
++    void (*read_data)(SDState *sd, uint8_t *buf, size_t length);
+     bool (*receive_ready)(SDState *sd);
+     bool (*data_ready)(SDState *sd);
+     void (*set_voltage)(SDState *sd, uint16_t millivolts);

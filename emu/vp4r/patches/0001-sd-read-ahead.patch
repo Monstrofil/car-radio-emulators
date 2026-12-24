@@ -1,0 +1,86 @@
+sd: read ahead, so that a card read block by block does not cost one host read
+for each block.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -140,6 +140,12 @@
+     uint8_t spec_version;
+     uint64_t boot_part_size;
+     BlockBackend *blk;
++    /*
++     * read-ahead: one aligned chunk of the image and where it begins, or
++     * UINT64_MAX: empty since a write, a reset, another medium, a snapshot
++     */
++    uint8_t *ahead;
++    uint64_t ahead_base;
+     uint8_t boot_config;
+ 
+     const SDProto *proto;
+@@ -856,6 +862,7 @@
+     if (sd_is_emmc(sd)) {
+         size -= sd->boot_part_size * 2;
+     }
++    sd->ahead_base = UINT64_MAX;
+ 
+     sect = sd_addr_to_wpnum(size) + 1;
+ 
+@@ -904,6 +911,7 @@
+     bool inserted = sd_get_inserted(sd);
+     bool readonly = sd_get_readonly(sd);
+ 
++    sd->ahead_base = UINT64_MAX;
+     if (inserted) {
+         trace_sdcard_inserted(readonly);
+         sd_reset(dev);
+@@ -977,6 +985,7 @@
+ {
+     SDState *sd = opaque;
+ 
++    sd->ahead_base = UINT64_MAX;
+     /* Check for blk_len that overflows data[] */
+     if (sd->blk_len > sizeof(sd->data)) {
+         return -EINVAL;
+@@ -1025,10 +1034,27 @@
+     },
+ };
+ 
++#define SD_AHEAD_SIZE (256 * KiB)
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_bootpart_offset(sd);
++    if (sd->blk && addr % SD_AHEAD_SIZE + len <= SD_AHEAD_SIZE) {
++        uint64_t base = QEMU_ALIGN_DOWN(addr, SD_AHEAD_SIZE);
++
++        if (!sd->ahead) {
++            sd->ahead = g_malloc(SD_AHEAD_SIZE);
++        }
++        if (sd->ahead_base != base) {
++            sd->ahead_base = blk_pread(sd->blk, base, SD_AHEAD_SIZE,
++                                       sd->ahead, 0) < 0 ? UINT64_MAX : base;
++        }
++        if (sd->ahead_base == base) {
++            memcpy(sd->data, sd->ahead + (addr - base), len);
++            return;
++        }
++    }
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+@@ -1038,6 +1064,7 @@
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_bootpart_offset(sd);
++    sd->ahead_base = UINT64_MAX;
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+@@ -2712,6 +2739,7 @@
+     SDState *sd = SDMMC_COMMON(obj);
+ 
+     timer_free(sd->ocr_power_timer);
++    g_free(sd->ahead);
+ }
+ 
+ static void sd_realize(DeviceState *dev, Error **errp)
