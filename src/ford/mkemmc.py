@@ -180,6 +180,8 @@ def main():
     parser.add_argument('--size', type=int, default=8,
                         help='eMMC size in GiB, a power of two (default 8)')
     args = parser.parse_args()
+    if args.size < 1 or args.size & (args.size - 1):
+        parser.error('--size must be a power of two')
 
     with open(os.path.join(args.package, 'MLO'), 'rb') as f:
         mlo = f.read()
@@ -213,6 +215,17 @@ def main():
     mbr[510:] = b'\x55\xaa'
 
     part = args.output + '.part'
+    try:
+        write_image(part, total, mbr, mlo, ifs, apps, apps_size, layout, starts)
+        os.rename(part, args.output)
+    except BaseException:                       # Ctrl-C too
+        if os.path.exists(part):
+            os.unlink(part)
+        raise
+    print('wrote', args.output)
+
+
+def write_image(part, total, mbr, mlo, ifs, apps, apps_size, layout, starts):
     with open(part, 'wb') as image:
         image.truncate(total)
         for lba, data in ((0, bytes(mbr)),
@@ -229,8 +242,6 @@ def main():
             for offset, data in qnx6_empty(sectors * SECTOR, 0x8000):
                 image.seek(starts[kind] * SECTOR + offset)
                 image.write(data)
-    os.rename(part, args.output)
-    print('wrote', args.output)
 
 
 if __name__ == '__main__':
