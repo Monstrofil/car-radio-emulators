@@ -21,6 +21,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Omap5MmchsState, OMAP5_MMCHS)
 
 #define MMCHS_BLOCK_MAX 4096
+#define CARD_BLOCK      512
 #define MMCHS_ADMA_CHUNK (64 * 1024)
 /*
  * What ADMA does before the emulator turns to other things: the first part in
@@ -50,6 +51,9 @@ enum {
 #define CMD_MSBS       (1u << 5)
 #define CMD_RSP(cmd)   (((cmd) >> 16) & 3)
 #define CMD_DP         (1u << 21)
+#define CMD_ABORT(cmd) ((((cmd) >> 22) & 3) == 3)
+#define ADMAES_FETCH   1                /* error with a descriptor */
+#define ADMAES_DATA    3
 #define PSTATE_IDLE    0x01f70000       /* lines high, card present, writable */
 #define PSTATE_DATI    (1u << 1)
 #define PSTATE_DLA     (1u << 2)
@@ -69,6 +73,7 @@ enum {
 #define STAT_BRR       (1u << 5)
 #define STAT_ERRI      (1u << 15)
 #define STAT_CTO       (1u << 16)
+#define STAT_DTO       (1u << 20)
 #define STAT_ADMAE     (1u << 25)
 
 struct Omap5MmchsState {
@@ -114,22 +119,38 @@ static size_t mmchs_card_command(Omap5MmchsState *s, SDRequest *request,
     return sdbus_do_command(&s->sdbus, request, response, 16);
 }
 
-static void mmchs_card_read(Omap5MmchsState *s, uint8_t *buf, size_t len)
+/*
+ * Data from or to the card; "left" is what the transfer still needs. Returns
+ * how much there was: less than "len" when the card does not take part, since
+ * it was not told to or has ended.
+ */
+static size_t mmchs_card_data(Omap5MmchsState *s, uint8_t *buf, size_t len,
+                              uint64_t left, bool read)
 {
-    if (s->sdio) {
-        s->sdio->read(s->sdio_opaque, buf, len);
-    } else {
-        sdbus_read_data(&s->sdbus, buf, len);
-    }
-}
+    size_t done = 0;
 
-static void mmchs_card_write(Omap5MmchsState *s, const uint8_t *buf, size_t len)
-{
     if (s->sdio) {
-        s->sdio->write(s->sdio_opaque, buf, len);
-    } else {
-        sdbus_write_data(&s->sdbus, buf, len);
+        if (read) {
+            s->sdio->read(s->sdio_opaque, buf, len);
+        } else {
+            s->sdio->write(s->sdio_opaque, buf, len);
+        }
+        return len;
     }
+    while (done < len && (read ? sdbus_data_ready(&s->sdbus)
+                               : sdbus_receive_ready(&s->sdbus))) {
+        /* to the end of a block at most: there the card may end */
+        uint32_t rest = (left - done) % s->block_size ?: s->block_size;
+        size_t n = MIN(MIN(len - done, CARD_BLOCK), rest);
+
+        if (read) {
+            sdbus_read_data(&s->sdbus, buf + done, n);
+        } else {
+            sdbus_write_data(&s->sdbus, buf + done, n);
+        }
+        done += n;
+    }
+    return done;
 }
 
 void omap5_mmchs_set_sdio(DeviceState *mmchs, const Omap5SdioOps *ops,
@@ -161,6 +182,15 @@ static void mmchs_stop(Omap5MmchsState *s)
     }
 }
 
+/* The controller waits for data and gives up; here at once. */
+static void mmchs_timeout(Omap5MmchsState *s)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "mmchs: the card has no part in the data of "
+                  "command %d\n", (s->data_cmd >> 24) & 0x3f);
+    s->active = false;
+    mmchs_raise(s, STAT_DTO);
+}
+
 static void mmchs_finish(Omap5MmchsState *s)
 {
     s->active = false;
@@ -179,7 +209,11 @@ static void mmchs_next_block(Omap5MmchsState *s)
     }
     s->pos = 0;
     if (s->data_cmd & CMD_DDIR) {
-        mmchs_card_read(s, s->buffer, s->block_size);
+        if (mmchs_card_data(s, s->buffer, s->block_size, s->block_size,
+                            true) < s->block_size) {
+            mmchs_timeout(s);
+            return;
+        }
         mmchs_raise(s, STAT_BRR);
     } else {
         mmchs_raise(s, STAT_BWR);
@@ -188,13 +222,27 @@ static void mmchs_next_block(Omap5MmchsState *s)
 
 static void mmchs_block_done(Omap5MmchsState *s)
 {
-    if (!(s->data_cmd & CMD_DDIR)) {
-        mmchs_card_write(s, s->buffer, s->block_size);
+    if (!(s->data_cmd & CMD_DDIR) &&
+        mmchs_card_data(s, s->buffer, s->block_size, s->block_size, false) <
+        s->block_size) {
+        mmchs_timeout(s);
+        return;
     }
     if (!s->endless) {
         s->blocks_left--;
     }
     mmchs_next_block(s);
+}
+
+static void mmchs_adma_error(Omap5MmchsState *s, uint32_t entry, uint32_t state)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "mmchs: bad ADMA descriptor at 0x%08x\n",
+                  entry);
+    REG(s, R_ADMAES) = state;
+    /* the standard: the bad one itself, but for a data error the next */
+    REG(s, R_ADMASAL) = state == ADMAES_DATA ? entry + 8 : entry;
+    s->active = false;
+    mmchs_raise(s, STAT_ADMAE);
 }
 
 /* ADMA2 with 32-bit addresses: length, attributes and address per entry. */
@@ -207,7 +255,8 @@ static void mmchs_adma(Omap5MmchsState *s)
 
     for (int entries = 0; left; entries++) {
         uint8_t desc[8];
-        uint32_t attr, len, addr;
+        uint32_t attr, len, addr, done;
+        MemTxResult result;
 
         if (entries >= MMCHS_ADMA_ENTRIES || moved >= MMCHS_ADMA_STEP) {
             s->adma_left = left;
@@ -216,32 +265,37 @@ static void mmchs_adma(Omap5MmchsState *s)
                                MMCHS_ADMA_PAUSE_NS);
             return;
         }
-        dma_memory_read(&address_space_memory, entry, desc, sizeof(desc),
-                        MEMTXATTRS_UNSPECIFIED);
+        result = dma_memory_read(&omap5_dma_space, entry, desc, sizeof(desc),
+                                 MEMTXATTRS_UNSPECIFIED);
         attr = lduw_le_p(desc);
         len = lduw_le_p(desc + 2) ?: 65536;
         addr = ldl_le_p(desc + 4);
-        if (!(attr & 1)) {                              /* not valid */
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "mmchs: bad ADMA descriptor at 0x%08x\n", entry);
-            REG(s, R_ADMAES) = 1;
-            REG(s, R_ADMASAL) = entry;
-            s->active = false;
-            mmchs_raise(s, STAT_ADMAE);
+        if (result != MEMTX_OK || !(attr & 1)) {        /* not valid */
+            mmchs_adma_error(s, entry, ADMAES_FETCH);
             return;
         }
         entry += 8;
         switch (attr & 0x30) {
         case 0x20:                                      /* transfer */
             len = MIN(len, left);
+            if (!read) {
+                result = dma_memory_read(&omap5_dma_space, addr, data, len,
+                                         MEMTXATTRS_UNSPECIFIED);
+            }
+            done = result == MEMTX_OK ? mmchs_card_data(s, data, len, left,
+                                                        read) : 0;
             if (read) {
-                mmchs_card_read(s, data, len);
-                dma_memory_write(&address_space_memory, addr, data, len,
-                                 MEMTXATTRS_UNSPECIFIED);
-            } else {
-                dma_memory_read(&address_space_memory, addr, data, len,
-                                MEMTXATTRS_UNSPECIFIED);
-                mmchs_card_write(s, data, len);
+                result = dma_memory_write(&omap5_dma_space, addr, data, done,
+                                          MEMTXATTRS_UNSPECIFIED);
+            }
+            if (result != MEMTX_OK) {
+                mmchs_adma_error(s, entry - 8, ADMAES_DATA);
+                return;
+            }
+            if (done < len) {
+                REG(s, R_ADMASAL) = entry;
+                mmchs_timeout(s);
+                return;
             }
             left -= len;
             moved += len;
@@ -301,6 +355,9 @@ static void mmchs_command(Omap5MmchsState *s, uint32_t cmd)
         return;
     }
     mmchs_raise(s, STAT_CC);
+    if (request.cmd == 12 || CMD_ABORT(cmd)) {
+        mmchs_stop_data(s);
+    }
     if (!(cmd & CMD_DP)) {
         if (CMD_RSP(cmd) == 3) {                        /* busy is over already */
             mmchs_raise(s, STAT_TC);
