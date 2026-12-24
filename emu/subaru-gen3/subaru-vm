@@ -4,7 +4,8 @@
 usage: subaru-vm run [options] [-- QEMU ARGS]
 
 QEMU is the build of ../vp4r (machine "subaru-gen3"). It runs in a bubblewrap
-sandbox that shows it the disks, the logs and its libraries, nothing else.
+sandbox that shows it the disks, the logs and its libraries, nothing else, and
+has no network: everything is connected by UNIX sockets in the VM's directory.
 """
 import argparse
 import os
@@ -20,7 +21,7 @@ EMMC_SIZE = "32G"           # with both boot partitions; QEMU needs a power of t
 
 
 def sandbox(vm, logs, media, command):
-    return [os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all", "--share-net",
+    return [os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
             "--die-with-parent", "--tmpfs", "/", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
@@ -69,7 +70,7 @@ def main():
         subprocess.check_call(["qemu-img", "create", "-q", "-f", "qcow2", disk, EMMC_SIZE])
 
     command = ["/src/build/qemu-system-arm", "-M", "subaru-gen3,emmc-nv=/vm/emmc.nv",
-               "-display", "none", "-L", "/src/pc-bios",
+               "-display", "none", "-nic", "none", "-L", "/src/pc-bios",
                "-drive", "if=sd,index=0,format=qcow2,file=/vm/emmc.qcow2",
                "-chardev", "socket,id=console,path=/vm/console,server=on,wait=off,"
                            "logfile=/work/console.log",
