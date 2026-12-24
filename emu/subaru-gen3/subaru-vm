@@ -15,6 +15,7 @@ HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
 TREE = os.path.join(HOME, "cache/build/subaru")
 SYSROOT = os.environ.get("VP4R_VM_SYSROOT", os.path.join(HOME, "cache/sysroot"))
 LIBS = os.path.join(SYSROOT, "usr/lib/x86_64-linux-gnu")
+SOCKETS = ("console", "ioc", "tuner0", "tuner1", "tuner2", "qmp", "hmp")
 EMMC_SIZE = "32G"           # with both boot partitions; QEMU needs a power of two
 
 
@@ -72,6 +73,9 @@ def main():
                            "logfile=/work/console.log",
                "-serial", "chardev:console",
                "-chardev", "socket,id=ioc,path=/vm/ioc,server=on,wait=off",
+               "-chardev", "socket,id=tuner0,path=/vm/tuner0,server=on,wait=off",
+               "-chardev", "socket,id=tuner1,path=/vm/tuner1,server=on,wait=off",
+               "-chardev", "socket,id=tuner2,path=/vm/tuner2,server=on,wait=off",
                "-d", "unimp,guest_errors", "-D", "/work/devices.log"]
     if not args.host_time:
         # The guest's time follows what its processor has done. Its drivers
@@ -92,7 +96,7 @@ def main():
     if args.snapshot:
         command += ["-snapshot"]
     command += args.qemu_args
-    for name in ("console", "ioc", "qmp", "hmp"):       # left by a killed run
+    for name in SOCKETS:       # left by a killed run
         if os.path.exists(os.path.join(vm, name)):
             os.remove(os.path.join(vm, name))
     if args.seconds:

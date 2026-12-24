@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The RH850 ("IOC") behind the SPI link of the running VM.
 
-ioc.py SOCKET LOG STATE
+ioc.py SOCKET LOG STATE [MARKET]
 
 Every message is one channel byte and data. What this program knows to answer
 is answered; everything else is logged and left without an answer.
@@ -30,6 +30,16 @@ immediate shutdown, voltage out of range. The car here: the ignition was turned
 on and nothing is wrong. When the RH850 sends this is a guess: after the first
 report. Its message 03 n (welcome picture on or off) is not sent.
 
+Channel 6, frames of the car's CAN bus, read from canservice_bc7: number of the
+frame (2 bytes, high byte first) and its data. The first message must be 3fff and
+the car's variant (1 HR3, 2 BC7); it selects the table of signals. For BC7 the
+instrument cluster's frame 282 holds the market (MARKETS) in byte 6, bits 7-4,
+from which the firmware takes the radio's region. MARKET is its number, without
+it the United States. The other signals of that frame are 0 here: no frame of a
+car was recorded. The variant is sent after the unit's first message on that
+channel, the frame after each later one (its clock, every second); how often a
+car repeats it is not known.
+
 Guesses: the block size (the longest message the link carries), the boot loader
 version of a unit from the factory (the one in this package), and that the IOC
 runs a downloaded application at once.
@@ -45,7 +55,14 @@ import time
 
 
 BOOT_LOADER, APPLICATION = 1, 2
-IDENTITY, KWP = 2, 4    # channels
+IDENTITY, KWP, CAN = 2, 4, 6    # channels
+VARIANT_BC7 = bytes([0x3f, 0xff, 2])
+MARKETS = {     # from vehicleConfiguration.lua
+    0: "not valid", 1: "Japan", 2: "United States", 3: "Canada", 4: "Europe",
+    5: "Latin America", 6: "Middle East", 7: "England", 8: "Thailand, Singapore",
+    9: "Australia", 10: "China", 11: "South Korea", 12: "South Africa",
+    13: "Indonesia", 14: "Egypt", 15: "Hong Kong",
+}
 CAR = bytes([0x02, 2, 0, 3, 0, 0, 0])
 # number of a field: name, length. Lengths that the service does not tell are 1.
 FIELDS = {
@@ -71,11 +88,12 @@ FACTORY = {"mode": APPLICATION, "bolo": "00113415",
 
 
 class Ioc:
-    def __init__(self, link, log, state_file):
+    def __init__(self, link, log, state_file, market):
         self.link, self.log, self.start = link, log, time.monotonic()
         self.state_file, self.state = state_file, dict(FACTORY)
         self.size, self.data = 0, b""
         self.told = False       # the state of the car
+        self.market, self.on_bus = market, False
         if os.path.exists(state_file):
             with open(state_file) as f:
                 self.state.update(json.load(f))
@@ -105,6 +123,12 @@ class Ioc:
             if self.state["mode"] == APPLICATION and not self.told:
                 self.told = True
                 self.send(IDENTITY, CAR)
+        elif channel == CAN and not self.on_bus:
+            self.on_bus = True
+            self.note("market: %s" % MARKETS[self.market])
+            self.send(CAN, VARIANT_BC7)
+        elif channel == CAN:
+            self.send(CAN, bytes([0x02, 0x82, 0, 0, 0, 0, 0, 0, self.market << 4, 0]))
 
     def identity(self, number):
         if number not in FIELDS:
@@ -156,7 +180,7 @@ def exact(link, length):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
     link = socket.socket(socket.AF_UNIX)
     for _ in range(300):
@@ -168,7 +192,7 @@ def main():
     else:
         sys.exit("no VM at " + sys.argv[1])
     with open(sys.argv[2], "w") as log:
-        ioc = Ioc(link, log, sys.argv[3])
+        ioc = Ioc(link, log, sys.argv[3], int((sys.argv + ["2"])[4]))
         try:
             while True:
                 message = exact(link, exact(link, 1)[0])

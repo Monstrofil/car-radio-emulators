@@ -30,7 +30,9 @@
 #include "chardev/char.h"
 #include "hw/ssi/ssi.h"
 #include "dra7_devices.h"
+#include "dra7_edma.h"
 #include "dra7_mcspi.h"
+#include "si479xx.h"
 #include "dra7_pmic.h"
 #include "dra7_soc.h"
 #include "subaru_ioc.h"
@@ -42,6 +44,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
 #define EMMC_BOOT_SIZE  (4 * MiB)       /* guess: the chip type is not known */
 
 /* From the command lines of spi-master and dev-ipc in the boot image */
+#define MCSPI1_BASE     0x48098000
+#define MCSPI1_SPI      65              /* irq=97 of the driver's file */
+#define MCSPI1_DMA      34              /* ... and DMACh_write */
+#define EDMA_SPI        49              /* as on the VP4R: a guess */
 #define MCSPI2_BASE     0x4809a000
 #define MCSPI2_SPI      66              /* irq=98 */
 #define IPC_REQ_GPIO    159             /* -I1159,1128 */
@@ -288,6 +294,47 @@ static void subaru_create_ioc(Dra7Soc *soc)
                                 subaru_gpio(soc, IPC_ACK_GPIO));
 }
 
+/*
+ * The three tuners on McSPI1, with their chip selects and reset pins; -chardev
+ * ...,id=tuner0 to tuner2 are their programs.
+ */
+static void subaru_create_tuners(Dra7Soc *soc)
+{
+    static const struct {
+        unsigned cs, reset;
+    } tuners[] = {
+        { 0, 158 },                     /* main, "DSPReset" */
+        { 1, 140 },                     /* phase diversity, "PDTunerReset" */
+        { 3, 92 },                      /* background, "BGTunerReset" */
+    };
+    DeviceState *edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_SPI));
+    DeviceState *spi = qdev_new(TYPE_DRA7_MCSPI);
+
+    object_property_set_link(OBJECT(spi), "edma", OBJECT(edma), &error_fatal);
+    qdev_prop_set_uint32(spi, "first-dma", MCSPI1_DMA);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(spi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(spi), 0, MCSPI1_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(spi), 0,
+                       qdev_get_gpio_in(soc->gic, MCSPI1_SPI));
+    for (unsigned i = 0; i < ARRAY_SIZE(tuners); i++) {
+        g_autofree char *id = g_strdup_printf("tuner%u", i);
+        Chardev *chr = qemu_chr_find(id);
+        DeviceState *dev = qdev_new(TYPE_SI479XX);
+        unsigned reset = tuners[i].reset;
+
+        qdev_prop_set_uint8(dev, "cs", tuners[i].cs);
+        if (chr) {
+            qdev_prop_set_chr(dev, "chardev", chr);
+        }
+        ssi_realize_and_unref(dev, (SSIBus *)qdev_get_child_bus(spi, "spi"),
+                              &error_fatal);
+        qdev_connect_gpio_out(spi, tuners[i].cs,
+                              qdev_get_gpio_in_named(dev, SSI_GPIO_CS, 0));
+        qdev_connect_gpio_out_named(soc->gpio[reset / 32], DRA7_GPIO_PINS,
+                                    reset % 32, qdev_get_gpio_in(dev, 0));
+    }
+}
+
 static void subaru_create_touch(Dra7Soc *soc)
 {
     I2CBus *bus = I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C3], "i2c"));
@@ -326,6 +373,7 @@ static void subaru_init(MachineState *machine)
         subaru_card(soc, DRA7_MMC1, TYPE_SD_CARD, s->sd, NULL);
     }
     subaru_create_ioc(soc);
+    subaru_create_tuners(soc);
     subaru_create_touch(soc);
     qemu_irq_raise(subaru_gpio(soc, REVERSE_N_GPIO));
     dra7_soc_create_display(soc, true);
