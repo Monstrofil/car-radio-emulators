@@ -21,6 +21,7 @@ import argparse
 import collections
 import datetime
 import json
+import math
 import os
 import selectors
 import socket
@@ -40,11 +41,18 @@ FIRST_DATA_SEQUENCE, LAST_SEQUENCE = 2, 0x7FFF
 BUSY_DELAY, IDLE_DELAY = 0.005, 0.050
 SIGNAL_PERIOD = 10              # seconds, for --signal
 
+MODULE_AUDIO = 3                # as_audio_service
 MODULE_CAN = 6                  # vs_can
 MODULE_POWER = 8                # ss_power
-MODULE_NAMES = {6: "vs_can", 8: "ss_power", 0x12: "software download", 0x17: "vs diag",
+MODULE_DIAG = 10                # vs_vp4_diag
+MODULE_NAMES = {3: "as_audio_service", 6: "vs_can", 8: "ss_power",
+                10: "vs_vp4_diag", 0x12: "software download", 0x17: "vs diag",
                 0x19: "ss_logger", 0x29: "nw_connection_manager"}
 
+
+# The RH850 starts the tuner and audio chip and tells as_audio_service how that
+# went (OnD3BootStatusMsg: one byte, 1 is success)
+D3_BOOT_STATUS, D3_BOOT_SUCCESS = 0x50, b"\1"
 
 # what a VM snapshot needs besides the guest's side of the link
 LINK_STATE = ("sequence", "last_j6_sequence", "send_init", "started",
@@ -161,6 +169,12 @@ IGNITION_STATUS = 0x55
 BOOT_MODE_RESPONSE = 0xFE
 # to vs_can (OnRecvIPCMessageCB): u16 signal number, u8 length, the value
 VEHICLE_SIGNAL = 0x97
+# to vs_vp4_diag (ReceiveVehicleServiceNotification): u16 CAN id, the 8 bytes of
+# a frame with the car's configuration, which vs_cal stores
+VEHICLE_CONFIGURATION = 0x2B
+# to vs_vp4_diag (ReceiveCfgCompleteNotification), at most one byte, not used:
+# vs_cal saves what the frames before it said
+CONFIGURATION_COMPLETE = 0xC2
 # to vs_can (OnRecvDateTimeIPCMessageCB, registered at 0x809522a)
 CLOCK = 0x350
 
@@ -209,6 +223,7 @@ def on_startup_notification(rh850, payload):
                               (VOLTAGE_TEMPERATURE_FAN,
                                voltage_temperature_fan)):
         rh850.send(MODULE_POWER, message_id, build(rh850))
+    rh850.send(MODULE_AUDIO, D3_BOOT_STATUS, D3_BOOT_SUCCESS)
     rh850.started = True
 
 
@@ -419,6 +434,7 @@ class Rh850:
         self.honour_reset = honour_reset
         self.reset_at = None
         self.signals = ()               # (vs_can signal id, data bytes)
+        self.configuration = ()         # (CAN id, 8 data bytes)
         self.vehicle = Vehicle()
         self.wall_clock = Clock()
         self.heartbeat_period = heartbeat_period
@@ -434,6 +450,7 @@ class Rh850:
         self.clock_wanted = False       # vs_can is up
         self.clock_minute = None        # the last one sent
         self.signal_at = None           # when to (re)send the vs_can signals
+        self.configuration_at = None    # when to send the car's configuration
         self.send_init = True
         self.sequence = FIRST_DATA_SEQUENCE
         self.last_j6_sequence = None
@@ -530,6 +547,8 @@ class Rh850:
         if module == MODULE_CAN and self.signal_at is None and self.signals:
             # vs_can is talking, but registers its handlers later
             self.signal_at = time.monotonic() + SIGNAL_PERIOD
+        if module == MODULE_DIAG and self.configuration_at is None:
+            self.configuration_at = time.monotonic() + SIGNAL_PERIOD
         entry = IPC_REPLIES.get((module, message_id))
         sender = MODULE_NAMES.get(module, "module")
         if not entry:
@@ -551,6 +570,15 @@ class Rh850:
                 self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
                 self.send(MODULE_CAN, VEHICLE_SIGNAL,
                           struct.pack("<HB", signal, len(data)) + data)
+        if self.configuration_at is not None and now >= self.configuration_at:
+            self.configuration_at = math.inf            # once is enough
+            for can_id, data in self.configuration:
+                self.log("vehicle configuration, CAN 0x%x: %s"
+                         % (can_id, hexdump(data)))
+                self.send(MODULE_DIAG, VEHICLE_CONFIGURATION,
+                          struct.pack("<H", can_id) + data)
+            if self.configuration:
+                self.send(MODULE_DIAG, CONFIGURATION_COMPLETE, b"\0")
         # The HMI shows what the last message said until the next one comes
         if (self.clock_wanted and
                 self.wall_clock.shown().minute != self.clock_minute):
@@ -598,6 +626,12 @@ def main():
                         metavar="ID=HEXBYTES",
                         help="send vs_can this signal, repeatedly, once it is "
                              "up (3=01000000: metric units)")
+    parser.add_argument("--vehicle-config", action="append", default=[],
+                        metavar="CANID=HEXBYTES",
+                        help="send vs_vp4_diag this configuration frame of the "
+                             "car, which the radio stores and uses from its "
+                             "next start: 8 bytes; the second one of 0x3f2 is "
+                             "the country (docs/tuner.md)")
     parser.add_argument("--save-state", metavar="FILE",
                         help="when the emulator ends, write the state of the "
                              "IPC link for --load-state")
@@ -615,6 +649,11 @@ def main():
     for signal in args.signal:
         signal_id, data = signal.split("=")
         rh850.signals += ((int(signal_id, 0), bytes.fromhex(data)),)
+    for frame in args.vehicle_config:
+        can_id, data = frame.split("=")
+        if len(bytes.fromhex(data)) != 8:
+            parser.error("--vehicle-config needs 8 bytes")
+        rh850.configuration += ((int(can_id, 0), bytes.fromhex(data)),)
     can = CanLog(args.can) if args.can else None
     servers = {"uart": listen(args.uart), "spi": listen(args.spi)}
     print("ready", flush=True)

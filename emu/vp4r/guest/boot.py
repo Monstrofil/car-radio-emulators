@@ -151,6 +151,7 @@ def qemu_command(args, disk=STATE, discard=False):
                   "backing=dump,snapshot=%s"
                   % (disk, "on" if discard else "off"),
         "-d", "unimp,guest_errors", "-D", "/work/devices.log",
+        "-global", "saf775x.air=" + args.air,
     ]
     if args.shell:
         subprocess.check_call([sys.executable,
@@ -538,6 +539,8 @@ def main():
     parser.add_argument("--vnc", action="store_true")
     parser.add_argument("--sdl", action="store_true")
     parser.add_argument("--board-info")
+    parser.add_argument("--air", default="/vm/guest/air-us.ini",
+                        help="the stations that the radio receives")
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--fresh-secrets", action="store_true",
                         help="forget the VM's keys, disk and snapshots, and exit")
