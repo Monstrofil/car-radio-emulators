@@ -1,1 +1,12 @@
-emu/vp4r/gpu of commit fb13aa245b41ef51d0bba232440526d0f2feeadf, unchanged: see ../import_gpu.sh
+An unchanged copy of the directory emu/vp4r/gpu of this project: the renderer of
+the VP4R machine. Do not edit it here; ../import_gpu.sh takes a new one.
+
+commit  912cac268aebc2245a74130546380b986da5439d (2026-12-24)
+        of the VP4R work, which may not be published yet
+tree    8856239e5ae5c954fc5af520963cc463124024bb
+
+The second number is git's hash of the content alone. To check this copy without
+that commit, in the repository's root:
+    git rm -q --cached src/ford/gpu/ORIGIN
+    git write-tree --prefix=src/ford/gpu/
+    git reset -q src/ford/gpu/ORIGIN

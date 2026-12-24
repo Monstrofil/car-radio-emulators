@@ -200,6 +200,9 @@ typedef struct {
     uint8_t unit;
     UsseBank bank;          /* USSE_SECONDARY_ATTR or USSE_PRIMARY */
     uint16_t reg;           /* first of four registers */
+    bool raw;               /* the code takes texels "as in the texture" and
+                             * gets U8x4: the caller has to refuse textures of
+                             * other than unsigned channels of up to 8 bits */
 } UsseTexture;
 
 /*

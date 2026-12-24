@@ -38,6 +38,12 @@ typedef struct {
 
 /* False: the format is not supported; says so. */
 bool texture_plan(Front *f, const Texture *t, TexturePlan *p);
+/*
+ * Does a texel "as in the texture" fit four unsigned bytes? That is how such
+ * texels are given to programs; what the chip gives of wider or signed channels
+ * is not known.
+ */
+bool texture_in_bytes(const uint32_t word[4]);
 /* "guest" has guest_size bytes, "host" gets host_size bytes */
 /* False: no memory */
 bool texture_unpack(const Texture *t, const TexturePlan *p,

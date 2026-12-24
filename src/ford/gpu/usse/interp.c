@@ -613,9 +613,13 @@ static void do_sample(Run *run)
         run->bad = "texture cannot be sampled";
         return;
     }
-    dst.type = in->smp.convert == 2 ? T_F16 : T_F32;
+    dst.type = !in->smp.convert ? T_U8 : in->smp.convert == 2 ? T_F16 : T_F32;
     for (unsigned c = 0; c < 4; c++) {
-        put_float(run, &dst, c, texel[c]);
+        if (dst.type == T_U8) {
+            put_int(run, &dst, c, scaled_from_f32(texel[c], 0, 1, 255));
+        } else {
+            put_float(run, &dst, c, texel[c]);
+        }
     }
 }
 
