@@ -1566,7 +1566,7 @@ class Xhci:
         m.write(self.op, 1)
         self.pending.clear()
 
-    def event(self, kind, address=None, seconds=10):
+    def event(self, kind, address=None, seconds=10, pipe=None):
         """Take the completion of one TRB: its code and what was left over"""
         def look():
             while True:
@@ -1580,7 +1580,8 @@ class Xhci:
                 self.write64(self.interrupter + 0x18,
                              self.events + 16 * self.taken | 8)
             for entry in self.pending:
-                if entry[0] == kind and address in (None, entry[1]):
+                if entry[0] == kind and address in (None, entry[1]) and \
+                        pipe in (None, entry[3] >> 16 & 31):
                     return entry
         wait_for("event %d" % kind, look, seconds)
         found = look()
@@ -1676,6 +1677,19 @@ class Xhci:
         self.m.write(self.doorbell + 4 * self.slot, pipe)
         return at
 
+    def mtp(self, code, *parameters):
+        """What a car asks a telephone that only charges: answer and data"""
+        self.send(struct.pack("<IHHI%dI" % len(parameters),
+                              12 + 4 * len(parameters), 1, code, 7, *parameters))
+        data = b""
+        while True:
+            size, kind, answer, _ = struct.unpack_from(
+                "<IHHI", got := self.receive(512))
+            equal("length of the container", len(got), size)
+            if kind == 3:
+                return answer, data
+            data = got[12:]
+
     def send(self, data):
         self.m.store(self.BUFFER, data or b"\0")
         return self.event(32, self.submit(self.OUT, self.BUFFER, len(data)))[0]
@@ -1683,7 +1697,7 @@ class Xhci:
     def receive(self, length=16384):
         """What comes in one transfer, if it is less than 64 KiB"""
         self.submit(self.IN, self.BUFFER, length)
-        _, left, _ = self.event(32)         # of the TRB where the data ends
+        _, left, _ = self.event(32, pipe=self.IN)   # of the TRB where data ends
         return self.m.load(self.BUFFER, min(length, 0x10000) - left)
 
 
@@ -1775,6 +1789,44 @@ def test_phone_session():
         phone.car.forget()
         phone.connect()
         assert phone.car.enumerate() == (0x18d1, 1), "it still is an accessory"
+
+
+def test_phone_mtp():
+    """Before the accessory mode it is a telephone that offers its files, as the
+    USB launcher expects it, and has none while it is locked."""
+    with Phone() as phone:
+        phone.connect()
+        car = phone.car
+        car.enumerate()
+        name = car.control(0x80, 6, 0x3ee, 0, 18)[1]
+        assert name[2:16] == "MSFT100".encode("utf-16-le"), name
+        function = car.control(0xc0, name[16], 0, 4, 40)[1][16:]
+        assert function[2:10] == b"MTP\0\0\0\0\0", function
+        car.open_pipes()
+        equal("status", int.from_bytes(car.control(0xa1, 0x67, 0, 0, 4)[1],
+                                       "little"), 0x20010004)
+        equal("storages without a session", car.mtp(0x1004)[0], 0x2003)
+        answer, data = car.mtp(0x1001)
+        assert answer == 0x2001 and "Virtual Phone".encode("utf-16-le") in data
+        equal("session", car.mtp(0x1002, 1)[0], 0x2001)
+        equal("another one", car.mtp(0x1002, 2)[0], 0x201e)
+        assert car.mtp(0x1004) == (0x2001, bytes(4)), "it has storage"
+        equal("objects", car.mtp(0x1007, 0xffffffff, 0, 0)[0], 0x2008)
+        equal("no such command", car.mtp(0x9999)[0], 0x2005)
+        equal("data nobody wants", car.send(struct.pack(
+            "<IHHI", 1 << 20, 2, 0x100d, 7) + bytes(60000)), Xhci.SUCCESS)
+        # two commands and no reading: the second has to wait
+        command = struct.pack("<IHHI", 12, 1, 0x1001, 8)
+        car.send(command)
+        phone.m.store(Xhci.BUFFER + 4096, command)
+        at = car.submit(Xhci.OUT, Xhci.BUFFER + 4096, 12)
+        car.receive(512)
+        car.receive(512)
+        equal("the second one", car.event(32, at)[0], Xhci.SUCCESS)
+        car.receive(100)                    # and half of its answer is read
+        equal("cancel", car.control(0x21, 0x64, 0, 0, 0)[0], Xhci.SUCCESS)
+        equal("no session", car.mtp(0x1004)[0], 0x2003)
+        equal("not a command", car.send(b"\xff" * 12), Xhci.STALL)
 
 
 def test_phone_slow_app():
@@ -1929,6 +1981,55 @@ def test_media_hub():
         car = Xhci(m)
         car.wait_plugged(True)
         assert car.enumerate() == (0x2996, 0x0116)
+
+
+def test_android_auto_relay():
+    """The app is called when the radio speaks. Without it, or when one side
+    ends, the telephone is unplugged; when QEMU has gone, the relay ends."""
+    relay = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                         "guest", "aa_relay.py")
+    with tempfile.TemporaryDirectory() as directory:
+        cable, app = socket.socket(socket.AF_UNIX), socket.socket()
+        cable.bind(directory + "/usb")
+        cable.listen(1)
+        app.bind(("127.0.0.1", 0))              # nobody listens yet
+        for side in cable, app:
+            side.settimeout(20)
+        process = subprocess.Popen(
+            [sys.executable, relay, directory + "/usb",
+             "127.0.0.1:%d" % app.getsockname()[1]], stderr=subprocess.DEVNULL)
+
+        def radio():
+            link = cable.accept()[0]
+            link.settimeout(20)
+            link.sendall(b"version?")
+            return link
+
+        def unplugged(link):
+            try:
+                return not link.recv(1)
+            except ConnectionResetError:        # it had not read everything
+                return True
+        try:
+            assert unplugged(radio()), "the telephone stays without the app"
+            app.listen(1)
+            link = radio()
+            program = app.accept()[0]
+            program.settimeout(20)
+            assert program.makefile("rb").read(8) == b"version?"
+            data = random.randbytes(1 << 20)
+            sender = threading.Thread(target=program.sendall, args=(data,))
+            sender.start()
+            assert link.makefile("rb").read(len(data)) == data
+            sender.join()
+            program.close()
+            assert unplugged(link), "the telephone stays when the app has ended"
+            cable.accept()[0].close()
+            cable.close()
+            process.wait(20)
+        finally:
+            process.kill()
+            process.wait()
 
 
 def main():

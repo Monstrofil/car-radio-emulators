@@ -3,7 +3,8 @@
  * 2.0, as far as Google documents it for makers of accessories:
  * https://source.android.com/docs/core/interaction/accessories/aoa
  *
- * It begins as a telephone that only charges. The three requests of the
+ * It begins as a telephone that only charges, and like any Android telephone it
+ * offers its files with MTP meanwhile (phone_mtp.c). The three requests of the
  * protocol (51: which version, 52: who are you, 53: start) make it leave the
  * bus and come back as an accessory device, 18d1:2d00, with one bulk pipe in
  * each direction.
@@ -44,6 +45,7 @@
 #include "system/runstate.h"
 #include "../../usb/desc.h"
 #include "chr_queue.h"
+#include "phone_mtp.h"
 
 #define TYPE_ACCESSORY_PHONE "accessory-phone"
 OBJECT_DECLARE_SIMPLE_TYPE(AccessoryPhone, ACCESSORY_PHONE)
@@ -58,27 +60,46 @@ OBJECT_DECLARE_SIMPLE_TYPE(AccessoryPhone, ACCESSORY_PHONE)
 #define TO_APP_MAX          (1 * MiB)       /* also the longest transfer */
 #define FROM_APP_MAX        (64 * KiB)
 
-enum { STR_MAKER = 1, STR_PRODUCT, STR_SERIAL };
+#define MTP_CANCEL          (ClassInterfaceOutRequest | 0x64)
+#define MTP_RESET           (ClassInterfaceOutRequest | 0x66)
+#define MTP_STATUS          (ClassInterfaceRequest | 0x67)
+#define MTP_STATUS_OK       0x2001
+
+enum { STR_MAKER = 1, STR_PRODUCT, STR_SERIAL, STR_MTP };
 
 static const USBDescStrings phone_strings = {
     [STR_MAKER] = "Virtual",
     [STR_PRODUCT] = "Virtual Phone",
     [STR_SERIAL] = "0000000000000001",
+    [STR_MTP] = "MTP",
 };
 
 /* full speed: packets of 64 bytes; high speed: of 512 */
-#define BULK_PIPES(size) (USBDescEndpoint[]) {                              \
+#define BULK_PIPES(size)                                                    \
         { .bEndpointAddress = USB_DIR_IN | 1,                               \
           .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = size }, \
         { .bEndpointAddress = USB_DIR_OUT | 1,                              \
-          .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = size }, \
-    }
-#define INTERFACE(pipes, size) {                                            \
+          .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = size }
+#define ACCESSORY(size) {                                                   \
         .bInterfaceNumber = 0,                                              \
-        .bNumEndpoints = pipes,                                             \
+        .bNumEndpoints = 2,                                                 \
         .bInterfaceClass = USB_CLASS_VENDOR_SPEC,                           \
         .bInterfaceSubClass = 0xff,                                         \
-        .eps = BULK_PIPES(size),                                            \
+        .eps = (USBDescEndpoint[]) { BULK_PIPES(size) },                    \
+    }
+#define MTP(size) {                                                         \
+        .bInterfaceNumber = 0,                                              \
+        .bNumEndpoints = 3,                                                 \
+        .bInterfaceClass = USB_CLASS_STILL_IMAGE,                           \
+        .bInterfaceSubClass = 1,                                            \
+        .bInterfaceProtocol = 1,                                            \
+        .iInterface = STR_MTP,                                              \
+        .eps = (USBDescEndpoint[]) {                                        \
+            BULK_PIPES(size),                                               \
+            { .bEndpointAddress = USB_DIR_IN | 2,                           \
+              .bmAttributes = USB_ENDPOINT_XFER_INT, .wMaxPacketSize = 28,  \
+              .bInterval = 6 },                                             \
+        },                                                                  \
     }
 #define DEVICE(interface) {                                                 \
         .bcdUSB = 0x0200,                                                   \
@@ -94,10 +115,12 @@ static const USBDescStrings phone_strings = {
         } },                                                                \
     }
 
-static const USBDescIface interface_charging = INTERFACE(0, 64);
-static const USBDescIface interface_full = INTERFACE(2, 64);
-static const USBDescIface interface_high = INTERFACE(2, 512);
-static const USBDescDevice device_charging = DEVICE(interface_charging);
+static const USBDescIface interface_mtp_full = MTP(64);
+static const USBDescIface interface_mtp_high = MTP(512);
+static const USBDescIface interface_full = ACCESSORY(64);
+static const USBDescIface interface_high = ACCESSORY(512);
+static const USBDescDevice device_mtp_full = DEVICE(interface_mtp_full);
+static const USBDescDevice device_mtp_high = DEVICE(interface_mtp_high);
 static const USBDescDevice device_full = DEVICE(interface_full);
 static const USBDescDevice device_high = DEVICE(interface_high);
 
@@ -111,9 +134,11 @@ static const USBDesc phone_charging = {
         .iManufacturer = STR_MAKER, .iProduct = STR_PRODUCT,
         .iSerialNumber = STR_SERIAL,
     },
-    .full = &device_charging,
-    .high = &device_charging,
+    .full = &device_mtp_full,
+    .high = &device_mtp_high,
     .str = phone_strings,
+    /* a car's rules find MTP by this, not by the class */
+    .msos = &(const USBDescMSOS) { .CompatibleID = "MTP" },
 };
 
 /* These numbers are the protocol's: "accessory". */
@@ -135,6 +160,7 @@ struct AccessoryPhone {
     CharBackend chr;
     ChrQueue to_app;
     Fifo8 from_app;
+    PhoneMtp mtp;
     VMChangeStateEntry *vm_state;
     QEMUTimer *change;          /* it leaves the bus or comes back */
     QEMUTimer *room;            /* the car may go on sending */
@@ -177,6 +203,7 @@ static void phone_be(AccessoryPhone *s, bool accessory)
 
     s->accessory = accessory;
     s->named = false;
+    phone_mtp_reset(&s->mtp);
     dev->usb_desc = accessory ? &phone_accessory : &s->charging;
     usb_desc_init(dev);
 }
@@ -288,6 +315,19 @@ static void phone_control(USBDevice *dev, USBPacket *p, int request, int value,
     if (n >= 0) {
         return;
     }
+    if (!s->accessory) {
+        switch (request) {
+        case MTP_STATUS:
+            stw_le_p(data, 4);
+            stw_le_p(data + 2, MTP_STATUS_OK);
+            p->actual_length = MIN(length, 4);
+            return;
+        case MTP_RESET:
+        case MTP_CANCEL:
+            phone_mtp_reset(&s->mtp);
+            return;
+        }
+    }
     switch (request) {
     case REQUEST_PROTOCOL:
         qemu_log_mask(LOG_UNIMP, "phone: asked for the accessory protocol\n");
@@ -375,11 +415,40 @@ static void phone_in(AccessoryPhone *s, USBPacket *p)
     qemu_chr_fe_accept_input(&s->chr);
 }
 
+/* the pipes of the telephone that only charges */
+static void phone_mtp(AccessoryPhone *s, USBPacket *p)
+{
+    USBDevice *dev = USB_DEVICE(s);
+    uint8_t command[64];
+    const uint8_t *data;
+    size_t size = p->iov.size;
+
+    if (p->ep->nr == 2 || (p->pid == USB_TOKEN_IN) == phone_mtp_ready(&s->mtp)) {
+        p->status = USB_RET_NAK;            /* no events; wait for a command */
+    } else if (p->pid == USB_TOKEN_IN) {
+        size = phone_mtp_read(&s->mtp, &data, size);
+        usb_packet_copy(p, (void *)data, size);
+        if (phone_mtp_ready(&s->mtp)) {
+            usb_wakeup(usb_ep_get(dev, USB_TOKEN_OUT, 1), 0);
+        }
+    } else {
+        usb_packet_copy(p, command, MIN(size, sizeof(command)));
+        p->actual_length = size;
+        if (!phone_mtp_command(&s->mtp, command, size)) {
+            p->status = USB_RET_STALL;
+        } else if (!phone_mtp_ready(&s->mtp)) {
+            usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, 1), 0);
+        }
+    }
+}
+
 static void phone_data(USBDevice *dev, USBPacket *p)
 {
     AccessoryPhone *s = ACCESSORY_PHONE(dev);
 
-    if (!phone_pipes_open(s) || p->ep->nr != 1) {
+    if (dev->configuration && !s->accessory) {
+        phone_mtp(s, p);
+    } else if (!phone_pipes_open(s) || p->ep->nr != 1) {
         p->status = USB_RET_STALL;
     } else if (p->pid == USB_TOKEN_IN) {
         phone_in(s, p);
@@ -391,6 +460,7 @@ static void phone_data(USBDevice *dev, USBPacket *p)
 /* The car resets the bus: at the start of each enumeration, or to end it */
 static void phone_bus_reset(USBDevice *dev)
 {
+    phone_mtp_reset(&ACCESSORY_PHONE(dev)->mtp);
     phone_end_session(ACCESSORY_PHONE(dev));
 }
 
@@ -407,6 +477,7 @@ static void phone_reset(DeviceState *qdev)
     }
     s->next = false;
     s->named = false;
+    phone_mtp_reset(&s->mtp);
     phone_end_session(s);
     if (!dev->attached || !phone_wanted(s)) {
         phone_change_in(s, AWAY_MS);
@@ -467,9 +538,11 @@ static int phone_post_load(void *opaque, int version_id)
     }
     if (dev->attached) {
         bool named = s->named;
+        PhoneMtp mtp = s->mtp;
 
         phone_be(s, s->accessory);
         s->named = named;
+        s->mtp = mtp;
         dev->speed = s->saved_speed;
         usb_desc_attach(dev);
         if (s->saved_configuration) {
@@ -501,6 +574,7 @@ static const VMStateDescription phone_vmstate = {
         VMSTATE_BOOL(next, AccessoryPhone),
         VMSTATE_BOOL(named, AccessoryPhone),
         VMSTATE_BOOL(session, AccessoryPhone),
+        VMSTATE_STRUCT(mtp, AccessoryPhone, 1, vmstate_phone_mtp, PhoneMtp),
         VMSTATE_INT32(saved_speed, AccessoryPhone),
         VMSTATE_INT32(saved_configuration, AccessoryPhone),
         VMSTATE_TIMER_PTR(change, AccessoryPhone),
