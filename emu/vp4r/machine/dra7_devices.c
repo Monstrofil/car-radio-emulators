@@ -502,6 +502,8 @@ struct Dra7GpioState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq[2];
+    qemu_irq pins[32];
+    uint32_t pin_levels;            /* as given to "pins" */
     uint32_t straps;
     uint32_t driven, external;      /* input lines in use and their levels */
     uint32_t oe, out, status[2], enable[2];
@@ -513,6 +515,19 @@ static uint32_t gpio_levels(Dra7GpioState *s)
     uint32_t in = (s->straps & ~s->driven) | s->external;
 
     return (in & s->oe) | (s->out & ~s->oe);
+}
+
+/* What the pins show to the board; one that is an input counts as pulled up. */
+static void gpio_drive(Dra7GpioState *s)
+{
+    uint32_t levels = s->out | s->oe, changed = levels ^ s->pin_levels;
+
+    s->pin_levels = levels;
+    for (int pin = 0; changed; pin++, changed >>= 1) {
+        if (changed & 1) {
+            qemu_set_irq(s->pins[pin], (levels >> pin) & 1);
+        }
+    }
 }
 
 static void gpio_update(Dra7GpioState *s)
@@ -606,6 +621,7 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
         s->regs[offset / 4] = value;
         break;
     }
+    gpio_drive(s);
     gpio_update(s);
 }
 
@@ -619,11 +635,12 @@ static const MemoryRegionOps gpio_ops = {
 
 static const VMStateDescription gpio_vmstate = {
     .name = TYPE_DRA7_GPIO,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(driven, Dra7GpioState),
         VMSTATE_UINT32(external, Dra7GpioState),
+        VMSTATE_UINT32(pin_levels, Dra7GpioState),
         VMSTATE_UINT32(oe, Dra7GpioState),
         VMSTATE_UINT32(out, Dra7GpioState),
         VMSTATE_UINT32_ARRAY(status, Dra7GpioState, 2),
@@ -637,7 +654,7 @@ static void gpio_reset(DeviceState *dev)
 {
     Dra7GpioState *s = DRA7_GPIO(dev);
 
-    s->oe = 0xffffffff;
+    s->oe = s->pin_levels = 0xffffffff;
     s->out = 0;
     memset(s->status, 0, sizeof(s->status));
     memset(s->enable, 0, sizeof(s->enable));
@@ -653,6 +670,7 @@ static void gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
     qdev_init_gpio_in(DEVICE(obj), gpio_input, 32);
+    qdev_init_gpio_out_named(DEVICE(obj), s->pins, DRA7_GPIO_PINS, 32);
 }
 
 static const Property gpio_properties[] = {

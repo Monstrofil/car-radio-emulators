@@ -27,7 +27,7 @@ waitfor /dev/emmc0t177.1 10
 mount -t qnx6 /dev/emmc0t177.1 /fs/data
 mkdir -p /fs/data/pps/platform
 echo "@VehicleInfo\nvehicleType::VEHICLE" > /fs/data/pps/platform/VehicleInfo
-echo "Rel_A2.00.00.00\nRel_A2.00.00.00_NAFTA_HIGH" > /fs/data/.curr_version
+echo "Rel_A2.00.00.00\nRel_A2.00.00.00_NAFTA_High" > /fs/data/.curr_version
 echo -n "USB Mode" > /fs/data/update_mode
 sync
 umount /fs/data

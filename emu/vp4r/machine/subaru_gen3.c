@@ -19,6 +19,7 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
+#include "hw/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
@@ -33,6 +34,7 @@
 #include "dra7_pmic.h"
 #include "dra7_soc.h"
 #include "subaru_ioc.h"
+#include "subaru_touch.h"
 
 #define TYPE_SUBARU_GEN3_MACHINE MACHINE_TYPE_NAME("subaru-gen3")
 OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
@@ -44,6 +46,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
 #define MCSPI2_SPI      66              /* irq=98 */
 #define IPC_REQ_GPIO    159             /* -I1159,1128 */
 #define IPC_ACK_GPIO    128
+/* Read by librvcplatformdra7xx.so; RvcApp takes 0 for "reverse gear engaged" */
+#define REVERSE_N_GPIO  198
+/* graphics.conf: tp_intr=1105, i2c_dev_name=/dev/i2c2, reset_gpio_pin=30 of
+ * reset_gpio_base_addr=0x48057000 (GPIO3) */
+#define TOUCH_IRQ_GPIO  105
+#define TOUCH_RST_GPIO  94
 
 /* What the boot ROM hands over: r0 points to this block */
 #define ROM_PARAMS      0x4037e000
@@ -193,6 +201,18 @@ static void subaru_create_ioc(Dra7Soc *soc)
                                 subaru_gpio(soc, IPC_ACK_GPIO));
 }
 
+static void subaru_create_touch(Dra7Soc *soc)
+{
+    I2CBus *bus = I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C3], "i2c"));
+    DeviceState *touch = subaru_touch_create(bus,
+                                             subaru_gpio(soc, TOUCH_IRQ_GPIO));
+
+    qdev_connect_gpio_out_named(soc->gpio[TOUCH_RST_GPIO / 32], DRA7_GPIO_PINS,
+                                TOUCH_RST_GPIO % 32,
+                                qdev_get_gpio_in_named(touch,
+                                                       SUBARU_TOUCH_RESET, 0));
+}
+
 static void subaru_init(MachineState *machine)
 {
     SubaruGen3MachineState *s = SUBARU_GEN3_MACHINE(machine);
@@ -219,6 +239,8 @@ static void subaru_init(MachineState *machine)
         subaru_card(soc, DRA7_MMC1, TYPE_SD_CARD, s->sd, NULL);
     }
     subaru_create_ioc(soc);
+    subaru_create_touch(soc);
+    qemu_irq_raise(subaru_gpio(soc, REVERSE_N_GPIO));
     dra7_soc_create_display(soc, true);
 }
 
