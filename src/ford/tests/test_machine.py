@@ -547,6 +547,26 @@ class Adma(Case):
 
 
 class Counted(Case):
+    def test_turns_of_the_cpus(self):
+        """one stood still for 10000 instructions while the other went on"""
+        # The first CPU starts the second and counts at RAM + 0x10. The second
+        # notes at RAM + 0x14 how many of its rounds (9 instructions) the
+        # longest standstill of that count took.
+        m = self.machine('-icount', 'shift=1', accel='tcg',
+                         loader=bytes.fromhex(
+            '0251a0e320108fe250209fe5041082e52000a0e3000082e54ff07ff504f020e3'
+            '013083e2103085e5fcffffea0251a0e30060a0e30070a0e30080a0e3100095e5'
+            '060050e10060a0110070a013017087e2080057e10780a0c1148085c5f6ffffea'
+            '00182848'))
+        for _ in range(int(300 * SLOW)):
+            time.sleep(0.1)
+            if m.read(RAM + 0x10) > 1000000:
+                break
+        self.assertGreater(m.read(RAM + 0x10), 1000000)
+        rounds = m.read(RAM + 0x14)
+        self.assertGreater(rounds, 0, 'the second CPU')
+        self.assertLessEqual(rounds, 2000 // 9 + 2)
+
     def test_copies(self):
         """with a counted clock, a copy takes the same time each time"""
         m = self.machine('-S', '-icount', 'shift=0', accel='tcg',
