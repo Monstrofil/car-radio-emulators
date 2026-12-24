@@ -58,6 +58,7 @@ differences from an update in the car.
 | GPU front end, MMU, events (GC2000, GC320, GC355) | `imx6_gc.c` | Freescale's GPL driver, etnaviv |
 | GC320 2D engine (used by the compositor) | `imx6_gc2d.c` | etnaviv |
 | GC2000 3D engine (used by the browser) | `imx6_gc3d.c` | etnaviv, trace of the command stream |
+| Video decoder (VPU), VP8 only | `imx6_vpu.c` | Linux coda driver, the player in the firmware |
 | Vehicle interface processor on eCSPI2 | `cmu_vip.c` | both sides of the firmware |
 | Display unit: GMSL link, brightness, touch on UART1 | `cmu_display.c` | the host side in the firmware |
 | Audio codec, registers only | `tlv320aic310x.c` | data sheet, Linux |
@@ -69,7 +70,8 @@ to anything else are logged and not answered with invented values:
 ## What is missing
 
 - Sound: SSI is not modelled, so nothing plays.
-- Video decoder (VPU): the boot logos are VP8 films and are not shown.
+- Video decoder: other codecs than VP8. The decoder's own firmware is loaded
+  but not executed; libvpx does its work.
 - The vehicle. Most messages to the vehicle interface processor get no answer
   (they are logged with their numbers).
 - Bluetooth, Wi-Fi, GNSS, radio tuner, video input (ADV7182), Apple
