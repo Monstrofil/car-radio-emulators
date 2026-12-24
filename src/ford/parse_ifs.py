@@ -87,7 +87,9 @@ def analyze_imagefs(data, ifs_offset):
 
 
 def main():
-    ifs_path = sys.argv[1] if len(sys.argv) > 1 else '/root/radios/emu/ford/SYNC3/build_26057/QNX-IFS'
+    if len(sys.argv) != 2:
+        sys.exit('usage: parse_ifs.py QNX-IFS')
+    ifs_path = sys.argv[1]
 
     with open(ifs_path, 'rb') as f:
         data = f.read()

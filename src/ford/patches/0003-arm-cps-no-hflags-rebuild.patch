@@ -1,0 +1,18 @@
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -533,8 +533,13 @@
+ void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
+ {
+     cpsr_write(env, val, mask, CPSRWriteByInstr);
+-    /* TODO: Not all cpsr bits are relevant to hflags.  */
+-    arm_rebuild_hflags(env);
++    /*
++     * The interrupt masks are not part of hflags. A guest kernel that spins
++     * around "cpsie i; ... cpsid i" otherwise spends a sixth of its time here.
++     */
++    if (mask & ~CPSR_AIF) {
++        arm_rebuild_hflags(env);
++    }
+ }
+ 
+ /* Write the CPSR for a 32-bit exception return */

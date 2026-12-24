@@ -1,0 +1,10 @@
+
+config SYNC3
+    bool
+    default y
+    depends on TCG && ARM
+    select A15MPCORE
+    select I2C
+    select SD
+    select USB
+    select USB_DWC3

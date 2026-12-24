@@ -1,225 +1,225 @@
 #!/bin/bash
 #
-# Ford SYNC 3 Emulator - QEMU Launch Script
+# Run the unmodified SYNC 3 firmware in QEMU (-M sync3), in a cage.
 #
-# Boots the SYNC 3 QNX 6.5.0 firmware in QEMU ARM emulation.
+#   EMMC      eMMC image made by mkemmc.py; never written to
+#   STATE     overlay that takes the guest's writes; empty = throw them away
+#   LOGS      directory for the serial and register logs; the sockets are in
+#             $LOGS/cage, the only part of it that the emulator can write to
+#   LOG_MAX   bytes that each log may get, default 256 MiB; the rest is dropped
+#   WORK      directory of build_qemu.sh, default ~/.cache/sync3-qemu
+#   QEMU      emulator binary, default the one in WORK
+#   SYSROOT   its libraries, default $WORK/sysroot if there is one
+#   DISPLAY_MODE  sdl or none (default: sdl when DISPLAY is set)
+#   VEHICLE   the car: configuration and CAN frames, default vehicles/us.conf
+#   VARIANT   board variant straps (see README), default 3
+#   AUDIO     path prefix of WAV files with what the sound links send; never
+#             overwrites one, and ends at 2 GiB for each link. In a directory
+#             of its own: only WAV files may be there
+#   ICOUNT=0  counted clock: the guest's time follows its instructions, not the
+#             host's clock. Slower than real time, but no gaps in the sound
+#             (see README)
+#   TRACE=1   log each unmodelled register once to $LOGS/registers.log
+#   GDB=1     wait for a debugger on $LOGS/cage/gdb.sock
+#   FILES     files that further arguments for QEMU name, separated by ":";
+#             the cage shows them, read-only
+#   MEMORY    what all of it may use, default 6G; only where systemd can set it
+#   CAGE=0    no cage: a guest that takes QEMU over can do what you can
 #
-# QEMU Machine: vexpress-a15 (ARM Versatile Express, Cortex-A15)
-#
-# Architecture:
-#   The SYNC 3 runs on TI OMAP5432/DRA7xx (dual Cortex-A15).
-#   QEMU's vexpress-a15 provides the closest available match:
-#     - Cortex-A15 CPU with NEON/VFPv4 ✓
-#     - GIC interrupt controller (same as OMAP5) ✓
-#     - RAM at 0x80000000 (same as OMAP5) ✓
-#     - PL011 UART (OMAP uses 8250 at 0x48020000) ✗
-#     - PL181 MMC (OMAP uses MMCHS) ✗
-#     - PL111 LCD (OMAP uses DSS + SGX544 GPU) ✗
-#
-# Boot behavior:
-#   The QNX-IFS is loaded at 0x80100000 (matching image_paddr from
-#   the startup header). The IPL code at the start computes the
-#   startup_vaddr (0x8010097C) and jumps there. The startup code
-#   then initializes hardware — but because it targets OMAP5-specific
-#   registers (DPLL, PRCM, CM_xxx), it enters infinite polling loops
-#   waiting for hardware responses that never come on vexpress.
-#
-#   The CPU does execute real SYNC 3 startup code. With GDB attached,
-#   the hardware init can be stepped through and analyzed.
-#
-# Boot modes (set via BOOT_MODE env var):
-#   direct  - Load QNX-IFS at correct RAM address (default, recommended)
-#   flash   - Load combined flash image (MLO + IFS) into pflash
-#   gdb     - Like direct, but halts CPU for GDB attach
-#
-
+# The guest is untrusted, and so is a QEMU that talks to it. The cage has no
+# network, no capabilities and no other process, the environment that is named
+# below, and of the host's files /usr, the emulator, the image, the overlay and
+# LOGS/cage. Everything that listens is a UNIX socket there. The logs are written
+# outside, by this script: nothing in the cage can put a link in their place.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-IMAGES_DIR="$SCRIPT_DIR/images"
-LOG_DIR="$SCRIPT_DIR/logs"
-
-# Configuration (override via environment)
-BOOT_MODE="${BOOT_MODE:-direct}"
-RAM_MB="${RAM_MB:-1024}"
-SMP_CPUS="${SMP_CPUS:-2}"
-DISPLAY_MODE="${DISPLAY_MODE:-none}"   # gtk, sdl, vnc, none
-VNC_PORT="${VNC_PORT:-5900}"
-GDB_PORT="${GDB_PORT:-1234}"
-ENABLE_GDB="${ENABLE_GDB:-0}"
-
-# Display resolution (SYNC 3: 800x480 nav, 800x384 base)
-DISPLAY_W="${DISPLAY_W:-800}"
-DISPLAY_H="${DISPLAY_H:-480}"
-
-mkdir -p "$LOG_DIR"
-SERIAL_LOG="$LOG_DIR/serial.log"
-
-echo "=========================================="
-echo "Ford SYNC 3 Emulator"
-echo "=========================================="
-echo "  Firmware:   SYNC 3.4.26057 (NU5T-14G381-AE)"
-echo "  SoC:        TI OMAP5432 (emulated on vexpress-a15)"
-echo "  OS:         QNX 6.5.0 Neutrino"
-echo "  Boot mode:  $BOOT_MODE"
-echo "  RAM:        ${RAM_MB}MB"
-echo "  CPUs:       $SMP_CPUS (Cortex-A15)"
-echo "  Display:    ${DISPLAY_W}x${DISPLAY_H} ($DISPLAY_MODE)"
-echo "  Serial log: $SERIAL_LOG"
-echo "=========================================="
-echo
-
-# Verify images exist
-if [ ! -d "$IMAGES_DIR" ]; then
-    echo "ERROR: Images not found. Run ./prepare.sh first."
-    exit 1
+here=$(cd "$(dirname "$0")" && pwd)
+EMMC=${EMMC:-$here/images/emmc.img}
+STATE=${STATE-$here/images/state.qcow2}
+LOGS=${LOGS:-$here/logs}
+LOG_MAX=${LOG_MAX:-268435456}
+WORK=${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/sync3-qemu}
+QEMU=${QEMU:-$WORK/qemu/build/qemu-system-arm}
+SYSROOT=${SYSROOT:-$WORK/sysroot}
+VEHICLE=${VEHICLE:-$here/vehicles/us.conf}
+AUDIO=${AUDIO:-}
+CAGE=${CAGE:-1}
+if [ -d "$SYSROOT/usr/lib/x86_64-linux-gnu" ]; then
+    export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-$SYSROOT/usr/lib/x86_64-linux-gnu}
 fi
 
-if [ ! -f "$IMAGES_DIR/qnx-ifs.bin" ]; then
-    echo "ERROR: Missing $IMAGES_DIR/qnx-ifs.bin - run ./prepare.sh first"
-    exit 1
+stop() { echo "run.sh: $1" >&2; exit 1; }
+[ -x "$QEMU" ] || stop "no emulator at $QEMU: run build_qemu.sh"
+[ -f "$EMMC" ] || stop "no eMMC image at $EMMC: run mkemmc.py"
+[ -f "$VEHICLE" ] || stop "no file $VEHICLE"
+mkdir -p "$LOGS"
+[ ! -L "$LOGS/cage" ] || stop "$LOGS/cage is a link"
+mkdir -p "$LOGS/cage"
+
+if [ -n "${DISPLAY:-}" ]; then
+    display=${DISPLAY_MODE:-sdl}
+else
+    display=${DISPLAY_MODE:-none}
 fi
 
-# QEMU binary
-QEMU="qemu-system-arm"
-if ! command -v "$QEMU" &>/dev/null; then
-    echo "ERROR: $QEMU not found. Install with: apt-get install qemu-system-arm"
-    exit 1
+if [ -n "$STATE" ] && [ ! -f "$STATE" ]; then
+    "$(dirname "$QEMU")/qemu-img" create -q -f qcow2 -F raw \
+        -b "$(realpath "$EMMC")" "$STATE"
 fi
 
-# Build QEMU command line
-QEMU_ARGS=(
-    # Machine: Versatile Express with Cortex-A15 (closest to OMAP5432)
-    -machine vexpress-a15
-    -cpu cortex-a15
-    -smp "$SMP_CPUS"
-    -m "$RAM_MB"
+# The cage shows files under the same names as outside.
+QEMU=$(realpath "$QEMU")
+EMMC=$(realpath "$EMMC")
+STATE=${STATE:+$(realpath "$STATE")}
+LOGS=$(realpath "$LOGS")
+VEHICLE=$(realpath "$VEHICLE")
+if [ -n "$AUDIO" ]; then
+    mkdir -p "$(dirname "$AUDIO")"
+    AUDIO=$(realpath "$(dirname "$AUDIO")")/$(basename "$AUDIO")
+fi
 
-    # Serial console
-    # QNX startup outputs to OMAP UART (8250 at 0x48020000).
-    # vexpress PL011 is at 0x1C090000 — no output until startup
-    # reaches the kernel, which initializes the system page UART.
-    -serial "file:$SERIAL_LOG"
-    -serial mon:stdio
+# QEMU takes a comma in an option's value only when it is doubled
+q() { printf %s "${1//,/,,}"; }
 
-    # Network: user-mode with port forwards
-    # QNX io-pkt can use virtio once drivers are loaded
-    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp::8080-:8080
-    -device virtio-net-device,netdev=net0
+# Write standard input to a file, but not without end. What comes after the
+# limit is read and dropped, so that the guest does not stop. Always a new file,
+# never through a link.
+limited() {
+    trap '' INT TERM HUP
+    set -o noclobber
+    rm -f -- "$1"
+    stdbuf -o0 head -c "$LOG_MAX" > "$1" || true
+    cat > /dev/null
+}
 
-    # Storage: apps.img disk (QNX6 Power-safe filesystem)
-    # Contains the full SYNC 3 application filesystem mounted at /fs/mp
-    -drive "file=$IMAGES_DIR/sync3_disk.img,format=raw,if=sd"
+drive=if=sd,format=raw,file=$(q "$EMMC"),snapshot=on
+if [ -n "$STATE" ]; then
+    drive=if=sd,format=qcow2,file=$(q "$STATE")
+fi
 
-    # USB: EHCI controller for phone/media connectivity
-    -device usb-ehci,id=usb0
-    -device usb-tablet,bus=usb0.0
-
-    # RTC
-    -rtc base=localtime
-
-    # QEMU monitor on telnet
-    -monitor telnet:127.0.0.1:4444,server,nowait
+args=(
+    -M "sync3,variant=${VARIANT:-3},vehicle=$(q "$VEHICLE")${AUDIO:+,audio-capture=$(q "$AUDIO")}"
+    -drive "$drive"
+    -display "$display"
+    -monitor "unix:$(q "$LOGS/cage/monitor.sock"),server=on,wait=off"
+    -nic none                               # no way to the host's network
 )
+if [ -n "${ICOUNT:-}" ]; then
+    # the car's clock, too, goes with the guest's time, not with the host's
+    args+=(-icount "shift=$ICOUNT" -rtc clock=vm)
+fi
+keep=()                                     # descriptors for the emulator
+# console: UART3, loader and boot messages; console2: UART2, /dev/console later
+# on; uart1 and uart5 stay empty: the microcontroller and Bluetooth are there
+for log in console uart1 console2 uart4 uart5 uart6; do
+    exec {fd}> >(limited "$LOGS/$log.log")
+    keep+=("$fd")
+    args+=(-serial "file:/dev/fd/$fd")
+done
+if [ "${TRACE:-0}" = 1 ]; then
+    exec {fd}> >(limited "$LOGS/registers.log")
+    keep+=("$fd")
+    args+=(-d unimp,guest_errors -D "/dev/fd/$fd")
+fi
+if [ "${GDB:-0}" = 1 ]; then
+    args+=(-gdb "unix:$(q "$LOGS/cage/gdb.sock"),server=on,wait=off" -S)
+    echo "GDB: target remote $LOGS/cage/gdb.sock"
+fi
+echo "console: $LOGS/console.log, then $LOGS/console2.log"
 
-# Display configuration
-case "$DISPLAY_MODE" in
-    gtk)
-        QEMU_ARGS+=(-display "gtk,zoom-to-fit=on,window-close=on")
-        ;;
-    sdl)
-        QEMU_ARGS+=(-display sdl)
-        ;;
-    vnc)
-        VNC_DISPLAY=$((VNC_PORT - 5900))
-        QEMU_ARGS+=(-display "vnc=:$VNC_DISPLAY")
-        echo "VNC server on port $VNC_PORT"
-        ;;
-    none)
-        QEMU_ARGS+=(-display none)
-        ;;
-esac
-
-# Boot mode specific options
-case "$BOOT_MODE" in
-    direct)
-        # Load QNX-IFS at the physical address specified in the startup header.
-        #
-        # Startup header fields:
-        #   image_paddr:   0x80100008  (image base in physical memory)
-        #   startup_vaddr: 0x8010097C  (entry point for startup code)
-        #   startup_size:  0x0001A108  (106,760 bytes of startup code)
-        #   stored_size:   0x0034842C  (3,441,708 bytes total)
-        #   imagefs_size:  0x009180B0  (9,535,664 bytes uncompressed IFS)
-        #   preboot_size:  8           (IPL code before startup header)
-        #
-        # The -device loader places the IFS binary at exactly 0x80100000
-        # and sets the CPU entry point. The IPL code at byte 0 of the file:
-        #   add ip, pc, #12   → ip = 0x80100014 (startup_vaddr field)
-        #   ldr pc, [ip]      → pc = 0x8010097C (jump to startup)
-        QEMU_ARGS+=(
-            -device loader,file="$IMAGES_DIR/qnx-ifs.bin",addr=0x80100000,cpu-num=0
-        )
-        echo "Loading QNX-IFS at 0x80100000 (direct RAM load)"
-        echo "  Entry: 0x80100000 → IPL → startup at 0x8010097C"
-        ;;
-
-    flash)
-        # Load combined flash image (MLO + QNX-IFS) into pflash
-        if [ ! -f "$IMAGES_DIR/sync3_flash.img" ]; then
-            echo "ERROR: Flash image not found. Run prepare.sh first."
-            exit 1
-        fi
-        QEMU_ARGS+=(
-            -drive "file=$IMAGES_DIR/sync3_flash.img,format=raw,if=pflash"
-        )
-        echo "Booting from flash image (MLO → QNX-IFS)"
-        ;;
-
-    gdb)
-        # Load IFS and halt for GDB debugging
-        QEMU_ARGS+=(
-            -device loader,file="$IMAGES_DIR/qnx-ifs.bin",addr=0x80100000,cpu-num=0
-            -gdb "tcp::$GDB_PORT"
-            -S
-        )
-        ENABLE_GDB=1
-        echo "Loading QNX-IFS at 0x80100000 (GDB debug mode)"
-        echo "  CPU halted — connect GDB to continue"
-        echo "  GDB: arm-none-eabi-gdb -ex 'target remote :$GDB_PORT'"
-        echo "  Then: set \$pc = 0x80100000"
-        echo "  Then: stepi  (to trace startup code)"
-        ;;
-
-    *)
-        echo "ERROR: Unknown boot mode: $BOOT_MODE"
-        echo "Valid modes: direct, flash, gdb"
-        exit 1
-        ;;
-esac
-
-# Extra GDB support for direct mode
-if [ "$ENABLE_GDB" = "1" ] && [ "$BOOT_MODE" != "gdb" ]; then
-    QEMU_ARGS+=(-gdb "tcp::$GDB_PORT" -S)
-    echo "GDB server on port $GDB_PORT (CPU halted)"
+if [ "$CAGE" = 0 ]; then
+    echo "run.sh: CAGE=0: the guest's emulator runs with all your rights" >&2
+    exec "$QEMU" "${args[@]}" "$@"
 fi
 
-echo
-echo "QEMU command:"
-echo "  $QEMU \\"
-for arg in "${QEMU_ARGS[@]}"; do
-    echo "    $arg \\"
+bwrap=$SYSROOT/usr/bin/bwrap
+[ -x "$bwrap" ] || bwrap=$(command -v bwrap) ||
+    stop "no bwrap for the cage: install bubblewrap (or CAGE=0 to do without)"
+cage=(
+    "$bwrap" --unshare-all --unshare-user --disable-userns --die-with-parent
+    --new-session --as-pid-1 --cap-drop ALL --uid 1000 --gid 1000
+    --hostname sync3 --clearenv
+    --tmpfs / --ro-bind /usr /usr
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64
+    --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp
+)
+for f in ld.so.cache alternatives vulkan glvnd drirc fonts localtime; do
+    cage+=(--ro-bind-try "/etc/$f" "/etc/$f")
 done
-echo
-echo "Serial log: $SERIAL_LOG"
-echo "QEMU monitor: telnet 127.0.0.1 4444"
-echo
-echo "--- Starting QEMU ---"
-echo
-echo "NOTE: The QNX startup code targets OMAP5432 hardware registers."
-echo "On vexpress-a15, it will enter polling loops for DPLL lock at"
-echo "OMAP5 CM_xxx registers (0x4A00xxxx range). Use GDB mode to"
-echo "step through startup or skip past hardware init loops."
-echo
+# first what may be written to, so that nothing below lies in it unprotected
+cage+=(--dir "$PWD" --chdir "$PWD" --bind "$LOGS/cage" "$LOGS/cage")
+if [ -n "$AUDIO" ]; then
+    f=$(dirname "$AUDIO")
+    [ -z "$(find "$f" -mindepth 1 -maxdepth 1 ! -name '*.wav' -print -quit)" ] ||
+        stop "$f: AUDIO needs a directory where only WAV files are"
+    cage+=(--bind "$f" "$f")
+fi
+[ -z "$STATE" ] || cage+=(--bind "$STATE" "$STATE")
+cage+=(--ro-bind "$EMMC" "$EMMC" --ro-bind "$VEHICLE" "$VEHICLE"
+       --ro-bind "$QEMU" "$QEMU")
+f=$(dirname "$QEMU")/sgx-vulkan             # the process that draws
+[ ! -f "$f" ] || cage+=(--ro-bind "$f" "$f")
+IFS=: read -r -a libraries <<< "${LD_LIBRARY_PATH:-}"
+for f in ${libraries[@]+"${libraries[@]}"}; do
+    [ ! -d "$f" ] || cage+=(--ro-bind "$f" "$f")
+done
+IFS=: read -r -a files <<< "${FILES:-}"
+for f in ${files[@]+"${files[@]}"}; do
+    [ -f "$f" ] || stop "no file $f"
+    cage+=(--ro-bind "$(realpath "$f")" "$(realpath -s "$f")")
+done
+if [ "$display" != none ]; then             # a window: that X display alone
+    [[ ${DISPLAY:-} =~ ^:([0-9]+) ]] ||
+        stop "the cage has no network for DISPLAY=${DISPLAY:-}"
+    f=/tmp/.X11-unix/X${BASH_REMATCH[1]}
+    cage+=(--ro-bind "$f" "$f" --setenv DISPLAY "$DISPLAY"
+           --ro-bind-try "${XAUTHORITY:-$HOME/.Xauthority}" /xauthority
+           --setenv XAUTHORITY /xauthority)
+fi
+# TMPDIR: where QEMU puts what a guest without STATE writes, as nameless files
+cage+=(--setenv HOME /tmp --setenv PATH /usr/bin:/bin --setenv TMPDIR "$LOGS/cage")
+for v in LANG TZ LD_LIBRARY_PATH VK_ICD_FILENAMES VK_DRIVER_FILES \
+         SDL_VIDEODRIVER SDL_RENDER_DRIVER SYNC3_SGX_CACHE SYNC3_SGX_CAPTURE \
+         SYNC3_SGX_CAPTURE_MAX SYNC3_SGX_CAPTURE_SKIP ASAN_OPTIONS \
+         UBSAN_OPTIONS; do
+    [ -z "${!v:-}" ] || cage+=(--setenv "$v" "${!v}")
+done
+cage+=(--remount-ro / -- "$QEMU" "${args[@]}" "$@")
+at=1                                        # where bwrap's options begin
 
-exec "$QEMU" "${QEMU_ARGS[@]}"
+# A limit for the memory of all of it together, where systemd can set one.
+if [ "$(id -u)" = 0 ] && [ -d /run/systemd/system ] &&
+   command -v systemd-run > /dev/null; then
+    limit=(systemd-run --quiet --scope --collect -p "MemoryMax=${MEMORY:-6G}"
+           -p MemorySwapMax=0 -p TasksMax=500 --)
+    at=$((at + ${#limit[@]}))
+    cage=("${limit[@]}" "${cage[@]}")
+fi
+
+# This shell stays, to hand a signal on: bwrap would end QEMU at once, with
+# writes to the overlay still to do. bwrap tells the pid, not something inside.
+exec {out}>&1
+coproc CAGED {
+    trap '' INT TERM HUP                    # for bwrap; QEMU sets its own
+    exec {status}>&1 1>&"$out" < /dev/null
+    for f in /proc/self/fd/*; do
+        f=${f##*/}
+        case " 0 1 2 $status ${keep[*]} " in
+            *" $f "*) ;;
+            *) exec {f}>&- ;;
+        esac
+    done
+    exec "${cage[@]:0:at}" --json-status-fd "$status" "${cage[@]:at}"
+}
+caged=$CAGED_PID
+for fd in "$out" "${keep[@]}"; do exec {fd}>&-; done
+pid=
+IFS= read -r line <&"${CAGED[0]}" || true
+[[ ! ${line:-} =~ \"child-pid\":\ ([0-9]+) ]] || pid=${BASH_REMATCH[1]}
+trap '[ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true' INT TERM HUP
+code=0
+while true; do
+    wait "$caged" && code=0 || code=$?
+    kill -0 "$caged" 2>/dev/null || break
+done
+exit "$code"

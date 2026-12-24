@@ -1,0 +1,67 @@
+accel/tcg: flush a CPU's TLB from its own thread when an IOMMU changes
+
+tcg_iommu_unmap_notify() runs in the thread that changed the IOMMU, for the
+notifiers of all CPUs, and called tlb_flush() for each. With one thread per CPU
+that clears another CPU's TLB under its feet, and tlb_flush() can also resize,
+that is free, its tables. Here the DMM (TILER) refill, written by one CPU, did
+it to the other. Seen as
+
+  target/arm/ptw.c: S1_ptw_translate: Assertion `fi->type != ARMFault_None'
+
+when the entry vanished between tlb_fill and its use in probe_access_internal();
+a wrong host address for a guest access is possible too. Not fixed upstream
+(looked at master of 2026-12-23, 11.2.50).
+
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -592,15 +592,34 @@
+     bool active;
+ } TCGIOMMUNotifier;
+ 
++static void tcg_iommu_flush_work(CPUState *cpu, run_on_cpu_data data)
++{
++    tlb_flush(cpu);
++}
++
+ static void tcg_iommu_unmap_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
+ {
+     TCGIOMMUNotifier *notifier = container_of(n, TCGIOMMUNotifier, n);
+ 
+-    if (!notifier->active) {
++    /*
++     * Pairs with the barrier in tcg_register_iommu_notifier(): either we see
++     * that the CPU has registered, or it sees the new translation.
++     */
++    smp_mb();
++    if (!qatomic_xchg(&notifier->active, false)) {
+         return;
+     }
+-    tlb_flush(notifier->cpu);
+-    notifier->active = false;
++    /*
++     * The IOMMU may have been changed by another CPU's thread, and a TLB
++     * belongs to its own CPU: flushing it from here would clear, or on a
++     * resize free, the tables while they are in use.
++     */
++    if (qemu_cpu_is_self(notifier->cpu)) {
++        tlb_flush(notifier->cpu);
++    } else {
++        async_run_on_cpu(notifier->cpu, tcg_iommu_flush_work,
++                         RUN_ON_CPU_NULL);
++    }
+     /* We leave the notifier struct on the list to avoid reallocating it later.
+      * Generally the number of IOMMUs a CPU deals with will be small.
+      * In any case we can't unregister the iommu notifier from a notify
+@@ -651,9 +670,9 @@
+                                               &error_fatal);
+     }
+ 
+-    if (!notifier->active) {
+-        notifier->active = true;
+-    }
++    qatomic_set(&notifier->active, true);
++    /* before the caller reads the translation, see tcg_iommu_unmap_notify() */
++    smp_mb();
+ }
+ 
+ void tcg_iommu_free_notifier_list(CPUState *cpu)
