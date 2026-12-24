@@ -96,17 +96,16 @@ static void ioc_end_of_transfer(SubaruIocState *s)
     s->out_length = 0;
     switch (s->state) {
     case IOC_WRITE_BODY:
+        s->state = IOC_IDLE;
         if (s->in_length != s->announced) {
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "ioc: message of %u bytes, %u announced, "
-                          "%02x %02x %02x .. %02x %02x\n",
-                          s->in_length, s->announced, s->in[0], s->in[1],
-                          s->in[2], s->in[253], s->in[254]);
+                          "ioc: message of %u bytes, %u announced: dropped\n",
+                          s->in_length, s->announced);
+            return;             /* a guess: it does not acknowledge that */
         }
         length = s->in_length;
         qemu_chr_fe_write_all(&s->chr, &length, 1);
         qemu_chr_fe_write_all(&s->chr, s->in, length);
-        s->state = IOC_IDLE;
         break;
     case IOC_READ_HEAD:
         if (s->out[1]) {

@@ -65,6 +65,9 @@ def main():
                            "logfile=/work/console.log",
                "-serial", "chardev:console",
                "-chardev", "socket,id=ioc,path=/vm/ioc,server=on,wait=off",
+               # The guest's time follows what its processor has done. Its drivers
+               # have limits of 1 ms, which a busy host would exceed.
+               "-icount", "shift=1",
                "-d", "unimp,guest_errors", "-D", "/work/devices.log"]
     if args.uart_boot:
         command[2] += ",uart-boot=/media/" + args.uart_boot
