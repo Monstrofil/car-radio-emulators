@@ -14,7 +14,8 @@
 # --unit FILE the car around the CMU: vehicle bus, tuner and amplifier unit; see
 #             unit-us.ini. Without it there is no vehicle bus
 # --air FILE  what the tuner receives, see air-us.ini; needs --unit
-# --log FILE  write accesses to hardware that is not modelled to FILE
+# --log FILE  write accesses to hardware that is not modelled to FILE; it
+#             ends at 64 MiB
 #
 # No network port is opened.
 set -eu
@@ -47,7 +48,16 @@ for f in nor nand emmc; do
     [ -f "$dir/$f.img" ] || { echo "$dir/$f.img is missing" >&2; exit 1; }
 done
 case $vip in *[!A-Za-z0-9./,=_\ -]*) echo "--unit, --air: unusual characters in the path" >&2; exit 2 ;; esac
-[ -z "$log" ] || set -- -d guest_errors,unimp -D "$log" "$@"
+if [ -n "$log" ]; then
+    # the guest decides how much there is to log, so it goes through a limit
+    pipe=$log.pipe
+    rm -f "$pipe"
+    mkfifo "$pipe"
+    head -c 67108864 < "$pipe" > "$log" &
+    exec 9> "$pipe"
+    rm -f "$pipe"
+    set -- -d guest_errors,unimp -D /dev/fd/9 "$@"
+fi
 # UART1 is wired to the display unit inside the machine, so the first -serial
 # is not used.
 exec nice "$QEMU" -M mazda-cmu $icount -display "$display" $vip \
