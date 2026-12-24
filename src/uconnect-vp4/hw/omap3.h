@@ -5,6 +5,7 @@
 #ifndef OMAP3_CMC_H
 #define OMAP3_CMC_H
 
+#include "qemu/bitops.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "qom/object.h"
@@ -48,6 +49,54 @@ void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *o
 
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"
+
+/*
+ * Accesses of 8 and 16 bits. The register functions of the models take whole words; QEMU would hand them the
+ * offset and the value of a narrow access as they are, and a byte would replace the word.
+ */
+typedef enum {
+    OMAP3_REG_WORD,             /* a narrow write replaces its part of the word */
+    OMAP3_REG_ONES,             /* ones act (write 1 to clear, set, start), the other bits are 0 */
+    OMAP3_REG_DATA,             /* a FIFO: the function gets the access as it is */
+} Omap3RegKind;
+
+typedef uint64_t Omap3RegRead(void *opaque, hwaddr a, unsigned size);
+typedef void Omap3RegWrite(void *opaque, hwaddr a, uint64_t v, unsigned size);
+
+static inline uint64_t omap3_reg_read(Omap3RegRead *read, Omap3RegKind kind, void *opaque, hwaddr a, unsigned size)
+{
+    if (size == 4 || kind == OMAP3_REG_DATA) {
+        return read(opaque, a, size);
+    }
+    return extract32(read(opaque, a & ~3, 4), (a & 3) * 8, size * 8);
+}
+
+static inline void omap3_reg_write(Omap3RegRead *read, Omap3RegWrite *write, Omap3RegKind kind, void *opaque,
+                                   hwaddr a, uint64_t v, unsigned size)
+{
+    if (size < 4 && kind != OMAP3_REG_DATA) {
+        uint32_t old = kind == OMAP3_REG_WORD ? read(opaque, a & ~3, 4) : 0;
+        v = deposit32(old, (a & 3) * 8, size * 8, v);
+        a &= ~3;
+        size = 4;
+    }
+    write(opaque, a, v, size);
+}
+
+/* name_ops from name_read(), name_write() and name_kind() */
+#define OMAP3_REG_OPS(name) \
+    static uint64_t name##_read_any(void *opaque, hwaddr a, unsigned size) \
+    { \
+        return omap3_reg_read(name##_read, name##_kind(a & ~3), opaque, a, size); \
+    } \
+    static void name##_write_any(void *opaque, hwaddr a, uint64_t v, unsigned size) \
+    { \
+        omap3_reg_write(name##_read, name##_write, name##_kind(a & ~3), opaque, a, v, size); \
+    } \
+    static const MemoryRegionOps name##_ops = { \
+        .read = name##_read_any, .write = name##_write_any, .endianness = DEVICE_LITTLE_ENDIAN, \
+        .valid = { .min_access_size = 1, .max_access_size = 4 }, \
+    }
 
 /* Clock of a general purpose timer, from the PRCM clock selectors. */
 uint32_t omap3_prcm_timer_clk(DeviceState *prcm, int timer);

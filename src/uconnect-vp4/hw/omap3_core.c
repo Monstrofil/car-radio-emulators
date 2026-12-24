@@ -154,10 +154,13 @@ static void intc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     intc_update(s);
 }
 
-static const MemoryRegionOps intc_ops = {
-    .read = intc_read, .write = intc_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
+static Omap3RegKind intc_kind(hwaddr a)
+{
+    /* not to be read for a write: SIR, which latches. Then set and clear registers, new interrupt agreement */
+    return (a >= 0x40 && a <= 0x48) || (a >= 0x80 && a < 0xe0 && (a & 0x1c) >= 0x08) ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(intc);
 
 static void intc_init(Object *obj)
 {
@@ -254,14 +257,20 @@ static void prm_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     s->prm[a / 4] = v;
 }
 
-static const MemoryRegionOps cm_ops = {
-    .read = cm_read, .write = cm_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
-static const MemoryRegionOps prm_ops = {
-    .read = prm_read, .write = prm_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind cm_kind(hwaddr a)
+{
+    return OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(cm);
+static Omap3RegKind prm_kind(hwaddr a)
+{
+    /* reset status, interrupt status, wake-up status: write 1 to clear */
+    return a == 0x1258 || (a & 0xff) == 0x58 || (a & 0xff) == 0xb0 || (a & 0xff) == 0x18 ?
+           OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(prm);
 
 static void prcm_reset(DeviceState *dev)
 {
@@ -509,10 +518,12 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     timer_irq(s);
 }
 
-static const MemoryRegionOps timer_ops = {
-    .read = timer_read, .write = timer_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind timer_kind(hwaddr a)
+{
+    return a == 0x18 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(timer);
 
 static void timer_reset(DeviceState *dev)
 {
@@ -949,10 +960,12 @@ static void gpio_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     gpio_change(s, before);
 }
 
-static const MemoryRegionOps gpio_ops = {
-    .read = gpio_read, .write = gpio_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind gpio_kind(hwaddr a)
+{
+    return a == 0x18 || a == 0x28 || a >= 0x60 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(gpio);
 
 static void gpio_reset(DeviceState *dev)
 {
@@ -1012,11 +1025,12 @@ static void stub_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     s->regs[a / 4] = v;
 }
 
-static const MemoryRegionOps stub_ops = {
-    .read = stub_read, .write = stub_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind stub_kind(hwaddr a)
+{
+    return OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(stub);
 
 static void stub_realize(DeviceState *dev, Error **errp)
 {

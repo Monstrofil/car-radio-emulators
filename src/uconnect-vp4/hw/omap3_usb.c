@@ -140,12 +140,14 @@ static void ulpi_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     s->insn05 = v & ~(1u << 31);
 }
 
-#define OPS(n) static const MemoryRegionOps n##_ops = { \
-    .read = n##_read, .write = n##_write, .endianness = DEVICE_LITTLE_ENDIAN, \
-    .impl = { .min_access_size = 4, .max_access_size = 4 } }
-OPS(host);
-OPS(tll);
-OPS(ulpi);
+static Omap3RegKind host_kind(hwaddr a) { return OMAP3_REG_WORD; }
+static Omap3RegKind ulpi_kind(hwaddr a) { return OMAP3_REG_WORD; }
+
+static Omap3RegKind tll_kind(hwaddr a) { return OMAP3_REG_WORD; }
+
+OMAP3_REG_OPS(host);
+OMAP3_REG_OPS(tll);
+OMAP3_REG_OPS(ulpi);
 
 static void usb_reset(DeviceState *dev)
 {

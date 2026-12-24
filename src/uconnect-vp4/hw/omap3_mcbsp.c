@@ -367,10 +367,12 @@ static void mcbsp_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     mcbsp_irq(s);
 }
 
-static const MemoryRegionOps mcbsp_ops = {
-    .read = mcbsp_read, .write = mcbsp_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind mcbsp_kind(hwaddr a)
+{
+    return a == DRR || a == DXR ? OMAP3_REG_DATA : a == IRQSTATUS ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(mcbsp);
 
 static void mcbsp_init(Object *obj)
 {

@@ -449,7 +449,7 @@ static uint64_t gpmc_read(void *opaque, hwaddr a, unsigned size)
                (s->pf_run && s->pf_fifo >= ((s->regs[0x1e0 / 4] >> 8) & 0x7f) ? 1 << 16 : 0);
     case 0x200 ... 0x220: return s->ham[(a - 0x200) / 4];
     }
-    return extract32(s->regs[a / 4 & 0xff], (a & 3) * 8, size * 8);
+    return s->regs[a / 4 & 0xff];
 }
 
 static void gpmc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
@@ -510,10 +510,15 @@ static void gpmc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     pf_update(s);
 }
 
-static const MemoryRegionOps gpmc_ops = {
-    .read = gpmc_read, .write = gpmc_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
-};
+static Omap3RegKind gpmc_kind(hwaddr a)
+{
+    if (a >= 0x60 && a < 0x60 + 0x30 * 8 && (a - 0x60) % 0x30 >= 0x1c) {
+        return OMAP3_REG_DATA;                  /* command, address and data of a NAND */
+    }
+    return a == 0x18 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(gpmc);
 
 static void gpmc_reset(DeviceState *dev)
 {

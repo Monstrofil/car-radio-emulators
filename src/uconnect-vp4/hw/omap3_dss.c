@@ -84,10 +84,12 @@ static void dss_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     dss_irq(s);
 }
 
-static const MemoryRegionOps dss_ops = {
-    .read = dss_read, .write = dss_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind dss_kind(hwaddr a)
+{
+    return a == 0x418 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(dss);
 
 static int fmt_bytes(int f)
 {

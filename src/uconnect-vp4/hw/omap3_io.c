@@ -399,10 +399,15 @@ static void sdma_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     sdma_irq(s);
 }
 
-static const MemoryRegionOps sdma_ops = {
-    .read = sdma_read, .write = sdma_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind sdma_kind(hwaddr a)
+{
+    if (a >= 0x80) {
+        return (a - 0x80) % 0x60 == 0x0c ? OMAP3_REG_ONES : OMAP3_REG_WORD;     /* CSR */
+    }
+    return a >= 0x08 && a <= 0x14 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(sdma);
 
 static void sdma_init(Object *obj)
 {
@@ -660,10 +665,12 @@ static void mmc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     mmc_update(s);
 }
 
-static const MemoryRegionOps mmc_ops = {
-    .read = mmc_read, .write = mmc_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind mmc_kind(hwaddr a)
+{
+    return a == 0x120 ? OMAP3_REG_DATA : a == 0x130 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(mmc);
 
 static void mmc_init(Object *obj)
 {
@@ -1118,10 +1125,15 @@ static void spi_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     spi_update(s);
 }
 
-static const MemoryRegionOps spi_ops = {
-    .read = spi_read, .write = spi_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
+static Omap3RegKind spi_kind(hwaddr a)
+{
+    if (a >= 0x2c && a < 0x2c + 0x14 * 4 && (a - 0x2c) % 0x14 >= 0x0c) {
+        return OMAP3_REG_DATA;                  /* TX, RX */
+    }
+    return a == 0x18 ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(spi);
 
 static void spi_init(Object *obj)
 {
