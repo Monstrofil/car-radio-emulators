@@ -35,6 +35,7 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
        vp4r-vm tap X Y [--to X Y] [--hold S]
                                       touch the screen of a running VM, in the
                                       pixels of its picture; --to drags
+       vp4r-vm knob volume|tune STEPS turn a knob of the front panel, below 0 to the left
        vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
        vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
                                       /tmp (sockets), /work (logs) and /src (QEMU)
@@ -226,6 +227,7 @@ case "$command" in
     check) sandbox "$source" --ro-bind "$here" /vm -- python3 /vm/tests/faults.py "$@" ;;
     exec) enter "$@" ;;
     tap) enter python3 /vm/guest/tap.py "$@" ;;
+    knob) enter python3 /vm/guest/knob.py "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
     fresh-secrets)
         [ $# -eq 0 ] || usage

@@ -46,9 +46,12 @@ LOG_MAX = 256 << 20
 MODULE_AUDIO = 3                # as_audio_service
 MODULE_CAN = 6                  # vs_can
 MODULE_POWER = 8                # ss_power
+MODULE_AUDIO = 3                # as_audio_service
+MODULE_KEYS = 0x11              # ps_key_handler
 MODULE_DIAG = 10                # vs_vp4_diag
 MODULE_NAMES = {3: "as_audio_service", 6: "vs_can", 8: "ss_power",
-                10: "vs_vp4_diag", 0x12: "software download", 0x17: "vs diag",
+                10: "vs_vp4_diag", 0x11: "ps_key_handler",
+                0x12: "software download", 0x17: "vs diag",
                 0x19: "ss_logger", 0x29: "nw_connection_manager"}
 
 
@@ -176,6 +179,7 @@ VEHICLE_SIGNAL = 0x97
 # to vs_vp4_diag (ReceiveVehicleServiceNotification): u16 CAN id, the 8 bytes of
 # a frame with the car's configuration, which vs_cal stores
 VEHICLE_CONFIGURATION = 0x2B
+KNOB_TURNED = 0x8B              # to ps_key_handler (InterpretRotaryKey)
 # to vs_vp4_diag (ReceiveCfgCompleteNotification), at most one byte, not used:
 # vs_cal saves what the frames before it said
 CONFIGURATION_COMPLETE = 0xC2
@@ -379,6 +383,8 @@ def on_diag_ready(rh850, payload):
 # (sender module, message id) -> (name, handler or None: noted, no answer known
 # or needed)
 IPC_REPLIES = {
+    # to the amplifier on the vehicle bus, if AmpPresent; 02 00 01 N: volume N
+    (MODULE_AUDIO, 0x304): ("external amplifier", None),
     (MODULE_POWER, 0x27): ("startup notification", on_startup_notification),
     (MODULE_POWER, 0x30): ("heartbeat response", on_heartbeat_response),
     (MODULE_POWER, 0x42): ("acknowledgement", None),
@@ -497,6 +503,13 @@ class Rh850:
     def send_clock(self, kind):
         self.clock_minute = self.wall_clock.shown().minute
         self.send(MODULE_CAN, CLOCK, self.wall_clock.message(kind))
+
+    def turn_knob(self, knob, steps):
+        """One message for all steps, as ps_key_handler reads it: the knob's
+        number, the direction (0 is clockwise) and the steps."""
+        self.log("knob %d: %+d" % (knob, steps))
+        self.send(MODULE_KEYS, KNOB_TURNED,
+                  struct.pack("<HBB", knob, steps < 0, abs(steps)))
 
     def send_uart(self, data):
         self.uart_socket.sendall(data)
@@ -654,6 +667,8 @@ def main():
                              "car, which the radio stores and uses from its "
                              "next start: 8 bytes; the second one of 0x3f2 is "
                              "the country (docs/tuner.md)")
+    parser.add_argument("--knobs", metavar="SOCKET",
+                        help="where knob.py tells which knob is turned")
     parser.add_argument("--save-state", metavar="FILE",
                         help="when the emulator ends, write the state of the "
                              "IPC link for --load-state")
@@ -680,6 +695,12 @@ def main():
     servers = {"uart": listen(args.uart), "spi": listen(args.spi)}
     print("ready", flush=True)
     selector = selectors.DefaultSelector()
+    if args.knobs:
+        if os.path.exists(args.knobs):
+            os.unlink(args.knobs)
+        knobs = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        knobs.bind(args.knobs)
+        selector.register(knobs, selectors.EVENT_READ, "knobs")
     for name, server in servers.items():
         connection = server.accept()[0]
         setattr(rh850, name + "_socket", connection)
@@ -702,6 +723,9 @@ def main():
             wait = max(0, min(wait, rh850.clock_at - now))
         for key, _ in selector.select(wait):
             data = key.fileobj.recv(4096)
+            if key.data == "knobs":
+                rh850.turn_knob(*struct.unpack("<Hb", data))
+                continue
             if not data:                # QEMU is gone
                 if args.save_state:
                     with open(args.save_state, "w") as f:
