@@ -30,14 +30,14 @@ struct Omap3Intc {
 
 static int intc_best(Omap3Intc *s, bool fiq)
 {
-    int best = -1, prio = 256;
+    int best = -1, prio = 0x3f;         /* of equal ones the highest number wins */
 
     for (int w = 0; w < OMAP3_NUM_IRQ / 32; w++) {
         uint32_t pend = (s->level[w] | s->soft[w]) & ~s->mir[w];
         for (; pend; pend &= pend - 1) {
             int n = w * 32 + ctz32(pend);
             int p = (s->ilr[n] >> 2) & 0x3f;
-            if ((s->ilr[n] & 1) == fiq && (s->threshold == 0xff || p < s->threshold) && p < prio) {
+            if ((s->ilr[n] & 1) == fiq && (s->threshold == 0xff || p < s->threshold) && p <= prio) {
                 prio = p;
                 best = n;
             }

@@ -15,6 +15,25 @@ def soft(m, *numbers):
         m.write(INTC + 0x90 + n // 32 * 0x20, 1 << n % 32)
 
 
+class Interrupts(Test):
+    def test_equal_priority(self):
+        """TRM 12.4.1.3: of simultaneous interrupts with one priority the highest number is served first"""
+        m = self.machine()
+        soft(m, 10, 20, 70)
+        self.assertEqual(m.read(SIR_IRQ), 70)
+        m.write(INTC + 0x100 + 4 * 10, 5 << 2)
+        m.write(INTC + 0x100 + 4 * 20, 5 << 2)
+        m.write(INTC + 0x100 + 4 * 70, 6 << 2)
+        m.write(CONTROL, 1)
+        self.assertEqual(m.read(SIR_IRQ), 20)
+
+    def test_lowest_priority(self):
+        m = self.machine()
+        soft(m, 10)
+        m.write(INTC + 0x100 + 4 * 10, 63 << 2)
+        self.assertEqual(m.read(SIR_IRQ), 10)
+
+
 class SlowReader(Test):
     """A program that connects to a socket and does not read must not stop the machine"""
     def connected(self, *args):
