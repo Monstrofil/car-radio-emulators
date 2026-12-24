@@ -46,16 +46,17 @@ firmware; another loader may ask the companion chip for more.
 6. `starter` starts its processes in stages and stays alive. `io-ipc` and the V850
    exchange messages: how many programs have opened each channel, and the
    registration and heartbeats of the firmware's watchdog.
-7. `OnOffHuOmapApp` reached `_preLUM` after 134 s of guest time and asked for
-   `Normal`; at 208 s it was in the stage before that, and nothing later was seen
-   in 400 s. The host was busy. Runs without the IPC reported `Normal` after 205 to
-   225 s. Programs that need the other processor, the network, a disk, the DSP or
+7. `OnOffHuOmapApp` goes through its stages to `Normal`: after 175 s of guest time
+   in a run of 420 s, after 205 to 225 s in runs without the IPC. On a busy host it
+   had only come to the stage before `Normal` after 208 s, and nothing later was seen
+   in 400 s. Programs that need the other processor, the network, a disk, the DSP or
    a display run without them or end. `tiler` stays alive, and the display server
    sets up registers of a display and a GPU that are not there.
-8. `TunerApp` uses most of one CPU while it waits for the DSP, and on a busy host
-   some programs answer the firmware's watchdog too late. In that run it then asked
-   the V850 for a reset (after 227 s) and sent no more heartbeats. `v850.py` only
-   logs that; a real V850 would probably restart the head unit. In a run of 850 s in
+8. In that run the heartbeats of the firmware's watchdog went on to the end. But
+   `TunerApp` uses most of one CPU while it waits for the DSP, and on the busy host
+   some programs answered the watchdog too late: it asked the V850 for a reset
+   (after 227 s) and sent no more heartbeats. `v850.py` only logs that; a real V850
+   would probably restart the head unit. In a run of 850 s in
    which the IPC had not started, `OnOffHuOmapApp` was killed after 829 s, and the
    programs under it ended; why is not known.
 

@@ -11,7 +11,7 @@ count FM stations in the US and in Europe, and whether they know wireless Androi
 | Ford SYNC 3 | [src/ford](src/ford/README.md) | TI OMAP5432, QNX 6.5 | the home screen, with touch, phones and sound as files | the update package |
 | Mazda Connect CMU, first generation | [src/mazda](src/mazda/README.md) | NXP i.MX6 Quad, Linux 3.0 | the menus, with touch, FM as a US or European unit, music from USB | the update package |
 | Uconnect VP4 (Harman) | [src/uconnect-vp4](src/uconnect-vp4/README.md) | TI OMAP3730, QNX 6.5 | the menus, with touch, tuner and sound | the update package and QNX tools |
-| BMW NBT EVO | [src/nbtevo](src/nbtevo/README.md) | TI OMAP5432, QNX 6.5 | the loader, the system and the start of the application; no picture yet | the update packages |
+| BMW NBT EVO | [src/nbtevo](src/nbtevo/README.md) | TI OMAP5432, QNX 6.5 | the loader, the system and the application up to its state `Normal`; no picture yet | the update packages |
 
 What holds for all of them:
 
