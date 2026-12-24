@@ -172,6 +172,9 @@ VEHICLE_SIGNAL = 0x97
 # to vs_vp4_diag (ReceiveVehicleServiceNotification): u16 CAN id, the 8 bytes of
 # a frame with the car's configuration, which vs_cal stores
 VEHICLE_CONFIGURATION = 0x2B
+# to vs_vp4_diag (ReceiveCfgCompleteNotification), at most one byte, not used:
+# vs_cal saves what the frames before it said
+CONFIGURATION_COMPLETE = 0xC2
 # to vs_can (OnRecvDateTimeIPCMessageCB, registered at 0x809522a)
 CLOCK = 0x350
 
@@ -574,6 +577,8 @@ class Rh850:
                          % (can_id, hexdump(data)))
                 self.send(MODULE_DIAG, VEHICLE_CONFIGURATION,
                           struct.pack("<H", can_id) + data)
+            if self.configuration:
+                self.send(MODULE_DIAG, CONFIGURATION_COMPLETE, b"\0")
         # The HMI shows what the last message said until the next one comes
         if (self.clock_wanted and
                 self.wall_clock.shown().minute != self.clock_minute):
@@ -624,8 +629,9 @@ def main():
     parser.add_argument("--vehicle-config", action="append", default=[],
                         metavar="CANID=HEXBYTES",
                         help="send vs_vp4_diag this configuration frame of the "
-                             "car, which the radio stores: 8 bytes; the second "
-                             "one of 0x3f2 is the country (docs/tuner.md)")
+                             "car, which the radio stores and uses from its "
+                             "next start: 8 bytes; the second one of 0x3f2 is "
+                             "the country (docs/tuner.md)")
     parser.add_argument("--save-state", metavar="FILE",
                         help="when the emulator ends, write the state of the "
                              "IPC link for --load-state")
