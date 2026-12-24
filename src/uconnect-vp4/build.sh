@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # build.sh [DIR]: download QEMU, add the harman-cmc machine and build it in DIR (default
 # emu/uconnect-vp4/vm/qemu). Repeat it after changing hw/; only the changed files are compiled.
 #

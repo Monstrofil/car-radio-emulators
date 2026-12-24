@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 -- Root shell on the serial console, through a developer hook of the stock boot.sh: with
 -- /fs/mmc0/debugAudioPAL present it links /usr/bin/cmc/service/platform/audioPAL to
 -- /fs/mmc0/audioPAL and runs this file. Take the link away, start the shell in place of login,

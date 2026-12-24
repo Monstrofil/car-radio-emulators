@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Build the FRAM image (8 KiB) of a CMC radio with the data the factory programs.
 
   mkfram.py [--product-id 334_NA_2014_0001_N_S_N] [--serial ...] [--part ...] OUT

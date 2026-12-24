@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Add the harman-cmc machine to a QEMU source tree. usage: apply.sh QEMU_SRC (safe to repeat)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)

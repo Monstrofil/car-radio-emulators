@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Build the raw NAND image (2048 blocks x 64 pages x 2048+64 bytes) of a CMC radio.
 
   mknand.py --ipl nand-ipl-omap3730cmc.bin --ifs ifs-cmc.bin \\

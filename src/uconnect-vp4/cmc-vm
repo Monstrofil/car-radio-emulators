@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Run the Harman VP4 (CMC) radio firmware in QEMU.
 #
 #   cmc-vm create UPDATE_DIR [mkemmc options]   make NAND, eMMC and FRAM images from an unpacked
@@ -109,7 +110,7 @@ run)
         -monitor unix:"$sock.mon",server=on,wait=off \
         -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
         -accel tcg,tb-size=512 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
-        ${audio:+-audiodev "$audio"} "$@" ;;
+        -nic none ${audio:+-audiodev "$audio"} "$@" ;;
 shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
 touch)
     python3 -I - "$sock.ioc" "$1" "$2" "${3:-0.15}" <<'P'
