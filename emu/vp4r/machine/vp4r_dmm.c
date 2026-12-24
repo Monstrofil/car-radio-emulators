@@ -15,6 +15,7 @@
 #include "qemu/module.h"
 #include "exec/address-spaces.h"
 #include "exec/memory.h"
+#include "hw/core/cpu.h"
 #include "qom/object.h"
 #include "vp4r_dmm.h"
 #include "migration/vmstate.h"
@@ -35,8 +36,8 @@
 #define SLOT_SHIFT            12
 #define LUT_SLOTS             (VP4R_TILER_PAGE_SIZE >> SLOT_SHIFT)
 #define DMM_SDRAM_BASE        0x80000000    /* and up to 4 GiB */
-/* work done in one go, in slots; the driver's own refills stay far below */
-#define DMM_TURN              (2 * LUT_SLOTS)
+/* work done in one go, in slots: more than the largest area, 256 x 256 */
+#define DMM_TURN              (2 * 256 * LUT_WIDTH)
 
 #define TYPE_VP4R_TILER_IOMMU "vp4r-tiler-iommu"
 
@@ -154,11 +155,18 @@ static void dmm_more(void *opaque)
     }
 }
 
-/* Done at once, unless it is more than any use of the table needs. */
+/*
+ * A CPU's request is done at once, unless it is a long chain: the driver starts
+ * six in a row, and its wait for the last must not depend on when the main loop
+ * gets its turn. DMA masters can start any number, so theirs share a turn.
+ */
 static void dmm_refill(Vp4rDmmState *s, int number)
 {
     hwaddr base = number * 0x10;
 
+    if (current_cpu) {
+        s->work = 0;
+    }
     dmm_load(&s->engine[number], s->regs[(DMM_PAT_DESCR + base) / 4],
              s->regs[(DMM_PAT_AREA + base) / 4],
              s->regs[(DMM_PAT_DATA + base) / 4]);

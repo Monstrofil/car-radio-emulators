@@ -1016,6 +1016,22 @@ def guest_stores(m, *pairs):
     wait_for("the guest's stores", lambda: m.read(RAM + 0x10) == 0)
 
 
+# Fills half of the page table (area 0x7fff0000, list at RAM + 0x100000) six times
+# in a row and clears the status before each; the status after the last goes to
+# RAM + 0x10, then 1 to RAM + 0x14.
+REFILLS_PROGRAM = bytes.fromhex(
+    "004000e3004e44e3054c84e20251a0e30000a0e3000084e5000000e3ff0f47e3"
+    "040084e5010685e20c0084e50660a0e30110a0e30330a0e3703004e5081084e5"
+    "016056e2fbffff1a802014e5102085e50110a0e3141085e5feffffea")
+
+
+def test_dmm_refills_in_a_row():
+    """a CPU's refills are done when it looks, as the tiler driver expects"""
+    with Machine("vp4r", program=REFILLS_PROGRAM) as m:
+        wait_for("the guest's refills", lambda: m.read(RAM + 0x14) == 1)
+        equal("status", m.read(RAM + 0x10), 3)
+
+
 def test_masters_and_gic():
     """DMA into the interrupt controller, from the main loop: an error"""
     gic, dispc = 0x48212000, 0x58001000
