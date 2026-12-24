@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Stand-in for one of the unit's three tuners (Silicon Labs Si479xx, SPI).
 
-usage: tuner.py SOCKET LOG [running]
+usage: tuner.py [--air FILE] SOCKET LOG [running]
 
 SOCKET is the VM's chardev "tuner0" (main), "tuner1" (phase diversity) or
 "tuner2" (background); see emu/vp4r/machine/si479xx.c for the framing.
 
 "running": take over from another tuner.py while the chip's firmware runs.
 
-There is no radio behind it: every frequency is tuned at once and has no signal.
+There is no radio behind it: the stations come from the file given with --air (see
+air.py); without one, no frequency has a signal. Every frequency is tuned at once.
 It takes the firmware's boot files without looking into them, answers what is
 known, and logs every command. A command that is not known fails (error bit of
 the status).
@@ -33,21 +34,42 @@ set up the converters and return only the status.
 Read from platformTunerApp, the radio: 15 sets the mode (1 FM, 0 AM), 16 returns
 it; 13 and 14 set and read a property (number and value 16 bits); 30 tunes FM (the
 second half is the frequency in 10 kHz), 40 AM (kHz), 70 weather band; 32, 42 signal
-of FM and AM (40 and 32 bytes, all 0 here: nothing received; bit 0 of the argument
-clears status bit 01); 34 RDS (8 bytes, 0: nothing); 37, 47 more measurements of
-FM and AM (20 and 16 bytes) and 17 the gain control (12 bytes), 0 as well, meaning
-not known in detail. CONFIGURE lists commands
-that return only the status and whose effect is not known in detail.
+of FM and AM (40 and 32 bytes; bit 0 of the argument clears status bit 01); 33 an RDS
+group (16 bytes); 34 count of the RDS blocks (8 bytes); 37, 47 the state of the
+controls of FM and AM (20 and 16 bytes); 17 the gain control (12 bytes). CONFIGURE
+lists commands that return only the status and whose effect is not known in detail.
+
+The names of the bytes in 32, 42 and 37 are those of the program's own trace
+("SiUpdSens"), their places follow from its code. Given here, signed bytes:
+2-3 frequency; 4 offset of the carrier (FM 1 kHz, AM 25 Hz); 5 rssi; 6 snr; 8 and 9
+lassi, hassi, the neighbours below and above; FM 14 mult, multipath; AM 20 iqsnr. The
+program judges FM multipath as 2.5 times the byte, up to 255, hence per cent. It
+rates iqsnr like snr, 0 as useless, and an AM search does not stop then.
+37 byte 16 (user1) is the level with which the program decides whether a search
+stops: at least 10 and an offset of at most 20 kHz on FM, on AM rssi of 14 and 2 kHz
+(StopLvl and StopFqo of its settings). It sets this control to follow metric 21 from
+-30 to 110 one to one.
+33: byte 1 bit 3 PI valid; 4-5 PI; 6 groups waiting, this one included; 7 errors, 2
+bits a block; 8-15 blocks A to D. The order is that of FM_RDS_STATUS in the public
+Si468x guide. 34: blocks expected, received and not correctable, 16 bits each.
+All other bytes are 0, which means not modelled: among them the flags in byte 1 of
+32 and 42, pilot, deviation, ultrasonic noise, and stereo blend.
 What only sets something is taken without effect. What asks for something gets an
 error.
 
-Guesses: the meaning of the power-up states (as in Silicon Labs' public Si468x
+Guesses: that metric 21 is the level; that iqsnr is the same as snr for a station that
+nothing disturbs; that a neighbour is given relative to the tuned
+station; RDS is received from a signal to noise ratio of 10 dB on, without errors;
+bit 0 of 34's argument clears the count; the meaning of the power-up states (as in Silicon Labs' public Si468x
 guide: 0 before power up, 2 boot loader, 3 firmware runs), no memory errors
 found at power up; the part number, 42 (the application accepts 3d to 43 and 45).
 """
+import argparse
 import socket
 import sys
 import time
+
+from air import Air
 
 READY, FAILED, DONE, PARTS_READY = 0x80, 0x40, 0x01, 0x3f
 OFF, BOOT_LOADER, RUNNING = 0, 2, 3
@@ -62,17 +84,21 @@ AUDIO = {
     0x43: "PROC_RESUME", 0x44: "READ_METER", 0x45: "MODIFY_CONTROL",
     0x46: "QUERY_CONTROL", 0x47: "MODULE_PARAMETER_WRITE", 0x48: "MODULE_PARAMETER_READ",
 }
-CONFIGURE = (0x1a, 0x1b, 0x33, 0x35, 0x38, 0x45, 0x48, 0x50, 0x68, 0x78, 0x90, 0x92, 0x93,
+CONFIGURE = (0x1a, 0x1b, 0x35, 0x38, 0x45, 0x48, 0x50, 0x68, 0x78, 0x90, 0x92, 0x93,
              0x96, 0xa0, 0xa2)
+RDS_GROUPS = 1187.5 / 104       # a second
+RDS_WAITING = 15                # at most; the depth is not known
 AUDIO_QUERIES = 0x03, 0x04, 0x07, 0x13, 0x14, 0x19, 0x1c, 0x44, 0x46, 0x48
 
 
 class Tuner:
-    def __init__(self, link, log, power=OFF):
+    def __init__(self, link, log, power=OFF, air=None):
         self.link, self.log, self.start = link, log, time.monotonic()
         self.power, self.loaded = power, 0
         self.ports, self.audio = {}, {}
         self.mode, self.done, self.properties = 0, 0, {}
+        self.air = Air(air, self.note)
+        self.tune(False, 0)
 
     def note(self, text):
         self.log.write("%8.3f %s\n" % (time.monotonic() - self.start, text))
@@ -94,6 +120,58 @@ class Tuner:
             at += 4 + length
         return bytes([0, message[1]]) + len(reply).to_bytes(2, "little") + reply
 
+    def tune(self, am, khz):
+        self.am, self.khz = am, khz
+        self.group, self.counted, self.tuned = 0, 0, time.monotonic()
+
+    def signal(self, length):
+        """Commands 32 and 42."""
+        data = bytearray(length)
+
+        def put(at, value):
+            data[at] = max(-128, min(127, round(value))) & 0xff
+
+        station, level = self.air.heard(self.am, self.khz)
+        data[2:4] = round(self.khz / (1 if self.am else 10)).to_bytes(2, "little")
+        put(5, level)
+        if station:
+            put(4, (station.khz - self.khz) * (40 if self.am else 1))
+            put(6, self.air.snr(station, self.khz))
+        for at, side in ((8, -1), (9, 1)):
+            step = 10 if self.am else 100
+            put(at, self.air.heard(self.am, self.khz + side * step, but=station)[1] - level)
+        if station and self.am:
+            put(20, self.air.snr(station, self.khz))
+        elif station:
+            put(14, station.multipath)
+        return bytes(data)
+
+    def rds(self):
+        """The station whose RDS is received, and how many groups came since tuning."""
+        station, _ = self.air.heard(self.am, self.khz)
+        if self.am or not station or station.pi is None or self.air.snr(station, self.khz) < 10:
+            return None, 0
+        return station, int((time.monotonic() - self.tuned) * RDS_GROUPS)
+
+    def rds_group(self):
+        data = bytearray(16)
+        station, sent = self.rds()
+        if sent:
+            self.group = max(self.group, sent - RDS_WAITING)
+            data[1], data[4:6] = 1 << 3, station.pi.to_bytes(2, "little")
+            if self.group < sent:
+                data[6] = sent - self.group
+                data[8:] = b"".join(b.to_bytes(2, "little") for b in station.group(self.group))
+                self.group += 1
+        return bytes(data)
+
+    def rds_count(self, clear):
+        _, sent = self.rds()
+        blocks = min(max(sent - self.counted, 0) * 4, 0xffff).to_bytes(2, "little")
+        if clear:
+            self.counted = sent
+        return blocks + blocks + bytes(4)
+
     def radio(self, code, message):
         """Mode, properties and tuning. False: not one of these commands."""
         value = int.from_bytes(message[2:4], "little")
@@ -112,14 +190,22 @@ class Tuner:
             band = {0x30: "FM %d kHz" % (value * 10), 0x40: "AM %d kHz" % value,
                     0x70: "weather band %d" % value}
             self.note("   tuned to " + band[code])
+            self.tune(code != 0x30, {0x30: value * 10, 0x40: value, 0x70: 0}[code])
             self.done = DONE
             self.reply()
         elif code in (0x32, 0x42):
             if message[1] & 1:
                 self.done = 0
-            self.reply(bytes(40 if code == 0x32 else 32))
-        elif code in (0x17, 0x34, 0x37, 0x47):
-            self.reply(bytes({0x17: 12, 0x34: 8, 0x37: 20, 0x47: 16}[code]))
+            self.reply(self.signal(40 if code == 0x32 else 32))
+        elif code == 0x33:
+            self.reply(self.rds_group())
+        elif code == 0x34:
+            self.reply(self.rds_count(message[1] & 1))
+        elif code == 0x37:
+            level = max(-30, min(110, round(self.air.heard(self.am, self.khz)[1])))
+            self.reply(bytes(16) + bytes([level & 0xff]) + bytes(3))
+        elif code in (0x17, 0x47):
+            self.reply(bytes(12 if code == 0x17 else 16))
         else:
             return False
         return True
@@ -186,19 +272,24 @@ def exact(link, length):
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
-        sys.exit(__doc__)
+    args = argparse.ArgumentParser(description=__doc__,
+                                   formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--air", metavar="FILE")
+    args.add_argument("socket")
+    args.add_argument("log")
+    args.add_argument("state", nargs="?", choices=["running"])
+    args = args.parse_args()
     link = socket.socket(socket.AF_UNIX)
     for _ in range(300):
         try:
-            link.connect(sys.argv[1])
+            link.connect(args.socket)
             break
         except OSError:
             time.sleep(0.1)
     else:
-        sys.exit("no VM at " + sys.argv[1])
-    with open(sys.argv[2], "w") as log:
-        tuner = Tuner(link, log, RUNNING if len(sys.argv) == 4 else OFF)
+        sys.exit("no VM at " + args.socket)
+    with open(args.log, "w") as log:
+        tuner = Tuner(link, log, RUNNING if args.state else OFF, args.air)
         try:
             while True:
                 tuner.receive(exact(link, int.from_bytes(exact(link, 2), "little")))
