@@ -26,6 +26,7 @@ typedef struct Sync3Acm {
     /* what the tuner may tune to; the region is the ACM's own */
     uint16_t fm_min, fm_max, fm_step, am_min, am_max, am_step;
     bool rds;
+    bool ta, news, regional;            /* settings of the APIM's radio page */
     GArray *stations;
 
     uint8_t band;

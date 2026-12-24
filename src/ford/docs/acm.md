@@ -12,11 +12,12 @@ does where the firmware does not say. No real ACM was read.
 
 ## Region and step
 
-There are two regions, and they are independent:
+There are three settings, and they are independent:
 
 | | Decided by | Decides |
 |---|---|---|
-| APIM | configuration values 42 and 43, the country code (as-built data in the VMCU) | range and step of the *Direct Tune* keypad, number of decimals |
+| APIM, tuner region | configuration values 42 and 43, the country code (as-built data in the VMCU) | range and step of the *Direct Tune* keypad, number of decimals |
+| APIM, tuner market | configuration value 35 | whether there is a *Direct Tune* button at all; see below |
 | ACM | its own software or configuration; **not in this firmware** | what the tuner receives, step of seek and scan, de-emphasis |
 
 The APIM's table (firmware, `GetTunerRegion` and `Tuner_Set_HMI_Config` in `HMI_AL`):
@@ -29,10 +30,22 @@ The APIM's table (firmware, `GetTunerRegion` and `Tuner_Set_HMI_Config` in `HMI_
 | `SA` South America | 87.5-108.0 | 100 | 530-1710 | 10 | 98.1 |
 | `JPN` | 76-90 | 100 | 522-1629 | 9 | 80.0 |
 
-So a unit moved from America to Europe needs two changes: with only the country
-code changed the keypad accepts 95.35, and an American ACM may still refuse it or
-seek in steps of 200 kHz. Configuration 35 ("Radio Tuner Market") only says
-whether there is RDS, 31 HD Radio, 28 DAB.
+Configuration 35, "Radio Tuner Market", is 0 without and 1 with RDS. The HMI's
+FM and AM pages follow it (firmware, `FMScreen.qml`; measured in all three
+combinations):
+
+| Country | 35 | Button at the top right | Title | Direct tuning |
+|---|---|---|---|---|
+| US | 0 | Direct Tune | 98.1 | 87.9-107.9 in 200 kHz |
+| DE | 0 | Frequency (the same button) | 88.80 | after "95.3" the keypad offers 0 and 5; 95.35 is sent as 387 |
+| DE | 1 | TA | the station's name, "AF" | none on this page |
+
+With a second tuner for the list of stations there is "Browse" in that place.
+Values 31 and 28 are HD Radio and DAB.
+
+So a car moved from America to Europe needs up to three changes. With the country
+code alone the keypad accepts 95.35, but an American ACM may refuse it or seek in
+steps of 200 kHz; nothing in this firmware can change that.
 
 What an ACM does with a frequency off its own raster, and its de-emphasis, can
 only be learned from a real ACM or a dump of one.
@@ -58,7 +71,8 @@ followed by the idle value of all its signals.
 | `ee` | 1 stop, 2 seek up, 3 seek down, 6 and 7 the buttons held; 12 "Autoset" | firmware; 12 measured |
 | `ce` treble, `bf` middle, `cf` bass, `cc` fade, `cd` balance | value + 7, idle 15 | measured |
 | `c2` requester, `c3` operation, `c1` source, `c0` priority | who may use the loudspeakers, see below | measured |
-| `48` radio text, `4a` HD Radio, `b0` regional, `b5` TA, `b6` AF, `b9` news | settings | firmware |
+| `b5` TA: 2 on, 3 off; `b9` news: 1 on, 2 off; `b0` regional: 2 on, 1 off; `b6` AF: 3 on, 2 off; `b7` DAB service link | settings | firmware; the changes from off to on, AF and `b7` to off (2) measured |
+| `48` radio text, `4a` HD Radio | settings | firmware |
 
 ## ACM to APIM
 
@@ -71,10 +85,11 @@ last byte first (firmware: `VS_CANShadow` turns them round; measured).
 | `0x1e9` | RDS programme service name, 8 characters |
 | `0x2dc` | b0[4:0] current preset, 31 none; b0[7:5] function status; b1 preset just stored; b3[4:0] mixed preset |
 | `0x2d8` | b1[7:3] volume, b1[0] volume moves, b1[2:1] CD error, b2[3:0] middle + 7, b2[7:4] seek mode |
-| `0x2d9` | b1[3:0] treble + 7, b1[7:4] bass + 7, b2[3:0] fade + 7, b2[7:4] balance + 7, b3[7:4] speed compensated volume |
+| `0x2d9` | b1[3:0] treble + 7, b1[7:4] bass + 7, b2[3:0] fade + 7, b2[7:4] balance + 7, b3[7:4] speed compensated volume, b4[2:1] regional (2 is on) |
 | `0x2f5` | b0[7:4] current band, b0[3:2] result of direct tuning, b0[1:0] of Autoset, b1[7:3] seek mode |
 | `0x1e6` | answers about the loudspeakers |
-| `0x2d6` | PTY, news, TA, AF as they are set; `0x2f7` HD Radio; `0x2de` DAB; `0x2da` `0x2db` `0x2e6` CD |
+| `0x2d6` | b6[7:6] news (1 is on), b6[5:4] TA (1 or 2 is on), b6[3:2] AF jump, b0-b3 chosen PTY |
+| others | `0x2f7` HD Radio; `0x2de` DAB; `0x2da` `0x2db` `0x2e6` CD |
 
 Note that bands have other numbers here than in the request.
 

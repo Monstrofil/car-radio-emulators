@@ -21,6 +21,7 @@
 #define FRAME_RESPONSE  0x1e6
 #define FRAME_PS_NAME   0x1e9
 #define FRAME_TUNER     0x2d5
+#define FRAME_ANNOUNCE  0x2d6
 #define FRAME_VOLUME    0x2d8
 #define FRAME_SOUND     0x2d9
 #define FRAME_PRESET    0x2dc
@@ -28,6 +29,9 @@
 
 /* signals that it receives, by their number in the signal database */
 #define SIGNAL          0x01000000
+#define SIG_REGIONAL    0xb0            /* 1 off, 2 on; so is its status */
+#define SIG_TA          0xb5            /* 3 off, 2 on; status 0 off, 1 on */
+#define SIG_NEWS        0xb9            /* 2 off, 1 on; status 0 off, 1 on */
 #define SIG_STORE       0xb3            /* preset to store in, or 0 */
 #define SIG_TUNE_FREQ   0xbc
 #define SIG_TUNE        0xbd
@@ -121,11 +125,20 @@ static void acm_send_sound(Sync3Acm *acm)
     /* the volume is that of the knob, which is not modelled: our choice */
     uint8_t volume[8] = { 0, 10 << 3, acm->mid };
     uint8_t sound[8] = {
-        0, acm->bass << 4 | acm->treble, acm->balance << 4 | acm->fade,
+        0, acm->bass << 4 | acm->treble, acm->balance << 4 | acm->fade, 0,
+        (acm->regional ? 2 : 1) << 1,
     };
 
     acm->send(acm->opaque, FRAME_VOLUME, volume);
     acm->send(acm->opaque, FRAME_SOUND, sound);
+}
+
+/* announcements that may interrupt; no station of ours sends any */
+static void acm_send_announce(Sync3Acm *acm)
+{
+    uint8_t data[8] = { [6] = acm->news << 6 | acm->ta << 4 };
+
+    acm->send(acm->opaque, FRAME_ANNOUNCE, data);
 }
 
 static void acm_respond(Sync3Acm *acm, int operation, int response,
@@ -341,6 +354,19 @@ static bool acm_receive_signal(Sync3Acm *acm, uint8_t id, const uint8_t *value)
             acm_tune(acm, lduw_le_p(value + 0x100));
         }
         return true;
+    case SIG_REGIONAL:
+        if (v) {
+            acm->regional = v == 2;
+            acm_send_sound(acm);
+        }
+        return true;
+    case SIG_TA:
+    case SIG_NEWS:
+        if (v) {
+            *(id == SIG_TA ? &acm->ta : &acm->news) = v == (id == SIG_TA ? 2 : 1);
+            acm_send_announce(acm);
+        }
+        return true;
     case SIG_STORE:
         acm_store(acm, v);
         return true;
@@ -377,7 +403,8 @@ static bool acm_receive_signal(Sync3Acm *acm, uint8_t id, const uint8_t *value)
 
 static bool acm_knows(uint32_t id)
 {
-    return id == SIG_STORE || id == SIG_SEEK ||
+    return id == SIG_REGIONAL || id == SIG_TA || id == SIG_NEWS ||
+           id == SIG_STORE || id == SIG_SEEK ||
            (id >= SIG_TUNE_FREQ && id <= SIG_OPERATION) ||
            (id >= SIG_FADE && id <= SIG_BASS) ||
            (id >= SIG_LIST_FIRST && id <= SIG_BAND);
@@ -509,6 +536,7 @@ void sync3_acm_start(Sync3Acm *acm)
         acm_send_action(acm, 0);
         acm_send_preset(acm, PRESET_NONE);
         acm_send_sound(acm);
+        acm_send_announce(acm);
         acm_respond(acm, OP_INACTIVE, RSP_INACTIVE, SOURCE_NONE, PRIORITY_NONE);
     }
 }
