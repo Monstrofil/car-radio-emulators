@@ -28,9 +28,11 @@ A US-spec radio tunes in 200 kHz steps starting at 87.9 MHz. An EU radio tunes i
 
 ## Hardware Reality
 
-Worldwide tuner chips can usually do both steps, so the step is often set by software. That is a general statement, **not verified** for the radios here: which tuner chip a radio has is confirmed only for the Uconnect VP4 (Silicon Labs Si4761 and Si4769). Its firmware has tuning tables for both areas, 100 kHz for ECE and 200 kHz for the US.
+Worldwide tuner chips can usually do both steps, so the step is often set by software. That is a general statement, **not verified** for the radios here: which tuner chip a radio has is confirmed only for the Uconnect VP4 (Silicon Labs Si4761 and Si4769) and VP4R (NXP SAF775x). The VP4's firmware has tuning tables for both areas, 100 kHz for ECE and 200 kHz for the US.
 
 For the VP4 the choice is made by software. The unit's factory market code and the car's destination code together select one complete set: band, step, de-emphasis, AM step and programme type table. If the two disagree the radio does not work properly. This was [measured in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car.
+
+The Uconnect VP4R (Panasonic, NXP SAF775x tuner) is different: there the car's country code alone selects band, step, AM step, programme type table and, by inference, the de-emphasis. With Germany as the country, the USA build received 98.4 MHz with its station name. The 50 kHz steps, traffic announcements and some other European functions stay off, and the station list and DAB do not work. Also [measured in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#vp4r), not on a car.
 
 In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but in a separate audio unit (from the firmware of both), so firmware for the head unit alone may not change the FM step.
 
@@ -50,7 +52,7 @@ In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but i
 | Stellantis VP4 | None known. Country of Destination coding alone does not work: the tuner software does not start on a US unit | Measured in an emulator, not on a car | — | See [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue) |
 | Stellantis UC4 | Firmware flash | Not verified | Dealer / firmware | No |
 | Stellantis UC5 | OTA or firmware | Not verified | OTA / dealer | No |
-| Stellantis VP4R | Separate USA, Canada and Europe builds | Not verified | — | The builds, yes ([archive.org](https://archive.org/details/uconnect-vp4r-firmware-index)); FM, no |
+| Stellantis VP4R | None known for a car. The software takes the region from the car's country code, also in the USA build; no method to change it is described here | Measured in an emulator, not on a car | — | See [VP4R](../uconnect/vp3-vp4-vpr4-harman.md#vp4r) |
 | GM IO6 / IOS | No known fix | — | — | No |
 | Toyota Entune 3.0 | No known fix | — | — | No |
 | Hyundai Gen5W | Unknown | — | — | No |

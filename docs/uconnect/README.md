@@ -66,7 +66,7 @@ Nothing in this table is tested on a car. "Reported" means user reports; "unveri
 | VP2 | US 200kHz | None known | Unverified |
 | VP3 | US 200kHz | AlfaOBD | Silent FM reported for a Uconnect radio of unknown model |
 | VP4 | US 200kHz | None known. Changing only the destination code (AlfaOBD) stops the tuner software | [Measured in an emulator](vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car |
-| VP4R | Depends on the build (USA, Canada, Europe) | Not verified | Not verified |
+| VP4R | Follows the car's country code: USA 200 kHz, Germany 100 kHz (USA build) or 50 kHz (Europe build) | None described | [Measured in an emulator](vp3-vp4-vpr4-harman.md#vp4r), not on a car |
 | UAG | US 200kHz | Firmware flash | Unverified |
 | UAS | US 200kHz | Firmware flash | Unverified |
 | UAQ | US 200kHz | Firmware flash | Unverified |
