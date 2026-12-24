@@ -12,8 +12,10 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --shell                   # the same with a root shell on the console
 ./vp4r-vm run --net                     # with a USB Ethernet adapter, see Network below
 ./vp4r-vm run --vnc                     # the head unit's screen on 127.0.0.1:5900
-./vp4r-vm run --sdl                     # the same in a window; the mouse is the finger
+./vp4r-vm run --sdl                     # a window with the screen and the front panel, for the mouse
 ./vp4r-vm tap 512 471                   # second terminal: touch the screen
+./vp4r-vm key mute                      # second terminal: press a button of the front panel
+./vp4r-vm knob volume 3                 # second terminal: turn a knob
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
@@ -77,7 +79,10 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   right in the running VM: the disclaimer and the pages Apps, Climate, Controls,
   Media, Phone, Settings and Nav, and the navigation map;
 - the HMI (`GtfStatic`) on the unmodified image: the disclaimer about a minute
-  after the start, then the home screen; it reacts to touches.
+  after the start, then the home screen; it reacts to touches;
+- the front panel under the screen: volume, tuning, mute, screen off, climate. Click
+  it in the window of `--sdl`, or use `key` and `knob`:
+  [docs/front-panel.md](docs/front-panel.md).
 
 ## Answers that do not come from the hardware
 
@@ -94,6 +99,7 @@ are there because a program wants them, and tell nothing about a real radio:
 | GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
 | Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
 | Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
+| Climate unit, ESC and stop-start buttons | a stand-in that follows the buttons and the Climate page; there is no air and no engine, see [docs/front-panel.md](docs/front-panel.md) |
 | Reset request of an IPU2 core | starts that core again; how far it reaches in the chip is not known |
 
 The files here are GPL-2.0-or-later, the patches under the licence of the QEMU
@@ -167,7 +173,7 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera and video layers not seen; `--sdl` not tried on an X display |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera and video layers not seen |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
 | Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
@@ -201,14 +207,16 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
 | `guest/boot.py` | runs in the sandbox: disks, QEMU command line, smoke test |
 | `machine/vp4r_touch.c` | the touch panel controller, fed by QEMU's pointer |
-| `guest/tap.py`, `knob.py` | `vp4r-vm tap` and `knob` |
+| `machine/vp4r_panel.c`, `panel_draw.c` | the front panel: picture, buttons, knobs, lamps |
+| `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
+| `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word
@@ -220,8 +228,8 @@ IPL prefers, and it does not check the boot IFS signature.
 `VP4R_VM_VNC_PORT`). `--sdl` opens a window on the X display of the caller; it
 needs a QEMU that was configured with the SDL 2 development files installed
 (`libsdl2-dev`), which `build` does not fetch; without them `--sdl` says so and
-stops. It was run with SDL's dummy driver only,
-so the window and the mouse in it are untested. `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
+stops. The window and the mouse in it were tried on a virtual X display (Xvfb), not
+yet on a real one. `--no-panel` leaves the front panel out. `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
 memory in the log folder; those files hold firmware content.
 
 `--board-info` sets the strap word: `model_year<<24 | build_status<<16 |

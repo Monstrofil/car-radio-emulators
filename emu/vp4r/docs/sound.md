@@ -119,7 +119,7 @@ region too (see [tuner.md](tuner.md)), so keep them as they are.
 ## Knobs
 
 `./vp4r-vm knob volume 3`, `./vp4r-vm knob tune -1`: steps to the right, or below 0 to
-the left. In the unit the RH850 reads the knobs; the message is number 0x8b to
+the left; all buttons and knobs are in [front-panel.md](front-panel.md). In the unit the RH850 reads the knobs; the message is number 0x8b to
 `ps_key_handler`, read from that program, and the knobs' numbers 9000 and 9001 are
 those of `libui_gtf_plugin.so`.
 Seen on the running unit: 9000 changes the volume, 9001 the frequency, one step each.

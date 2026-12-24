@@ -1,0 +1,250 @@
+ui/sdl2: one console only, windows that fit, and clicks where they are
+
+Three things that the window with the front panel under the radio needs:
+
+- `-display sdl,device=ID` shows the console of this device alone. Without it
+  every console gets a window of its own.
+- A new window is not larger than the screen has room for.
+- In a window that is not as large as its picture, clicks were taken elsewhere:
+  SDL_RenderSetLogicalSize() makes SDL report the pointer in pixels of the
+  picture, and sdl2.c scaled that a second time.
+
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1465,10 +1465,14 @@
+ # @grab-mod: Modifier keys that should be pressed together with the
+ #     "G" key to release the mouse grab.
+ #
++# @device: ID of the device whose console is shown, as the only one
++#     (default: a window for each console)
++#
+ # Since: 7.1
+ ##
+ { 'struct'  : 'DisplaySDL',
+-  'data'    : { '*grab-mod'   : 'HotKeyMod' } }
++  'data'    : { '*grab-mod'   : 'HotKeyMod',
++                '*device'     : 'str' } }
+ 
+ ##
+ # @DisplayType:
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2104,7 +2104,7 @@
+     "-display spice-app[,gl=on|off]\n"
+ #endif
+ #if defined(CONFIG_SDL)
+-    "-display sdl[,gl=on|core|es|off][,grab-mod=<mod>][,show-cursor=on|off]\n"
++    "-display sdl[,gl=on|core|es|off][,grab-mod=<mod>][,device=<id>][,show-cursor=on|off]\n"
+     "            [,window-close=on|off]\n"
+ #endif
+ #if defined(CONFIG_GTK)
+@@ -2177,6 +2177,8 @@
+         the mouse grabbing in conjunction with the "g" key. ``<mods>`` can be
+         either ``lshift-lctrl-lalt`` or ``rctrl``.
+ 
++        ``device=<id>`` : Show only the console of this device, in one window
++
+         ``gl=on|off|core|es`` : Use OpenGL for displaying
+ 
+         ``show-cursor=on|off`` :  Force showing the mouse cursor
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -24,6 +24,7 @@
+ /* Ported SDL 1.2 code to 2.0 by Dave Airlie. */
+ 
+ #include "qemu/osdep.h"
++#include "qapi/error.h"
+ #include "qemu/module.h"
+ #include "qemu/cutils.h"
+ #include "ui/console.h"
+@@ -76,9 +77,30 @@
+     return NULL;
+ }
+ 
++/*
++ * The size of the surface, or as much of it as the screen has room for. The
++ * window's borders are not known before it is shown: 30 pixels for its title.
++ */
++static void sdl2_window_size(struct sdl2_console *scon, int *w, int *h)
++{
++    int display = scon->real_window ?
++        MAX(SDL_GetWindowDisplayIndex(scon->real_window), 0) : 0;
++    SDL_Rect room;
++
++    *w = surface_width(scon->surface);
++    *h = surface_height(scon->surface);
++    if (SDL_GetDisplayUsableBounds(display, &room) == 0 &&
++        room.w > 0 && room.h > 60 && (*w > room.w || *h > room.h - 30)) {
++        double scale = MIN((double)room.w / *w, (double)(room.h - 30) / *h);
++
++        *w = MAX(*w * scale, 1);
++        *h = MAX(*h * scale, 1);
++    }
++}
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+-    int flags = 0;
++    int flags = 0, w, h;
+ 
+     if (!scon->surface) {
+         return;
+@@ -99,11 +121,10 @@
+     }
+ #endif
+ 
++    sdl2_window_size(scon, &w, &h);
+     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
+                                          SDL_WINDOWPOS_UNDEFINED,
+-                                         surface_width(scon->surface),
+-                                         surface_height(scon->surface),
+-                                         flags);
++                                         w, h, flags);
+     if (scon->opengl) {
+         const char *driver = "opengl";
+ 
+@@ -145,13 +166,14 @@
+ 
+ void sdl2_window_resize(struct sdl2_console *scon)
+ {
++    int w, h;
++
+     if (!scon->real_window) {
+         return;
+     }
+ 
+-    SDL_SetWindowSize(scon->real_window,
+-                      surface_width(scon->surface),
+-                      surface_height(scon->surface));
++    sdl2_window_size(scon, &w, &h);
++    SDL_SetWindowSize(scon->real_window, w, h);
+ }
+ 
+ static void sdl2_redraw(struct sdl2_console *scon)
+@@ -321,6 +343,9 @@
+     }
+ 
+     if (qemu_input_is_absolute(scon->dcl.con)) {
++        /* a window of another shape has a border around the surface */
++        x = MIN(MAX(x, 0), surface_width(scon->surface) - 1);
++        y = MIN(MAX(y, 0), surface_height(scon->surface) - 1);
+         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_X,
+                              x, 0, surface_width(scon->surface));
+         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y,
+@@ -486,11 +511,26 @@
+     }
+ }
+ 
++/*
++ * Where on the surface an event was. SDL has done it already for the 2D
++ * renderer, which knows the surface's size (SDL_RenderSetLogicalSize).
++ */
++static void sdl2_scale_to_surface(struct sdl2_console *scon, int *x, int *y)
++{
++    int scr_w, scr_h;
++
++    if (scon->opengl) {
++        SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
++        *x = (int64_t)*x * surface_width(scon->surface) / scr_w;
++        *y = (int64_t)*y * surface_height(scon->surface) / scr_h;
++    }
++}
++
+ static void handle_mousemotion(SDL_Event *ev)
+ {
+     int max_x, max_y;
+     struct sdl2_console *scon = get_scon_from_window(ev->motion.windowID);
+-    int scr_w, scr_h, surf_w, surf_h, x, y, dx, dy;
++    int scr_w, scr_h, x, y, dx, dy;
+ 
+     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
+         return;
+@@ -500,23 +540,22 @@
+     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+         max_x = scr_w - 1;
+         max_y = scr_h - 1;
++        /* in the window's pixels, which the event's may not be */
++        SDL_GetMouseState(&x, &y);
+         if (gui_grab && !gui_fullscreen
+-            && (ev->motion.x == 0 || ev->motion.y == 0 ||
+-                ev->motion.x == max_x || ev->motion.y == max_y)) {
++            && (x == 0 || y == 0 || x == max_x || y == max_y)) {
+             sdl_grab_end(scon);
+         }
+-        if (!gui_grab &&
+-            (ev->motion.x > 0 && ev->motion.x < max_x &&
+-             ev->motion.y > 0 && ev->motion.y < max_y)) {
++        if (!gui_grab && x > 0 && x < max_x && y > 0 && y < max_y) {
+             sdl_grab_start(scon);
+         }
+     }
+-    surf_w = surface_width(scon->surface);
+-    surf_h = surface_height(scon->surface);
+-    x = (int64_t)ev->motion.x * surf_w / scr_w;
+-    y = (int64_t)ev->motion.y * surf_h / scr_h;
+-    dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
+-    dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
++    x = ev->motion.x;
++    y = ev->motion.y;
++    sdl2_scale_to_surface(scon, &x, &y);
++    dx = ev->motion.xrel;
++    dy = ev->motion.yrel;
++    sdl2_scale_to_surface(scon, &dx, &dy);
+     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+         sdl_send_mouse_event(scon, dx, dy, x, y, ev->motion.state);
+     }
+@@ -527,16 +566,16 @@
+     int buttonstate = SDL_GetMouseState(NULL, NULL);
+     SDL_MouseButtonEvent *bev;
+     struct sdl2_console *scon = get_scon_from_window(ev->button.windowID);
+-    int scr_w, scr_h, x, y;
++    int x, y;
+ 
+     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
+         return;
+     }
+ 
+     bev = &ev->button;
+-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+-    x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
+-    y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
++    x = bev->x;
++    y = bev->y;
++    sdl2_scale_to_surface(scon, &x, &y);
+ 
+     if (!gui_grab && !qemu_input_is_absolute(scon->dcl.con)) {
+         if (ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT) {
+@@ -842,6 +881,7 @@
+     uint8_t data = 0;
+     int i;
+     SDL_SysWMinfo info;
++    QemuConsole *only = NULL;
+     SDL_Surface *icon = NULL;
+     char *dir;
+ 
+@@ -878,19 +918,23 @@
+         }
+     }
+ 
++    if (o->u.sdl.device) {
++        only = qemu_console_lookup_by_device_name(o->u.sdl.device, 0,
++                                                  &error_fatal);
++    }
+     for (i = 0;; i++) {
+         QemuConsole *con = qemu_console_lookup_by_index(i);
+         if (!con) {
+             break;
+         }
+     }
+-    sdl2_num_outputs = i;
++    sdl2_num_outputs = only ? 1 : i;
+     if (sdl2_num_outputs == 0) {
+         return;
+     }
+     sdl2_console = g_new0(struct sdl2_console, sdl2_num_outputs);
+     for (i = 0; i < sdl2_num_outputs; i++) {
+-        QemuConsole *con = qemu_console_lookup_by_index(i);
++        QemuConsole *con = only ?: qemu_console_lookup_by_index(i);
+         assert(con != NULL);
+         if (!qemu_console_is_graphic(con) &&
+             qemu_console_get_index(con) != 0) {

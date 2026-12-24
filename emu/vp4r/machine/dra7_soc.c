@@ -102,14 +102,15 @@ static void cpu_reset_to_bootrom(void *opaque)
 
 void dra7_soc_create_display(Dra7Soc *soc, bool gpu_power_management)
 {
-    DeviceState *sgx, *dmm = dra7_soc_create(TYPE_VP4R_DMM, VP4R_DMM_REGS_BASE, NULL);
+    DeviceState *sgx, *dispc, *dmm = dra7_soc_create(TYPE_VP4R_DMM, VP4R_DMM_REGS_BASE, NULL);
 
     memory_region_add_subregion_overlap(get_system_memory(),
         VP4R_TILER_PAGE_BASE,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(dmm), VP4R_DMM_MMIO_PAGE_VIEW),
         1);
-    dra7_soc_create(TYPE_VP4R_DISPC, VP4R_DISPC_BASE,
-                qdev_get_gpio_in(soc->gic, VP4R_DISPC_SPI));
+    dispc = dra7_soc_create(TYPE_VP4R_DISPC, VP4R_DISPC_BASE,
+                            qdev_get_gpio_in(soc->gic, VP4R_DISPC_SPI));
+    dispc->id = g_strdup("screen");     /* for -display sdl,device= and others */
     sgx = qdev_new(TYPE_VP4R_SGX);
     qdev_prop_set_bit(sgx, "power-management", gpu_power_management);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sgx), &error_fatal);

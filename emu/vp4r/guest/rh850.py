@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The virtual RH850: the companion controller's side of its two links to the J6.
+"""The virtual RH850: the companion controller's side of its two links to the J6,
+and of the car's bus with the front panel (machine/vp4r_panel.c) and car.py.
 
-It imitates the protocol, not the V850 CPU. Both links are unix sockets that QEMU
+It imitates the protocol, not the V850 CPU. The links are unix sockets that QEMU
 connects to:
 
   UART4 (921600 baud)  early boot: UpdateRTC asks for the time, quickci_app for
@@ -10,6 +11,8 @@ connects to:
   SPI (McSPI1)         the IPC used by ps_ipc and everything behind it. The
                        RH850 is the master and clocks 64-byte frames, see
                        machine/rh850_spi.c for the socket format.
+  panel                what is pressed and which lamps are lit, see
+                       machine/vp4r_panel.c for the format
 
 What the RH850 says is in the tables UART_REPLIES and IPC_REPLIES. A request that
 is in no table is logged as UNKNOWN and left unanswered. CAN_SIGNALS says what a
@@ -28,6 +31,8 @@ import socket
 import struct
 import sys
 import time
+
+import car
 
 UART_SYNC, UART_KIND = 0xA5, 0x38
 
@@ -62,7 +67,7 @@ D3_BOOT_STATUS, D3_BOOT_SUCCESS = 0x50, b"\1"
 
 # what a VM snapshot needs besides the guest's side of the link
 LINK_STATE = ("sequence", "last_j6_sequence", "send_init", "started",
-              "clock_wanted")
+              "clock_wanted", "climate_wanted", "user_mode")
 
 
 class Log:
@@ -180,7 +185,17 @@ VEHICLE_SIGNAL = 0x97
 # to vs_vp4_diag (ReceiveVehicleServiceNotification): u16 CAN id, the 8 bytes of
 # a frame with the car's configuration, which vs_cal stores
 VEHICLE_CONFIGURATION = 0x2B
+KEY = 0x8A                      # to ps_key_handler (InterpretKeyPress)
 KNOB_TURNED = 0x8B              # to ps_key_handler (InterpretRotaryKey)
+# The numbers are those of the table in the HMI's libui_gtf_plugin.so. What they
+# do was seen on the screen. 7003 is "back", which this panel does not have
+KEY_NUMBERS = {car.MUTE: 7000, car.ENTER: 7001, car.SCREEN_OFF: 7002}
+KNOB_NUMBERS = {car.VOLUME: 9000, car.TUNE: 9001}
+# vs_can's side of the climate unit: the state of all (car.Climate.info), a
+# change that the user wants (u8 feature, u8 value, 2 bytes 0), and "tell me",
+# which it sends when it starts
+CLIMATE_INFO, CLIMATE_REQUEST, CLIMATE_INFO_REQUEST = 0x41, 0x42, 0x43
+LAMPS_MAGIC = 0x5A              # of the panel's link
 # to vs_vp4_diag (ReceiveCfgCompleteNotification), at most one byte, not used:
 # vs_cal saves what the frames before it said
 CONFIGURATION_COMPLETE = 0xC2
@@ -205,9 +220,11 @@ def startup_confirmation(rh850):
 def power_request(rh850):
     """9 bytes (OnIPCPowerRequestRxd, 0x80699d0). Offset 2 startup reason and
     6 user mode as seen on a unit, 7 power mode, 8 shutdown trigger. Offsets
-    0-1 and 3-5 are not read by this handler: not recovered."""
-    startup_reason, user_mode, power_mode, shutdown_trigger = 2, 1, 0, 0
-    return bytes((0, 0, startup_reason, 0, 0, 0, user_mode, power_mode,
+    0-1 and 3-5 are not read by this handler: not recovered. User mode 0 turns
+    the radio off, sound and screen, as the button on the volume knob does. That
+    the RH850 says it with this message is inferred: no key number was found."""
+    startup_reason, power_mode, shutdown_trigger = 2, 0, 0
+    return bytes((0, 0, startup_reason, 0, 0, 0, rh850.user_mode, power_mode,
                   shutdown_trigger))
 
 
@@ -381,6 +398,19 @@ def on_diag_ready(rh850, payload):
         rh850.send(MODULE_DIAG, CONFIGURATION_COMPLETE, b"\0")
 
 
+def on_climate_info_request(rh850, payload):
+    rh850.climate_wanted = True
+    rh850.send_climate()
+
+
+def on_climate_request(rh850, payload):
+    feature, value = payload[0], payload[1]
+    if rh850.car.climate.request(feature, value, time.monotonic()):
+        rh850.send_climate()
+    else:
+        rh850.log("UNKNOWN climate feature 0x%02x: %d" % (feature, value))
+
+
 # (sender module, message id) -> (name, handler or None: noted, no answer known
 # or needed)
 IPC_REPLIES = {
@@ -393,6 +423,9 @@ IPC_REPLIES = {
     (MODULE_POWER, 0xFF): ("reset request", on_reset_request),
     (MODULE_CAN, 0x96): ("vehicle service", on_vehicle_service),
     (MODULE_CAN, 0x310): ("clock setting", on_clock_setting),
+    (MODULE_CAN, CLIMATE_REQUEST): ("climate request", on_climate_request),
+    (MODULE_CAN, CLIMATE_INFO_REQUEST): ("climate info request",
+                                         on_climate_info_request),
     (MODULE_DIAG, DIAG_SERVICE_READY): ("service ready", on_diag_ready),
 }
 
@@ -468,6 +501,11 @@ class Rh850:
         self.configuration = ()         # (CAN id, 8 data bytes)
         self.vehicle = Vehicle()
         self.wall_clock = Clock()
+        self.car = car.Car()
+        self.user_mode = 1
+        self.panel_socket = None
+        self.panel_buffer = bytearray()
+        self.lamps = None               # the last ones sent
         self.heartbeat_period = heartbeat_period
         self.uart_socket = None
         self.spi_socket = None
@@ -480,6 +518,7 @@ class Rh850:
         self.queue.clear()
         self.overflowed = False
         self.clock_wanted = False       # vs_can is up
+        self.climate_wanted = False     # and has asked for the climate
         self.clock_minute = None        # the last one sent
         self.signal_at = None           # when to (re)send the vs_can signals
         self.send_init = True
@@ -505,12 +544,53 @@ class Rh850:
         self.clock_minute = self.wall_clock.shown().minute
         self.send(MODULE_CAN, CLOCK, self.wall_clock.message(kind))
 
-    def turn_knob(self, knob, steps):
-        """One message for all steps, as ps_key_handler reads it: the knob's
-        number, the direction (0 is clockwise) and the steps."""
-        self.log("knob %d: %+d" % (knob, steps))
-        self.send(MODULE_KEYS, KNOB_TURNED,
-                  struct.pack("<HBB", knob, steps < 0, abs(steps)))
+    def send_climate(self):
+        """To the radio and to the lamps"""
+        if self.climate_wanted:
+            self.send(MODULE_CAN, CLIMATE_INFO, self.car.climate.info())
+        self.send_lamps()
+
+    def send_lamps(self):
+        lamps = self.car.lamps()
+        if self.panel_socket and lamps != self.lamps:
+            self.lamps = lamps
+            self.panel_socket.sendall(bytes((LAMPS_MAGIC, lamps, ~lamps & 0xFF)))
+
+    def panel_receive(self, data):
+        self.panel_buffer += data
+        while len(self.panel_buffer) >= 2:
+            control, value = struct.unpack_from("<Bb", self.panel_buffer)
+            del self.panel_buffer[:2]
+            self.control(control, value)
+
+    def control(self, control, value):
+        """One is pressed (1), released (0) or turned (steps)."""
+        self.log("panel: control %d: %+d" % (control, value))
+        if control in KNOB_NUMBERS and value:
+            # one message for all steps: number, direction (0 is clockwise), steps
+            self.send(MODULE_KEYS, KNOB_TURNED,
+                      struct.pack("<HBB", KNOB_NUMBERS[control], value < 0,
+                                  abs(value)))
+        elif control in KEY_NUMBERS:
+            self.send(MODULE_KEYS, KEY,
+                      struct.pack("<HB", KEY_NUMBERS[control], value == 1))
+        elif control == car.START:
+            self.car.release()
+            self.lamps = None
+            self.send_lamps()
+        elif control == car.POWER:
+            if value == 1 and self.started:
+                self.user_mode ^= 1
+                self.send(MODULE_POWER, POWER_REQUEST, power_request(self))
+        elif control == car.FAN:
+            self.car.climate.turn_fan(value)
+            self.send_climate()
+        elif value == 0:
+            self.car.release()
+        elif self.car.press(control, time.monotonic()):
+            self.send_climate()
+        else:
+            self.send_lamps()
 
     def send_uart(self, data):
         self.uart_socket.sendall(data)
@@ -615,6 +695,8 @@ class Rh850:
                 self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
                 self.send(MODULE_CAN, VEHICLE_SIGNAL,
                           struct.pack("<HB", signal, len(data)) + data)
+        if self.car.climate.periodic(now):
+            self.send_climate()
         # The HMI shows what the last message said until the next one comes
         if (self.clock_wanted and
                 self.wall_clock.shown().minute != self.clock_minute):
@@ -668,8 +750,8 @@ def main():
                              "car, which the radio stores and uses from its "
                              "next start: 8 bytes; the second one of 0x3f2 is "
                              "the country (docs/tuner.md)")
-    parser.add_argument("--knobs", metavar="SOCKET",
-                        help="where knob.py tells which knob is turned")
+    parser.add_argument("--panel", metavar="SOCKET",
+                        help="socket path for the front panel")
     parser.add_argument("--save-state", metavar="FILE",
                         help="when the emulator ends, write the state of the "
                              "IPC link for --load-state")
@@ -682,8 +764,10 @@ def main():
                   args.no_startup)
     if args.load_state:
         with open(args.load_state) as f:
-            for name, value in json.load(f).items():
-                setattr(rh850, name, value)
+            state = json.load(f)
+        rh850.car.load(state.pop("car"))
+        for name, value in state.items():
+            setattr(rh850, name, value)
     for signal in args.signal:
         signal_id, data = signal.split("=")
         rh850.signals += ((int(signal_id, 0), bytes.fromhex(data)),)
@@ -694,20 +778,17 @@ def main():
         rh850.configuration += ((int(can_id, 0), bytes.fromhex(data)),)
     can = CanLog(args.can) if args.can else None
     servers = {"uart": listen(args.uart), "spi": listen(args.spi)}
+    if args.panel:
+        servers["panel"] = listen(args.panel)
     print("ready", flush=True)
     selector = selectors.DefaultSelector()
-    if args.knobs:
-        if os.path.exists(args.knobs):
-            os.unlink(args.knobs)
-        knobs = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        knobs.bind(args.knobs)
-        selector.register(knobs, selectors.EVENT_READ, "knobs")
     for name, server in servers.items():
         connection = server.accept()[0]
         setattr(rh850, name + "_socket", connection)
         selector.register(connection, selectors.EVENT_READ, name)
     uart = Uart(rh850)
-    handlers = {"uart": uart.receive, "spi": rh850.spi_receive}
+    handlers = {"uart": uart.receive, "spi": rh850.spi_receive,
+                "panel": rh850.panel_receive}
     while True:
         now = time.monotonic()
         if can:
@@ -724,14 +805,12 @@ def main():
             wait = max(0, min(wait, rh850.clock_at - now))
         for key, _ in selector.select(wait):
             data = key.fileobj.recv(4096)
-            if key.data == "knobs":
-                rh850.turn_knob(*struct.unpack("<Hb", data))
-                continue
             if not data:                # QEMU is gone
                 if args.save_state:
+                    state = {name: getattr(rh850, name) for name in LINK_STATE}
+                    state["car"] = rh850.car.save()
                     with open(args.save_state, "w") as f:
-                        json.dump({name: getattr(rh850, name)
-                                   for name in LINK_STATE}, f)
+                        json.dump(state, f)
                 return
             handlers[key.data](data)
 
