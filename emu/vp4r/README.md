@@ -88,10 +88,12 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   consecutive `test` boots completed it).
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
-- No Wi-Fi, tuner, audio DSP or NOR flash. USB has only the Ethernet adapter
-  and what QEMU itself offers; device (gadget) mode is not modelled. I2C buses
-  exist but are empty.
-- Flashloader mode (`--boot-mode 1`) and other dumps are untested.
+- No Wi-Fi, sound, DAB or NOR flash. USB has only the Ethernet adapter
+  and what QEMU itself offers; device (gadget) mode is not modelled. The tuner is
+  the only device on the I2C buses besides the touch controller; `devices.log`
+  names the addresses that nothing answers.
+- Flashloader mode (`--boot-mode 1`) starts, but cannot install an update package:
+  its key is unwrapped inside the real chip ([docs/europe.md](docs/europe.md)).
 - The tiled (8/16/32-bit) TILER views are plain RAM; only page mode remaps.
 - Timing is not the radio's. Do not measure performance here.
 
@@ -104,16 +106,18 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera and video layers not seen; `--sdl` not tried on an X display |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
-| Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open | the map: its shader programs. No GPS |
+| Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
+| Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound, HD Radio, DAB, traffic messages |
+| European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
-| Others | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
+| Others | - | Wi-Fi, audio DSP (`ipc` crashes), NOR flash, dumps other than these two |
 
 Suggested order:
 
-1. Run shader programs instead of recognising them, for the navigation map.
+1. Sound: the audio DSP's programs, or at least the tuner's signal.
 2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
 
 How secure storage works: `docs/secure-storage.md`.
@@ -130,6 +134,8 @@ How secure storage works: `docs/secure-storage.md`.
 | `gpu/vk/`, `gpu/usse/` | the GPU's drawing with Vulkan, and the translator for the guest's shaders: `docs/gpu-renderer.md`, `docs/usse.md` |
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
+| `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md` |
+| `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
 | `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
