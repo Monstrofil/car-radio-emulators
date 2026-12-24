@@ -421,7 +421,24 @@ Measured two to four minutes into a boot, while apps were installed.
   walks and refilling the TLB.
 
 So it is no fault of a device model, but many process switches, which are cheap on
-the real CPU (its TLB keeps the entries of several processes) and dear in QEMU.
+the real CPU and dear in QEMU. Looked at more closely (2026-12-24, on a host with more
+load, 5300 to 9000 switches a second on both CPUs):
+
+- **QEMU empties the TLB 3.9 times for each switch.** Two are the context number,
+  which QNX sets to 0 and then to the new process. One is QNX's `TLBIASID` for number 0
+  after that: on the real CPU it finds nothing, QEMU empties everything. The rest are the
+  domain register, which the kernel switches between two values, and a `TLBIALL` (about
+  one in four switches), the only one that empties the real TLB as well.
+- Share of the CPU threads' time: emptying 5 to 6 %, refilling 15 %, finding blocks 26 %
+  (10 % the slow search after a miss in the jump cache, which is emptied as well), guest
+  code 30 %.
+- In a trace of 2008 switches and 240,000 refills, 43 % of the refills would not have
+  been needed if QEMU kept the entries of 8 or more processes, and up to 63 % if the
+  kernel's pages were kept across processes.
+
+A correct change would keep a TLB and a jump cache for each pair of context number and
+domain value, and obey the guest's invalidations in all of them. The estimate from these
+numbers, not a measurement: 15 to 20 % less CPU time. It is not built.
 
 ## IPU2 and DSP1
 
