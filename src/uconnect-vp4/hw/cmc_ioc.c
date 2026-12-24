@@ -41,11 +41,13 @@
 #include "hw/ssi/ssi.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "chr_queue.h"
 #include "omap3.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(CmcIoc, CMC_IOC)
 
 #define QUEUE 64
+#define OUT_BYTES 65536         /* that wait for a program that reads slowly; more are dropped */
 #define ACK_NS 20000
 #define REQ_NS 100000
 
@@ -54,6 +56,7 @@ typedef struct { uint8_t len, d[255]; } IocMsg;         /* len counts channel an
 struct CmcIoc {
     SSIPeripheral parent;
     CharBackend chr;
+    ChrQueue out;
     qemu_irq req, ack;                                  /* active low */
     QEMUTimer *ack_timer, *req_timer;
     enum { IDLE, TX_LEN, TX_DATA, RX_ZERO, RX_LEN, RX_DATA } state;
@@ -147,7 +150,7 @@ static void ioc_message(CmcIoc *s)
     }
     g_string_append_c(t, '\n');
     qemu_log_mask(LOG_UNIMP, "ioc %s", t->str);
-    qemu_chr_fe_write_all(&s->chr, (uint8_t *)t->str, t->len);
+    chr_queue_send(&s->out, NULL, 0, t->str, t->len);
 }
 
 static uint32_t ioc_transfer(SSIPeripheral *p, uint32_t v)
@@ -256,6 +259,16 @@ static void ioc_receive(void *opaque, const uint8_t *b, int n)
     }
 }
 
+static void ioc_event(void *opaque, QEMUChrEvent event)
+{
+    CmcIoc *s = opaque;
+
+    if (event == CHR_EVENT_CLOSED) {
+        chr_queue_closed(&s->out);
+        s->line_len = 0;
+    }
+}
+
 /* the range that the driver maps to the 640x480 screen when it has no calibration */
 #define TOUCH(v, lo, hi) ((lo) + (v) * ((hi) - (lo)) / INPUT_EVENT_ABS_MAX)
 
@@ -302,7 +315,8 @@ static void ioc_realize(SSIPeripheral *p, Error **errp)
     s->req_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_req, s);
     qdev_init_gpio_out_named(DEVICE(s), &s->req, "req", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->ack, "ack", 1);
-    qemu_chr_fe_set_handlers(&s->chr, ioc_can_receive, ioc_receive, NULL, NULL, s, NULL, true);
+    chr_queue_init(&s->out, &s->chr, TYPE_CMC_IOC, OUT_BYTES);
+    qemu_chr_fe_set_handlers(&s->chr, ioc_can_receive, ioc_receive, ioc_event, NULL, s, NULL, true);
     qemu_input_handler_register(DEVICE(s), &ioc_touch);
 }
 

@@ -479,7 +479,8 @@ struct Omap3Uart {
     MemoryRegion mmio;
     qemu_irq irq;
     CharBackend chr;
-    Fifo8 rx;
+    Fifo8 rx, tx;
+    guint watch;                /* for room at the other end */
     QEMUTimer *rx_tmo;
     uint8_t ier, fcr, lcr, mcr, spr, efr, dll, dlh, mdr1, scr, sysc, wer;
     uint8_t xon[4], tcr, tlr;
@@ -572,7 +573,7 @@ static uint64_t uart_read(void *opaque, hwaddr a, unsigned size)
         return r | (s->fcr & 1 ? 0xc0 : 0);
     case 0x0c: return s->lcr;
     case 0x10: return cfg_b ? s->xon[0] : s->mcr;
-    case 0x14: return cfg_b ? s->xon[1] : 0x60 | !fifo8_is_empty(&s->rx);
+    case 0x14: return cfg_b ? s->xon[1] : (fifo8_is_empty(&s->tx) ? 0x60 : 0) | !fifo8_is_empty(&s->rx);
     case 0x18:
         if ((s->efr & 0x10) && (s->mcr & 0x40)) {
             return s->tcr;
@@ -585,14 +586,59 @@ static uint64_t uart_read(void *opaque, hwaddr a, unsigned size)
         return cfg_b ? s->xon[3] : s->spr;
     case 0x20: return s->mdr1;
     case 0x40: return s->scr;
-    case 0x44: return 0;
+    case 0x44: return fifo8_is_full(&s->tx);
     case 0x50: return 0x52;
     case 0x54: return s->sysc;
     case 0x58: return 1;
     case 0x5c: return s->wer;
     case 0x64: return fifo8_num_used(&s->rx);   /* RXFIFO_LVL */
-    case 0x68: return 0;                        /* TXFIFO_LVL */
+    case 0x68: return fifo8_num_used(&s->tx);   /* TXFIFO_LVL */
     }
+static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque);
+
+/*
+ * There is no bit rate: a byte leaves as soon as the program at the other end takes it. If that does
+ * not read, the FIFO stays full, as with a peer that holds CTS back. Never waits: this runs under the
+ * main lock, which the reader may need.
+ */
+static void uart_transmit(Omap3Uart *s)
+{
+    while (!fifo8_is_empty(&s->tx)) {
+        uint32_t length;
+        const uint8_t *data = fifo8_peek_bufptr(&s->tx, fifo8_num_used(&s->tx), &length);
+        int written = qemu_chr_fe_write(&s->chr, data, length);
+
+        if (written > 0) {
+            fifo8_drop(&s->tx, written);
+            continue;
+        }
+        if (!s->watch) {
+            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, uart_room, s);
+        }
+        if (s->watch) {
+            return;
+        }
+        fifo8_reset(&s->tx);                    /* nothing is connected */
+    }
+    s->thr_irq = true;
+}
+
+static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque)
+{
+    Omap3Uart *s = opaque;
+
+    s->watch = 0;
+    uart_transmit(s);
+    uart_update(s);
+    return G_SOURCE_REMOVE;
+}
+
+static void uart_clear_tx(Omap3Uart *s)
+{
+    fifo8_reset(&s->tx);
+    g_clear_handle_id(&s->watch, g_source_remove);
+}
+
     return 0;
 }
 
@@ -620,15 +666,22 @@ static void uart_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
             s->dll = c;
             break;
         }
-        qemu_chr_fe_write_all(&s->chr, &c, 1);
-        s->thr_irq = true;
+        s->thr_irq = false;
+        if (fifo8_is_full(&s->tx)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "omap3-uart: byte written to a full FIFO\n");
+            break;
+        }
+        fifo8_push(&s->tx, c);
+        if (!s->watch) {
+            uart_transmit(s);
+        }
         break;
     case 0x04:
         if (dlab) {
             s->dlh = c;
             break;
         }
-        if ((c & 2) && !(s->ier & 2)) {
+        if ((c & 2) && !(s->ier & 2) && fifo8_is_empty(&s->tx)) {
             s->thr_irq = true;
         }
         s->ier = c;
@@ -678,6 +731,7 @@ static void uart_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     uart_update(s);
 }
 
+    uart_clear_tx(s);
 static const MemoryRegionOps uart_ops = {
     .read = uart_read, .write = uart_write, .endianness = DEVICE_LITTLE_ENDIAN,
 };
@@ -715,6 +769,10 @@ static void uart_class_init(ObjectClass *oc, void *data)
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Gpio, OMAP3_GPIO)
 struct Omap3Gpio {
     SysBusDevice parent_obj;
+        if ((c & 4) && !fifo8_is_empty(&s->tx)) {
+            uart_clear_tx(s);
+            s->thr_irq = true;
+        }
     MemoryRegion mmio;
     qemu_irq irq[2], out[32];
     uint32_t in, oe, dataout, isr[2], ier[2], lvl0, lvl1, rise, fall;
@@ -759,6 +817,7 @@ static void gpio_in(void *opaque, int n, int level)
 
 static uint64_t gpio_read(void *opaque, hwaddr a, unsigned size)
 {
+    fifo8_create(&s->tx, 64);
     Omap3Gpio *s = opaque;
     switch (a) {
     case 0x00: return 0x25;
