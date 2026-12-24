@@ -38,6 +38,8 @@
 
 #define OVERHEAD            6               /* the most around a frame's data */
 #define FRAME_DATA          127             /* chosen: one byte of length */
+#define FRAME_DATA_LEAST    23              /* RFCOMM, table 5.1 */
+#define CREDITS_MAX         255
 #define CREDITS             7
 
 #define FEATURES            "96"    /* can refuse a call; lists calls */
@@ -71,7 +73,9 @@ static void rfcomm_send(Sync3Phone *p, int dlci, uint8_t control, int credits,
     if (credits >= 0) {
         frame[n++] = credits;
     }
-    memcpy(frame + n, data, len);
+    if (len) {
+        memcpy(frame + n, data, len);
+    }
     frame[n + len] = rfcomm_check(frame, answer ? 3 : 2);
     sync3_phone_send(p, PSM_RFCOMM, frame, n + len + 1);
 }
@@ -79,9 +83,10 @@ static void rfcomm_send(Sync3Phone *p, int dlci, uint8_t control, int credits,
 static void rfcomm_message(Sync3Phone *p, uint8_t type, const uint8_t *data,
                            int len)
 {
-    uint8_t message[FRAME_DATA] = { type, len << 1 | 1 };
+    uint8_t message[FRAME_DATA] = { type };
 
     len = MIN(len, FRAME_DATA - 2);
+    message[1] = len << 1 | 1;
     memcpy(message + 2, data, len);
     rfcomm_send(p, 0, UIH, -1, message, 2 + len);
 }
@@ -103,12 +108,13 @@ static void rfcomm_flush(Sync3Phone *p)
 
 static void say(Sync3Phone *p, const char *line)
 {
-    int len = strlen(line);
+    int room = sizeof(p->text) - p->text_len;
 
-    if (p->text_len + len + 4 > sizeof(p->text)) {
+    if (strlen(line) + 5 > room) {          /* with the final zero */
+        qemu_log_mask(LOG_UNIMP, "phone: the car does not take the answers\n");
         return;
     }
-    p->text_len += sprintf(p->text + p->text_len, "\r\n%s\r\n", line);
+    p->text_len += snprintf(p->text + p->text_len, room, "\r\n%s\r\n", line);
 }
 
 static void handsfree_command(Sync3Phone *p, const char *line)
@@ -187,6 +193,12 @@ static void rfcomm_control(Sync3Phone *p, const uint8_t *data, int len)
         if (len != 8) {
             return;
         }
+        if (lduw_le_p(data + 4) < FRAME_DATA_LEAST) {
+            qemu_log_mask(LOG_GUEST_ERROR, "phone: frames of %d bytes are not "
+                          "allowed\n", lduw_le_p(data + 4));
+            rfcomm_send(p, data[0] & 0x3f, DM, -1, NULL, 0);
+            return;
+        }
         memcpy(answer, data, 8);
         p->with_credits = data[1] >> 4 == 0xf;
         p->credits = data[7] & 7;
@@ -220,7 +232,7 @@ static void rfcomm_control(Sync3Phone *p, const uint8_t *data, int len)
 
 void sync3_handsfree_receive(Sync3Phone *p, const uint8_t *frame, int len)
 {
-    int dlci, size, at = 3;
+    int dlci, size, credits, at = 3;
     uint8_t control;
 
     if (len < 4) {
@@ -269,11 +281,12 @@ void sync3_handsfree_receive(Sync3Phone *p, const uint8_t *frame, int len)
         rfcomm_send(p, dlci, DM | POLL, -1, NULL, 0);
         return;
     }
-    if (dlci && p->with_credits && frame[1] & POLL) {
-        p->credits += frame[at++];
-    }
-    if (at + size + 1 > len) {
+    credits = dlci && p->with_credits && frame[1] & POLL;
+    if (at + credits + size + 1 > len) {
         return;
+    }
+    if (credits) {
+        p->credits = MIN(p->credits + frame[at++], CREDITS_MAX);
     }
     if (!dlci) {
         rfcomm_control(p, frame + at, size);

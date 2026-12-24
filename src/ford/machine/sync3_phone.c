@@ -488,17 +488,19 @@ static int phone_tell(const uint8_t *at, const uint8_t *end)
 
 static void phone_seen(Sync3Phone *p, int n, const uint8_t *data, int len)
 {
-    int size = len >= 7 ? lduw_be_p(data + 5) : 0;
+    int size = len >= 7 ? lduw_be_p(data + 5) : 0, taken;
 
     if (len < 8 || data[0] != SDP_SEARCHED_ATTRIBUTES || 7 + size >= len) {
         qemu_log_mask(LOG_UNIMP, "phone: the car refuses the question\n");
         return;
     }
-    size = MIN(size, sizeof(p->found) - p->found_len);
-    memcpy(p->found + p->found_len, data + 7, size);
-    p->found_len += size;
-    data += 7 + lduw_be_p(data + 5);
-    if (data[0] && p->found_len < sizeof(p->found)) {
+    taken = MIN(size, sizeof(p->found) - p->found_len);
+    memcpy(p->found + p->found_len, data + 7, taken);
+    p->found_len += taken;
+    data += 7 + size;
+    /* a mark for the rest, whose length comes first */
+    if (data[0] && p->found_len < sizeof(p->found) &&
+        8 + size + data[0] <= len) {
         phone_ask(p, n, data);
         return;
     }

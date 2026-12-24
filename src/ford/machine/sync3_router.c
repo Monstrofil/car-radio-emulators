@@ -28,6 +28,7 @@
 #define DHCP_OPTIONS        240             /* offset, behind the magic number */
 #define DHCP_MAGIC          0x63825363
 #define DHCP_ANSWER         300             /* BOOTP's least size */
+#define NONE                (-1)            /* no answer */
 
 enum { DISCOVER = 1, OFFER, REQUEST, DECLINE, ACK, NAK, RELEASE, INFORM };
 
@@ -57,7 +58,7 @@ static uint8_t *put_option(uint8_t *at, int kind, uint32_t value)
     return at + 4;
 }
 
-/* Returns the length of the answer to one DHCP message, 0 for none. */
+/* Returns the length of the answer to one DHCP message, or NONE. */
 static int router_dhcp(const uint8_t *in, int len, uint8_t *out)
 {
     const uint8_t *option, *asked;
@@ -68,7 +69,7 @@ static int router_dhcp(const uint8_t *in, int len, uint8_t *out)
     if (len < DHCP_OPTIONS || in[0] != 1 ||
         ldl_be_p(in + 236) != DHCP_MAGIC ||
         !(option = dhcp_option(in, len, 53)) || option[0] != 1) {
-        return 0;
+        return NONE;
     }
     switch (option[1]) {
     case DISCOVER:
@@ -77,7 +78,7 @@ static int router_dhcp(const uint8_t *in, int len, uint8_t *out)
     case REQUEST:
         option = dhcp_option(in, len, 54);
         if (option && option[0] == 4 && ldl_be_p(option + 1) != ROUTER) {
-            return 0;                       /* takes another server's offer */
+            return NONE;                    /* takes another server's offer */
         }
         asked = dhcp_option(in, len, 50);
         wanted = asked && asked[0] == 4 ? ldl_be_p(asked + 1)
@@ -85,7 +86,7 @@ static int router_dhcp(const uint8_t *in, int len, uint8_t *out)
         kind = wanted == STATION ? ACK : NAK;
         break;
     default:
-        return 0;
+        return NONE;
     }
     memset(out, 0, DHCP_ANSWER);
     memcpy(out, in, 8);                     /* kind of address, transaction */
@@ -119,7 +120,7 @@ static int router_dns(const uint8_t *in, int len, uint8_t *out)
     int at = 12, n = 0;
 
     if (len < 12 || in[2] & 0x80 || lduw_be_p(in + 4) != 1) {
-        return 0;
+        return NONE;
     }
     while (at < len && in[at]) {
         for (int i = 1; i <= in[at] && at + i < len && n < 62; i++) {
@@ -132,7 +133,7 @@ static int router_dns(const uint8_t *in, int len, uint8_t *out)
     }
     at += 5;                                /* end of name, type, class */
     if (at > len || at > ROUTER_FRAME_MAX - DATA) {
-        return 0;
+        return NONE;
     }
     qemu_log_mask(LOG_UNIMP, "router: cannot find out %s\n", name);
     memcpy(out, in, at);
@@ -163,8 +164,8 @@ int sync3_router_receive(const uint8_t *mac, const uint8_t *frame, int len,
                          uint8_t *answer)
 {
     const uint8_t *ip = frame + IP, *udp = ip + IP_HEADER;
-    int total, size = 0, port;
-    uint32_t to;
+    int total, size, port;
+    uint32_t from, to;
 
     if (len < IP || len > ROUTER_FRAME_MAX) {
         return 0;
@@ -180,11 +181,19 @@ int sync3_router_receive(const uint8_t *mac, const uint8_t *frame, int len,
         lduw_be_p(ip + 6) & 0x3fff) {       /* cut short, or a fragment */
         return 0;
     }
+    from = ldl_be_p(ip + 12);
     to = ldl_be_p(ip + 16);
     port = lduw_be_p(udp + 2);
     memset(answer, 0, DATA);
     if (ip[9] == IP_PROTO_UDP && port == 67) {
         size = router_dhcp(frame + DATA, total - IP_HEADER - 8, answer + DATA);
+        /* the client has no address yet: to everyone, or to the promised one */
+        if (size != NONE && !from) {
+            from = lduw_be_p(frame + DATA + 10) & 0x8000 ||
+                   !ldl_be_p(answer + DATA + 16) ? 0xffffffff : STATION;
+        }
+    } else if (!from) {
+        return 0;                           /* nobody to answer */
     } else if (ip[9] == IP_PROTO_UDP && port == 53 && to == ROUTER) {
         size = router_dns(frame + DATA, total - IP_HEADER - 8, answer + DATA);
     } else if (ip[9] == 1 && to == ROUTER && udp[0] == 8) {     /* echo */
@@ -199,7 +208,7 @@ int sync3_router_receive(const uint8_t *mac, const uint8_t *frame, int len,
                       port);
         return 0;
     }
-    if (!size) {
+    if (size == NONE) {
         return 0;
     }
     memcpy(answer, frame + 6, 6);
@@ -210,10 +219,7 @@ int sync3_router_receive(const uint8_t *mac, const uint8_t *frame, int len,
     answer[IP + 8] = 64;
     answer[IP + 9] = ip[9];
     stl_be_p(answer + IP + 12, ROUTER);
-    /* a DHCP client has no address yet: to everyone, or to the promised one */
-    stl_be_p(answer + IP + 16, ldl_be_p(ip + 12) ? ldl_be_p(ip + 12) :
-             lduw_be_p(frame + DATA + 10) & 0x8000 ||
-             !ldl_be_p(answer + DATA + 16) ? 0xffffffff : STATION);
+    stl_be_p(answer + IP + 16, from);
     if (ip[9] == IP_PROTO_UDP) {
         stw_be_p(answer + IP + IP_HEADER, port);
         stw_be_p(answer + IP + IP_HEADER + 2, lduw_be_p(udp));

@@ -21,6 +21,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -160,6 +161,15 @@ enum { ACX_MEM_CFG = 0x01, ACX_MEM_MAP = 0x04, ACX_EVENT_MASK = 0x11 };
 #define BUS_BLOCK           256             /* received packets start on one */
 #define SCAN_TIME_MS        100             /* our choice */
 
+/*
+ * How much of the chip's address space may hold something. The firmware and
+ * its data take some 600 KiB; which parts of the space are memory is not known.
+ */
+#define MEMORY_PAGES        1024
+#define CHIP_PAGE          4096u
+/* Packets that wait for the driver: as many as the status block can name. */
+#define RX_SLOTS            32
+
 /* the access point that only exists here */
 #define AP_CHANNEL          6
 #define AP_RSSI             -50
@@ -201,30 +211,52 @@ struct Sync3WlanState {
 
 /* ---- the chip's bus ---- */
 
-static uint8_t *wlan_byte(Sync3WlanState *s, uint32_t addr)
+/* NULL: nothing was ever written there, or with "make" that memory is full */
+static uint8_t *wlan_page(Sync3WlanState *s, uint32_t addr, bool make)
 {
-    gpointer page = GUINT_TO_POINTER(addr >> 12);
+    gpointer page = GUINT_TO_POINTER(addr / CHIP_PAGE);
     uint8_t *data = g_hash_table_lookup(s->memory, page);
 
-    if (!data) {
-        data = g_malloc0(4096);
+    if (!data && make && g_hash_table_size(s->memory) < MEMORY_PAGES) {
+        data = g_malloc0(CHIP_PAGE);
         g_hash_table_insert(s->memory, page, data);
     }
-    return data + (addr & 0xfff);
+    return data;
+}
+
+/* A byte that the model itself uses: wlan_clear() has made its page. */
+static uint8_t *wlan_byte(Sync3WlanState *s, uint32_t addr)
+{
+    return wlan_page(s, addr, false) + addr % CHIP_PAGE;
 }
 
 static void wlan_get(Sync3WlanState *s, uint32_t addr, void *buf, uint32_t len)
 {
-    for (uint32_t i = 0; i < len; i++) {
-        ((uint8_t *)buf)[i] = *wlan_byte(s, addr + i);
+    for (uint32_t n; len; addr += n, buf += n, len -= n) {
+        uint8_t *page = wlan_page(s, addr, false);
+
+        n = MIN(len, CHIP_PAGE - addr % CHIP_PAGE);
+        if (page) {
+            memcpy(buf, page + addr % CHIP_PAGE, n);
+        } else {
+            memset(buf, 0, n);
+        }
     }
 }
 
 static void wlan_put(Sync3WlanState *s, uint32_t addr, const void *buf,
                      uint32_t len)
 {
-    for (uint32_t i = 0; i < len; i++) {
-        *wlan_byte(s, addr + i) = ((const uint8_t *)buf)[i];
+    for (uint32_t n; len; addr += n, buf += n, len -= n) {
+        uint8_t *page = wlan_page(s, addr, true);
+
+        n = MIN(len, CHIP_PAGE - addr % CHIP_PAGE);
+        if (page) {
+            memcpy(page + addr % CHIP_PAGE, buf, n);
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "wlan: no more memory for 0x%x\n",
+                          addr);
+        }
     }
 }
 
@@ -289,9 +321,15 @@ static void wlan_receive(Sync3WlanState *s, const uint8_t *frame, int len,
         [2] = tag << 3, [5] = channel, [6] = (uint8_t)AP_RSSI, [7] = 40,
         [12] = class, [13] = link,
     };
-    GByteArray *packet = g_byte_array_new();
-    uint32_t slot = s->rx_count % 32;
+    uint32_t slot = s->rx_count % RX_SLOTS;
+    GByteArray *packet;
 
+    if (g_queue_get_length(s->rx) >= RX_SLOTS) {
+        qemu_log_mask(LOG_UNIMP, "wlan: the driver does not fetch its "
+                      "packets, one is lost\n");
+        return;
+    }
+    packet = g_byte_array_new();
     stw_le_p(desc, total);
     stl_le_p(desc + 8, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
     g_byte_array_append(packet, desc, sizeof(desc));
@@ -660,8 +698,9 @@ static void wlan_transmit(Sync3WlanState *s, const uint8_t *data, uint32_t len)
             break;
         }
         qemu_log_mask(LOG_UNIMP, "wlan: packet %d of %d bytes on link %d, "
-                      "attributes %04x, frame %02x %02x\n", id, size, link,
-                      lduw_le_p(data + 10), data[16], data[17]);
+                      "attributes %04x, frame %04x\n", id, size, link,
+                      lduw_le_p(data + 10), len >= 18 ? lduw_be_p(data + 16)
+                                                      : 0);
         s->tx_released += blocks;
         wlan_put32(s, MEM_STATUS + STATUS_TX_RELEASED, s->tx_released);
         ++*wlan_byte(s, MEM_STATUS + STATUS_TX_AC);
@@ -749,12 +788,18 @@ static void wlan_bus_read(Sync3WlanState *s, uint32_t addr, uint8_t *buf,
     wlan_get(s, addr, buf, len);
 }
 
+/*
+ * The running firmware puts its versions into the command box. Since it does
+ * not run here they are looked for in the image that the driver loads: the two
+ * texts that begin with "Rev " and a digit. No table leads to them.
+ */
 static void wlan_find_version(Sync3WlanState *s, const uint8_t *buf,
                               uint32_t len)
 {
     for (uint32_t i = 0; s->versions < 2 && i + 24 < len; i++) {
         if (!memcmp(buf + i, "Rev ", 4) && g_ascii_isdigit(buf[i + 4])) {
-            g_strlcpy(s->version[s->versions++], (const char *)buf + i, 20);
+            pstrcpy(s->version[s->versions++], sizeof(s->version[0]),
+                    (const char *)buf + i);
         }
     }
 }
@@ -992,9 +1037,11 @@ static void wlan_clear(Sync3WlanState *s)
     s->length = s->pos = 0;
     s->rx_count = s->tx_index = 0;
     s->event_box = s->versions = 0;
-    s->authenticated = s->associated = false;
+    s->authenticated = s->associated = s->known = false;
     s->link = s->sequence = 0;
 
+    /* all that wlan_byte() is used for */
+    wlan_page(s, MEM_STATUS, true);
     wlan_put32(s, REG_CHIP_ID, CHIP_ID_185X_PG20);
     wlan_put32(s, REG_PLATFORM, PLATFORM_185X);
     wlan_put32(s, REG_CLOCK_DETECT, CLOCK_26_MHZ << 16);
