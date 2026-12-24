@@ -82,16 +82,18 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   - **An installation takes more than the 2 minutes the app manager allows**
     ("InstallUpgrade TimedOut", seen with the largest file, 20 MB). The Java service
     `af_ams` is bound to CPU 0, which it keeps fully busy; smaller files took 53 to
-    125 s. Probably the speed of the emulation. Not explained: twice its log
+    125 s. The cause is the speed of the emulation, see
+    [what keeps CPU 0 busy](#what-keeps-cpu-0-busy). Not explained: twice its log
     stood still for 76 s.
   - **`af_ams` ends at its start** (all 7 boots logged early on 2026-12-24, 1 of 16 later) and
     the app manager then clears its cache. It ends like that when
     `/fs/tmpfs/Logs/Appfw`, its log folder, is missing: removing only the folder in
     the VM gave the same end. The start script makes the folder after `waitfor
-    /dev/rpmsg-dce`, a device of the IPU2 link, and **the missing IPU2 model makes
-    that wait run its full 5 s**. That this delay was the cause in the
-    boots that failed by themselves is inferred. The remedy is a model of the IPU2
-    that runs its own program, not a made-up device.
+    /dev/rpmsg-dce`, a device that IPU2's program announces. Without a model of
+    IPU2 that wait ran its full 5 s. Since the program runs (see
+    [IPU2](#ipu2-and-dsp1)) the folder exists before the unit has set its clock, and
+    `af_ams` stayed alive in both boots looked at. That the delay was the cause in
+    the boots that failed by themselves is inferred.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -126,7 +128,8 @@ pictures, nothing else of them.
 | Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound (see [docs/sound.md](docs/sound.md)), HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
-| Others | - | Wi-Fi, audio DSP (`ipc` crashes), NOR flash, dumps other than these two |
+| IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
+| Others | - | Wi-Fi, DSP1, NOR flash, dumps other than these two |
 
 Suggested order:
 
@@ -141,6 +144,7 @@ How secure storage works: `docs/secure-storage.md`.
 |---|---|
 | `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
 | `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
+| `machine/dra7_ipu.c`, `dra7_mailbox.c`, `dra7_xbar.c` | IPU2 and what joins it to the main CPU, see [below](#ipu2-and-dsp1) |
 | `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
@@ -150,7 +154,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
@@ -400,9 +404,41 @@ the same build took from 39 to 221 s at load 25 to 40. Compare two builds only b
 to back, several times. The first boot of a new `VP4R_VM_NAME` also fills the block
 cache (about 6 s more). LTO was tried: no clear gain, and every relink took 9 minutes.
 
-`ipc`, the link to the DSP and IPU cores, now gets past its mailbox reset and then
-dies with `SIGBUS`; before, it spun. Those cores are not modelled. They decode video,
-HD Radio and DAB; normal sound does not need them.
+### What keeps CPU 0 busy
+
+Measured two to four minutes into a boot, while apps were installed.
+
+- **In the guest** (34 s): `af_ams`, a Java VM without a just-in-time compiler, 19 s;
+  `nv_navigation` 17 s on both CPUs; the eMMC driver 10 s; the kernel's process
+  8 s. In 1205 samples CPU 0 ran user code in 39 % and the kernel in the rest,
+  mostly for messages, mutexes and condition variables between processes.
+- **On the host** (3775 samples of the thread): translated guest code is only 28 %.
+  About as much goes into finding the next block of code, because every change of
+  the process empties QEMU's TLB and jump cache (43,000 flushes a second); the
+  short blocks (14 bytes on average) make it worse. The rest is mainly page table
+  walks and refilling the TLB.
+
+So it is no fault of a device model, but many process switches, which are cheap on
+the real CPU (its TLB keeps the entries of several processes) and dear in QEMU.
+
+## IPU2 and DSP1
+
+`ipc` loads two programs of the firmware: TI's video codec server into IPU2 (two
+Cortex-M4 cores) and the HD Radio and DAB decoder into DSP1 (C66x).
+
+- **IPU2 runs** (`machine/dra7_ipu.c`): both cores with their shared memory, the
+  region table of the cache and the MMU whose page table `ipc` writes, joined to the
+  Cortex-A15 by the mailboxes (`dra7_mailbox.c`) and the interrupt crossbar
+  (`dra7_xbar.c`). `/dev/rpmsg-dce` exists because the program announces that
+  channel. `cat /dev/ipc-trace1` in the VM shows its own log. The file names what
+  is guessed.
+- **DSP1 has no model**: QEMU has no C66x core. `ipc` loads it, starts it and never
+  hears from it, as `devices.log` says. The mailbox to it fills up, and `sloginfo`
+  gets about 70 `MessageQCopy_send` errors a second.
+- Before, `ipc` died with `SIGBUS`. That was a fault of QEMU, not of missing memory:
+  the program clears 288 KiB at physical address 0, where nothing answers, because
+  it uses an address that it never set. On a Cortex-A15 a failed *store* does not
+  abort; it only sets a bit in L2ECTLR (ARM DDI 0438I, 7.6). `patches/0009` does that.
 
 ## The virtual RH850
 

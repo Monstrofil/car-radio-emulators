@@ -43,6 +43,7 @@ struct Dra7RegfileState {
     /* "values" flattened, only while saving or loading a VM snapshot */
     uint32_t count, *addresses, *words;
     bool full;            /* said so in the log */
+    qemu_irq ipu2_reset[DRA7_REGFILE_IPU2_RESETS];
 };
 
 /* CM_IDLEST_DPLL_x; CM_CLKMODE_DPLL_x is the word before each of them. */
@@ -81,13 +82,15 @@ static const struct { uint32_t addr, bits; } self_clearing[] = {
 /*
  * RM_x_RSTCTRL of the cores beside the MPU, RM_x_RSTST is the next word. A core
  * that is let out of reset reports so in RSTST, where a written 1 clears it. The
- * loader of their firmware waits for that. The cores are not modelled.
+ * loader of their firmware waits for that. Only IPU2 can have a model.
  */
-static const struct { uint32_t addr, resets; } core_reset[] = {
-    { 0x4ae06410, 0x3 },        /* DSP1 */
-    { 0x4ae07b10, 0x3 },        /* DSP2 */
-    { 0x4ae06510, 0x7 },        /* IPU1 */
-    { 0x4ae06910, 0x7 },        /* IPU2 */
+#define IPU2_RSTCTRL 0x4ae06910
+static const struct { uint32_t addr, resets; const char *missing; }
+core_reset[] = {
+    { 0x4ae06410, 0x3, "DSP1" },
+    { 0x4ae07b10, 0x3, "DSP2" },
+    { 0x4ae06510, 0x7, "IPU1" },
+    { IPU2_RSTCTRL, 0x7 },
 };
 
 static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
@@ -205,14 +208,23 @@ static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
         uint32_t status = core_reset[i].addr + 4;
 
         if (addr == core_reset[i].addr) {
-            regfile_set(s, status, regfile_get(s, status) |
-                                   (regfile_get(s, addr) & ~word &
-                                    core_reset[i].resets));
+            uint32_t released = regfile_get(s, addr) & ~word &
+                                core_reset[i].resets;
+
+            regfile_set(s, status, regfile_get(s, status) | released);
+            if (core_reset[i].missing && (released & 1)) {
+                qemu_log_mask(LOG_UNIMP, "dra7: %s is started; it has no "
+                              "model and will not answer\n",
+                              core_reset[i].missing);
+            }
         } else if (addr == status) {
             word = regfile_get(s, addr) & ~word;
         }
     }
     regfile_set(s, addr, word);
+    for (int i = 0; addr == IPU2_RSTCTRL && i < DRA7_REGFILE_IPU2_RESETS; i++) {
+        qemu_set_irq(s->ipu2_reset[i], (word >> i) & 1);
+    }
 }
 
 static const MemoryRegionOps regfile_ops = {
@@ -295,6 +307,8 @@ static void regfile_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &regfile_ops, s, TYPE_DRA7_REGFILE,
                           DRA7_REGFILE_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_out_named(DEVICE(obj), s->ipu2_reset, DRA7_REGFILE_IPU2_RESET,
+                             DRA7_REGFILE_IPU2_RESETS);
 }
 
 static void regfile_class_init(ObjectClass *klass, void *data)

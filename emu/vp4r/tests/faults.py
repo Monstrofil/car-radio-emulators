@@ -2,8 +2,9 @@
 """What a guest must not be able to do to the emulator: hang it, end it, or make
 it grow without a limit; and what a reset has to reset.
 
-Runs the machines without a CPU (-accel qtest) and without any firmware: all
-data here is made up. Usage: ./vp4r-vm check [NAME...]
+Runs the machines without any firmware, and mostly without a CPU (-accel
+qtest): all data and programs here are made up.
+Usage: ./vp4r-vm check [NAME...]
 """
 import json
 import os
@@ -32,7 +33,8 @@ class Machine:
     `patience` seconds counts as a hang."""
     patience = 10
 
-    def __init__(self, name, *options):
+    def __init__(self, name, *options, program=None):
+        """With a program (for the vp4r's first Cortex-A15) the CPUs run."""
         self.directory = tempfile.TemporaryDirectory()
         path = self.directory.name
         listeners = {}
@@ -41,15 +43,17 @@ class Machine:
             listeners[link].bind("%s/%s" % (path, link))
             listeners[link].listen(1)
             listeners[link].settimeout(60)
-        if name == "vp4r":              # an empty boot image: header, no code
+        if name == "vp4r":              # boot image: branch, header, program
             with open(path + "/ifs", "wb") as f:
-                f.write(bytes(8) + struct.pack("<I", 0x00ff7eeb)
-                        + bytes(0x1000))
+                f.write((struct.pack("<3I", 0xea00003e, 0, 0x00ff7eeb)
+                         .ljust(0x100, b"\0") + (program or b""))
+                        .ljust(0x1000, b"\0"))
             options += ("-kernel", path + "/ifs", "-machine", "rh850=spi",
                         "-chardev", "socket,id=spi,path=%s/rh850" % path)
         self.log = open(path + "/log", "w+")
         self.process = subprocess.Popen(
-            [QEMU, "-M", name, "-accel", "qtest", "-display", "none",
+            [QEMU, "-M", name, "-accel", "tcg" if program else "qtest",
+             "-display", "none",
              "-nic", "none", "-qtest", "unix:%s/qtest" % path,
              "-qmp", "unix:%s/qmp" % path, *options],
             stdout=self.log, stderr=self.log)
@@ -146,6 +150,14 @@ class Machine:
     def interrupt(self, spi):
         self.commands("clock_step 1")
         return spi in self.raised
+
+
+def wait_for(what, condition, seconds=10):
+    end = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > end:
+            raise AssertionError("does not come: " + what)
+        time.sleep(0.01)
 
 
 def equal(what, value, expected):
@@ -533,6 +545,102 @@ def test_bluetooth_vendor_commands():
                 for size in range(6):
                     rest = [size - 2] + [0] * (size - 2) if size > 1 else []
                     chip.command(opcode, bytes([first, *rest][:size]))
+
+
+# ----------------------------------------- mailbox, interrupt crossbar, IPU2
+
+MAILBOX6, MPU_LINES, IPU2_LINES = 0x48842000, 0x4a002a48, 0x4a002854
+
+
+def test_mailbox():
+    """a queue of four; the interrupt goes where the crossbar sends it"""
+    field = MPU_LINES + (140 - 8) * 2           # of shared interrupt 140
+    with Machine("vp4r") as m:
+        m.commands("writew 0x%x 254" % field)
+        m.write(MAILBOX6 + 0x118, 1)            # user 1: message in queue 0
+        equal("interrupt, empty queue", m.interrupt(140), 0)
+        for i in range(100):
+            m.write(MAILBOX6 + 0x40, 0x100 + i)
+        equal("waiting messages", m.read(MAILBOX6 + 0xc0), 4)
+        equal("full", m.read(MAILBOX6 + 0x80), 1)
+        equal("interrupt", m.interrupt(140), 1)
+        m.commands("writew 0x%x 0" % field)
+        equal("interrupt, routed away", m.interrupt(140), 0)
+        m.commands("writew 0x%x 0xffff" % field)
+        m.commands("writew 0x%x 254" % field)
+        equal("interrupt, routed again", m.interrupt(140), 1)
+        equal("first message", m.read(MAILBOX6 + 0x40), 0x100)
+        m.write(MAILBOX6 + 0x10, 1)             # soft reset
+        equal("messages after a reset", m.read(MAILBOX6 + 0xc0), 0)
+        equal("interrupt after a reset", m.interrupt(140), 0)
+        equal("read of an empty queue", m.read(MAILBOX6 + 0x40), 0)
+
+
+# str r0, [r0 = 0]; L2ECTLR to RAM + 0x10; clear it; again to RAM + 0x14;
+# ldr r1, [r0]; its data abort writes 1 to RAM + 0x18
+A15_PROGRAM = bytes.fromhex(
+    "0000a0e30251a0e330408fe2104f0cee000080e5701f39ee101085e5700f29ee"
+    "701f39ee141085e5001090e5feffffea00f020e300f020e300f020e300f020e3"
+    "feffffeafeffffeafeffffeafeffffea0110a0e3181085e5feffffea")
+
+
+def test_a15_failed_access():
+    """nothing answers at 0: a store goes on and sets a bit, a load aborts"""
+    with Machine("vp4r", program=A15_PROGRAM) as m:
+        wait_for("the load's abort", lambda: m.read(RAM + 0x18) == 1)
+        equal("L2ECTLR after the store", m.read(RAM + 0x10), 1 << 29)
+        equal("L2ECTLR, cleared", m.read(RAM + 0x14), 0)
+
+
+# Each core writes 0x100 + its number to 0x1000 + 4 * number. Core 0 writes
+# 0x77 to 0x9004 and answers messages in mailbox 6, queue 0 (exception 77) with
+# their complement in queue 1. Core 1 reads 0x70000000, which leads nowhere; its
+# HardFault vector is 0, so it locks up.
+M4_PROGRAM = bytes.fromhex(
+    "1048016841f2000201f5807342f8213049b949f20402772313600b484ff00051"
+    "016030bffde74ff0e0400168fee700bf0648016cc94341640121c0f81411bff3"
+    "4f8f7047e0ff0fe004e100e000208448")
+
+
+def test_ipu2():
+    """two Cortex-M4 behind their two MMUs, next to the Cortex-A15"""
+    prm, mmu, ammu = 0x4ae06910, 0x55082000, 0x55080800
+    idle = struct.pack("<I", 0xeafffffe)        # b .
+    with Machine("vp4r", program=idle) as m:
+        table, memory = RAM + 0x4000, RAM + 0x200000
+        vectors = [0x8000, 0x201] + [0] * 78
+        vectors[77] = 0x231
+        m.store(memory, struct.pack("<80I", *vectors))
+        m.store(memory + 0x200, M4_PROGRAM)
+        m.commands("writew 0x%x 254" % (IPU2_LINES + (77 - 23) * 2))
+        m.write(MAILBOX6 + 0x118, 1)
+        for life in range(2):
+            m.write(prm, 7)
+            m.store(memory + 0x1000, bytes(0x2000))
+            m.write(prm, 3)                     # the MMUs, not the cores
+            m.write(table, memory | 2)          # 1 MiB from address 0
+            m.write(table + 0x488 * 4, 0x48800000 | 2)
+            m.write(mmu + 0x4c, table)
+            m.write(mmu + 0x1c, 0xf)
+            m.write(mmu + 0x44, 6)
+            m.write(ammu + 0x120 + 8, 0x9000)   # small page: 0x9000 is 0x2000
+            m.write(ammu + 0x1a0 + 8, 0x2000)
+            m.write(ammu + 0x220 + 8, 1)
+            m.write(prm, 0)
+            wait_for("core 0", lambda: m.read(memory + 0x1000) == 0x100)
+            wait_for("core 1", lambda: m.read(memory + 0x1004) == 0x101)
+            wait_for("a store through the AMMU",
+                     lambda: m.read(memory + 0x2004) == 0x77)
+            wait_for("the MMU's fault", lambda: m.read(mmu + 0x18) == 2)
+            equal("fault address", m.read(mmu + 0x48), 0x70000000)
+            m.write(MAILBOX6 + 0x40, 0x12345678 + life)
+            wait_for("core 0's answer", lambda: m.read(MAILBOX6 + 0xc4) == 1)
+            equal("answer", m.read(MAILBOX6 + 0x44), ~(0x12345678 + life)
+                  & 0xffffffff)
+        m.reset()
+        m.store(memory + 0x1000, bytes(8))
+        time.sleep(0.1)
+        equal("core 0 after a system reset", m.read(memory + 0x1000), 0)
 
 
 def main():

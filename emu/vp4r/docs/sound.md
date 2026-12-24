@@ -25,9 +25,8 @@ SAF775x](https://www.nxp.com/products/SAF775X). No radio was measured.
 | DSP1 (C66x) | `jive_dsp_app_elf.out` | yes, plain ELF, 1.4 MB | decodes HD Radio and DAB, blends and resamples; output by McASP. Started for some market areas only |
 | Dirana3 (NXP SAF775x) | its own | **no** | demodulates AM and FM, RDS, stereo; mixes all sources, volume, tone, delays, DAC |
 
-`ipc` dying with `SIGBUS` (it clears IPU2 memory that is not modelled) therefore
-concerns video decoding and HD Radio/DAB, not normal sound. It also makes the start
-script wait 5 s for a device that never comes, see the README.
+IPU2's program runs in the VM; DSP1 has no model, see the
+[README](../README.md#ipu2-and-dsp1). Neither concerns normal sound.
 
 `io-audio` does start in the VM and offers a device for each port (`/dev/snd`).
 

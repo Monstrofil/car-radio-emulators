@@ -11,6 +11,7 @@
 #include "qapi/error.h"
 #include "cpu.h"
 #include "exec/address-spaces.h"
+#include "hw/irq.h"
 #include "hw/loader.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
@@ -18,7 +19,10 @@
 #include "target/arm/cpu-qom.h"
 #include "dra7_bootrom.h"
 #include "dra7_devices.h"
+#include "dra7_ipu.h"
+#include "dra7_mailbox.h"
 #include "dra7_soc.h"
+#include "dra7_xbar.h"
 #include "log_limit.h"
 #include "vp4r_dmm.h"
 #include "vp4r_dss.h"
@@ -49,10 +53,29 @@ static const struct { hwaddr base; int spi; } dra7_uart[] = {
     { 0x4ae10000, 29 }, { 0x48055000, 30 }, { 0x48057000, 31 },
     { 0x48059000, 32 }, { 0x4805b000, 33 }, { 0x4805d000, 34 },
     { 0x48051000, 35 }, { 0x48053000, 121 },
-}, dra7_timer[] = {
+}, dra7_timer[] = {                     /* 1 to 4 and 9 to 11 */
     { 0x4ae18000, 37 }, { 0x48032000, 38 }, { 0x48034000, 39 },
     { 0x48036000, 40 }, { 0x4803e000, 45 }, { 0x48086000, 46 },
     { 0x48088000, 47 },
+};
+
+/* Sources of the interrupt crossbar */
+#define XBAR_MMU_IPU2 396
+/* The shared interrupts up to 130 start with source n - 5 */
+#define XBAR_OF_SPI(spi) ((spi) - 5)
+
+static const struct { hwaddr base; int source; } dra7_mailbox[] = {
+    { 0x48840000, 249 }, { 0x48842000, 253 }, { 0x48844000, 257 },
+    { 0x48846000, 261 },                /* 5 to 8; one source for each user */
+}, dra7_more_timers[] = {
+    { 0x48820000, 36 }, { 0x48822000, 37 }, { 0x48824000, 38 },
+    { 0x48826000, 39 }, { 0x4ae20000, 90 }, { 0x48828000, 339 },
+    { 0x4882a000, 340 }, { 0x4882c000, 341 }, { 0x4882e000, 342 },
+};
+
+static const struct { hwaddr base; uint64_t size; } dra7_dsp1_memory[] = {
+    { 0x40800000, 288 * KiB }, { 0x40e00000, 32 * KiB },
+    { 0x40f00000, 32 * KiB },           /* L2, L1P, L1D */
 };
 
 DeviceState *dra7_soc_create(const char *type, hwaddr base, qemu_irq irq)
@@ -190,6 +213,52 @@ static DeviceState *create_gic(Dra7Soc *soc, MachineState *machine)
     return mp;
 }
 
+/* Everything that IPU2 and the MPU share; the other devices come first */
+static void create_ipu2(Dra7Soc *soc)
+{
+    SysBusDevice *xbar = SYS_BUS_DEVICE(soc->xbar);
+
+    sysbus_mmio_map(xbar, 0, DRA7_XBAR_IPU2_BASE);
+    sysbus_mmio_map(xbar, 1, DRA7_XBAR_MPU_BASE);
+    for (int i = 0; i < DRA7_XBAR_MPU_LINES; i++) {
+        qdev_connect_gpio_out_named(soc->xbar, DRA7_XBAR_MPU, i,
+                                    qdev_get_gpio_in(soc->gic, i));
+    }
+    for (int i = 0; i < ARRAY_SIZE(dra7_mailbox); i++) {
+        DeviceState *dev = dra7_soc_create(TYPE_DRA7_MAILBOX,
+                                           dra7_mailbox[i].base, NULL);
+
+        for (int user = 0; user < DRA7_MAILBOX_USERS; user++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), user,
+                qdev_get_gpio_in(soc->xbar, dra7_mailbox[i].source + user));
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(dra7_more_timers); i++) {
+        dra7_soc_create(TYPE_DRA7_TIMER, dra7_more_timers[i].base,
+                        qdev_get_gpio_in(soc->xbar, dra7_more_timers[i].source));
+    }
+    for (int i = 0; i < ARRAY_SIZE(dra7_dsp1_memory); i++) {
+        MemoryRegion *ram = g_new(MemoryRegion, 1);
+        g_autofree char *name = g_strdup_printf("dra7.dsp1-%d", i);
+
+        memory_region_init_ram(ram, NULL, name, dra7_dsp1_memory[i].size,
+                               &error_fatal);
+        memory_region_add_subregion(get_system_memory(),
+                                    dra7_dsp1_memory[i].base, ram);
+    }
+
+    soc->ipu2 = dra7_soc_create(TYPE_DRA7_IPU, DRA7_IPU2_BASE,
+                                qdev_get_gpio_in(soc->xbar, XBAR_MMU_IPU2));
+    for (int i = 0; i < DRA7_IPU_RESETS; i++) {
+        qdev_connect_gpio_out_named(soc->regs, DRA7_REGFILE_IPU2_RESET, i,
+            qdev_get_gpio_in_named(soc->ipu2, DRA7_IPU_RESET, i));
+    }
+    for (int i = 0; i < DRA7_XBAR_IPU2_LINES; i++) {
+        qdev_connect_gpio_out_named(soc->xbar, DRA7_XBAR_IPU2, i,
+            qdev_get_gpio_in_named(soc->ipu2, DRA7_IPU_IRQ, i));
+    }
+}
+
 void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
                    const Dra7SocConfig *config)
 {
@@ -201,6 +270,10 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(soc->regs), 0, 0x40000000, -10);
     preset_registers(soc->regs);
     soc->gic = create_gic(soc, machine);
+    if (config->ipu2) {
+        soc->xbar = qdev_new(TYPE_DRA7_XBAR);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(soc->xbar), &error_fatal);
+    }
     vp4r_usb_init(soc->gic);
     for (int i = 0; i < DRA7_UARTS; i++) {
         DeviceState *dev = qdev_new(TYPE_DRA7_UART);
@@ -226,13 +299,27 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
                                 qdev_get_gpio_in(soc->gic, dra7_i2c[i].spi));
     }
     for (int i = 0; i < ARRAY_SIZE(dra7_timer); i++) {
-        dra7_soc_create(TYPE_DRA7_TIMER, dra7_timer[i].base,
-                        qdev_get_gpio_in(soc->gic, dra7_timer[i].spi));
+        int spi = dra7_timer[i].spi;
+        qemu_irq irq = qdev_get_gpio_in(soc->gic, spi);
+
+        if (config->ipu2) {
+            irq = qdev_get_gpio_in(soc->xbar, XBAR_OF_SPI(spi));
+        }
+        dra7_soc_create(TYPE_DRA7_TIMER, dra7_timer[i].base, irq);
     }
     for (int i = 0; i < DRA7_MMCS; i++) {
         soc->mmc[i] = dra7_soc_create(TYPE_DRA7_HSMMC, dra7_mmc[i].base,
                                 qdev_get_gpio_in(soc->gic, dra7_mmc[i].spi));
     }
+    if (config->ipu2) {
+        create_ipu2(soc);
+    }
+}
+
+/* QEMU counts IPU2's cores as CPUs, but -smp is about the MPU only */
+void dra7_soc_machine_init_ipu2(MachineState *machine)
+{
+    machine->smp.max_cpus = DRA7_CPUS + DRA7_IPU_CORES;
 }
 
 void dra7_soc_machine_class_init(MachineClass *mc)
