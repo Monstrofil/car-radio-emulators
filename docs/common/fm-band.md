@@ -36,7 +36,7 @@ The Uconnect VP4R (Panasonic, NXP SAF775x tuner) is different: there the car's c
 
 In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but in a separate audio unit (from the firmware of both), so firmware for the head unit alone may not change the FM step.
 
-**Unverified:** for the Mazda CMU v1, that the tuner unit (TAU) differs between US and EU cars and has to be swapped.
+**Unverified:** for the Mazda CMU v1, whether the tuner units (TAU) of US and EU cars differ in hardware or only in coding ([details](../platforms/mazda-connect.md)).
 
 ## Fix Methods by Platform
 
@@ -45,7 +45,7 @@ In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but i
 | Platform | Fix Method | Reliable? | Tool | Sourced? |
 |----------|------------|-----------|------|----------|
 | Ford SYNC 3 | None known. Three separate settings, two in the APIM and one in the ACM, which has the tuner | The APIM's two measured in an emulator, not on a car; the ACM's effect not verified | — | See [SYNC 3](../platforms/ford-sync3.md#fm-three-separate-settings) |
-| Mazda CMU v1 | TAU hardware swap + software | Not verified | MZD-AIO-TI | No |
+| Mazda CMU v1 | None known: CMU and TAU have to match | Not verified | MZD-AIO-TI | No |
 | Mazda CMU v2 | Software region config | Not verified | Dealer tool | No |
 | VW MIB2/MIB3 | Region coding | Not verified | ODIS / VCP | No |
 | Stellantis UC3/UC3C | Country of Destination coding | Silent FM reported by a user, radio model unclear | AlfaOBD | User report only ([RamForum](https://www.ramforum.com/threads/alfaobd.123982/page-705), read as a search extract) |

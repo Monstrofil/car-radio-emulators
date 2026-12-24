@@ -21,7 +21,7 @@
 | MZD-AIO-TI | All-in-one tweaker: region, SSH, AA enablement, UI mods | [mazdatweaks.com](https://mazdatweaks.com/) |
 | miatafy.com | Community firmware/tweaks archive | [miatafy.com](https://miatafy.com/) |
 
-**Note:** the tuner is in a separate unit (TAU). That it must be swapped for an EU part is unverified.
+**Note:** the tuner is in a separate unit (TAU). Whether it differs between US and EU cars is not known ([details](../platforms/mazda-connect.md)).
 
 ### VW / Audi / Skoda (MIB2/MIB3)
 
