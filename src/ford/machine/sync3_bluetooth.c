@@ -308,15 +308,25 @@ static void bt_time(void *opaque)
     Sync3BtState *s = opaque;
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
-    for (int i = 0; i < MAX_LATER; i++) {
-        if (s->later[i].when && s->later[i].when <= now) {
-            s->later[i].when = 0;
-            if (s->later[i].op == OP_CONNECT && s->later[i].data[1] == OK) {
-                bt_connected(s);
+    while (true) {
+        int next = -1;
+
+        /* after a stall there are several: the earliest first */
+        for (int i = 0; i < MAX_LATER; i++) {
+            if (s->later[i].when && s->later[i].when <= now &&
+                (next < 0 || s->later[i].when < s->later[next].when)) {
+                next = i;
             }
-            bt_event(s, s->later[i].data[0], s->later[i].data + 1,
-                     s->later[i].len);
         }
+        if (next < 0) {
+            break;
+        }
+        s->later[next].when = 0;
+        if (s->later[next].op == OP_CONNECT && s->later[next].data[1] == OK) {
+            bt_connected(s);
+        }
+        bt_event(s, s->later[next].data[0], s->later[next].data + 1,
+                 s->later[next].len);
     }
     bt_set_timer(s);
 }
