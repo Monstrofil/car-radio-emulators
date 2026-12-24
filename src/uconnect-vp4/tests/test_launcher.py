@@ -16,6 +16,7 @@ report = open("report", "w")
 def say(*x): print(*x, file=report, flush=True)
 say("arguments", a[1:])
 say("environment", sorted(os.environ))
+say("first", [b"SECRET_TOKEN" in open("/proc/1/environ", "rb").read()] if os.getppid() < 9 else [])
 say("network", [n for _, n in socket.if_nameindex()])
 say("capabilities", [l.split()[1] for l in open("/proc/self/status") if l.startswith("Cap")])
 say("home", os.path.exists(@HOME@))
@@ -97,6 +98,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(set(seen["capabilities"]), {"0" * 16})
         self.assertFalse(seen["home"])
         self.assertNotIn("SECRET_TOKEN", seen["environment"])
+        self.assertEqual(seen["first"], [False])                # bwrap, which stays as process 1
         self.assertEqual((seen["nand.img"], seen["ipl.bin"]), ("writable", "read-only"))
         self.assertEqual(seen["beside"], "False True")          # QEMU's own data, but not all that lies there
 
@@ -135,6 +137,17 @@ class Launcher(unittest.TestCase):
         self.assertNotEqual(second.wait(30), 0)
         self.assertIn(b"runs already", second.stderr.read())
         self.assertIsNone(first.poll())
+
+    def test_sound_file(self):
+        """A link in the place of the sound file, which the sandbox could have left, is not followed"""
+        with open(self.path("secret"), "w") as f:
+            f.write("keep")
+        os.symlink(self.path("secret"), self.path("out/sound.wav"))
+        p = self.start(CMC_SANDBOX="no", CMC_AUDIO="wav,path=" + self.path("out/sound.wav"))
+        p.stdin.close()
+        self.assertNotEqual(p.wait(30), 0)
+        with open(self.path("secret")) as f:
+            self.assertEqual(f.read(), "keep")
 
     def test_no_tcp(self):
         p = self.start(CMC_DISPLAY="vnc=127.0.0.1:5", CMC_SANDBOX="no")

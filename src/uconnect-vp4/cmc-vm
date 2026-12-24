@@ -93,7 +93,10 @@ pick_audio() {  # sets audio, empty for no sound
     case $audio in wav*path=*) ;; wav*) audio=$audio,path=$vm/audio.wav ;; esac
     case $audio in wav*out.frequency*) ;; wav*) audio=$audio,out.frequency=48000 ;; esac
     case $audio in wav*)
-        wav=${audio#*path=}; wav=${wav%%,*}; full=$(realpath "$wav"); : >"$full"
+        wav=${audio#*path=}; wav=${wav%%,*}
+        # in a folder of CMC_FILES the sandbox could have left a link to any file of yours
+        [ ! -L "$wav" ] || { echo "$wav is a link: not overwritten" >&2; exit 1; }
+        full=$(realpath "$wav"); : >"$full"
         audio=${audio/path=$wav/path=$full}; wav=$full ;;
     esac
     audio=$audio,id=snd
@@ -141,7 +144,8 @@ cage() {
     for d in bin sbin lib lib64; do
         if [ -L /$d ]; then set -- --symlink "$(readlink /$d)" /$d "$@"; else set -- --ro-bind-try /$d /$d "$@"; fi
     done
-    set -- "$bwrap" "${walls[@]}" --die-with-parent --new-session \
+    # bwrap itself stays in there as process 1, and /proc shows its environment: it gets none
+    set -- env -i "PATH=$PATH" "$bwrap" "${walls[@]}" --die-with-parent --new-session \
         --hostname radio --clearenv --tmpfs / --ro-bind /usr /usr --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
         --setenv HOME /tmp --setenv PATH /usr/bin:/bin "$@"
     if [ -n "$limit" ]; then
@@ -251,7 +255,7 @@ run)
         -nic none ${audio:+-audiodev "$audio"} "$@" 9>&- ;;
 shot)           # the sandbox has a folder for it. Take a file from there, not a link
     case $1 in *.png) monitor "screendump $sock.shot -f png" ;; *) monitor "screendump $sock.shot" ;; esac
-    [ -f "$sock.shot" ] && [ ! -L "$sock.shot" ] && cat "$sock.shot" >"$1" ;;
+    [ -f "$sock.shot" ] && dd if="$sock.shot" iflag=nofollow bs=1M status=none >"$1" ;;
 touch)
     python3 -I - "$sock.ioc" "$1" "$2" "${3:-0.15}" <<'P'
 import socket, struct, sys, time
