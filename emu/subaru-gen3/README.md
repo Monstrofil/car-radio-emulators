@@ -73,11 +73,7 @@ Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
 Install without `--host-time`: the updater's drivers have limits of 1 ms.
 
-Without it the guest's time follows its instructions, which also helps a cold start
-on a busy host: at a load of 60 on 20 threads the first picture came after one
-minute, and with `--host-time` not within five.
-
-Then QEMU runs the two processors in turn, in turns of 20 us
+Without it the guest's time follows its instructions, and QEMU runs the two processors in turn, in turns of 20 us
 (`../vp4r/patches/0008`): with longer ones the idle loop of QNX overflowed its
 stack and the kernel crashed during the update, in two of three runs.
 
@@ -105,12 +101,14 @@ For a bench image on a unit that already has a boot loader add `--uart-first`.
 
 The VM has no network: `subaru-vm` gives QEMU `-nic none` and the sandbox a network
 namespace of its own, so a WLAN or USB network model cannot reach the host by
-accident (`tests/sandbox.py`). A display after `--` therefore needs a UNIX socket
+accident. It has no capabilities and no user namespaces, its `/proc` is read-only
+(as uid 0 of the host it could otherwise change the host's kernel settings), and it
+gets only named variables of the caller's environment (`tests/sandbox.py`). A display after `--` therefore needs a UNIX socket
 too, such as `-vnc unix:/vm/vnc`; a TCP port would not be reachable.
 
 Tests, all without firmware: `tests/links.py` (a program at the other side of a tuner
-or RH850 link that ends, or does not read, neither stops nor hangs QEMU),
-`tests/devices.py` (Bluetooth chip and telephone, touch panel, PMIC, tuners),
+or RH850 link that ends, does not read or closes only its ear neither stops nor hangs QEMU),
+`tests/devices.py` (Bluetooth chip and telephone, touch panel, PMIC, video decoder, tuners),
 `tests/host.py` (wrong lengths in the links' programs), `tests/sandbox.py`.
 
 ## FM: what the market changes
@@ -239,6 +237,7 @@ picture. It has no CarPlay side.
 | RH850 on McSPI2, J6 is master; IPC_REQ GPIO5_31, IPC_ACK GPIO5_0 | F, M |
 | Link frames `A2 n`, `A1 00`, one ACK after every transfer | F, M |
 | Polarity and length of the two pulses | G |
+| A repeated header `A2 n` starts the message again (the driver does so after 1 ms without an ACK) | M; that the RH850 takes it so: G |
 | KWP requests of installer and `changeIOC` | F, M |
 | Block size of the RH850's download, and that a flashed application runs at once | G |
 | PVR driver is DDK build 1.9@2291151, as in VP4R, plus active power management | F, M |
@@ -255,14 +254,16 @@ picture. It has no CarPlay side.
 | Bluetooth address 02:00:00:00:00:01 | invented |
 | EDMA interrupt 49 for McSPI1 | G, works |
 | Touch panel: 1024 columns, 780 rows (640 with `/fs/data/flags/touch_h640`) | F |
-
 | Bluetooth chip on UART10, reset GPIO 113, CTS GPIO 101 | F, M |
+| Camera's video decoder TW9990 at I2C1 0x45, reset GPIO 157; register 1 says "no camera" | F, M |
+| Its other registers after a reset (zero, logged), and silence while in reset | G |
 | Chip's version, features and buffer sizes | G |
 | Broadcom's commands for baud rate, clock, sleep, PCM, wide band speech: accepted, without effect | not from hardware |
 | Link key and the six digits: random numbers, not computed | not from hardware |
 | The telephone: its name, address, network, and that it always says yes | invented |
 
-Not modelled: the camera's video decoder (I2C1, 0x45), a device at I2C5, 0x18 that is
+Not modelled: a camera and its picture, the video decoder's interrupt, a device at I2C5, 0x18 that is
 not identified, Wi-Fi (BCM4339 on SDIO, by its firmware file), Bluetooth LE and
 speech over Bluetooth, the satellite radio, the amplifier, the DSPs. The unit goes on
-without them. The IPU2 runs the package's own program on both cores. The phase diversity tuner stays off: `tuner.json` says so.
+without them. The IPU2 runs the package's own program on both cores. The phase diversity tuner stays off:
+`tuner.json` says so.
