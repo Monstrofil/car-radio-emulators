@@ -70,7 +70,6 @@ static const struct {
     { "ssi3", FSL_IMX6_SSI3_ADDR, FSL_IMX6_SSI3_SIZE },
     { "asrc", FSL_IMX6_ASRC_ADDR, FSL_IMX6_ASRC_SIZE },
     { "spba", FSL_IMX6_AIPS1_SPBA_ADDR, FSL_IMX6_AIPS1_SPBA_SIZE },
-    { "vpu", FSL_IMX6_VPU_ADDR, FSL_IMX6_VPU_SIZE },
     { "pwm1", FSL_IMX6_PWM1_ADDR, FSL_IMX6_PWM1_SIZE },
     { "pwm2", FSL_IMX6_PWM2_ADDR, FSL_IMX6_PWM2_SIZE },
     { "pwm3", FSL_IMX6_PWM3_ADDR, FSL_IMX6_PWM3_SIZE },
@@ -284,6 +283,9 @@ static void mazda_cmu_init(MachineState *machine)
     sysbus_create_simple("imx6-sdma", FSL_IMX6_SDMA_ADDR,
                          qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
                                           FSL_IMX6_SDMA_IRQ));
+    sysbus_create_simple("imx6-vpu", FSL_IMX6_VPU_ADDR,
+                         qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
+                                          FSL_IMX6_VPU_IRQ));
     create_caam(m);
     create_gpus(m);
     create_nor(m);

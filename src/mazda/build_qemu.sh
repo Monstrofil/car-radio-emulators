@@ -3,7 +3,8 @@
 #   MAZDA_BUILD   build folder, default /srv/mazda-build
 #   QEMU_TARBALL  qemu-10.0.16.tar.xz; downloaded into the build folder if absent
 # Needs the packages that QEMU needs: ninja, flex, bison, and the development
-# files of glib, pixman, libfdt, libpng, libslirp and SDL2.
+# files of glib, pixman, libfdt, libpng, libslirp, SDL2 and libvpx (found through
+# pkg-config; PKG_CONFIG_PATH may name an unpacked copy).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${MAZDA_BUILD:-/srv/mazda-build}
@@ -35,8 +36,11 @@ for p in "$here"/patches/*.patch; do
 done
 rsync -rc --delete "$here/machine/" "$tree/hw/arm/mazda/"
 files=$(cd "$here/machine" && printf "'mazda/%s', " *.c)
+pkg-config --exists vpx || { echo "libvpx (development files) is missing" >&2; exit 1; }
+quoted() { for w in "$@"; do printf "'%s'," "$w"; done; }
+vpx="declare_dependency(compile_args: [$(quoted $(pkg-config --cflags vpx))], link_args: [$(quoted $(pkg-config --libs vpx))])"
 cat "$tree/hw/arm/Kconfig.orig" "$here/machine/Kconfig" > "$tree/Kconfig.new"
-sed "/^hw_arch += {'arm': arm_ss}/i arm_ss.add(when: 'CONFIG_MAZDA_CMU', if_true: files($files))" \
+sed "/^hw_arch += {'arm': arm_ss}/i arm_ss.add(when: 'CONFIG_MAZDA_CMU', if_true: [files($files), $vpx])" \
     "$tree/hw/arm/meson.build.orig" > "$tree/meson.new"
 cmp -s "$tree/Kconfig.new" "$tree/hw/arm/Kconfig" || cp "$tree/Kconfig.new" "$tree/hw/arm/Kconfig"
 cmp -s "$tree/meson.new" "$tree/hw/arm/meson.build" || cp "$tree/meson.new" "$tree/hw/arm/meson.build"

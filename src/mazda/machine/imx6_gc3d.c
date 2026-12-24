@@ -469,7 +469,7 @@ static int wrap(int i, int size, unsigned mode)
     return i < size ? i : 2 * size - 1 - i;
 }
 
-static void texture_sample(const Texture *t, float u, float v, float out[6])
+static void texture_sample(const Texture *t, float u, float v, float out[4])
 {
     float x = u * t->w, y = v * t->h, c[4];
 
