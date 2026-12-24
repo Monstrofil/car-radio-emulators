@@ -20,8 +20,8 @@
 | Car controller | Renesas RH850 | firmware |
 | FM/AM tuner | Silicon Labs Si479xx, up to three chips | firmware: `dev-silabs_B0`, tuner settings; exact type not verified |
 | WiFi | Broadcom BCM4339 | firmware file of the chip |
-| Bluetooth | Not verified | — |
-| Android Auto, CarPlay | Yes, by USB cable | firmware; not run in the emulator |
+| Bluetooth | Broadcom BCM4339, on a serial port | firmware: loads this chip's patches |
+| Android Auto, CarPlay | Yes, by USB cable | firmware; Android Auto only begun in the emulator, see below |
 | **Wireless Android Auto** | **No** | firmware, see below |
 
 The bulletin also lists two units that were not examined: Base (6.5-inch) and Mid (8.0-inch, no navigation). They get other update files.
@@ -88,7 +88,11 @@ This is a finding about the software in an emulator, **not a method for a car**.
 
 Not present in the Gen 3.0 High software. Its Android Auto component has one transport, USB; no part of the phone projection software or its configuration names a wireless one for Android Auto. There is code for wireless CarPlay, but whether it can be used was not tested.
 
-This comes from reading the software; Android Auto itself did not run in the emulator. It does not depend on the WiFi chip or on a lock of WiFi Direct, as this page said before; that statement had no source.
+Two findings agree. Reading the software gave the statement above. In the emulator an invented phone was paired with the unit and asked for its Bluetooth services: hands-free, music and several app services were there, "Android Auto Wireless" (the service that phones look for) was not.
+
+By cable, the unit began Android Auto with an invented phone in the emulator: it switched the phone to accessory mode and sent the first message, the version request. The invented phone does not answer, so no Android Auto picture was seen.
+
+The answer does not depend on the WiFi chip or on a lock of WiFi Direct, as this page said before; that statement had no source.
 
 ## Known Issues
 
