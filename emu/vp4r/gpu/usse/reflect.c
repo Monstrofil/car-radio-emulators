@@ -14,6 +14,7 @@ typedef struct {
     const char *bad;
     bool branches;
     uint8_t pixel;          /* bytes of output 0 written for certain */
+    uint64_t written[2];    /* primary attributes */
     bool pixel_read;
 } Scan;
 
@@ -70,7 +71,10 @@ static void touch(Scan *s, const Operand *o, uint32_t which, unsigned i,
             r->temps = n >= r->temps ? n + 1 : r->temps;
             break;
         case USSE_PRIMARY:
-            if (!write) {
+            if (write) {
+                s->written[n / 64] |= UINT64_C(1) << (n % 64);
+            } else if (s->branches ||
+                       !(s->written[n / 64] >> (n % 64) & 1)) {
                 r->primary[n / 64] |= UINT64_C(1) << (n % 64);
             }
             break;
@@ -126,15 +130,23 @@ static void scan(Scan *s, unsigned i)
                 break;
             case K_TEST:
             case K_TESTMASK:
-                which = o->type == T_F32 || o->type == T_F16
-                        ? channels(o, 15) : bytes(o, 0);
+                which = o->type != T_F32 && o->type != T_F16 ? bytes(o, 0)
+                        : channels(o, p->read ? p->read : in->kind == K_TEST
+                                               ? 1u << in->tst.channel : 15);
                 break;
             case K_MOVE:
                 which = channels(o, p->mask);
                 break;
             case K_PACK:
-                if (in->pair) {         /* two registers each */
-                    which = 0xff;
+                if (in->pair) {         /* x, y in one and z, w in the other */
+                    which = 0;
+                    for (unsigned c = 0; c < 4; c++) {
+                        unsigned swz = p->src[0].swz[c];
+
+                        if (p->mask >> c & 1 && swz / 2 == k) {
+                            which |= bytes(o, swz % 2);
+                        }
+                    }
                 } else if (k) {
                     continue;
                 } else {
@@ -183,6 +195,26 @@ static void scan(Scan *s, unsigned i)
     }
 }
 
+static void note(UsseReflection *r, const Insn *in)
+{
+    unsigned n = 0;
+
+    if (!in->unused) {
+        return;
+    }
+    while (n < r->notes && r->note[n].format != usse_format_name[in->format]) {
+        n++;
+    }
+    if (n == USSE_MAX_NOTES) {
+        return;                 /* cannot be: fewer formats have such bits */
+    }
+    if (n == r->notes) {
+        r->note[r->notes++] = (UsseNote) { usse_format_name[in->format],
+                                           in->address, in->code, 0 };
+    }
+    r->note[n].bits |= in->unused;
+}
+
 bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
 {
     Scan s = { .r = r, .branches = p->branches };
@@ -191,6 +223,7 @@ bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
 
     memset(r, 0, sizeof(*r));
     r->length = p->count;
+    r->loops = p->loops;
     if (p->branches) {
         for (; n < p->count; n++) {
             order[n] = n;
@@ -216,6 +249,8 @@ bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
             snprintf(error->reason, sizeof(error->reason), "%s", s.bad);
             return false;
         }
+        r->instructions += in->count;
+        note(r, in);
         r->discards |= in->kind == K_KILL;
         r->writes_depth |= in->kind == K_DEPTH;
         if (in->kind == K_SAMPLE) {
@@ -239,7 +274,81 @@ bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
             }
         }
     }
+    for (int n = 0; n < 2 && p->branches; n++) {
+        r->primary_unsure[n] = r->primary[n] & s.written[n];
+    }
     /* what the program does not write stays as it was */
     r->reads_pixel = s.pixel_read || s.pixel != 15;
     return true;
+}
+
+static bool misfit(const Insn *in, UsseError *error, const char *why)
+{
+    error->address = in->address;
+    error->code = in->code;
+    snprintf(error->reason, sizeof(error->reason), "%s", why);
+    return false;
+}
+
+/* The first instruction where a way without EMIT ends, or NULL */
+static const Insn *no_emit(const Program *p)
+{
+    bool seen[USSE_MAX_CODE] = { false };
+    int work[USSE_MAX_CODE], to[2];
+    unsigned waiting = 0;
+
+    work[waiting++] = p->entry;
+    seen[p->entry] = true;
+    while (waiting) {
+        int at = work[--waiting];
+        const Insn *in = &p->insn[at];
+        unsigned n = usse_successors(p, at, to);
+
+        if (in->kind == K_EMIT) {
+            continue;
+        }
+        if (!n) {
+            return in;
+        }
+        while (n--) {
+            if (!seen[to[n]]) {
+                seen[to[n]] = true;
+                work[waiting++] = to[n];
+            }
+        }
+    }
+    return NULL;
+}
+
+bool usse_fits(const Program *p, const UsseReflection *r, UsseStage stage,
+               const uint64_t loaded[2], UsseError *error)
+{
+    const Insn *first = &p->insn[p->entry], *in;
+    bool vertex = stage == USSE_VERTEX;
+
+    for (unsigned i = 0; i < p->count; i++) {
+        in = &p->insn[i];
+        if (vertex && in->kind == K_FLOAT &&
+            (in->part[0].op == OP_DSX || in->part[0].op == OP_DSY)) {
+            return misfit(in, error, "derivative in a vertex program");
+        }
+        if ((vertex && in->kind == K_KILL) ||
+            (in->kind == K_EMIT && (!vertex || in->emit != 5))) {
+            return misfit(in, error, "instruction does not belong to this stage");
+        }
+    }
+    for (unsigned n = 0; n < USSE_MAX_REGS; n++) {
+        uint64_t missing = r->primary[n / 64] & ~r->primary_unsure[n / 64] &
+                           ~loaded[n / 64];
+
+        if (missing >> (n % 64) & 1) {
+            char why[80];
+
+            snprintf(why, sizeof(why), "reads primary attribute %u, which "
+                     "nothing has loaded", n);
+            return misfit(first, error, why);
+        }
+    }
+    in = vertex ? no_emit(p) : NULL;
+    return !in || misfit(in, error, "vertex program ends without EMIT");
 }

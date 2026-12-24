@@ -271,7 +271,7 @@ bool capture_constants(const Capture *c, uint32_t data, uint32_t base,
         } else {
             return usse_run_secondary(base + ((w & 0xfffff0) >> 1), base,
                                       capture_code, (void *)s, sa, words,
-                                      error);
+                                      NULL, error);
         }
     }
     return false;

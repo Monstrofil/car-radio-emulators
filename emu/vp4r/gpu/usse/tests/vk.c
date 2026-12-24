@@ -72,9 +72,11 @@ void gpu_open(Gpu *g)
     snprintf(g->name, sizeof(g->name), "%s", props.deviceName);
     vkGetPhysicalDeviceFeatures2(g->physical, &have);
     g->interlock = lock.fragmentShaderPixelInterlock &&
-                   have.features.fragmentStoresAndAtomics;
+                   have.features.fragmentStoresAndAtomics &&
+                   have.features.vertexPipelineStoresAndAtomics;
     if (g->interlock) {
         features.fragmentStoresAndAtomics = VK_TRUE;
+        features.vertexPipelineStoresAndAtomics = VK_TRUE;
         lock.fragmentShaderSampleInterlock = VK_FALSE;
         lock.fragmentShaderShadingRateInterlock = VK_FALSE;
         dci.pNext = &lock;
@@ -315,16 +317,18 @@ void gpu_submit(Gpu *g)
 }
 
 void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
-                    Memory *state, unsigned states)
+                    Memory *state, Memory *status, unsigned states)
 {
-    VkDescriptorSetLayoutBinding bindings[2] = {
+    VkDescriptorSetLayoutBinding bindings[3] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+        { USSE_BINDING_STATUS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+          VK_SHADER_STAGE_COMPUTE_BIT },
     };
     VkDescriptorSetLayoutBinding units[USSE_MAX_TEXTURES];
     VkDescriptorSetLayoutCreateInfo lci[2] = {
         { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-          .bindingCount = 2, .pBindings = bindings },
+          .bindingCount = 3, .pBindings = bindings },
         { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
           .bindingCount = USSE_MAX_TEXTURES, .pBindings = units } };
     VkDescriptorSetLayout layout[2];
@@ -338,7 +342,7 @@ void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main" } };
     VkPipeline pipeline;
     VkDescriptorPoolSize size[2] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, USSE_MAX_TEXTURES } };
     VkDescriptorPoolCreateInfo dpci = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2,
@@ -350,9 +354,10 @@ void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
     VkDescriptorSet set[2];
     VkDescriptorBufferInfo bi[2] = { { sa->buffer, 0, VK_WHOLE_SIZE },
                                      { state->buffer, 0, VK_WHOLE_SIZE } };
+    VkDescriptorBufferInfo si = { status->buffer, 0, VK_WHOLE_SIZE };
     VkDescriptorImageInfo ii = { g->sampler, g->plane.view,
                                  VK_IMAGE_LAYOUT_GENERAL };
-    VkWriteDescriptorSet w[1 + USSE_MAX_TEXTURES];
+    VkWriteDescriptorSet w[2 + USSE_MAX_TEXTURES];
     VkShaderModule module = gpu_shader(g, words, count);
     VkCommandBuffer cmd;
 
@@ -382,7 +387,12 @@ void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &ii };
     }
-    vkUpdateDescriptorSets(g->device, 1 + USSE_MAX_TEXTURES, w, 0, NULL);
+    w[1 + USSE_MAX_TEXTURES] = (VkWriteDescriptorSet) {
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set[0],
+        .dstBinding = USSE_BINDING_STATUS, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &si };
+    vkUpdateDescriptorSets(g->device, 2 + USSE_MAX_TEXTURES, w, 0, NULL);
 
     cmd = gpu_begin(g);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);

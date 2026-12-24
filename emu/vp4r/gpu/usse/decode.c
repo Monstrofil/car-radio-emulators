@@ -26,6 +26,16 @@ const char *const usse_format_name[FMT_COUNT] = {
     USSE_FORMATS(X)
 #undef X
 };
+const char *const usse_format_hints[FMT_COUNT] = {
+#define X(name, hints, unknown) [FMT_##name] = hints,
+    USSE_IGNORED(X)
+#undef X
+};
+const char *const usse_format_unknown[FMT_COUNT] = {
+#define X(name, hints, unknown) [FMT_##name] = unknown,
+    USSE_IGNORED(X)
+#undef X
+};
 
 const uint32_t usse_f32_constant[2][64] = { {
     0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x40000000, 0x41000000,
@@ -110,6 +120,16 @@ static void fail(Dec *d, const char *format, ...)
 }
 
 #define F(c) usse_field(d->code, d->bits, c)
+
+/* Note the fields that have no effect here, if they are not zero */
+static void unused(Dec *d, const char *letters)
+{
+    for (int i = 0; i < 64; i++) {
+        if (strchr(letters, d->bits[i])) {
+            d->insn->unused |= d->code & UINT64_C(1) << (63 - i);
+        }
+    }
+}
 
 static void need(Dec *d, char letter, uint32_t value, const char *what)
 {
@@ -850,6 +870,8 @@ static void decode_test(Dec *d)
         if (F('w')) {
             p->dst = dest(d, F('g'), F('b'), F('d'), v, width, t);
             p->mask = 1u << F('h');
+        } else {
+            unused(d, "dbg");
         }
     }
     if (F('v')) {
@@ -1278,6 +1300,7 @@ static void decode_special(Dec *d)
             F('s')) {
             fail(d, "PHAS: form not known");
         }
+        unused(d, "a");         /* rates above 1 are not in the captures */
         break;
     case FMT_NOP:
         in->kind = K_NOP;
@@ -1347,6 +1370,9 @@ static void decode_special(Dec *d)
         in->end = F('e');
         in->emit = F('t');
         in->emit_flags = F('?') << 7 | F('m');
+        if (in->emit) {
+            unused(d, "?");     /* of target 0 they are what is emitted */
+        }
         in->parts = 1;
         p->nsrc = 3;
         p->src[0] = src0(d, F('h'), F('a'), F('r'), true, 8, T_U32);
@@ -1438,6 +1464,7 @@ bool usse_decode(uint32_t address, uint64_t code, Insn *in, char reason[160])
         decode_special(d);
         break;
     }
+    unused(d, usse_format_unknown[f]);
     if (reserved(code, d->bits)) {
         fail(d, "%s: reserved bits set", usse_format_name[f]);
     }
@@ -1487,7 +1514,8 @@ static bool operand_known(const Insn *in, const Operand *o, bool written,
         return refuse(reason, "constant as C10 not known");
     }
     if (o->bank == USSE_INDEX && (!written || o->type == T_U8 ||
-                                  is_float(o->type) || in->count > 1)) {
+                                  is_float(o->type) || in->count > 1 ||
+                                  in->part[0].mask != 1)) {
         return refuse(reason, "this use of an index register not known");
     }
     return true;
@@ -1514,7 +1542,8 @@ bool usse_supported(const Insn *in, char reason[160])
         const Part *q = &in->part[i];
         bool all = in->kind == K_PACK || in->kind == K_MOVE;
 
-        if (q->mask && !operand_known(in, &q->dst, true, reason)) {
+        if ((q->mask || in->kind == K_TESTMASK || in->kind == K_SAMPLE) &&
+            !operand_known(in, &q->dst, true, reason)) {
             return false;
         }
         for (unsigned s = 0; s < (all ? 3 : q->nsrc); s++) {
@@ -1524,6 +1553,10 @@ bool usse_supported(const Insn *in, char reason[160])
                 return false;
             }
         }
+    }
+    if (in->pred == P_PER_CHANNEL && in->kind != K_FLOAT &&
+        in->kind != K_MOVE && in->kind != K_PACK) {
+        return refuse(reason, "a predicate for each channel, but no channels");
     }
     switch (in->kind) {
     case K_MOVE:

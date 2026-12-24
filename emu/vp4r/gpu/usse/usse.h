@@ -52,7 +52,15 @@ typedef enum {
 #define USSE_MAX_VARYINGS   12
 #define USSE_MAX_INPUTS     16
 #define USSE_MAX_TEXTURES   16
-#define USSE_MAX_CODE       4096    /* instructions */
+
+/*
+ * Limits on what the guest can ask for. The largest program of the captures has
+ * 75 instructions, its module 14502 words.
+ */
+#define USSE_MAX_CODE       1024    /* instructions of a program */
+#define USSE_MAX_WORDS      131072  /* SPIR-V words of a module, with what it
+                                     * calls counted at every call */
+#define USSE_TURNS          1024    /* see UsseConfig.turns */
 
 /* Read one word of code at a GPU address. False: not mapped. */
 typedef bool (*UsseRead)(void *opaque, uint32_t address, uint32_t *word);
@@ -147,6 +155,12 @@ typedef struct {
     /* Bits of the pixel that stay as they are: a colour mask. With
      * USSE_PIXEL_INTERLOCK only; the interpreter does not look at it. */
     uint32_t keep;
+    /*
+     * The most blocks of a program with loops that one vertex or pixel may run;
+     * 0 is USSE_TURNS. Beyond it the module gives up: it stores 1 to the status
+     * word, and a pixel stays as it was. The interpreter always has USSE_TURNS.
+     */
+    unsigned turns;
 } UsseConfig;
 
 /*
@@ -157,6 +171,10 @@ typedef struct {
  *                  words at i * primary_words, i = gl_VertexIndex
  * set 0 binding 2  readonly buffer { uint sa[]; }  fragment: its secondary
  *                  attributes, which are others than the vertex program's
+ *                  (both: up to the last register in UsseReflection.secondary)
+ * set 0 binding 3  buffer { uint status; }  only if UsseReflection.loops: set
+ *                  to 1 if a vertex or pixel had too many turns. Needs
+ *                  vertexPipelineStoresAndAtomics, fragmentStoresAndAtomics.
  * set 1 binding u  sampler2D of unit u, see UsseTexture; samplerCube if it is
  *                  that of an input with "cube"
  * set 2 binding 0  the pixel, see UssePixel
@@ -170,6 +188,7 @@ typedef struct {
 #define USSE_BINDING_VERTEX_SECONDARY   0
 #define USSE_BINDING_VERTEX_PRIMARY     1
 #define USSE_BINDING_FRAGMENT_SECONDARY 2
+#define USSE_BINDING_STATUS             3
 #define USSE_SET_TEXTURES   1
 #define USSE_SET_PIXEL      2
 
@@ -180,8 +199,24 @@ typedef struct {
     uint16_t reg;           /* first of four registers */
 } UsseTexture;
 
+/*
+ * Bits of an instruction that are set and whose effect, if any, is not known.
+ * Not among them are those that Vita3K names as hints for the scheduler and
+ * that most instructions of the captures have ("skipinv", "nosched").
+ */
 typedef struct {
-    uint64_t primary[2];    /* bit n of word n / 64: register is read */
+    const char *format;
+    uint32_t address;       /* of the first instruction that has any */
+    uint64_t code;          /* the same instruction */
+    uint64_t bits;          /* from all instructions of the format */
+} UsseNote;
+#define USSE_MAX_NOTES      24
+
+typedef struct {
+    /* bit n of word n / 64: register is read before the program writes it */
+    uint64_t primary[2];
+    uint64_t primary_unsure[2];     /* of them, those that it also writes: with
+                                     * branches the order is not known */
     uint64_t secondary[USSE_MAX_SECONDARY / 64];
     bool secondary_indexed; /* reads others too, by an index register */
     uint64_t output[2];     /* register is written */
@@ -192,12 +227,19 @@ typedef struct {
     unsigned textures;
     UsseTexture texture[USSE_MAX_TEXTURES];
     unsigned length;        /* instructions decoded */
+    unsigned instructions;  /* the same with their repeats: the most that run
+                             * if nothing runs twice */
+    bool loops;             /* may run some of them again: see turns */
+    unsigned notes;         /* one for each format */
+    UsseNote note[USSE_MAX_NOTES];
 } UsseReflection;
 
 typedef struct {
     uint32_t address;       /* of the instruction */
     uint64_t code;          /* its two words, the second one in the top half */
-    char reason[160];
+    char reason[160];       /* empty: no memory, nothing wrong with the code */
+    bool unmapped;          /* code could not be read: says nothing about the
+                             * program, which may be there the next time */
 } UsseError;
 
 /*
@@ -212,15 +254,22 @@ bool usse_translate(const UsseConfig *config, uint32_t **words, size_t *count,
  * Before the first draw with new constants the chip runs a "secondary" program
  * on the secondary attributes that the PDS program has loaded (it computes
  * products of matrices, packs colours). Run it on "sa", in place.
+ *
+ * "steps" is a budget for as many calls as the caller likes: every instruction
+ * decoded or run takes one from it. At 0 the call fails. NULL: no budget; a call
+ * is then bounded by USSE_MAX_CODE and USSE_TURNS only.
  */
 bool usse_run_secondary(uint32_t address, uint32_t code_base, UsseRead read,
                         void *opaque, uint32_t *sa, unsigned words,
-                        UsseError *error);
+                        unsigned *steps, UsseError *error);
 
-/* Run a vertex program for one vertex, for its output registers. */
+/*
+ * Run a vertex program for one vertex, for its output registers. It fails for
+ * the programs that usse_translate refuses.
+ */
 bool usse_run_vertex(uint32_t address, uint32_t code_base, UsseRead read,
-                     void *opaque, uint32_t *pa, unsigned pa_words,
-                     uint32_t *sa, unsigned sa_words,
+                     void *opaque, const uint32_t *pa, unsigned pa_words,
+                     uint32_t *sa, unsigned sa_words, unsigned *steps,
                      uint32_t out[USSE_MAX_REGS], UsseError *error);
 
 /*

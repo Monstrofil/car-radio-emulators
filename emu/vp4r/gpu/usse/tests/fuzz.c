@@ -36,14 +36,18 @@ static bool read_code(void *opaque, uint32_t address, uint32_t *word)
     return true;
 }
 
-static uint64_t random_code(void)
+/* "jumpy": only a few formats, a third of them branches */
+static uint64_t random_code(bool jumpy)
 {
+    static const Format few[] = { FMT_VBW, FMT_VPCK, FMT_VTST, FMT_BR, FMT_BR,
+                                  FMT_VMOV };
     char reason[160], text[256];
     uint64_t v;
     Insn in;
 
     for (;;) {
-        const char *bits = usse_format_bits[rnd() % FMT_COUNT];
+        const char *bits = usse_format_bits[jumpy ? few[rnd() % 6]
+                                                  : rnd() % FMT_COUNT];
 
         v = 0;
         for (int i = 0; i < 64; i++) {
@@ -83,16 +87,25 @@ int main(int argc, char **argv)
                                     { .slot = 2, .reg = 2, .components = 4,
                                       .format = USSE_U8, .sampled = true } },
             .pixel = n % 4 < 2 ? USSE_PIXEL_INTERLOCK
-                               : USSE_PIXEL_INPUT_ATTACHMENT };
+                               : USSE_PIXEL_INPUT_ATTACHMENT,
+            .turns = n % 3 };
         uint32_t *words;
         size_t count;
         UsseError e;
         Program p;
 
-        for (int i = 0; i < LENGTH; i++) {
-            code[i] = random_code();
+        /* most registers have a value, or most programs would be refused */
+        for (; config.inputs < USSE_MAX_INPUTS; config.inputs++) {
+            config.input[config.inputs] = (UsseInput) {
+                .slot = 3 + config.inputs % 8, .reg = config.inputs * 8 - 12,
+                .components = 4, .format = USSE_F32 };
         }
-        code[LENGTH - 1] = UINT64_C(0xf804014000000000);
+        for (int i = 0; i < LENGTH; i++) {
+            code[i] = random_code(n % 4 == 3 || n % 8 == 4);
+        }
+        /* EMIT of a vertex, or NOP; both end the program */
+        code[LENGTH - 1] = n % 2 ? UINT64_C(0xf804014000000000)
+                                 : UINT64_C(0xfb275000a0200000);
         if (!usse_load(0, 0, read_code, NULL, &p, &e)) {
             continue;
         }

@@ -31,19 +31,24 @@ typedef struct {
     bool reads;
     uint32_t colour[2];     /* of the two rectangles, one on the other */
     uint32_t first;         /* the first pixel, worked out by hand; 0: not */
+    bool vertex_loops;      /* for ever, and the pixel program too if "stuck" */
+    bool stuck;
 } Case;
 
 static Gpu gpu;
-static uint64_t vertex_code[2];
+static uint64_t vertex_code[3];
+static Memory status;
 static const char *keep;
 
 static bool read_vertex(void *opaque, uint32_t address, uint32_t *word)
 {
     unsigned n = (address - VERTEX_CODE) / 4;
 
-    (void)opaque;
-    *word = n < 4 ? vertex_code[n / 2] >> (n % 2 * 32) : 0;
-    return n < 4;
+    if (*(const bool *)opaque && n / 2 == 1) {
+        n += 2;                 /* the branch, instead of EMIT */
+    }
+    *word = n < 6 ? vertex_code[n / 2] >> (n % 2 * 32) : 0;
+    return n < 6;
 }
 
 static bool read_fragment(void *opaque, uint32_t address, uint32_t *word)
@@ -144,6 +149,9 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
         cpu.sample = sample;
         cpu.opaque = edge;
         if (!usse_run(p, &cpu, &e)) {
+            if (c->stuck && !strcmp(e.reason, "program does not end")) {
+                continue;
+            }
             fprintf(stderr, "%s: %s\n", c->name, e.reason);
             exit(3);
         }
@@ -157,17 +165,19 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
 static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
                      Memory *copy, Image *target)
 {
-    VkDescriptorSetLayoutBinding regs[3] = {
+    VkDescriptorSetLayoutBinding regs[4] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL },
-        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL } };
+        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL },
+        { USSE_BINDING_STATUS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+          VK_SHADER_STAGE_ALL } };
     VkDescriptorSetLayoutBinding tex = { 0,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL };
     VkDescriptorSetLayoutBinding pix = { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
         VK_SHADER_STAGE_ALL };
     VkDescriptorSetLayoutCreateInfo lci[3] = {
         { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-          .bindingCount = 3, .pBindings = regs },
+          .bindingCount = 4, .pBindings = regs },
         { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
           .bindingCount = 1, .pBindings = &tex },
         { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -180,7 +190,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
         .pPushConstantRanges = &push };
     VkPipelineLayout layout;
     VkDescriptorPoolSize sizes[3] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 } };
     VkDescriptorPoolCreateInfo dpci = {
@@ -192,9 +202,10 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
         .pSetLayouts = layouts };
     VkDescriptorSet sets[3];
     /* the vertex program's constants are other ones than the fragment's */
-    VkDescriptorBufferInfo bi[3] = { { vertices->buffer, 0, VK_WHOLE_SIZE },
+    VkDescriptorBufferInfo bi[4] = { { vertices->buffer, 0, VK_WHOLE_SIZE },
                                      { vertices->buffer, 0, VK_WHOLE_SIZE },
-                                     { constants->buffer, 0, VK_WHOLE_SIZE } };
+                                     { constants->buffer, 0, VK_WHOLE_SIZE },
+                                     { status.buffer, 0, VK_WHOLE_SIZE } };
     VkDescriptorImageInfo ti = { gpu.sampler, c->input[0].cube
                                               ? gpu.cube.view : gpu.plane.view,
                                  VK_IMAGE_LAYOUT_GENERAL };
@@ -210,6 +221,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     VkFramebuffer framebuffer;
     UsseConfig vc = { .stage = USSE_VERTEX, .address = VERTEX_CODE,
                       .code_base = VERTEX_CODE, .read = read_vertex,
+                      .opaque = (void *)&c->vertex_loops,
                       .primary_words = VERTEX_WORDS, .varyings = 3,
                       .varying = { { 0, 4, 2, USSE_F32 }, { 1, 0, 3, USSE_F32 },
                                    { USSE_SLOT_COLOUR, 6, 4, USSE_U8 } } };
@@ -282,7 +294,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
     VK(vkAllocateDescriptorSets(gpu.device, &dai, sets));
     VkWriteDescriptorSet w[3] = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0],
-          .descriptorCount = 3,
+          .descriptorCount = 4,
           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
           .pBufferInfo = bi },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1],
@@ -334,7 +346,12 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
             VK_IMAGE_LAYOUT_GENERAL);
     vkCmdCopyImageToBuffer(cmd, target->image, VK_IMAGE_LAYOUT_GENERAL,
                            copy->buffer, 1, &region);
+    *(uint32_t *)status.map = 0;
     gpu_submit(&gpu);
+    if (*(uint32_t *)status.map != (c->vertex_loops || c->stuck)) {
+        printf("%s: status %u\n", c->name, *(uint32_t *)status.map);
+        wrong++;
+    }
 
     if (!usse_load(FRAGMENT_CODE, FRAGMENT_CODE, read_fragment, (void *)c,
                    &program, &e)) {
@@ -357,7 +374,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
         wrong++;
     }
     /* without blending the vertex colour must arrive as it is, byte by byte */
-    if (!c->reads && c->inputs && c->colour[1] && got[0] != c->colour[1]) {
+    if (!c->reads && !c->stuck && c->inputs && c->colour[1] && got[0] != c->colour[1]) {
         printf("%s: components reordered\n", c->name);
         wrong++;
     }
@@ -436,6 +453,17 @@ int main(int argc, char **argv)
           { { .slot = 1, .reg = 0, .components = 4, .format = USSE_U8,
               .sampled = true, .unit = 0, .cube = true } }, false, { 0, 0 },
           0 },
+        /* programs that do not end: the pixel stays, but not if it is the
+         * vertex program, which has its outputs by then */
+        { "stuck", { assemble("VBW", "o2 b1 k1 f2 g2 x1"),
+                     assemble("BR", "r1 o0xfffff") }, 1,
+          { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
+              .format = USSE_U8 } }, true, { 0x44332211, 0x88776655 },
+          CLEARED, .stuck = true },
+        { "stuck-vert", { copy }, 1,
+          { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
+              .format = USSE_U8 } }, false, { 0x44332211, 0x88776655 },
+          .vertex_loops = true },
     };
     static const uint32_t constant[4] = { 0x0c0b0a09, 0xd4c3b2a1, 0, 0 };
     Memory vertices, constants, readback;
@@ -447,6 +475,7 @@ int main(int argc, char **argv)
     }
     vertex_code[0] = assemble("VBW", "o2 b1 k1 f2 g2 x1 a7");  /* pa0..7 */
     vertex_code[1] = assemble("EMIT", "t5 e1 k2 d2 c1 b1");
+    vertex_code[2] = assemble("BR", "r1 o0xfffff");
     gpu_open(&gpu);
     printf("device: %s\n", gpu.name);
     if (!gpu.interlock) {
@@ -459,6 +488,7 @@ int main(int argc, char **argv)
     memory_open(&gpu, &constants, sizeof(constant),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memcpy(constants.map, constant, sizeof(constant));
+    memory_open(&gpu, &status, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memory_open(&gpu, &readback, SIZE * SIZE * 4,
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     image_open(&gpu, &target, SIZE, 1, VK_FORMAT_R32_UINT,
@@ -472,6 +502,7 @@ int main(int argc, char **argv)
     memory_close(&gpu, &vertices);
     memory_close(&gpu, &constants);
     memory_close(&gpu, &readback);
+    memory_close(&gpu, &status);
     gpu_close(&gpu);
     return wrong != 0;
 }

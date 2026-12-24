@@ -10,8 +10,6 @@
 #include "isa.h"
 #include "numeric.h"
 
-#define MAX_STEPS   1000000
-
 typedef struct {
     Cpu *cpu;
     const Insn *in;
@@ -29,13 +27,18 @@ static uint32_t *word(Run *run, const Operand *o, unsigned at)
     unsigned limit = USSE_MAX_REGS;
     uint32_t *bank = NULL;
 
-    if (o->bank == USSE_INTERNAL) {
-        return &c->i[n][at & 3];
-    }
-    if (o->index) {
-        n += c->idx[o->index - 1] * o->scale;
+    if (o->bank == USSE_INTERNAL && n < 3 && at < 4) {
+        return &c->i[n][at];
     }
     n += at;
+    if (o->index) {
+        n += c->idx[o->index - 1] * o->scale;
+        /* beyond the end is the last one, as in the translator; what the chip
+         * does is not known */
+        if (o->bank == USSE_SECONDARY_ATTR && c->sa_words && n >= c->sa_words) {
+            n = c->sa_words - 1;
+        }
+    }
     switch (o->bank) {
     case USSE_TEMP:
         bank = c->r;
@@ -416,7 +419,8 @@ static void do_pack(Run *run)
      * The low half alone clears the high one (from Vita3K, found there with a
      * program that depends on it)
      */
-    for (unsigned c = 0; c < 4 && b.bits == 16 && !to_float; c += 2) {
+    for (unsigned c = 0; c < 4 && b.bits == 16 && !to_float &&
+                         p->dst.bank != USSE_INDEX; c += 2) {
         if (p->mask >> c & 1 && !(p->mask >> c & 2)) {
             put_int(run, &p->dst, c + 1, 0);
         }
@@ -694,17 +698,22 @@ static bool stop(const Insn *in, UsseError *e, const char *why)
 
 bool usse_run(const Program *p, Cpu *cpu, UsseError *error)
 {
+    unsigned turns = cpu->turns ? cpu->turns : USSE_TURNS;
     int at = p->entry;
     char why[160];
 
     cpu->emitted = -1;
-    for (unsigned n = 0; at >= 0; n++) {
+    while (at >= 0) {
         const Insn *in = &p->insn[at];
         Run run = { .cpu = cpu, .in = in };
         bool go = taken(in, cpu);
 
-        if (n == MAX_STEPS) {
-            return stop(in, error, "program does not end");
+        if (cpu->steps && *cpu->steps < in->count) {
+            *cpu->steps = 0;
+            return stop(in, error, "no steps left for the interpreter");
+        }
+        if (cpu->steps) {
+            *cpu->steps -= in->count;
         }
         if (!usse_supported(in, why)) {
             return stop(in, error, why);
@@ -720,36 +729,37 @@ bool usse_run(const Program *p, Cpu *cpu, UsseError *error)
         }
         at = in->kind == K_BRANCH && go ? in->target : in->end ? in->next
                                                               : at + 1;
+        /* counted as the translator does: the blocks */
+        if (p->loops && at >= 0 && p->insn[at].leader && !--turns) {
+            return stop(&p->insn[at], error, "program does not end");
+        }
     }
     return true;
 }
 
-/* Load and run; the caller frees what is returned */
-static Cpu *run_at(uint32_t address, uint32_t code_base, UsseRead read,
-                   void *opaque, uint32_t *pa, unsigned pa_words, uint32_t *sa,
-                   unsigned sa_words, UsseError *error)
+/* Load a program, at the expense of "steps" */
+static bool load(uint32_t address, uint32_t code_base, UsseRead read,
+                 void *opaque, unsigned *steps, Program *p, UsseError *error)
 {
-    Program p;
-    Cpu *cpu;
-
-    if (!usse_load(address, code_base, read, opaque, &p, error)) {
-        return NULL;
-    }
-    cpu = calloc(1, sizeof(*cpu));
-    if (!cpu) {
-        stop(p.insn, error, "out of memory");
-    } else {
-        cpu->pa = pa;
-        cpu->pa_words = pa_words;
-        cpu->sa = sa;
-        cpu->sa_words = sa_words;
-        if (!usse_run(&p, cpu, error)) {
-            free(cpu);
-            cpu = NULL;
+    if (!steps || *steps) {
+        if (!usse_load(address, code_base, read, opaque, p, error)) {
+            return false;
         }
+        if (!steps) {
+            return true;
+        }
+        if (*steps >= p->count) {
+            *steps -= p->count;
+            return true;
+        }
+        usse_unload(p);
+        *steps = 0;
     }
-    usse_unload(&p);
-    return cpu;
+    memset(error, 0, sizeof(*error));
+    error->address = address;
+    snprintf(error->reason, sizeof(error->reason),
+             "no steps left for the interpreter");
+    return false;
 }
 
 /* The program ran but did not emit what it has to */
@@ -763,49 +773,67 @@ static bool no_emit(uint32_t address, UsseError *error, const char *what)
 
 bool usse_run_secondary(uint32_t address, uint32_t code_base, UsseRead read,
                         void *opaque, uint32_t *sa, unsigned words,
-                        UsseError *error)
+                        unsigned *steps, UsseError *error)
 {
-    Cpu *cpu = run_at(address, code_base, read, opaque, sa, words, NULL, 0,
-                      error);
-    bool ok = cpu != NULL;
+    Cpu cpu = { .pa = sa, .pa_words = words, .steps = steps };
+    Program p;
+    bool ok = load(address, code_base, read, opaque, steps, &p, error);
 
-    free(cpu);
+    if (ok) {
+        ok = usse_run(&p, &cpu, error);
+        usse_unload(&p);
+    }
     return ok;
 }
 
 bool usse_run_vertex(uint32_t address, uint32_t code_base, UsseRead read,
-                     void *opaque, uint32_t *pa, unsigned pa_words,
-                     uint32_t *sa, unsigned sa_words,
+                     void *opaque, const uint32_t *pa, unsigned pa_words,
+                     uint32_t *sa, unsigned sa_words, unsigned *steps,
                      uint32_t out[USSE_MAX_REGS], UsseError *error)
 {
-    Cpu *cpu = run_at(address, code_base, read, opaque, pa, pa_words, sa,
-                      sa_words, error);
-    bool ok = cpu != NULL;
+    /* the registers after the vertex's are there for the program to use */
+    uint32_t primary[USSE_MAX_REGS] = { 0 };
+    uint64_t loaded[2] = { 0 };
+    Cpu cpu = { .pa = primary, .pa_words = USSE_MAX_REGS, .sa = sa,
+                .sa_words = sa_words, .steps = steps };
+    UsseReflection r;
+    Program p;
+    bool ok = load(address, code_base, read, opaque, steps, &p, error);
 
-    if (ok && cpu->emitted != 5) {
-        ok = no_emit(address, error, "vertex");
+    if (!ok) {
+        return false;
     }
+    for (unsigned n = 0; n < pa_words && n < USSE_MAX_REGS; n++) {
+        primary[n] = pa[n];
+        loaded[n / 64] |= UINT64_C(1) << (n % 64);
+    }
+    ok = usse_reflect(&p, &r, error) &&
+         usse_fits(&p, &r, USSE_VERTEX, loaded, error) &&
+         usse_run(&p, &cpu, error);
+    usse_unload(&p);
     if (ok) {
-        memcpy(out, cpu->o, sizeof(cpu->o));
+        memcpy(out, cpu.o, sizeof(cpu.o));
     }
-    free(cpu);
     return ok;
 }
 
 bool usse_run_pixel_event(uint32_t address, uint32_t code_base, UsseRead read,
                           void *opaque, UssePixelEvent *event, UsseError *error)
 {
-    Cpu *cpu = run_at(address, code_base, read, opaque, NULL, 0, NULL, 0,
-                      error);
-    bool ok = cpu != NULL;
+    Cpu cpu = { 0 };
+    Program p;
+    bool ok = load(address, code_base, read, opaque, NULL, &p, error);
 
-    if (ok && cpu->emitted != 0) {
+    if (ok) {
+        ok = usse_run(&p, &cpu, error);
+        usse_unload(&p);
+    }
+    if (ok && cpu.emitted != 0) {
         ok = no_emit(address, error, "pixels");
     }
     if (ok) {
-        memcpy(event->word, cpu->emit, sizeof(event->word));
-        event->flags = cpu->emit_flags;
+        memcpy(event->word, cpu.emit, sizeof(event->word));
+        event->flags = cpu.emit_flags;
     }
-    free(cpu);
     return ok;
 }

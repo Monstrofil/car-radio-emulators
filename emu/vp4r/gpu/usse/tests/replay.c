@@ -36,7 +36,7 @@ static struct {
 } entry[MAX_PROGRAMS];
 static unsigned entries;
 static Gpu gpu;
-static Memory sa, state;
+static Memory sa, state, status;
 static const char *keep;
 static bool verbose;
 static unsigned failures, events, left_out, edges;
@@ -371,7 +371,7 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
             memcpy(in, &start[n][STATE_PA], sizeof(in));
             if (!usse_run_vertex(cp->code, cp->base, capture_code,
                                  config.opaque, in, USSE_MAX_REGS, constants,
-                                 SA_WORDS, out, &e) ||
+                                 SA_WORDS, NULL, out, &e) ||
                 memcmp(out, cpu.o, sizeof(out))) {
                 complain("usse_run_vertex", hash, &e);
             }
@@ -399,7 +399,7 @@ static void program(void *opaque, const Capture *c, const CaptureProgram *cp)
 
         memcpy(sa.map, constants, sizeof(constants));
         memcpy(state.map, start, sizeof(start));
-        gpu_run_states(&gpu, words, count, &sa, &state, STATES);
+        gpu_run_states(&gpu, words, count, &sa, &state, &status, STATES);
         for (unsigned n = 0; n < states; n++) {
             if (at_edge[n]) {
                 edges++;
@@ -449,6 +449,7 @@ int main(int argc, char **argv)
     gpu_open(&gpu);
     printf("device: %s\n", gpu.name);
     memory_open(&gpu, &sa, SA_WORDS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memory_open(&gpu, &status, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memory_open(&gpu, &state, STATES * STATE_WORDS * 4,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     for (; i < argc; i++) {

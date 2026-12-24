@@ -210,18 +210,22 @@ static bool sample(Cpu *cpu, int texture, const float at[2], int lod,
     return true;
 }
 
-static Memory sa, state;
+static Memory sa, state, status;
 static Gpu gpu;
 static const char *keep;
 
 enum { SKIPPED, SAME, DIFFERENT };
 
-/* The program in code[], which "name" and "number" name in what is printed */
-static int compare(const char *name, unsigned number, bool random_format)
+/* The program in code[], which "name" and "number" name in what is printed;
+ * "turns" as in UsseConfig */
+static int compare(const char *name, unsigned number, bool random_format,
+                   unsigned turns)
 {
     UsseConfig config = { .stage = USSE_FRAGMENT,
-                          .pixel = USSE_PIXEL_INPUT_ATTACHMENT };
+                          .pixel = USSE_PIXEL_INPUT_ATTACHMENT,
+                          .turns = turns };
     uint32_t *words, *actual = state.map;
+    unsigned given_up = 0;
     UsseReflection used;
     UsseError e;
     Program p;
@@ -282,7 +286,13 @@ static int compare(const char *name, unsigned number, bool random_format)
         at_edge[n] = false;
         cpu.sample = sample;
         cpu.opaque = &at_edge[n];
-        if (!usse_run(&p, &cpu, &e)) {
+        cpu.turns = turns;
+        expect[n][STATE_STATUS] = 0;
+        if (usse_run(&p, &cpu, &e)) {
+        } else if (!strcmp(e.reason, "program does not end")) {
+            expect[n][STATE_STATUS] = 1;
+            given_up++;
+        } else {
             usse_disassemble(in, text, sizeof(text));
             printf("INTERPRETER: %s %s: %s\n", name, text, e.reason);
             result = DIFFERENT;
@@ -301,14 +311,24 @@ static int compare(const char *name, unsigned number, bool random_format)
             fclose(out);
         }
     }
-    gpu_run_states(&gpu, words, count, &sa, &state, STATES);
+    *(uint32_t *)status.map = 0;
+    gpu_run_states(&gpu, words, count, &sa, &state, &status, STATES);
+    if (*(uint32_t *)status.map != (given_up > 0)) {
+        printf("DIFFERENT: %s: status %u, %u states too long\n", name,
+               *(uint32_t *)status.map, given_up);
+        result = DIFFERENT;
+    }
+    if (!random_format) {
+        printf("%-10s %u of %d states given up\n", name, given_up, STATES);
+    }
     for (int n = 0; n < STATES * STATE_WORDS; n++) {
         unsigned at = n % STATE_WORDS;
         uint32_t a = expect[n / STATE_WORDS][at], b = actual[n];
         Type d = at >= STATE_I && at < STATE_IDX ? T_F32
                  : in->part[0].dst.type;
 
-        if (!at_edge[n / STATE_WORDS] && !same_word(a, b, d) && !(rough && close_to(a, b, d))) {
+        if (!at_edge[n / STATE_WORDS] && !same_word(a, b, d) &&
+            !(rough && close_to(a, b, d))) {
             usse_disassemble(in, text, sizeof(text));
             printf("DIFFERENT: %s %016" PRIx64 " %s: state %d word %u: %08x, "
                    "translated %08x\n", name, code[0], text, n / STATE_WORDS,
@@ -326,6 +346,7 @@ static int compare(const char *name, unsigned number, bool random_format)
 static const struct {
     const char *name;
     const char *insn[LENGTH][2];
+    unsigned turns;
 } written[] = {
     /* r1 = pa0 & 7 | 1; r0 = 0; do { r0++; pa1 = pa1 * 3 + r0; }
      * while (r0 != r1); */
@@ -337,6 +358,28 @@ static const struct {
                 { "VTST", "l1 u14 z2 m1 q1" },
                 { "BR", "p1 r1 o0xffffd" },
                 { "NOP", "e1" } } },
+    /* the same, but some of the states have too few turns: all of 5 and 7 */
+    { "limit", { { "VBW", "o2 j1 f2 g2 x1 q7" },
+                 { "VBW", "o2 b1 j1 f0 m1 g2 x1 q1" },
+                 { "LIMM", "" },
+                 { "I32MAD2", "i1 r1 f2 c1 h2 m1 q1" },
+                 { "I32MAD2", "i1 t2 j1 k1 l1 r1 f2 m3" },
+                 { "VTST", "l1 u14 z2 m1 q1" },
+                 { "BR", "p1 r1 o0xffffd" },
+                 { "NOP", "e1" } }, 5 },
+    { "endless", { { "I32MAD2", "i1 t2 r1 f2 c1 h2 m1 q1" },
+                   { "BR", "r1 o0xfffff" } } },
+    /* branches, but none back: nothing to count */
+    { "forward", { { "VTST", "l1 u14 i1 m1 k2 e1 f2" },
+                   { "BR", "p1 r1 o2" },
+                   { "VBW", "o2 b1 k2 j1 f2 m2 g2 x1" },
+                   { "NOP", "e1" } }, 1 },
+    /* idx0 = pa0, any number; r0 = sa[1 + idx0]; idx1 = low half of pa1; r2 =
+     * sa[2 + idx1] */
+    { "index", { { "VBW", "o2 b1 d1 k2 j1 f2 g2 x1" },
+                 { "VBW", "o2 b1 c1 f0 m97 g2 x1" },
+                 { "VPCK", "f3 t3 m1 d1 b2 g2 k2 q0 v1" },
+                 { "VBW", "o2 b1 j2 c1 f3 m98 g2 x1 e1" } } },
     /* if (pa0 < 0) discard; pa1 = pa2; */
     { "discard", { { "VTST", "l1 u14 i1 m1 k2 e1 f2" },
                    { "KILL", "p3" },
@@ -391,6 +434,7 @@ int main(int argc, char **argv)
     printf("device: %s\n", gpu.name);
     memory_open(&gpu, &sa, SA_WORDS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memory_open(&gpu, &state, sizeof(expect), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memory_open(&gpu, &status, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
     for (int f = 0; f < FMT_COUNT; f++) {
         unsigned done = 0, tried = 0;
@@ -404,7 +448,7 @@ int main(int argc, char **argv)
             memset(code, 0, sizeof(code));
             code[0] = random_code(f);
             code[1] = assemble("NOP", "e1");
-            result = compare(usse_format_name[f], done, true);
+            result = compare(usse_format_name[f], done, true, 0);
             done += result != SKIPPED;
             wrong += result == DIFFERENT;
         }
@@ -422,7 +466,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < LENGTH && written[n].insn[i][0]; i++) {
             code[i] = assemble(written[n].insn[i][0], written[n].insn[i][1]);
         }
-        result = compare(written[n].name, 0, false);
+        result = compare(written[n].name, 0, false, written[n].turns);
         printf("%-10s %s\n", written[n].name, result == SAME ? "same"
                : result == SKIPPED ? "NOT TRANSLATED" : "DIFFERENT");
         wrong += result != SAME;
@@ -431,6 +475,7 @@ int main(int argc, char **argv)
            wrong);
     memory_close(&gpu, &sa);
     memory_close(&gpu, &state);
+    memory_close(&gpu, &status);
     gpu_close(&gpu);
     return wrong != 0;
 }

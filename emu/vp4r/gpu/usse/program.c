@@ -29,6 +29,7 @@ static bool stop(Load *l, uint32_t address, uint64_t code, const char *why)
 {
     l->error->address = address;
     l->error->code = code;
+    l->error->unmapped = false;
     snprintf(l->error->reason, sizeof(l->error->reason), "%s", why);
     return false;
 }
@@ -76,7 +77,9 @@ static bool reach(Load *l, uint32_t address, const State *state)
     }
     if (!l->read(l->opaque, address, &lo) ||
         !l->read(l->opaque, address + 4, &hi)) {
-        return stop(l, address, 0, "code not mapped");
+        stop(l, address, 0, "code not mapped");
+        l->error->unmapped = true;
+        return false;
     }
     in = &p->insn[p->count];
     if (!usse_decode(address, (uint64_t)hi << 32 | lo, in, why)) {
@@ -135,6 +138,68 @@ static bool follow(Load *l, unsigned i)
     return true;
 }
 
+unsigned usse_successors(const Program *p, int at, int to[2])
+{
+    const Insn *in = &p->insn[at];
+    unsigned n = 0;
+
+    if (in->kind == K_BRANCH) {
+        to[n++] = in->target;
+        if (in->pred == P_ALWAYS) {
+            return n;
+        }
+    }
+    if (!in->end) {
+        to[n++] = at + 1;
+    } else if (in->next >= 0) {
+        to[n++] = in->next;
+    }
+    return n;
+}
+
+/*
+ * Can an instruction be reached from itself? Takes away, again and again, those
+ * that nothing left leads to; what then remains is in a circle, or behind one.
+ */
+static bool circle(const Program *p, uint32_t *list)
+{
+    uint16_t into[USSE_MAX_CODE] = { 0 };
+    unsigned n = 0, done = 0;
+    int to[2];
+
+    for (unsigned i = 0; i < p->count; i++) {
+        for (unsigned k = usse_successors(p, i, to); k--; ) {
+            into[to[k]]++;
+        }
+    }
+    /* everything can be reached from the entry: only it can have none */
+    if (!into[p->entry]) {
+        list[n++] = p->entry;
+    }
+    while (done < n) {
+        for (unsigned k = usse_successors(p, list[done++], to); k--; ) {
+            if (!--into[to[k]]) {
+                list[n++] = to[k];
+            }
+        }
+    }
+    return n < p->count;
+}
+
+static void find_blocks(Program *p)
+{
+    int to[2];
+
+    p->insn[p->entry].leader = true;
+    for (unsigned i = 0; i < p->count; i++) {
+        unsigned n = usse_successors(p, i, to);
+
+        while ((p->insn[i].kind == K_BRANCH || p->insn[i].end) && n--) {
+            p->insn[to[n]].leader = true;
+        }
+    }
+}
+
 static int by_address(const void *a, const void *b)
 {
     const Insn *x = a, *y = b;
@@ -150,6 +215,7 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
     State first;
     bool ok;
 
+    memset(error, 0, sizeof(*error));
     memset(&first, 0, sizeof(first));
     first.moe = MOE_RESET;
     memset(p, 0, sizeof(*p));
@@ -158,7 +224,7 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
     l.work = calloc(USSE_MAX_CODE, sizeof(*l.work));
     ok = p->insn && l.state && l.work;
     if (!ok) {
-        stop(&l, address, 0, "out of memory");
+        stop(&l, address, 0, "");
     }
     ok = ok && reach(&l, address, &first);
     while (ok && l.waiting) {
@@ -178,14 +244,11 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
             }
         }
     }
-    if (ok && !p->branches) {       /* phases must not lead back */
-        unsigned steps = 0;
-
-        for (int at = p->entry; at >= 0 && ok; steps++) {
-            at = p->insn[at].end ? p->insn[at].next : at + 1;
-            if (steps == p->count) {
-                ok = stop(&l, address, 0, "phases go round in a circle");
-            }
+    if (ok) {
+        p->loops = circle(p, l.work);
+        find_blocks(p);
+        if (p->loops && !p->branches) {
+            ok = stop(&l, address, 0, "phases go round in a circle");
         }
     }
     free(l.state);

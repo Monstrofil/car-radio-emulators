@@ -26,6 +26,7 @@ typedef struct {
 
 static Entry entry[MAX_PROGRAMS];
 static unsigned entries, failed;
+static uint64_t unused[FMT_COUNT];  /* see UsseNote */
 static bool dump;
 static uint32_t wanted;
 
@@ -74,6 +75,7 @@ static void show(void *opaque, const Capture *c, const CaptureProgram *cp)
             uint64_t code = significant(&p.insn[n], cp->stage);
 
             whole = fnv(fnv(whole, code), code >> 32);
+            unused[p.insn[n].format] |= p.insn[n].unused;
         }
     } else {
         whole = 0;
@@ -157,6 +159,12 @@ int main(int argc, char **argv)
         printf("%-9s %08x %08x %6u %6u%s\n", stage_name[entry[n].stage],
                entry[n].head, entry[n].whole, entry[n].length, entry[n].uses,
                entry[n].done ? "" : "  not decoded");
+    }
+    for (int f = 0; f < FMT_COUNT; f++) {
+        if (unused[f]) {
+            printf("%s: bits %016" PRIx64 " are set and have no effect here\n",
+                   usse_format_name[f], unused[f]);
+        }
     }
     return failed != 0;
 }

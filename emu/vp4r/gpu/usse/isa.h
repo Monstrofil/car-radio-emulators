@@ -104,7 +104,7 @@ typedef struct {
     Kind kind;
     Pred pred;
     bool end;
-    bool nosched, skipinv, syncstart;   /* scheduling hints, only listed */
+    uint64_t unused;        /* bits that are set and have no known effect */
 
     Rep rep;
     unsigned count;         /* iterations, at least 1 */
@@ -159,6 +159,7 @@ typedef struct {
     int next;               /* where it goes on after "end": the next phase's
                              * first instruction, or -1; set by usse_load */
     int target;             /* K_BRANCH: index; set by usse_load */
+    bool leader;            /* a block begins here; set by usse_load */
     int32_t jump;           /* K_BRANCH, in instructions */
     bool link, ret;
     uint8_t emit;           /* K_EMIT: target */
@@ -193,10 +194,14 @@ typedef struct {
     unsigned count;
     unsigned entry;
     bool branches;
+    bool loops;
 } Program;
 bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
                void *opaque, Program *program, UsseError *error);
 void usse_unload(Program *program);
+
+/* Where the program can go on after an instruction: up to two places */
+unsigned usse_successors(const Program *program, int at, int to[2]);
 
 /*
  * The constants of the special bank: raw words of channel x and y. As F16 the
@@ -222,12 +227,17 @@ struct Cpu {
     bool (*sample)(Cpu *cpu, int state, const float at[2], int lod,
                    float level, float texel[4]);
     void *opaque;
+    unsigned turns;         /* 0: USSE_TURNS */
+    unsigned *steps;        /* or NULL */
 };
 bool usse_run(const Program *program, Cpu *cpu, UsseError *error);
 
 uint32_t usse_field(uint64_t code, const char *bits, char letter);
 extern const char *const usse_format_bits[FMT_COUNT];
 extern const char *const usse_format_name[FMT_COUNT];
+/* fields that the decoder does not look at: hints, and what is not known */
+extern const char *const usse_format_hints[FMT_COUNT];
+extern const char *const usse_format_unknown[FMT_COUNT];
 
 /*
  * What a vertex or fragment program uses. False if it uses anything that is
@@ -235,6 +245,13 @@ extern const char *const usse_format_name[FMT_COUNT];
  */
 bool usse_reflect(const Program *program, UsseReflection *reflection,
                   UsseError *error);
+
+/*
+ * Does it belong to the stage? "loaded" are the primary attributes that have a
+ * value when it starts.
+ */
+bool usse_fits(const Program *program, const UsseReflection *reflection,
+               UsseStage stage, const uint64_t loaded[2], UsseError *error);
 
 /*
  * The translator. As "test" it makes a compute shader that starts with, and
@@ -249,6 +266,7 @@ bool usse_reflect(const Program *program, UsseReflection *reflection,
 #define STATE_IDX       396
 #define STATE_P         398
 #define STATE_KILLED    402
+#define STATE_STATUS    403     /* too many turns */
 #define STATE_WORDS     512
 #define STATE_GROUP     64      /* invocations in a work group */
 bool usse_emit(const UsseConfig *config, const Program *program, bool test,

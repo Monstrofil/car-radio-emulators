@@ -43,7 +43,8 @@ enum {
     OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198,
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201,
     OpBitFieldSExtract = 202, OpBitFieldUExtract = 203, OpDPdx = 207,
-    OpDPdy = 208, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
+    OpDPdy = 208, OpAtomicStore = 228, OpLoopMerge = 246,
+    OpSelectionMerge = 247, OpLabel = 248,
     OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252,
     OpReturn = 253, OpReturnValue = 254,
     OpBeginInvocationInterlockEXT = 5364, OpEndInvocationInterlockEXT = 5365,
@@ -78,6 +79,10 @@ typedef struct {
     UsseReflection *r;
     bool test;
     bool failed;            /* out of memory */
+    const Insn *beyond;     /* uses a register that its bank does not have */
+    const Insn *too_long;   /* here the module had become too large */
+    size_t cost;            /* words in functions, for every call */
+    size_t from_words, to_words;
     Id next;
 
     Buf decorations, types, functions, locals, code;
@@ -86,7 +91,7 @@ typedef struct {
 
     Id glsl, t_void, t_bool, t_u32, t_i32, t_f32;
     Id bank[USSE_BANKS];    /* arrays of the function */
-    Id sa;                  /* buffer */
+    Id sa, status;          /* buffers */
     Id predicate, pc, turns;
     Id to_f16, from_f16;    /* functions, once needed */
     Id state, state_base;   /* test */
@@ -354,9 +359,11 @@ static Id f32_of_f16(Spv *s, Id h)
         Id v = choose(s, s->t_u32, test(s, OpULessThan, rest, u32(s, 0x400)),
                       small, big);
 
+        s->from_words = s->code.n - s->functions.n;
         end_function(s, real(s, u_op(s, OpBitwiseOr, v, sign)), &was);
         s->from_f16 = id;
     }
+    s->cost += s->from_words;
     return OP(OpFunctionCall, s->t_f32, s->from_f16, h);
 }
 
@@ -394,9 +401,11 @@ static Id f16_of_f32(Spv *s, Id f)
         v = choose(s, s->t_u32,
                    test(s, OpUGreaterThan, rest, u32(s, 0x7f800000)),
                    u32(s, 0x7e00), v);
+        s->to_words = s->code.n - s->functions.n;
         end_function(s, u_op(s, OpBitwiseOr, v, sign), &was);
         s->to_f16 = id;
     }
+    s->cost += s->to_words;
     return OP(OpFunctionCall, s->t_u32, s->to_f16, f);
 }
 
@@ -429,10 +438,38 @@ static Id f32_of_scaled(Spv *s, Id n, float low, float reciprocal)
 
 /* ---- registers ---- */
 
+static const struct {
+    UsseBank bank;
+    unsigned at, count;     /* at: in the state of a test */
+} state_layout[] = {
+    { USSE_TEMP, STATE_R, USSE_MAX_REGS },
+    { USSE_OUTPUT, STATE_O, USSE_MAX_REGS },
+    { USSE_PRIMARY, STATE_PA, USSE_MAX_REGS },
+    { USSE_INTERNAL, STATE_I, 12 },
+    { USSE_INDEX, STATE_IDX, 2 },
+};
+
 static Id place(Spv *s, UsseBank bank, Id index)
 {
     return OP(OpAccessChain, pointer(s, ClassFunction, s->t_u32), s->bank[bank],
               index);
+}
+
+/* A register of the function. The last check that it is one: reflect.c should
+ * have refused what is not. */
+static Id own(Spv *s, UsseBank bank, unsigned n)
+{
+    unsigned count = 0;
+
+    for (unsigned b = 0; b < sizeof(state_layout) / sizeof(*state_layout); b++) {
+        count = state_layout[b].bank == bank ? state_layout[b].count : count;
+    }
+    if (n >= count) {
+        s->beyond = s->in;
+        bank = USSE_TEMP;
+        n = 0;
+    }
+    return place(s, bank, u32(s, n));
 }
 
 /* Pointer to the register "at" words after the operand's first one */
@@ -442,7 +479,7 @@ static Id word(Spv *s, const Operand *o, unsigned at)
     Id index;
 
     if (o->bank == USSE_INTERNAL) {
-        return place(s, o->bank, u32(s, n * 4 + at));
+        return own(s, o->bank, n * 4 + at);
     }
     if (o->index) {         /* always a secondary attribute: see reflect.c */
         Id last = u_op(s, OpISub,
@@ -453,13 +490,12 @@ static Id word(Spv *s, const Operand *o, unsigned at)
                      u32(s, n + at));
         index = choose(s, s->t_u32, test(s, OpULessThan, index, last), index,
                        last);
+    } else if (o->bank != USSE_SECONDARY_ATTR) {
+        return own(s, o->bank, n + at);
     } else {
         index = u32(s, n + at);
     }
-    if (o->bank == USSE_SECONDARY_ATTR) {
-        return buffer_word(s, s->sa, index);
-    }
-    return place(s, o->bank, index);
+    return buffer_word(s, s->sa, index);
 }
 
 static Id load(Spv *s, const Operand *o, unsigned at)
@@ -859,7 +895,8 @@ static void do_pack(Spv *s)
             end_channel(s, after);
         }
     }
-    for (unsigned c = 0; c < 4 && width == 16; c += 2) {
+    for (unsigned c = 0; c < 4 && width == 16 &&
+                         p->dst.bank != USSE_INDEX; c += 2) {
         if (p->mask >> c & 1 && !(p->mask >> c & 2)) {
             store_int(s, &p->dst, c + 1, u32(s, 0));
         }
@@ -1140,17 +1177,6 @@ static Id get_state(Spv *s, unsigned at)
                           u_op(s, OpIAdd, s->state_base, u32(s, at))));
 }
 
-static const struct {
-    UsseBank bank;
-    unsigned at, count;
-} state_layout[] = {
-    { USSE_TEMP, STATE_R, USSE_MAX_REGS },
-    { USSE_OUTPUT, STATE_O, USSE_MAX_REGS },
-    { USSE_PRIMARY, STATE_PA, USSE_MAX_REGS },
-    { USSE_INTERNAL, STATE_I, 12 },
-    { USSE_INDEX, STATE_IDX, 2 },
-};
-
 static void load_state(Spv *s)
 {
     for (unsigned b = 0; b < sizeof(state_layout) / sizeof(*state_layout); b++) {
@@ -1368,6 +1394,10 @@ static bool instruction(Spv *s, const Insn *in)
     Id after = 0;
 
     s->in = in;
+    if (s->cost + s->code.n > USSE_MAX_WORDS) {
+        s->too_long = s->too_long ? s->too_long : in;
+        return true;            /* leave the rest out: nobody will get it */
+    }
     if (empty(in)) {
         return true;
     }
@@ -1407,11 +1437,32 @@ static bool straight(Spv *s)
     return true;
 }
 
+/* Too many turns: tell it, and leave the pixel as it is */
+static void give_up(Spv *s)
+{
+    enum { Device = 1, Relaxed = 0 };
+    Id over = test(s, OpULessThan, OP(OpLoad, s->t_u32, s->pc),
+                   u32(s, s->p->count));
+    Id after = begin_if(s, over);
+
+    PUT(code, OpAtomicStore, buffer_word(s, s->status, u32(s, 0)),
+        u32(s, Device), u32(s, Relaxed), u32(s, 1));
+    if (s->test) {
+        put_state(s, STATE_STATUS, u32(s, 1));
+        end_if(s, after);
+    } else if (s->config->stage == USSE_FRAGMENT) {
+        do_kill(s);
+        label(s, after);
+    } else {
+        end_if(s, after);
+    }
+}
+
 /*
- * With branches: a loop around a switch over the blocks. It gives up after
- * MAX_TURNS, since a program that does not end would stop the host's GPU.
+ * With branches: a loop around a switch over the blocks. If the program can go
+ * round, the turns are counted, since one that does not end would stop the
+ * host's GPU.
  */
-#define MAX_TURNS   65536
 
 static void set_pc(Spv *s, int at)
 {
@@ -1421,41 +1472,23 @@ static void set_pc(Spv *s, int at)
 static void blocks(Spv *s)
 {
     const Program *p = s->p;
-    bool *leader = calloc(p->count + 1, sizeof(*leader));
-    Id *block = calloc(p->count + 1, sizeof(*block));
+    unsigned turns = s->config->turns ? s->config->turns : USSE_TURNS;
+    Id block[USSE_MAX_CODE + 1] = { 0 };
     Id head = new_id(s), body = new_id(s), again = new_id(s), out = new_id(s);
-    Id merge = new_id(s), pc, n;
+    Id merge = new_id(s), pc, more;
     unsigned cases = 0;
 
-    if (!leader || !block) {
-        s->failed = true;
-        free(leader);
-        free(block);
-        return;
-    }
-    leader[p->entry] = true;
     for (unsigned at = 0; at < p->count; at++) {
-        const Insn *in = &p->insn[at];
-
-        if (in->kind == K_BRANCH) {
-            leader[in->target] = true;
-            leader[at + 1] = true;
-        }
-        if (in->end) {
-            leader[at + 1] = true;
-            if (in->next >= 0) {
-                leader[in->next] = true;
-            }
-        }
-    }
-    for (unsigned at = 0; at < p->count; at++) {
-        if (leader[at]) {
+        if (p->insn[at].leader) {
             block[at] = new_id(s);
             cases++;
         }
     }
     s->pc = variable(s, ClassFunction, s->t_u32);
-    s->turns = variable(s, ClassFunction, s->t_u32);
+    if (p->loops) {
+        s->turns = variable(s, ClassFunction, s->t_u32);
+        s->status = buffer(s, USSE_SET_REGISTERS, USSE_BINDING_STATUS, false);
+    }
     set_pc(s, p->entry);
     jump(s, head);
     label(s, head);
@@ -1468,7 +1501,7 @@ static void blocks(Spv *s)
     put(s, &s->code, pc);
     put(s, &s->code, merge);
     for (unsigned at = 0; at < p->count; at++) {
-        if (leader[at]) {
+        if (block[at]) {
             put(s, &s->code, at);
             put(s, &s->code, block[at]);
         }
@@ -1477,11 +1510,11 @@ static void blocks(Spv *s)
         const Insn *in = &p->insn[at];
         int next = following(p, at);
 
-        if (leader[at]) {
+        if (block[at]) {
             label(s, block[at]);
         }
         if (!instruction(s, in)) {      /* the rest up to a label is dead */
-            while (at + 1 < p->count && !leader[at + 1]) {
+            while (at + 1 < p->count && !block[at + 1]) {
                 at++;
             }
             continue;
@@ -1495,7 +1528,7 @@ static void blocks(Spv *s)
                            u32(s, in->target), u32(s, next)));
             }
             jump(s, merge);
-        } else if (in->end || leader[at + 1]) {
+        } else if (in->end || block[at + 1]) {
             set_pc(s, next);
             jump(s, merge);
         }
@@ -1503,15 +1536,20 @@ static void blocks(Spv *s)
     label(s, merge);
     jump(s, again);
     label(s, again);
-    n = u_op(s, OpIAdd, OP(OpLoad, s->t_u32, s->turns), u32(s, 1));
-    PUT(code, OpStore, s->turns, n);
     pc = OP(OpLoad, s->t_u32, s->pc);
-    PUT(code, OpBranchConditional,
-        test(s, OpLogicalAnd, test(s, OpULessThan, n, u32(s, MAX_TURNS)),
-             test(s, OpULessThan, pc, u32(s, p->count))), head, out);
+    more = test(s, OpULessThan, pc, u32(s, p->count));
+    if (p->loops) {
+        Id n = u_op(s, OpIAdd, OP(OpLoad, s->t_u32, s->turns), u32(s, 1));
+
+        PUT(code, OpStore, s->turns, n);
+        more = test(s, OpLogicalAnd, more,
+                    test(s, OpULessThan, n, u32(s, turns)));
+    }
+    PUT(code, OpBranchConditional, more, head, out);
     label(s, out);
-    free(leader);
-    free(block);
+    if (p->loops) {
+        give_up(s);
+    }
 }
 
 /* ---- the beginning ---- */
@@ -1787,9 +1825,10 @@ static unsigned size_of(UsseFormat f, unsigned components)
 }
 
 /* Is what the renderer asks for possible? Assigns units to textures. */
-static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
-                  UsseError *e)
+static bool check(const UsseConfig *c, const Program *p, bool test,
+                  UsseReflection *r, UsseError *e)
 {
+    uint64_t loaded[2] = { 0 };
     uint32_t used = 0;
     unsigned unit = 0;
 
@@ -1832,6 +1871,9 @@ static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
             }
         }
         used |= in->sampled ? 1u << in->unit : 0;
+        for (unsigned k = in->reg; k < in->reg + size; k++) {
+            loaded[k / 64] |= UINT64_C(1) << (k % 64);
+        }
     }
     if (c->stage == USSE_FRAGMENT && r->reads_pixel &&
         c->pixel == USSE_PIXEL_WRITE_ONLY) {
@@ -1851,20 +1893,26 @@ static bool check(const UsseConfig *c, const Program *p, UsseReflection *r,
         }
         r->texture[t].unit = unit++;
     }
-    for (unsigned n = 0; n < p->count; n++) {
-        const Insn *in = &p->insn[n];
-
-        if (c->stage == USSE_VERTEX && in->kind == K_FLOAT &&
-            (in->part[0].op == OP_DSX || in->part[0].op == OP_DSY)) {
-            return refuse(e, p, "derivative in a vertex program");
-        }
-        if ((c->stage == USSE_VERTEX && in->kind == K_KILL) ||
-            (in->kind == K_EMIT &&
-             (c->stage != USSE_VERTEX || in->emit != 5))) {
-            return refuse(e, p, "instruction does not belong to this stage");
+    for (unsigned n = 0; n < USSE_MAX_REGS; n++) {
+        if (test || (c->stage == USSE_VERTEX && n < c->primary_words)) {
+            loaded[n / 64] |= UINT64_C(1) << (n % 64);
         }
     }
-    return true;
+    return usse_fits(p, r, c->stage, loaded, e);
+}
+
+/* Why there is no module, or NULL; empty: no memory */
+static const char *failure(const Spv *s, size_t words, const Insn **in)
+{
+    *in = s->beyond;
+    if (s->beyond) {
+        return "register out of range";
+    }
+    *in = s->too_long;
+    if (s->too_long || words + s->cost > USSE_MAX_WORDS) {
+        return "the program needs too large a module";
+    }
+    return s->failed ? "" : NULL;
 }
 
 bool usse_emit(const UsseConfig *config, const Program *program, bool test,
@@ -1874,10 +1922,12 @@ bool usse_emit(const UsseConfig *config, const Program *program, bool test,
     Spv spv = { .config = config, .p = program, .test = test, .next = 1 };
     UsseReflection own;
     Buf out = { 0 };
+    const Insn *in;
+    const char *why;
 
     spv.r = reflection ? reflection : &own;
     if (!usse_reflect(program, spv.r, error) ||
-        !check(config, program, spv.r, error)) {
+        !check(config, program, test, spv.r, error)) {
         return false;
     }
     module(&spv, &out);
@@ -1886,9 +1936,13 @@ bool usse_emit(const UsseConfig *config, const Program *program, bool test,
     free(spv.functions.w);
     free(spv.locals.w);
     free(spv.code.w);
-    if (spv.failed) {
+    why = failure(&spv, out.n, &in);
+    if (why) {
         free(out.w);
-        return refuse(error, program, "out of memory");
+        refuse(error, program, why);
+        error->address = in ? in->address : error->address;
+        error->code = in ? in->code : error->code;
+        return false;
     }
     *words = out.w;
     *count = out.n;

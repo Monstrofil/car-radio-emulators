@@ -65,8 +65,8 @@ void image_barrier(Gpu *g, const Image *m, VkImageLayout from,
 bool test_sample(bool cube, const float *at, float texel[4]);
 
 /* Run a module of usse_emit(test) on "states" states; every unit has the
- * texture of test_sample */
+ * texture of test_sample. "status": what the module may set to 1 */
 void gpu_run_states(Gpu *g, const uint32_t *words, size_t count, Memory *sa,
-                    Memory *state, unsigned states);
+                    Memory *state, Memory *status, unsigned states);
 
 #endif
