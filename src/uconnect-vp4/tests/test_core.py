@@ -44,12 +44,16 @@ class Timer(Test):
         m.write(TIMER2 + TCLR, 3)
         return m
 
-    def late(self, m):
-        """Acknowledges until the overflow bit stays clear"""
-        for n in range(9000):
-            if not m.read(TIMER2 + TISR) & 2:
-                return n
-            m.write(TIMER2 + TISR, 2)
+    def late(self, m, ms, step=50 * US):
+        """Goes on for a time and acknowledges each overflow at once. How many there were"""
+        n = 0
+        for _ in range(ms * MS // step):
+            if m.read(TIMER2 + TISR) & 2:
+                n += 1
+                m.write(TIMER2 + TISR, 2)
+                self.assertFalse(m.read(TIMER2 + TISR) & 2, "no time for anything else")
+            m.step(step)
+        return n
 
     def test_never_below_reload_value(self):
         """The counter goes from its highest value to that of TLDR, also when the host is late with the overflow"""
@@ -79,24 +83,23 @@ class Timer(Test):
         """Overflows that the guest had no time for are delivered one after the other ..."""
         m = self.start()
         m.step(3500 * US)
-        self.assertEqual(self.late(m), 3)
+        self.assertEqual(self.late(m, 5), 8)
         m.step(300 * MS)
-        self.assertEqual(self.late(m), 300)
+        self.assertEqual(self.late(m, 150), 450)
         m.step(8000 * MS)
-        self.assertEqual(self.late(m), 5001)        # ... but not hours of them
+        self.assertEqual(self.late(m, 2500, 250 * US), 5001 + 2500)     # ... but not hours of them
 
     def test_late_overflows_dropped(self):
         """... and only while the guest still waits for them"""
-        for how, writes in {"disabled": [(TIER, 0)], "stopped": [(TCLR, 2)], "loaded": [(TCRR, -13000)],
-                            "triggered": [(TTGR, 0)]}.items():
+        for how, register, value, left in (("disabled", TIER, 0, 6), ("stopped", TCLR, 2, 1),
+                                           ("loaded", TCRR, -13000, 5), ("triggered", TTGR, 0, 5)):
             m = self.start()
             m.step(3500 * US)
-            for register, value in writes:
-                m.write(TIMER2 + register, value)
-            self.assertEqual(self.late(m), 1, how)
+            m.write(TIMER2 + register, value)
+            self.assertEqual(self.late(m, 5), left, how)
         m = self.start(enable=0)
         m.step(3500 * US)
-        self.assertEqual(self.late(m), 1, "never enabled")
+        self.assertEqual(self.late(m, 5), 6, "never enabled")
 
     def test_modes(self):
         """What the timer did right before: one shot, prescaler, match, phase after an overflow"""

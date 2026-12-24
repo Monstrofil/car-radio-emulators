@@ -392,6 +392,7 @@ struct Omap3Timer {
     MemoryRegion mmio;
     qemu_irq irq;
     QEMUTimer *event;           /* the next overflow or match */
+    QEMUTimer *late;            /* the next one of those owed */
     DeviceState *prcm;
     uint32_t index;
     uint32_t cfg, isr, ier, wer, tclr, tldr, tmar, tsicr, tpir, tnir, towr;
@@ -468,8 +469,8 @@ static uint32_t timer_sync(Omap3Timer *s)
             uint64_t period = 0x100000000ull - s->tldr, more = (now - ovf) / period;
 
             /*
-             * The hardware would have interrupted the guest for each of them. It gets the late ones as soon as it
-             * acknowledges the one before, or its clock, which counts them, would lose time whenever the host does.
+             * The hardware would have interrupted the guest for each of them. It gets the late ones one by one, or
+             * its clock, which counts them, would lose time whenever the host does.
              */
             if (s->ier & 2) {
                 s->owed = MIN(s->owed + more + !!(s->isr & 2), TIMER_MAX_OWED);
@@ -493,6 +494,36 @@ static void timer_event(void *opaque)
 {
     timer_sync(opaque);
     timer_arm(opaque);
+}
+
+/*
+ * The next late overflow comes a quarter of a period after the acknowledgement of the one before. At once, they would
+ * keep every interrupt behind this one and all threads waiting, while the time that these measure flies.
+ */
+static void timer_pace(Omap3Timer *s)
+{
+    if (s->owed && !timer_pending(s->late)) {
+        timer_mod(s->late, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  muldiv64(0x100000000ull - s->tldr, NANOSECONDS_PER_SECOND / 4, s->rate));
+    }
+}
+
+static void timer_late(void *opaque)
+{
+    Omap3Timer *s = opaque;
+
+    timer_sync(s);
+    if (s->owed && !(s->isr & 2)) {
+        s->owed--;
+        s->isr |= 2;
+        timer_irq(s);
+    }
+}
+
+static void timer_drop_late(Omap3Timer *s)
+{
+    s->owed = 0;
+    timer_del(s->late);
 }
 
 static uint32_t timer_rate(const Omap3Timer *s)
@@ -553,15 +584,14 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         break;
     case 0x18:
         s->isr &= ~v;
-        if ((v & 2) && s->owed) {
-            s->owed--;
-            s->isr |= 2;
+        if (v & 2) {
+            timer_pace(s);
         }
         break;
     case 0x1c:
         s->ier = v & 7;
         if (!(v & 2)) {
-            s->owed = 0;
+            timer_drop_late(s);
         }
         break;
     case 0x20: s->wer = v; break;
@@ -569,7 +599,7 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         bool ran = s->tclr & 1;
         s->tclr = v;
         if (!(v & 1)) {
-            s->owed = 0;
+            timer_drop_late(s);
             s->base = now;
         } else if (!ran || timer_rate(s) != s->rate) {
             timer_load(s, now);
@@ -578,7 +608,7 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         break;
     }
     case 0x28:
-        s->owed = 0;
+        timer_drop_late(s);
         timer_load(s, v);
         break;
     case 0x2c:
@@ -586,7 +616,7 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         timer_arm(s);
         break;
     case 0x30:
-        s->owed = 0;
+        timer_drop_late(s);
         timer_load(s, s->tldr);
         break;
     case 0x38:
@@ -613,7 +643,8 @@ static void timer_reset(DeviceState *dev)
 {
     Omap3Timer *s = OMAP3_TIMER(dev);
     s->cfg = s->isr = s->ier = s->wer = s->tclr = s->tldr = s->tmar = 0;
-    s->tsicr = s->tpir = s->tnir = s->towr = s->base = s->owed = s->base_tick = s->from = 0;
+    s->tsicr = s->tpir = s->tnir = s->towr = s->base = s->base_tick = s->from = 0;
+    timer_drop_late(s);
     s->rate = OMAP3_32K_CLK;
     timer_del(s->event);
     timer_irq(s);
@@ -626,6 +657,7 @@ static void timer_init_obj(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->event = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_event, s);
+    s->late = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_late, s);
 }
 
 static const Property timer_props[] = {
