@@ -16,8 +16,9 @@
 # --unit FILE the car around the CMU: vehicle bus, tuner and amplifier unit; see
 #             unit-us.ini. Without it there is no vehicle bus
 # --air FILE  what the tuner receives, see air-us.ini; needs --unit
-# --sound DRV play what the codec puts out: sdl, alsa, pa, ... The guest runs
-#             slower than real time, so this has gaps on most hosts
+# --sound DRV play what the codec puts out: sdl, alsa, pa, ..., with options of
+#             that driver after commas (qemu -audiodev). The guest runs slower
+#             than real time, so this has gaps on most hosts
 # --wav FILE  write what the codec puts out to FILE, without gaps; the file
 #             ends at 128 MiB
 # --usb FILE  a USB stick with this image (raw), read only, in socket "USB 1" of
@@ -32,7 +33,8 @@ snapshot=on
 icount='-icount shift=0'
 display=sdl
 log=
-vip=
+unit=
+air=
 sound=
 wav=
 usb=
@@ -43,9 +45,12 @@ while [ $# -gt 0 ]; do
     --realtime) icount='-global imx6-gc.threaded=on' ;;
     --unit|--air)
         [ -f "${2:-}" ] || { echo "$1: no file ${2:-}" >&2; exit 2; }
-        vip="$vip -global cmu-vip.${1#--}=$(realpath "$2")"
+        case $1 in
+        --unit) unit=$(realpath "$2") ;;
+        --air)  air=$(realpath "$2") ;;
+        esac
         shift ;;
-    --sound)    sound="-audiodev $2,id=cmu -global tlv320aic310x.audiodev=cmu"; shift ;;
+    --sound)    sound=$2; shift ;;
     --wav)      wav=$(realpath "$2"); shift ;;
     --usb)      usb=$(realpath "$2"); shift ;;
     --log)      log=$2; shift ;;
@@ -62,8 +67,12 @@ for f in nor nand emmc; do
     [ -f "$dir/$f.img" ] || { echo "$dir/$f.img is missing" >&2; exit 1; }
 done
 case $dir in *,*) echo "STORAGE_DIR: no commas in the path" >&2; exit 2 ;; esac
-case $vip in *[!A-Za-z0-9./,=_\ -]*) echo "--unit, --air: unusual characters in the path" >&2; exit 2 ;; esac
-case $wav,$usb in *,*,*) echo "--wav, --usb: no commas in the path" >&2; exit 2 ;; esac
+case $usb in *,*) echo "--usb: no commas in the path" >&2; exit 2 ;; esac
+# "-global DRIVER.PROPERTY=VALUE" takes the value as it is, commas and all
+[ -z "$unit" ] || set -- -global "cmu-vip.unit=$unit" "$@"
+[ -z "$air" ] || set -- -global "cmu-vip.air=$air" "$@"
+[ -z "$sound" ] || set -- -audiodev "$sound,id=cmu" \
+    -global tlv320aic310x.audiodev=cmu "$@"
 [ -z "$wav" ] || set -- -global "tlv320aic310x.capture=$wav" "$@"
 [ -z "$usb" ] || set -- -drive "if=none,id=stick,format=raw,readonly=on,file=$usb" \
     -device usb-hub,bus=usb-bus.1,port=1,ports=3,high-speed=on,vendor=0x0424,product=0x2640 \
@@ -80,7 +89,7 @@ if [ -n "$log" ]; then
 fi
 # UART1 is wired to the display unit inside the machine, so the first -serial
 # is not used.
-exec nice "$QEMU" -M mazda-cmu -nic none $icount -display "$display" $vip $sound \
+exec nice "$QEMU" -M mazda-cmu -nic none $icount -display "$display" \
     -drive "if=mtd,index=0,format=raw,file=$dir/nor.img,snapshot=$snapshot" \
     -drive "if=mtd,index=1,format=raw,file=$dir/nand.img,snapshot=$snapshot" \
     -drive "if=sd,index=0,format=raw,file=$dir/emmc.img,snapshot=$snapshot" \
