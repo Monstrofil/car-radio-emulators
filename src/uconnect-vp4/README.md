@@ -26,7 +26,10 @@ tuner with its last station for example, save their state only then. `run -n` th
 ```
 
 QEMU runs in a sandbox made with bubblewrap (package `bubblewrap`): no network, no capabilities, limited memory, and of
-your files only the images. Name others when you start it: `CMC_FILES=/path/usb.img ./cmc-vm run`. The sockets are in a
+your files only the images. The desktop is a gap in it. An X server (also the XWayland of a Wayland desktop) lets every
+program that may open a window read the keyboard, see the other windows and send them input. PulseAudio lets one that
+may play sound also record from the microphone and load modules. If you run software in the radio that you do not trust,
+take both away: `CMC_DISPLAY=vnc CMC_AUDIO=none`. bubblewrap must be 0.8 or newer. Name other files when you start it: `CMC_FILES=/path/usb.img ./cmc-vm run`. The sockets are in a
 folder of the VM that only you can open, and a VM that already runs does not start again. `qemu.log` and `ioc.log`
 in the folder of the images start again at 16 MB, with the previous part in `*.old`.
 

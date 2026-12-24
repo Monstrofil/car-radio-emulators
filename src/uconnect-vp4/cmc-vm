@@ -16,7 +16,7 @@
 # CMC_VM       folder of the images     (emu/uconnect-vp4/vm)
 # CMC_QEMU     qemu-system-arm          (what build.sh made, else emu/uconnect-vp4/vm/native/qemu)
 # QNX_SDK, QNX_LIBS   for create: QNX SDK and 32-bit libraries for its mkqnx6fsimg
-# CMC_DISPLAY  QEMU display             (a window; without a desktop VNC on a UNIX socket, which run names)
+# CMC_DISPLAY  QEMU display             (a window; without a desktop vnc, which is on a UNIX socket that run names)
 # CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else none)
 #              e.g. pa; sdl; wav,path=radio.wav, which grows by 11 MB a minute as long as the radio runs
 # CMC_TUNERS   us or eu: tuner chips on the board (us). For a European radio make the FRAM too, see mkfram.py
@@ -27,7 +27,8 @@
 # CMC_MEMORY   memory limit             (3G; needs systemd)
 # CMC_SANDBOX  no: run QEMU without bubblewrap. Whatever takes the radio over can then do what you can
 #
-# QEMU runs in a sandbox: no network, no capabilities, and of your files only the images and CMC_FILES. In the folder
+# QEMU runs in a sandbox: no network, no capabilities, and of your files only the images and CMC_FILES. But whoever
+# may show a window or play sound can do more on your desktop, see README.md. In the folder
 # of the images are qemu.log and ioc.log, the messages of the V850. At 16 MB they start again, with the old one in *.old.
 set -e
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
@@ -111,6 +112,19 @@ while data := os.read(0, 65536):
 ' "$1" "${CMC_LOG_LIMIT:-16000000}"
 }
 
+# Files that this script was started with open would be open in the sandbox too, whatever they are
+close_inherited() {
+    local fd
+    for fd in /proc/$$/fd/*; do
+        # not the terminal, nor this script, which bash is reading
+        if [ "${fd##*/}" -gt 2 ] && ! [ "$fd" -ef "$0" ]; then fd=${fd##*/}; exec {fd}>&-; fi
+    done
+}
+
+# A user namespace of its own also for root, and none inside of it. /proc read-only: for the kernel, the user in there
+# is the one who started this, and to root it would let write its settings.
+walls=(--unshare-all --unshare-user --disable-userns --cap-drop ALL --uid 1000 --gid 1000)
+
 # cage [BWRAP ARGS] -- COMMAND. If QEMU is taken over by what it runs, it finds no network, no capabilities, nobody
 # else's files, of /etc only what the libraries read and of the environment only what is named here.
 cage() {
@@ -127,8 +141,8 @@ cage() {
     for d in bin sbin lib lib64; do
         if [ -L /$d ]; then set -- --symlink "$(readlink /$d)" /$d "$@"; else set -- --ro-bind-try /$d /$d "$@"; fi
     done
-    set -- "$bwrap" --unshare-all --die-with-parent --new-session --cap-drop ALL --uid 1000 --gid 1000 \
-        --hostname radio --clearenv --tmpfs / --ro-bind /usr /usr --proc /proc --dev /dev --tmpfs /tmp \
+    set -- "$bwrap" "${walls[@]}" --die-with-parent --new-session \
+        --hostname radio --clearenv --tmpfs / --ro-bind /usr /usr --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
         --setenv HOME /tmp --setenv PATH /usr/bin:/bin "$@"
     if [ -n "$limit" ]; then
         set -- systemd-run $limit --quiet --scope --collect -p MemoryMax="${CMC_MEMORY:-3G}" -p MemorySwapMax=0 \
@@ -165,7 +179,8 @@ check_sandbox() {       # sets bwrap and limit
     limit=
     [ "$CMC_SANDBOX" != no ] || { echo "no sandbox" >&2; return 0; }
     bwrap=${CMC_BWRAP:-$(command -v bwrap)} || { echo "missing: bwrap (package bubblewrap), see CMC_SANDBOX in $0" >&2; exit 1; }
-    "$bwrap" --unshare-all --ro-bind / / true || { echo "$bwrap does not work here, see CMC_SANDBOX in $0" >&2; exit 1; }
+    "$bwrap" "${walls[@]}" --ro-bind / / --proc /proc --remount-ro /proc true ||
+        { echo "$bwrap does not work here (it takes version 0.8), see CMC_SANDBOX in $0" >&2; exit 1; }
     for l in "$([ "$(id -u)" = 0 ] || echo --user) --slice-inherit"; do
         if systemd-run $l --quiet --scope --collect true 2>/dev/null; then limit=$l; fi
     done
@@ -186,6 +201,7 @@ create)
     ls -la "$vm"/*.img "$vm"/*.qcow2 ;;
 run)
     snap=; bind=--bind; [ "$1" = -n ] && { snap=,snapshot=on; bind=--ro-bind; shift; }
+    close_inherited
     exec 9>"$run/lock"
     flock -n 9 || { echo "the radio in $vm runs already" >&2; exit 1; }
     rm -f "$sock".*
@@ -193,9 +209,10 @@ run)
         CMC_DISPLAY=vnc=unix:$sock.vnc
         [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
     fi
+    [ "$CMC_DISPLAY" != vnc ] || CMC_DISPLAY=vnc=unix:$sock.vnc
     case $CMC_DISPLAY in
         vnc=unix:*|none|sdl*|gtk*) ;;
-        *) echo "CMC_DISPLAY=$CMC_DISPLAY: use a window, none, or vnc=unix:$sock.vnc" >&2; exit 1 ;;
+        *) echo "CMC_DISPLAY=$CMC_DISPLAY: use a window, none or vnc" >&2; exit 1 ;;
     esac
     if ! "$qemu" -M harman-cmc,help | grep -q '^ *tuners='; then
         echo "$qemu is older than hw/ here and may refuse the images: run build.sh, or set CMC_QEMU" >&2
@@ -208,11 +225,14 @@ run)
     wav=; pick_audio
     mkdir -p "$vm/tmp"          # for the changes that run -n discards
     program=$(realpath "$qemu"); tree=$(dirname "$program")
-    view=(--ro-bind "$tree" "$tree" --bind "$run/s" "$run/s" --bind "$vm/tmp" /var/tmp --setenv TMPDIR /var/tmp
+    view=(--ro-bind "$program" "$program" --bind "$run/s" "$run/s" --bind "$vm/tmp" /var/tmp --setenv TMPDIR /var/tmp
           --ro-bind "$vm/ipl.bin" "$vm/ipl.bin" ${wav:+--bind "$wav" "$wav"})
     # the whole folder: editors replace a file, and the stations can name WAV files beside it
     [ -z "$air" ] || view+=(--ro-bind "${air%/*}/" "${air%/*}/")
-    [ ! -d "$tree/../pc-bios" ] || view+=(--ro-bind "$tree/../pc-bios" "$tree/../pc-bios")
+    # QEMU's data, the keyboard maps for example: beside it if build.sh made it; then what a copy with its libraries has
+    for f in qemu-bundle pc-bios ../pc-bios keymaps lib qemu-system-arm; do
+        [ ! -e "$tree/$f" ] || view+=(--ro-bind "$tree/$f" "$tree/$f")
+    done
     for f in nand.img fram.img emmc.qcow2; do view+=($bind "$vm/$f" "$vm/$f"); done
     IFS=: read -ra files <<<"$CMC_FILES"
     for f in "${files[@]}"; do f=$(realpath -e "$f"); view+=(--bind "$f" "$f"); done
