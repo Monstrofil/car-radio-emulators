@@ -19,6 +19,7 @@
 #include "qapi/error.h"
 #include "hw/arm/fsl-imx6.h"
 #include "hw/boards.h"
+#include "hw/i2c/i2c.h"
 #include "hw/irq.h"
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
@@ -293,6 +294,7 @@ static void mazda_cmu_init(MachineState *machine)
                           qdev_get_gpio_in(unit, 0));
     qdev_connect_gpio_out(unit, 0,
                           qdev_get_gpio_in(DEVICE(&m->soc->gpio[5]), 5));
+    i2c_slave_create_simple(m->soc->i2c[0].bus, "tlv320aic310x", 0x18);
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
 }
