@@ -69,6 +69,11 @@ Each file says at its top what it covers and what in it is guessed. Accesses
 to anything else are logged and not answered with invented values:
 `run.sh --log FILE` shows them.
 
+Patch 0007 ties the private timers of the CPUs to the clock controller. With
+QEMU's fixed 100 MHz one installation stopped for good in an `umount`, waiting
+for the kernel's RCU; the next one with the patch went through. That the clock
+was wrong is measured, that it caused the stop is a conclusion.
+
 ## What is missing
 
 - Sound: SSI is not modelled, so nothing plays.
