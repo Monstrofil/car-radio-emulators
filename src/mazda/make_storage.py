@@ -184,7 +184,11 @@ class Console:
         self.log = open(os.path.join(out, "install.log"), "wb")
         self.sock, theirs = socket.socketpair()
         self.seen = b""
-        command = [qemu, "-M", "mazda-cmu", "-display", "none", "-monitor", "none"]
+        # Guest time by instructions: the kernel sets its timer to "counter + n"
+        # and does not check whether that has passed. When the host suspends the
+        # emulator in between, the timer stands still until the counter wraps.
+        command = [qemu, "-M", "mazda-cmu", "-icount", "shift=0",
+                   "-display", "none", "-monitor", "none"]
         for i, name in enumerate(("nor", "nand")):
             command += ["-drive", f"if=mtd,index={i},format=raw,file={out}/{name}.img"]
         command += ["-drive", f"if=sd,index=0,format=raw,file={out}/emmc.img"]

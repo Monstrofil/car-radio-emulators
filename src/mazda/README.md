@@ -30,6 +30,8 @@ nanosecond, about what a 1 GHz Cortex-A9 does). The service manager gives up
 on the system when a service needs more than 45 s to start, and with real time
 an emulated CPU does not make that limit. The price is that the boot takes
 longer on the wall clock than in the guest. `--realtime` switches this off.
+Then the guest can also stop for up to 24 minutes: the stock kernel programs
+its timer without a check for "too late", which a suspended emulator is.
 
 ## How the machine starts
 
