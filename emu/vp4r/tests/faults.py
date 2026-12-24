@@ -9,12 +9,14 @@ Usage: ./vp4r-vm check [NAME...]
 """
 import json
 import os
+import random
 import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -536,6 +538,36 @@ def test_timer_reset():
         equal("interrupt enable", m.read(timer + 0x2c), 0)
 
 
+def test_timer_late_interrupts():
+    """Overflows are kept for a late guest, but only while it wants them"""
+    timer, reload = 0x48032000, 0x100000000 - 1000
+    with Machine("vp4r") as m:
+        def acknowledged():
+            times = 0
+            while m.read(timer + 0x24) & 2 and times < 100:
+                m.write(timer + 0x28, 2)
+                times += 1
+            return times
+
+        def run():
+            m.write(timer + 0x40, reload)
+            m.write(timer + 0x3c, reload)
+            m.write(timer + 0x38, 3)
+            m.step(10 ** 9)
+        run()
+        equal("overflows without an interrupt", acknowledged(), 1)
+        m.write(timer + 0x38, 0)
+        m.write(timer + 0x2c, 2)
+        run()
+        assert acknowledged() > 10, "late interrupts are lost"
+        run()
+        m.write(timer + 0x38, 0)
+        equal("overflows after a stop", acknowledged(), 1)
+        run()
+        m.write(timer + 0x3c, 0)
+        equal("overflows after a new count", acknowledged(), 1)
+
+
 def test_uart_soft_reset():
     uart = 0x48020000
     with Machine("subaru-gen3") as m:
@@ -551,6 +583,35 @@ def uart4(path):
     """The four ports before it have nothing at the other end."""
     return ("-chardev", "socket,id=line,path=" + path,
             *("-serial", "null") * 3, "-serial", "chardev:line")
+
+
+def test_uart_snapshot():
+    """A snapshot with bytes in the FIFO: they go out, and the interrupt comes."""
+    uart, busy, full, spi = 0x4806e000, 0x68, 0x44, 70
+    with tempfile.TemporaryDirectory() as directory, \
+            socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(directory + "/line")
+        listener.listen(2)
+        state = "file:%s/state" % directory
+        with Machine("vp4r", *uart4(directory + "/line")) as m:
+            unread = listener.accept()[0]
+            m.write(uart + 4, 2)
+            while not m.read(uart + full) & 1:
+                m.write(uart, 0x41)
+            equal("interrupt with a full FIFO", m.interrupt(spi), 0)
+            m.qmp("migrate", uri=state)
+            wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
+                     .get("status") == "completed", 60)
+            unread.close()
+        with Machine("vp4r", *uart4(directory + "/line"), "-incoming",
+                     state) as m:
+            line = listener.accept()[0]
+            line.settimeout(5)
+            wait_for("the start", lambda: m.qmp("query-status")["return"]
+                     ["status"] not in ("inmigrate", "prelaunch"), 60)
+            equal("bytes of the FIFO", len(line.recv(65536)), 64)
+            wait_for("an empty FIFO", lambda: m.read(uart + busy) == 0)
+            wait_for("the interrupt", lambda: m.interrupt(spi))
 
 
 def test_uart_slow_reader():
@@ -590,10 +651,85 @@ def test_rh850_nobody_reads():
     spi = 0x48098000
     with Machine("vp4r") as m:
         m.write(spi + 0x12c, 3 << 14)
-        for _ in range(100):
+        for _ in range(400):
             m.commands(*("writel 0x%x 1" % (spi + 0x134),
                          "writel 0x%x 0" % (spi + 0x134)) * 100)
         assert "return" in m.qmp("query-status")
+        got = b""
+        m.rh850.settimeout(1)
+        try:
+            while True:
+                got += m.rh850.recv(65536)
+        except TimeoutError:
+            pass
+        equal("messages dropped", 0 < len(got) < 80000 and not any(got), True)
+        m.write(spi + 0x134, 1)
+        equal("the next one", m.rh850.recv(10), b"\0\0")
+
+
+def spi_frame(m, number):
+    """64 bytes each way through the EDMA; what arrived wrong, if anything"""
+    spi, out, back = 0x48098000, RAM + 0x10000, RAM + 0x20000
+
+    def receive(count):
+        data = b""
+        while len(data) < count:
+            data += m.rh850.recv(count - len(data))
+        return data
+    miso = bytes(number * 3 + i * 7 & 0xff for i in range(64))
+    mosi = bytes(number * 5 + i * 11 + 1 & 0xff for i in range(64))
+    m.store(out, miso)
+    m.store(back, bytes(64))
+    param(m, 34, 34 << 12, out, 1, 64, spi + 0x138, 1, 0)
+    param(m, 35, 1 << 20 | 35 << 12, spi + 0x13c, 1, 64, back, 0, 1)
+    m.write(EDMA + 0x1074, 1 << 3)
+    m.write(EDMA + 0x1034, 3 << 2)
+    m.write(spi + 0x134, 0)
+    m.write(spi + 0x12c, 3 << 14)
+    m.write(spi + 0x134, 1)
+    equal("armed", receive(2), b"\0\0")
+    m.rh850.sendall(struct.pack("<H", 64) + mosi)
+    time.sleep(0.002)
+    m.rh850.settimeout(0.005)
+    for _ in range(1000):
+        m.qmp("query-status")
+        m.step()
+        try:
+            size = receive(2)
+            break
+        except TimeoutError:
+            pass
+    m.rh850.settimeout(10)
+    faults = []
+    if receive(struct.unpack("<H", size)[0]) != miso:
+        faults.append("sent bytes")
+    if m.load(back, 64) != mosi:
+        faults.append("received bytes")
+    if not m.read(EDMA + 0x106c) >> 3 & 1:
+        faults.append("completion")
+    return faults
+
+
+def test_rh850_frames_on_a_busy_host():
+    """The host takes the CPU away from QEMU in the middle of frames."""
+    with Machine("vp4r") as m:
+        done = threading.Event()
+
+        def interrupt():
+            while not done.wait(random.uniform(0.0005, 0.003)):
+                m.process.send_signal(signal.SIGSTOP)
+                time.sleep(0.004)
+                m.process.send_signal(signal.SIGCONT)
+        thread = threading.Thread(target=interrupt)
+        thread.start()
+        try:
+            for number in range(800):
+                faults = spi_frame(m, number)
+                assert not faults, "frame %d: wrong %s" % (number,
+                                                           ", ".join(faults))
+        finally:
+            done.set()
+            thread.join()
 
 
 def test_gpio_soft_reset():
@@ -1149,6 +1285,34 @@ def test_ipu2_cores_signal():
         wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
 
 
+# As above, but core 0 sends nothing. The handler is at 0x40.
+M4_WAIT_PROGRAM = bytes.fromhex(
+    "1348006841f2000140f2001343ea000341f8203018b10f4a0821116062b630bf"
+    "fde700bfaff30080aff30080aff30080aff30080aff30080aff30080aff30080"
+    "41f2140177220a60034900220a807047e0ff0fe000e100e002100040")
+
+
+def test_ipu2_signal_before_release():
+    """The signal for core 1 is on when that core's reset ends."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_WAIT_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 2)
+        wait_for("core 0", lambda: m.read(memory + 0x1000) == 0x100)
+        m.commands("writew 0x55081002 1")
+        m.write(reset, 0)
+        wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
+
+
 def test_ipu2_fast_reset():
     """The reset of a core goes on and off again within a few instructions."""
     reset, mmu = 0x4ae06910, 0x55082000
@@ -1237,6 +1401,13 @@ def test_reboot_reads_boot_area():
                 "command-line": 'qemu-io sd0 "write -P 2 %d 1"' % (nvm + 0xac)})
             m.qmp("system_reset")
             wait_for("the other image", lambda: m.read(word) == 1)
+            entry = 0x400000e0
+            equal("entry", m.read(entry), 0x80100000)
+            m.qmp("human-monitor-command", **{
+                "command-line": 'qemu-io sd0 "write -P 0 %d 4096"' % areas[1]})
+            m.qmp("system_reset")
+            wait_for("no image: the CPU stays in the ROM",
+                     lambda: m.read(entry) == 0x40000100)
 
 
 def main():

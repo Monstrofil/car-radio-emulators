@@ -572,17 +572,21 @@ static void uart_receive(void *opaque, const uint8_t *buf, int size)
     uart_update(s);
 }
 
-static int uart_post_load(void *opaque, int version_id)
+/* What a snapshot has in the FIFO goes out when everything else is loaded. */
+static void uart_vm_state(void *opaque, bool running, RunState state)
 {
-    uart_transmit(opaque);
-    return 0;
+    Dra7UartState *s = opaque;
+
+    if (running && !s->watch && !fifo8_is_empty(&s->tx)) {
+        uart_transmit(s);
+        uart_update(s);
+    }
 }
 
 static const VMStateDescription uart_vmstate = {
     .name = TYPE_DRA7_UART,
     .version_id = 2,
     .minimum_version_id = 2,
-    .post_load = uart_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_FIFO8(rx, Dra7UartState),
         VMSTATE_FIFO8(tx, Dra7UartState),
@@ -607,6 +611,7 @@ static void uart_realize(DeviceState *dev, Error **errp)
 
     fifo8_create(&s->rx, UART_FIFO_SIZE);
     fifo8_create(&s->tx, UART_FIFO_SIZE);
+    qemu_add_vm_change_state_handler(uart_vm_state, s);
     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive, NULL,
                              NULL, s, NULL, true);
 }
@@ -1284,11 +1289,17 @@ static uint32_t timer_rate(Dra7TimerState *s)
 
 static uint32_t timer_count(Dra7TimerState *s)
 {
-    if (!(s->tclr & 1)) {
-        return s->count;
+    uint64_t count = s->count;
+
+    if (s->tclr & 1) {
+        count += muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
+                          timer_rate(s), NANOSECONDS_PER_SECOND);
+        if (count >> 32) {              /* timer_overflow() has yet to run */
+            count = s->tclr & 2 ? s->tldr + (count - (1ull << 32)) %
+                                  ((1ull << 32) - s->tldr) : 0;
+        }
     }
-    return s->count + muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
-                               timer_rate(s), NANOSECONDS_PER_SECOND);
+    return count;
 }
 
 static void timer_schedule(Dra7TimerState *s)
@@ -1341,8 +1352,10 @@ static void timer_overflow(void *opaque)
         int64_t missed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - start) /
                          period;
 
-        s->owed = MIN(s->owed + missed + !!(s->status & TIMER_ST_OVF),
-                      TIMER_MAX_OWED);
+        if (s->enable & TIMER_ST_OVF) {
+            s->owed = MIN(s->owed + missed + !!(s->status & TIMER_ST_OVF),
+                          TIMER_MAX_OWED);
+        }
         s->status |= TIMER_ST_OVF;
         s->count = s->tldr;
         s->epoch = start + missed * period;
@@ -1355,6 +1368,16 @@ static void timer_overflow(void *opaque)
     timer_update(s);
 }
 
+/* The overflow that is due although the main loop had no turn for it yet */
+static void timer_catch_up(Dra7TimerState *s)
+{
+    if (timer_pending(s->overflow) &&
+        timer_expired(s->overflow, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+        timer_del(s->overflow);
+        timer_overflow(s);
+    }
+}
+
 static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
 {
     Dra7TimerState *s = opaque;
@@ -1363,8 +1386,10 @@ static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
     case 0x00:
         return 0x40000100;
     case 0x24:
+        timer_catch_up(s);
         return s->status;
     case 0x28:
+        timer_catch_up(s);
         return s->status & s->enable;
     case 0x2c: case 0x30:
         return s->enable;
@@ -1409,19 +1434,30 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 0x30:
         s->enable &= ~value;
+        if (value & TIMER_ST_OVF) {
+            s->owed = 0;
+        }
         break;
     case 0x38:
+        timer_catch_up(s);
         now = timer_count(s);
         s->tclr = value;
+        if (!(value & 1)) {
+            s->owed = 0;                        /* late ones of this run */
+        }
         timer_load(s, now);
         break;
     case 0x3c:
+        timer_catch_up(s);
+        s->owed = 0;
         timer_load(s, value);
         break;
     case 0x40:
         s->tldr = value;
         break;
     case 0x44:                                  /* TTGR: reload now */
+        timer_catch_up(s);
+        s->owed = 0;
         timer_load(s, s->tldr);
         break;
     default:

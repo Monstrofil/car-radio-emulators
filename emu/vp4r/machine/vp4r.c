@@ -358,8 +358,9 @@ static void vp4r_reset(MachineState *machine, ResetType type)
         problem = "boot IFS has no QNX startup header at offset 8";
     }
     if (problem) {
-        error_report("%s: the machine stops", problem);
-        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        /* the image from before must not start in its place */
+        error_report("%s: the CPU stays in the boot ROM", problem);
+        dra7_soc_set_boot(&s->soc, 0, 0);
         return;
     }
     address_space_write(&address_space_memory, BOOT_IFS_ADDR,
