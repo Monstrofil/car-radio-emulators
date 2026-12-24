@@ -45,7 +45,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                                       snapshots; refused while this VM runs
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
 --air: the stations that the radio receives, like guest/air-us.ini (default) and
-guest/air-eu.ini; the running radio notices changes of the file
+guest/air-eu.ini; the running radio notices changes of the file, if the editor
+writes to the same file instead of replacing it
 --audio: a WAV file for each serial audio port, in the folder audio beside the logs
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
 (what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
@@ -55,8 +56,8 @@ USAGE
     exit "${1:-2}"
 }
 
-# sandbox SOURCE_TREE [BWRAP ARGS] -- COMMAND: no root and no daemon needed.
-# Only the paths bound here are visible; the network is the host's.
+# For building: sandbox SOURCE_TREE [BWRAP ARGS] -- COMMAND. No root and no
+# daemon needed. Keeps the host's files as they are; not meant for a guest.
 sandbox() {
     tree=$1; shift
     libs=$root/usr/lib/x86_64-linux-gnu
@@ -70,6 +71,35 @@ sandbox() {
         --setenv M4 "$root/usr/bin/m4" --setenv BISON_PKGDATADIR "$root/usr/share/bison" \
         --setenv PYTHONPATH "$root/usr/lib/python3/dist-packages" \
         --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
+}
+
+# For everything that a guest talks to: cage SOURCE_TREE [BWRAP ARGS] -- COMMAND.
+# If one of these programs is taken over, it finds no network (unless
+# share_net=1), no capabilities, no other user, of /etc only what the libraries
+# read, and a QEMU that it cannot change.
+cage() {
+    tree=$1; shift
+    libs=$root/usr/lib/x86_64-linux-gnu
+    for f in ld.so.cache alternatives vulkan glvnd drirc fonts localtime; do
+        set -- --ro-bind-try "/etc/$f" "/etc/$f" "$@"
+    done
+    if [ "${share_net:-}" ]; then
+        set -- --share-net --ro-bind-try /etc/resolv.conf /etc/resolv.conf "$@"
+    fi
+    set -- "$root/usr/bin/bwrap" --unshare-all --die-with-parent --new-session \
+        --cap-drop ALL --uid 1000 --gid 1000 --hostname vp4r \
+        --tmpfs / --ro-bind /usr /usr \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --dev /dev --tmpfs /tmp \
+        --ro-bind "$root" "$root" --ro-bind "$tree" /src \
+        --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
+        --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
+    # a limit for the memory of all of them together, where systemd can set it
+    if [ "$(id -u)" = 0 ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; then
+        set -- systemd-run --quiet --scope --collect -p "MemoryMax=${VP4R_VM_MEMORY:-10G}" \
+            -p MemorySwapMax=0 -p TasksMax=500 -- "$@"
+    fi
+    "$@"
 }
 
 # the process that draws, see docs/gpu-renderer.md
@@ -161,10 +191,10 @@ if [ "$command" != exec ] && [ "$command" != build ] && [ "$command" != check ];
         arg=$1; shift; n=$((n - 1))
         case "$arg" in
             --dump) dump=$1; shift; n=$((n - 1)) ;;
-            --air)                      # the folder, to see the file's changes
+            --air)
                 [ -f "$1" ] || { echo "vp4r-vm: no air file $1" >&2; exit 1; }
                 air=$(realpath "$1"); shift; n=$((n - 1))
-                set -- "$@" "--air=/air/$(basename "$air")" ;;
+                set -- "$@" --air=/air/stations.ini ;;
             *) set -- "$@" "$arg" ;;
         esac
     done
@@ -183,12 +213,17 @@ enter() {
     [ -f "$bt/.complete" ] || {
         echo "run '$0 build' first (no Bumble in $bt)" >&2; exit 1; }
     mkdir -p "$logs" "$disks" "$state/tmp"
-    sdl=
-    for word; do [ "$word" != --sdl ] || sdl=1; done
+    sdl= share_net=
+    for word; do
+        case "$word" in
+            --sdl) sdl=1; case "$DISPLAY" in :*) ;; *) share_net=1 ;; esac ;;
+            --net|--vnc|--gdb) share_net=1 ;;       # a TCP port on 127.0.0.1
+        esac
+    done
     set -- --setenv TMPDIR /disks --chdir /work -- "$@"
     if [ "$sdl" ]; then             # a window on the X display of the caller
         [ -n "$DISPLAY" ] || { echo "vp4r-vm: --sdl needs an X display" >&2; exit 1; }
-        sandbox "$source" -- qemu-system-arm -display help | grep -qx sdl || {
+        cage "$source" -- qemu-system-arm -display help | grep -qx sdl || {
             echo "vp4r-vm: this QEMU was built without SDL: install libsdl2-dev," >&2
             echo "remove $base and $source, then '$0 build'" >&2
             exit 1; }
@@ -209,12 +244,12 @@ enter() {
                 /dev/nvidia*) set -- --dev-bind /dev/nvidiactl /dev/nvidiactl "$@" ;;
             esac ;;
     esac
-    sandbox "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
+    cage "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
         --setenv VP4R_GPU_SERVER /src/build/$gpu_server \
         --setenv VP4R_GPU_CACHE "${VP4R_GPU_CACHE-/disks/gpu-pipelines}" \
         --ro-bind "$bt" /opt/bt \
         --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
-        ${air:+--ro-bind "$(dirname "$air")" /air} \
+        ${air:+--ro-bind "$air" /air/stations.ini} \
         --ro-bind "$VP4R_DUMPS/$dump/raw" /dump --bind "$disks" /disks \
         --bind "$logs" /work \
         "$@"
@@ -224,7 +259,7 @@ case "$command" in
     build) build "$@" ;;
     run) enter python3 /vm/guest/boot.py "$@" ;;
     test) enter python3 /vm/guest/boot.py --test "$@" ;;
-    check) sandbox "$source" --ro-bind "$here" /vm -- python3 /vm/tests/faults.py "$@" ;;
+    check) cage "$source" --ro-bind "$here" /vm -- python3 /vm/tests/faults.py "$@" ;;
     exec) enter "$@" ;;
     tap) enter python3 /vm/guest/tap.py "$@" ;;
     knob) enter python3 /vm/guest/knob.py "$@" ;;

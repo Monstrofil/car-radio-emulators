@@ -41,8 +41,15 @@ sees the same `/tmp` (sockets), `/work` (logs) and `/src` (QEMU source and build
 
 Everything runs directly in WSL or Linux (built on Ubuntu 22.04), without Docker and
 without root: the build tools are unpacked into `~/.cache/vp4r-vm`, and `bubblewrap`
-gives QEMU a file system that holds only what it needs, the dump read-only. The
-network is the host's, so every port a device opens must be bound to `127.0.0.1`.
+gives QEMU a file system that holds only what it needs, the dump read-only.
+Building runs in a sandbox that keeps the host's files as they are. Everything
+that a guest talks to (`run`, `test`, `check` and the rest) runs in a stricter
+one: no network, no capabilities, another user id, of `/etc` only what the
+libraries read, and QEMU itself read-only. `--net`, `--vnc`, `--gdb`, and `--sdl`
+with a display that is not local, need the host's network for a port on
+`127.0.0.1`, and then get all of it. Where systemd runs and root starts the VM, all
+its programs together get at most 10 GB of memory (`VP4R_VM_MEMORY`); there is
+no limit for the disk and no filter for system calls.
 
 ## What works
 
