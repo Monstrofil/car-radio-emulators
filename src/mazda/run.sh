@@ -11,6 +11,9 @@
 # --headless  no window (the QEMU monitor, Ctrl-A C, can take a screendump)
 # --realtime  guest time is wall time, not counted in instructions: faster, but
 #             services miss their start limits (see README.md)
+# --unit FILE the car around the CMU: vehicle bus, tuner and amplifier unit; see
+#             unit-us.ini. Without it there is no vehicle bus
+# --air FILE  what the tuner receives, see air-us.ini; needs --unit
 # --log FILE  write accesses to hardware that is not modelled to FILE
 #
 # No network port is opened.
@@ -20,11 +23,16 @@ snapshot=on
 icount='-icount shift=0'
 display=sdl
 log=
+vip=
 while [ $# -gt 0 ]; do
     case $1 in
     --persist)  snapshot=off ;;
     --headless) display=none ;;
     --realtime) icount= ;;
+    --unit|--air)
+        [ -f "${2:-}" ] || { echo "$1: no file ${2:-}" >&2; exit 2; }
+        vip="$vip -global cmu-vip.${1#--}=$(realpath "$2")"
+        shift ;;
     --log)      log=$2; shift ;;
     -h|--help)  sed -n '2,/^set/s/^# \{0,1\}//p' "$0"; exit ;;
     -*)         echo "unknown option $1" >&2; exit 2 ;;
@@ -38,10 +46,11 @@ shift
 for f in nor nand emmc; do
     [ -f "$dir/$f.img" ] || { echo "$dir/$f.img is missing" >&2; exit 1; }
 done
+case $vip in *[!A-Za-z0-9./,=_\ -]*) echo "--unit, --air: unusual characters in the path" >&2; exit 2 ;; esac
 [ -z "$log" ] || set -- -d guest_errors,unimp -D "$log" "$@"
 # UART1 is wired to the display unit inside the machine, so the first -serial
 # is not used.
-exec nice "$QEMU" -M mazda-cmu $icount -display "$display" \
+exec nice "$QEMU" -M mazda-cmu $icount -display "$display" $vip \
     -drive "if=mtd,index=0,format=raw,file=$dir/nor.img,snapshot=$snapshot" \
     -drive "if=mtd,index=1,format=raw,file=$dir/nand.img,snapshot=$snapshot" \
     -drive "if=sd,index=0,format=raw,file=$dir/emmc.img,snapshot=$snapshot" \
