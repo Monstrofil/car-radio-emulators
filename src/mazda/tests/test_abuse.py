@@ -9,13 +9,15 @@ image is made here. No network port is opened. After each abuse QEMU has to
 answer on its control socket quickly, and must not have died.
 """
 import argparse, json, os, random, shutil, socket, struct, subprocess, sys
-import tempfile, time
+import tempfile, time, zlib
 
 RAM, RAM_END = 0x10000000, 0x50000000
 GC3D, GC2D, VG = 0x00130000, 0x00134000, 0x02204000
 APBH, GPMI, CAAM, SDMA = 0x00110000, 0x00112000, 0x02100000, 0x020ec000
 VPU, IPU, USDHC3, ECSPI2, UART1 = (0x02040000, 0x02600000, 0x02198000,
                                    0x0200c000, 0x02020000)
+SSI1, AUDMUX, I2C1, CCM, UART4 = (0x02028000, 0x021d8000, 0x021a0000,
+                                  0x020c4000, 0x021f0000)
 SLOW = 2.0              # seconds that QEMU may keep its main lock, at most
 
 
@@ -563,6 +565,146 @@ def t_ipu_formats(vm):
     assert 0 < vm.logged('ipu: pixel format') <= 256
 
 
+# ---- sound
+
+# mcu_2_ssish is known by its checksum; this has the same and does nothing
+SCRIPT = bytes(174) + bytes.fromhex('837780ad')
+
+
+def codec(vm, *pairs):
+    """Registers of the codec, over I2C1."""
+    for reg, value in pairs:
+        vm.cmd(f'writew {I2C1 + 8:#x} 0x80')
+        vm.cmd(f'writew {I2C1 + 8:#x} 0xb0')
+        for b in 0x18 << 1, reg, value:
+            vm.cmd(f'writew {I2C1 + 16:#x} {b:#x}')
+        vm.cmd(f'writew {I2C1 + 8:#x} 0x80')
+
+
+def sound_on(vm, per=SSI1, burst=12, ccb=RAM, script=SCRIPT):
+    """48 kHz from a master clock of 12 MHz, SSI1 at port 4, channel 1."""
+    assert zlib.crc32(SCRIPT) == 0x12d9162a
+    vm.w(CCM + 0x60, 1 << 24 | 1 << 21 | 14 << 16)
+    vm.w(AUDMUX, 0x9cc00800)
+    vm.w(SSI1 + 0x2c, 0x00460046)
+    vm.w(SSI1 + 0x1c, 0x38d)
+    vm.w(SSI1 + 0x24, 0xe000)
+    c = RAM + 0x1000
+    vm.put(c + 0x100, script)
+    context = [6242, 0, 0x40, 0, 0, 0, 0, 0, per, burst] + [0] * 22
+    vm.words(c + 0x200, *context)
+    vm.words(c, 89 | 0x04010000, c + 0x100, 6242,
+             32 | 0x01030000, c + 0x200, 0x820)
+    vm.words(RAM, c, c)
+    vm.w(SDMA, RAM)
+    vm.w(SDMA + 0x14, 3)
+    vm.w(SDMA + 0xc, 1)
+    vm.w(SDMA + 4, 1)
+    vm.w(SDMA + 0x104, 3)
+    vm.w(SDMA + 0x200 + 4 * 38, 2)
+    codec(vm, (2, 0), (3, 0x81), (4, 8 << 2), (5, 30), (6, 0), (11, 1),
+          (102, 2), (7, 0x0a), (8, 0xc0), (43, 0), (44, 0), (37, 0xc0))
+    vm.w(SDMA, ccb)
+
+
+def sound_go(vm):
+    vm.w(SDMA + 0xc, 2)
+    vm.w(SSI1 + 0x10, 0x15b)
+    vm.w(SSI1 + 0x18, 1 << 20)
+
+
+def buffers(vm, *bds):
+    at = RAM + 0x2000
+    vm.words(at, *(x for b in bds for x in (*b, 0)))
+    vm.words(RAM + 16, at, at)
+
+
+def t_sound_works(vm):
+    """What is in the buffers is what the codec plays, sample by sample."""
+    rnd = random.Random(4)
+    data = [rnd.randbytes(n) for n in (0x1800, 0x1800, 0x604)]
+    sound_on(vm)
+    for i, d in enumerate(data):
+        vm.put(RAM + 0x10000 * (i + 1), d)
+    buffers(vm, *((len(d) | (0x0f if i == 2 else 0x0d) << 16 | 2 << 24,
+                   RAM + 0x10000 * (i + 1)) for i, d in enumerate(data)))
+    sound_go(vm)
+    vm.run(1, 90)
+    assert vm.r(SDMA + 4) & 2, 'no interrupt'
+    assert not vm.r(SDMA + 8) & 2, 'the channel ran past the last buffer'
+    codec(vm, (37, 0))                  # DAC off: the clock stops
+    with open(vm.wav, 'rb') as f:
+        got = f.read()[44:]
+    assert got[:len(b''.join(data))] == b''.join(data), 'not the same sound'
+    assert not any(got[len(b''.join(data)):])
+
+
+t_sound_works.wav = True
+
+
+def t_sound_descriptors(vm):
+    """Empty buffers, a ring of them, no memory, a burst of 0 or 4 GiB."""
+    empty = (0x0f << 16 | 2 << 24, RAM + 0x10000)
+    full = (0xfffc | 0x0f << 16 | 2 << 24, RAM + 0x10000)
+    for burst in 0, 1, 3, 12, 0xffffffff:
+        for bds in ((empty,), ((0x0d << 16, 0),) * 100, (full,),
+                    ((0xffff | 0x0f << 16 | 2 << 24, RAM_END - 2),),
+                    ((0x1801 | 0x0f << 16 | 1 << 24, 0),),
+                    ((0x1801 | 0x0f << 16, 0xfffffff0),)):
+            sound_on(vm, burst=burst)
+            buffers(vm, *bds)
+            sound_go(vm)
+            vm.run(1, 5)
+            vm.w(SDMA + 8, 2)
+            assert not vm.r(SDMA + 8) & 2
+    for ccb in 0, SDMA, 0xfffffff0, RAM_END - 16:
+        sound_on(vm, ccb=ccb)
+        sound_go(vm)
+        vm.run(1, 5)
+
+
+def t_sound_peripheral(vm):
+    """The channel writes to a register of the SDMA, of the codec's bus, to
+    RAM: only the shared peripherals can be reached."""
+    before = vm.get(RAM + 0x20000, 64)
+    vm.put(RAM + 0x10000, bytes([255]) * 4096)
+    for per in SDMA + 12, I2C1 + 8, RAM + 0x20000, 0x0203fffe, 0xfffffffc:
+        sound_on(vm, per=per)
+        buffers(vm, (0x1000 | 0x0f << 16 | 2 << 24, RAM + 0x10000))
+        sound_go(vm)
+        vm.run(1, 5)
+        assert vm.logged('is no shared peripheral')
+        vm.w(SDMA + 0x24, 1)
+    assert vm.get(RAM + 0x20000, 64) == before
+
+
+def t_sound_unknown_script(vm):
+    sound_on(vm, script=bytes(178))
+    buffers(vm, (0x1800 | 0x0f << 16 | 2 << 24, RAM + 0x10000))
+    sound_go(vm)
+    vm.run()
+    assert vm.logged('that is not modelled')
+    assert vm.r(RAM + 0x2000) >> 16 & 1, 'a buffer was taken'
+
+
+def t_codec_clocks(vm):
+    """Every divider at its end, changed while the clock runs."""
+    rnd = random.Random(5)
+    sound_on(vm)
+    buffers(vm, (0xfffc | 0x0f << 16 | 2 << 24, RAM + 0x10000))
+    sound_go(vm)
+    for i in range(300):
+        codec(vm, (rnd.choice((2, 3, 4, 5, 6, 7, 11, 101, 102)),
+                   rnd.choice((0, 1, 0x80, 0x81, 0xff, rnd.randrange(256)))),
+              (8, 0xc0), (37, 0xc0))
+        vm.run(1, 1)
+    vm.w(CCM + 0x60, 0)
+    vm.run(1, 3)
+
+
+t_codec_clocks.wav = True
+
+
 # ---- the links to other processors
 
 def spi_bytes(vm, data):
@@ -599,6 +741,29 @@ def t_display_messages(vm):
                 rnd.randbytes(257)):
             vm.w(UART1 + 0x40, b)
     vm.run(10)
+
+
+def t_bluetooth_packets(vm):
+    """Commands of every length, none of the answers collected."""
+    rnd = random.Random(6)
+    vm.w(UART4 + 0x80, 1)
+    vm.w(UART4 + 0x84, 0x6007)
+
+    def send(data):
+        for b in data:
+            vm.w(UART4 + 0x40, b)
+    for op in 0x0c14, 0x1002, 0x0401, 0x0405, 0xfc06, 0x0c13, 0x0c18, 0x2002:
+        for n in 0, 1, 5, 255:
+            send(struct.pack('<BHB', 1, op, n) + rnd.randbytes(n))
+    for i in range(100):
+        send(struct.pack('<BHB', 1, rnd.randrange(65536), i % 7) + bytes(i % 7))
+    for i in range(20):
+        send(struct.pack('<BHB', 1, 0x0c14, 0))
+    send(struct.pack('<BHH', 2, 1, 700) + bytes(700))
+    send(bytes([3, 1, 0, 255]) + bytes(255) + bytes([0x30, 0x32, 0x99]))
+    vm.run(2000, 10)
+    assert vm.logged('not collected')
+    assert vm.logged('bluetooth: command') <= 64
 
 
 def sd_command(vm, n, arg, kind=0x1a):
@@ -717,7 +882,11 @@ def main():
             image.truncate(4 << 30)
             extra = ['-drive', f'if=sd,format=raw,file={image.name},'
                      'snapshot=on']
+        if hasattr(test, 'wav'):
+            wav = tempfile.NamedTemporaryFile(dir=opts.work)
+            extra += ['-global', f'tlv320aic310x.capture={wav.name}']
         vm = VM(opts, *extra)
+        vm.wav = wav.name if hasattr(test, 'wav') else None
         t, why = time.monotonic(), ''
         try:
             test(vm)
@@ -730,8 +899,9 @@ def main():
             why = 'no answer in 120 s'
         except AssertionError as e:
             why = str(e) or 'line %d' % e.__traceback__.tb_next.tb_lineno
+        finally:
+            err = vm.end()              # also after an error in the test
         t = time.monotonic() - t
-        err = vm.end()
         if not why and ('ERROR: Addr' in err or 'runtime error' in err):
             why = 'sanitizer'
         print(f'{"FAIL" if why else "ok":4} {name} ({t:.1f} s) {why}')
