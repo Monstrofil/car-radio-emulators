@@ -8,7 +8,7 @@
  *   -drive if=sd,index=0             eMMC (MMC2); index=1 is a card on MMC1
  *   -serial                          1st: UART3 (console), then UART1, UART2, UART4
  *   -chardev ...,id=ioc              messages of the V850 companion controller, see cmc_ioc.c
- *   -M ...,audiodev=ID                sound of McBSP2 (the amplifier path); without it none
+ *   -M ...,audiodev=ID                sound behind the audio DSP, see adau144x.c; without it none
  *   -M ...,tuners=us|eu               the tuner chips on the board: Si4761 + Si4769 (default), or
  *                                     2 x Si4766 (phase diversity) + Si4769
  *   -global si476x.air=FILE           the stations they receive, see air-us.ini; without it only noise
@@ -154,7 +154,7 @@ static void cmc_init(MachineState *m)
     };
     MemoryRegion *sys = get_system_memory();
     MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1);
-    DeviceState *prcm, *sdma, *gpmc, *d, *mmc[3], *i2c[3], *spi[4], *gpio[6];
+    DeviceState *prcm, *sdma, *gpmc, *d, *dsp, *mcbsp2 = NULL, *mmc[3], *i2c[3], *spi[4], *gpio[6];
     BlockBackend *blk;
     DriveInfo *di;
     Object *cpu;
@@ -219,8 +219,8 @@ static void cmc_init(MachineState *m)
     }
     for (i = 0; i < ARRAY_SIZE(spis); i++) {
         d = spi[i] = qdev_new(TYPE_OMAP3_MCSPI);
-        /* SPI3: the V850 on chip select 0. The Sigma audio DSP on 1 (audioCtrlSvc) has no model */
-        qdev_prop_set_uint32(d, "devices", i == 2 ? 1 : 0);
+        /* SPI3: the V850 on chip select 0, the audio DSP on 1 */
+        qdev_prop_set_uint32(d, "devices", i == 2 ? 3 : 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, spis[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(spis[i].irq));
@@ -235,8 +235,8 @@ static void cmc_init(MachineState *m)
         d = qdev_new(TYPE_OMAP3_MCBSP);
         object_property_add_child(OBJECT(m), name, OBJECT(d));
         qdev_prop_set_uint32(d, "fifo-words", mcbsps[i].fifo);
-        if (mcbsps[i].n == 2 && m->audiodev) {
-            qdev_prop_set_string(d, "audiodev", m->audiodev);
+        if (mcbsps[i].n == 2) {
+            mcbsp2 = d;
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, mcbsps[i].base);
@@ -250,8 +250,27 @@ static void cmc_init(MachineState *m)
         qdev_prop_set_chr(d, "chardev", qemu_chr_find("ioc"));
     }
     ssi_realize_and_unref(d, (SSIBus *)qdev_get_child_bus(spi[2], "spi"), &error_fatal);
+    qdev_connect_gpio_out_named(spi[2], "cs", 0, qdev_get_gpio_in_named(d, SSI_GPIO_CS, 0));
     qdev_connect_gpio_out_named(d, "req", 0, qdev_get_gpio_in(gpio[3], 11));    /* GPIO 107 */
     qdev_connect_gpio_out_named(d, "ack", 0, qdev_get_gpio_in(gpio[5], 3));     /* GPIO 163 */
+
+    /*
+     * Audio DSP. Reset is GPIO 92, its request GPIO 41 (audioCtrlSvc). The driver enables MP0 and MP1 as outputs,
+     * and the program it loads drives MP0. Serial input 1 is the slave that takes McBSP2's eight slots, serial
+     * input 2 the stereo I2S that the mixer calls TUN. Inputs 0, 3 and 4 (AUX and others, satellite radio) have no
+     * source here.
+     */
+    d = dsp = qdev_new(TYPE_ADAU144X);
+    object_property_add_child(OBJECT(m), "dsp", OBJECT(d));
+    qdev_prop_set_uint8(d, "cs", 1);
+    if (m->audiodev) {
+        qdev_prop_set_string(d, "audiodev", m->audiodev);
+    }
+    ssi_realize_and_unref(d, (SSIBus *)qdev_get_child_bus(spi[2], "spi"), &error_fatal);
+    qdev_connect_gpio_out_named(spi[2], "cs", 1, qdev_get_gpio_in_named(d, SSI_GPIO_CS, 0));
+    qdev_connect_gpio_out(gpio[2], 28, qdev_get_gpio_in_named(d, "reset", 0));
+    qdev_connect_gpio_out_named(d, "mp", 0, qdev_get_gpio_in(gpio[1], 9));      /* GPIO 41 */
+    omap3_mcbsp_set_peer(mcbsp2, adau144x_push, d);
 
     for (i = 0; i < ARRAY_SIZE(mmcs); i++) {
         mmc[i] = qdev_new(TYPE_OMAP3_HSMMC);
@@ -297,6 +316,9 @@ static void cmc_init(MachineState *m)
             i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[0], "i2c")),
                                         &error_fatal);
             tuner_reset[n_tuners++] = qdev_get_gpio_in_named(d, "reset", 0);
+            if (chips[i].addr == 0x62) {
+                adau144x_set_source(dsp, 2, si476x_i2s, d);
+            }
         }
     }
     qdev_connect_gpio_out(gpio[2], 27, qemu_allocate_irq(tuners_reset, NULL, 0));

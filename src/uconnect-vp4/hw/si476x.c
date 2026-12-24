@@ -14,9 +14,13 @@
  *
  * The air is a text file (see air-us.ini), read again when it changes. Nothing here receives real radio.
  *
- * The chip's sound leaves on its I2S pins. On this board they lead to parts that have no model (the audio DSP; in
- * a US unit the HD Radio processor too). The property i2s-dump writes what the pins carry to PREFIX-62.wav (one
- * file a chip), for measurements.
+ * The chip's sound leaves on its I2S pins, as a slave to the clock of the audio DSP. dev-tuner uses one of two sets:
+ *   - DCLK, DFS, DOUT = output (European chips);
+ *   - ICON and INTB as clocks, ICOP = 14 as data, while DOUT and XOUT are the digital sound of the HD Radio processor
+ *     and its switch, which the chip combines (US main chip). Linux documents all of these but the 14 for ICOP;
+ *     that it is the data output follows from the other pins. The HD Radio processor has no model, so its
+ *     switch stays on the analogue station.
+ * The property i2s-dump writes what the pins carry to PREFIX-62.wav, for measurements.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -44,7 +48,7 @@ enum {
 
 enum { ST_CTS = 0x80, ST_ERR = 0x40, ST_STC = 0x01 };
 enum { ERR_COMMAND = 0x10, ERR_ARG1 = 0x11, ERR_ARG2 = 0x12, ERR_BUSY = 0x18 };
-enum { P_REF_CLK = 0x0100, P_DEEMPHASIS = 0x0302, P_MAX_TUNE_ERROR = 0x2000, P_SNR = 0x2003, P_RSSI = 0x2004,
+enum { P_REF_CLK = 0x0100, P_I2S_RATE = 0x0202, P_DEEMPHASIS = 0x0302, P_MAX_TUNE_ERROR = 0x2000, P_SNR = 0x2003, P_RSSI = 0x2004,
        P_RDS_CONFIG = 0x4002 };
 
 /* What the chip runs; the first four are the FUNC argument of POWER_UP */
@@ -59,7 +63,6 @@ static const char *const func_name[] = { "bootloader", "FM", "AM", "WB", "off", 
 #define FIFO_GROUPS     20
 #define SYNC_GROUPS     2                       /* groups heard before the decoder is in step [assumed] */
 #define PCM_RATE        48000
-#define DUMP_NS         (20 * SCALE_MS)
 
 typedef struct Station {
     char *name, *audio;
@@ -104,10 +107,10 @@ struct Si476x {
     time_t air_mtime;
     int64_t air_checked;
 
-    QEMUTimer *dump_timer;
     FILE *dump_file;
     uint32_t dump_frames;
-    int64_t dump_t;
+    uint64_t i2s_frame;
+    uint32_t i2s_noise;
     double x1[2], y1[2];
 };
 
@@ -238,7 +241,7 @@ static void air_load(Si476x *s)
             t->af[t->n_af++] = lrint((af[i] - 87.5) * 10);
         }
         t->audio = g_key_file_get_string(k, *g, "audio", NULL);
-        if (t->audio && s->dump) {
+        if (t->audio) {
             station_audio(t, s->air);
         }
     }
@@ -740,50 +743,62 @@ static void dump_header(Si476x *s)
     fseek(s->dump_file, 0, SEEK_END);
 }
 
+static bool i2s_on(const Si476x *s)
+{
+    const uint8_t *dig = s->pins[0], *link = s->pins[IC_LINK_PIN_CFG - DIG_AUDIO_PIN_CFG];
+    const uint8_t *intb = s->pins[INTB_PIN_CFG - DIG_AUDIO_PIN_CFG];
+
+    return s->prop[P_I2S_RATE] == PCM_RATE &&
+           ((dig[0] == 10 && dig[1] == 10 && dig[2] == 12) || (link[2] == 10 && link[3] == 14 && intb[0] == 10));
+}
+
 /*
  * Pre-emphasis of the station and de-emphasis of the chip in one first order section,
  * (1 + s*tx) / (1 + s*rx), by the bilinear transform: exact unity if both agree, and 0.1 dB from the
  * analogue curve at 10 kHz if not.
  */
-static void dump_timer(void *opaque)
+void si476x_i2s(void *opaque, int32_t (*out)[24], int first, int frames)
 {
     Si476x *s = opaque;
-    uint64_t from = muldiv64(s->dump_t, PCM_RATE, NANOSECONDS_PER_SECOND), to;
     double level, tx, rx, k = 2.0 * PCM_RATE;
     const Station *t;
-    uint32_t noise = from;
 
+    if (!i2s_on(s)) {
+        return;
+    }
     settle(s);
-    s->dump_t = now_ns();
-    to = muldiv64(s->dump_t, PCM_RATE, NANOSECONDS_PER_SECOND);
     t = s->func == F_FM || s->func == F_AM ? heard(s, 0, &level) : NULL;
     t = heard_snr(s, t) ? t : NULL;
     tx = t ? t->pre_us * 1e-6 * k : 0;
     rx = s->func == F_FM ? (s->prop[P_DEEMPHASIS] & 1 ? 50e-6 : 75e-6) * k : 0;
-    for (uint64_t f = from; f < to; f++) {
-        int16_t out[2];
+    for (int n = 0; n < frames; n++, s->i2s_frame++) {
+        int16_t cut[2];
         for (int c = 0; c < 2; c++) {
             double x = 0, y;
             if (t && t->pcm && t->frames) {
-                double at = (double)f * t->rate / PCM_RATE;
+                double at = (double)s->i2s_frame * t->rate / PCM_RATE;
                 uint64_t i = at;
                 double a = t->pcm[2 * (i % t->frames) + c], b = t->pcm[2 * ((i + 1) % t->frames) + c];
                 x = a + (b - a) * (at - i);
             } else if (s->tuned && !t) {
-                noise = noise * 1664525u + 1013904223u;
-                x = (int16_t)(noise >> 16) / 16;
+                s->i2s_noise = s->i2s_noise * 1664525u + 1013904223u;
+                x = (int16_t)(s->i2s_noise >> 16) / 16;
             }
             y = ((1 + tx) * x + (1 - tx) * s->x1[c] - (1 - rx) * s->y1[c]) / (1 + rx);
             s->x1[c] = x;
             s->y1[c] = y;
-            out[c] = cpu_to_le16((int16_t)CLAMP(lrint(y), INT16_MIN, INT16_MAX));
+            out[n][first + c] = CLAMP(lrint(y * 256), -0x800000, 0x7fffff);
+            cut[c] = cpu_to_le16(out[n][first + c] >> 8);
         }
-        fwrite(out, 4, 1, s->dump_file);
+        if (s->dump_file) {
+            fwrite(cut, 4, 1, s->dump_file);
+        }
     }
-    s->dump_frames += to - from;
-    dump_header(s);
-    fflush(s->dump_file);
-    timer_mod(s->dump_timer, s->dump_t + DUMP_NS);
+    if (s->dump_file) {
+        s->dump_frames += frames;
+        dump_header(s);
+        fflush(s->dump_file);
+    }
 }
 
 /* ---------------------------------------------------------------- device */
@@ -807,8 +822,6 @@ static void si_realize(DeviceState *dev, Error **errp)
             return;
         }
         dump_header(s);
-        s->dump_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dump_timer, s);
-        timer_mod(s->dump_timer, DUMP_NS);
     }
 }
 

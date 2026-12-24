@@ -1,7 +1,7 @@
 /*
  * OMAP3730 McBSP serial ports: registers, FIFOs, DMA requests and interrupt as the QNX drivers
  * deva-ctrl-omap35xx-dsp/-bt use them. Words leave the transmit FIFO at the programmed frame
- * rate; a port with an audiodev plays them as stereo. The receiver delivers silence.
+ * rate; a port with a peer (McBSP2: the audio DSP) hands it each frame. The receiver delivers silence.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -11,8 +11,6 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qemu/host-utils.h"
-#include "qapi/error.h"
-#include "audio/audio.h"
 #include "hw/qdev-properties.h"
 #include "omap3.h"
 
@@ -26,8 +24,6 @@
  * would write behind the reader for the rest of the track. Its fragments last 8 periods.
  */
 #define MCBSP_MAX_LAG   2
-#define RING_FRAMES     16384
-#define PREFILL_MS      40                      /* absorbs the jitter of a busy host */
 
 enum {
     DRR = 0x00, DXR = 0x08, SPCR2 = 0x10, SPCR1 = 0x14, RCR2 = 0x18, RCR1 = 0x1c,
@@ -76,12 +72,9 @@ struct Omap3Mcbsp {
     int64_t tx_t, rx_t;                         /* time up to which frames were moved */
     uint64_t frames, underruns, late;
 
-    QEMUSoundCard card;
-    SWVoiceOut *voice;
-    int voice_rate;
-    bool playing, primed;
-    int16_t ring[RING_FRAMES][2];
-    uint32_t head, tail;                        /* free running */
+    Omap3McbspPeer *peer;
+    void *peer_opaque;
+    bool layout_reported;
 };
 
 #define R(s, off) ((s)->regs[(off) / 4])
@@ -109,88 +102,36 @@ static uint32_t mcbsp_tx_words(const Omap3Mcbsp *s)
     return mcbsp_words(R(s, MCR2) & 3, R(s, XCERA), R(s, XCERB), R(s, XCR1), R(s, XCR2));
 }
 
-/* --------------------------------------------------------------- host side */
-
-static void mcbsp_audio_cb(void *opaque, int avail)
-{
-    Omap3Mcbsp *s = opaque;
-
-    if (!s->primed) {
-        if (s->tx_on && s->head - s->tail < s->voice_rate * PREFILL_MS / 1000) {
-            return;
-        }
-        s->primed = true;
-    }
-    while (avail >= 4 && s->head != s->tail) {
-        uint32_t i = s->tail % RING_FRAMES;
-        uint32_t n = MIN(MIN(s->head - s->tail, RING_FRAMES - i), avail / 4);
-        size_t done = AUD_write(s->voice, s->ring[i], n * 4);
-        if (!done) {
-            return;
-        }
-        s->tail += done / 4;
-        avail -= done;
-    }
-    if (s->head == s->tail) {
-        s->primed = false;
-        if (!s->tx_on) {
-            s->playing = false;
-            AUD_set_active_out(s->voice, 0);
-        }
-    }
-}
-
-static void mcbsp_voice_start(Omap3Mcbsp *s)
-{
-    int rate = mcbsp_rate(s);
-
-    if (!s->card.name) {
-        return;
-    }
-    if (!s->voice || rate != s->voice_rate) {
-        struct audsettings as = { .freq = rate, .nchannels = 2, .fmt = AUDIO_FORMAT_S16 };
-        s->voice_rate = rate;
-        s->head = s->tail = 0;
-        s->playing = false;                     /* a reopened voice starts switched off */
-        s->voice = AUD_open_out(&s->card, s->voice, "cmc.mcbsp", s, mcbsp_audio_cb, &as);
-    }
-    if (s->voice && !s->playing) {
-        s->playing = true;
-        s->primed = false;
-        AUD_set_active_out(s->voice, 1);
-    }
-}
-
 /*
- * One frame to the stereo ring. Voices 0 and 1 are the media pair (that is all the media engine
- * fills). Voice 3 is the mono prompt channel (wavePrompter's "monoMatrix": [8]), voice 2 is not
- * identified; the DSP behind the port mixes them in, so both go to both sides. io-audio copies
- * the pair to voices 2 and 3 for clients that choose no voices: such copies are left out.
+ * One frame as the peer sees it on the wire: eight slots of 32 bits, 24 of them used. The n-th word of the DMA
+ * belongs to the n-th enabled channel, and a channel is as wide as the word.
  */
-static void mcbsp_output(Omap3Mcbsp *s, const uint32_t *w, uint32_t words)
+static void mcbsp_send(Omap3Mcbsp *s, const uint32_t *w, uint32_t words)
 {
     static const uint8_t bits_of[8] = { 8, 12, 16, 20, 24, 32, 16, 16 };
     int bits = bits_of[extract32(R(s, XCR1), 5, 3)];
-    int32_t v[4] = { 0 }, l, r, aux = 0;
+    uint32_t enabled = R(s, MCR2) & 3 ? (R(s, XCERA) & 0xffff) | R(s, XCERB) << 16 : ~0u;
+    int32_t slot[8] = { 0 };
 
-    for (uint32_t i = 0; i < MIN(words, 4); i++) {
-        int32_t x = sextract32(w[i], 0, bits);
-        v[i] = bits > 16 ? x >> (bits - 16) : x * (1 << (16 - bits));
+    for (uint32_t i = 0; i < words && enabled; i++) {
+        int bit = ctz32(enabled) * bits;
+        enabled &= enabled - 1;
+        if (bit % 32 == 0 && bit / 32 < 8) {
+            int32_t x = sextract32(w[i], 0, bits);
+            slot[bit / 32] = bits > 24 ? x >> (bits - 24) : x * (1 << (24 - bits));
+        } else if (!s->layout_reported) {
+            s->layout_reported = true;
+            qemu_log("omap3-mcbsp %08x: a word of %d bits at bit %d of the frame does not start a slot of the "
+                     "peer, dropped\n", (unsigned)s->mmio.addr, bits, bit);
+        }
     }
-    if (words == 1) {
-        v[1] = v[0];
-    }
-    if (v[2] != v[0] || v[3] != v[1]) {
-        aux = v[2] + v[3];
-    }
-    l = v[0] + aux;
-    r = v[1] + aux;
-    if (s->head - s->tail == RING_FRAMES) {
-        s->tail++;                              /* host clock slower than the guest's */
-    }
-    s->ring[s->head % RING_FRAMES][0] = CLAMP(l, INT16_MIN, INT16_MAX);
-    s->ring[s->head % RING_FRAMES][1] = CLAMP(r, INT16_MIN, INT16_MAX);
-    s->head++;
+    s->peer(s->peer_opaque, slot);
+}
+
+void omap3_mcbsp_set_peer(DeviceState *d, Omap3McbspPeer *fn, void *opaque)
+{
+    OMAP3_MCBSP(d)->peer = fn;
+    OMAP3_MCBSP(d)->peer_opaque = opaque;
 }
 
 /* -------------------------------------------------------------- guest side */
@@ -254,8 +195,8 @@ static void mcbsp_run(Omap3Mcbsp *s)
                 s->underruns++;
                 R(s, IRQSTATUS) |= IRQ_XUNDFL;
             }
-            if (s->card.name) {
-                mcbsp_output(s, w, words);
+            if (s->peer) {
+                mcbsp_send(s, w, words);
             }
         }
     }
@@ -302,11 +243,6 @@ static void mcbsp_update(Omap3Mcbsp *s)
     if (tx != s->tx_on) {
         s->tx_on = tx;
         s->tx_t = now;
-        if (tx) {
-            mcbsp_voice_start(s);
-        }
-    } else if (tx && s->voice && mcbsp_rate(s) != s->voice_rate) {
-        mcbsp_voice_start(s);
     }
     if (rx != s->rx_on) {
         s->rx_on = rx;
@@ -441,14 +377,9 @@ static void mcbsp_realize(DeviceState *dev, Error **errp)
 
     s->fifo_words = CLAMP(s->fifo_words, 1, MCBSP_MAX_FIFO);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcbsp_timer, s);
-    /* without audiodev= no sound card: never fall back to the host's default output */
-    if (s->card.state && !AUD_register_card("cmc.mcbsp", &s->card, errp)) {
-        return;
-    }
 }
 
 static const Property mcbsp_props[] = {
-    DEFINE_AUDIO_PROPERTIES(Omap3Mcbsp, card),
     DEFINE_PROP_UINT32("fifo-words", Omap3Mcbsp, fifo_words, 128),
 };
 

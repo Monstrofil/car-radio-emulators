@@ -329,7 +329,7 @@ static void ioc_class_init(ObjectClass *oc, void *data)
     SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(oc);
     k->realize = ioc_realize;
     k->transfer = ioc_transfer;
-    k->cs_polarity = SSI_CS_NONE;
+    k->cs_polarity = SSI_CS_LOW;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), ioc_reset);
     device_class_set_props(DEVICE_CLASS(oc), ioc_props);
 }

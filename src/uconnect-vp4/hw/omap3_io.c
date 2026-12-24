@@ -992,8 +992,14 @@ static void spi_shift(Omap3Mcspi *s, int n, uint32_t v)
         qemu_log("omap3-mcspi %08x: no model of the device on chip select %d, writes are dropped "
                  "and reads give 0 (real values unknown)\n", (unsigned)s->mmio.addr, n);
     }
+    if (!(c->conf & (1 << 20))) {               /* chip select by the controller, for each word */
+        qemu_set_irq(s->cs[n], 0);
+    }
     for (int left = QEMU_ALIGN_UP(bits, 8); left > 0; left -= 8) {
         r = (r << 8) | (present ? ssi_transfer(s->bus, (v >> (left - 8)) & 0xff) & 0xff : 0);
+    }
+    if (!(c->conf & (1 << 20))) {
+        qemu_set_irq(s->cs[n], 1);
     }
     if (extract32(c->conf, 12, 2) != 2) {
         if (c->n < 64) {

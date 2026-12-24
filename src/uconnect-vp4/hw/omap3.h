@@ -29,12 +29,23 @@
 #define TYPE_OMAP3_USB    "omap3-usb"
 #define TYPE_OMAP3_SGX    "omap3-sgx"
 #define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
+/* Who gets the frames a serial port sends: eight slots of 24 bits */
+typedef void Omap3McbspPeer(void *opaque, const int32_t slots[8]);
+void omap3_mcbsp_set_peer(DeviceState *mcbsp, Omap3McbspPeer *fn, void *opaque);
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
 
 /* Silicon Labs AM/FM tuner */
 #define TYPE_SI476X "si476x"
+/* Samples of the I2S output, asked for by whoever drives its clock (48 kHz): channels "first" and "first" + 1 */
+void si476x_i2s(void *opaque, int32_t (*out)[24], int first, int frames);
+
+/* Analog Devices audio DSP on SPI3 */
+#define TYPE_ADAU144X "adau144x"
+typedef void Adau144xSource(void *opaque, int32_t (*in)[24], int first, int frames);
+void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *opaque);
+void adau144x_push(void *dsp, const int32_t slots[8]);     /* serial input 1 */
 
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"
