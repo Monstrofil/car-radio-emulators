@@ -21,7 +21,7 @@ boot_params:                            @ filled in by the machine
     .word   0                           @ ROM message
     .word   0                           @ boot device descriptor
     .byte   0, 0, 0, 0                  @ boot device, reset reason, CH flags
-    .word   0                           @ entry point of the loader
+    .word   0                           @ entry point of the loader, 0: none
 
 reset:
     ldr     r0, =monitor_vectors
@@ -52,6 +52,9 @@ reset:
 primary:
     ldr     r0, =boot_params
     ldr     r1, [r0, #12]
+    cmp     r1, #0
+1:  wfieq
+    beq     1b
     bx      r1
 
 secondary:

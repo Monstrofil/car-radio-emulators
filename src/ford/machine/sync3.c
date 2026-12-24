@@ -64,6 +64,7 @@ struct Sync3MachineState {
     DeviceState *regs;
     Chardev *vmcu, *bluetooth;
     uint32_t reset_cause;               /* 0: not the guest's wish */
+    bool started;                       /* it found its first loader once */
     uint8_t variant, revision;
     char *vehicle, *audio_capture;
 };
@@ -133,7 +134,8 @@ static DeviceState *sync3_create(const char *type, hwaddr base, qemu_irq irq)
 /*
  * The ROM's raw eMMC boot: at sector 0, 0x100, 0x200 or 0x300 there is a
  * configuration header (CHSETTINGS), and one sector later the GP header (size,
- * load address) with the image behind it.
+ * load address) with the image behind it. Without any the ROM looks for other
+ * boot devices, which there are none of here: the entry 0 keeps it waiting.
  */
 static void sync3_load_mlo(Sync3MachineState *s, uint32_t reset_cause)
 {
@@ -165,10 +167,17 @@ static void sync3_load_mlo(Sync3MachineState *s, uint32_t reset_cause)
         stl_le_p(params + PARAMS_ENTRY, dest);
         memory_region_set_dirty(&s->sram, 0, SRAM_SIZE);
         memory_region_set_dirty(&s->bootrom, 0, BOOTROM_SIZE);
+        s->started = true;
         return;
     }
-    error_report("sync3: no first loader (MLO) on the eMMC image");
-    exit(1);
+    if (!s->started) {
+        error_report("sync3: no first loader (MLO) on the eMMC image");
+        exit(1);
+    }
+    warn_report("sync3: there is no first loader (MLO) on the eMMC any more; "
+                "the processor stays in the boot ROM");
+    stl_le_p(params + PARAMS_ENTRY, 0);
+    memory_region_set_dirty(&s->bootrom, 0, BOOTROM_SIZE);
 }
 
 void sync3_reboot(uint32_t cause)
