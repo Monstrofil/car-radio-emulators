@@ -88,7 +88,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
     unsigned components = extended ? 4 : info->components;
     size_t guest = 0, host = 0;
 
-    *p = (TexturePlan) { .levels = t->levels };
+    *p = (TexturePlan) { .levels = t->levels, .faces = t->faces };
     if (t->format == PVRTCII2 || t->format == PVRTCII4 || !components) {
         front_say(f, SGX_UNKNOWN, "texture %08x %08x: format is not supported",
                   t->word[0], t->word[1]);
@@ -106,8 +106,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
         unsigned w = t->width >> l, h = t->height >> l;
 
         if (!w && !h) {
-            front_say(f, SGX_GUEST, "texture %08x %08x: %u levels",
-                      t->word[0], t->word[1], t->levels);
+            /* the driver gives 13 for every texture with mipmaps */
             p->levels = l;
             break;
         }
@@ -129,7 +128,7 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
             }
             p->level[l].stride = bw;
             guest += (size_t)bw * bh * 8;
-        } else if (t->layout == LAYOUT_TWIDDLED) {
+        } else if (t->layout == LAYOUT_TWIDDLED || t->layout == LAYOUT_CUBE) {
             p->level[l].stride = pow2(w) * info->guest_bytes;
             guest += (size_t)pow2(w) * pow2(h) * info->guest_bytes;
         } else if (t->layout == LAYOUT_TILED) {
@@ -149,8 +148,8 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
     if (p->levels > TEXTURE_MAX_LEVELS) {
         p->levels = TEXTURE_MAX_LEVELS;
     }
-    p->guest_size = guest;
-    p->host_size = host;
+    p->guest_size = guest * p->faces;
+    p->host_size = host * p->faces;
     return true;
 }
 
@@ -331,10 +330,10 @@ static int pvrtc_modulation(const PvrtcBlock *grid, unsigned bw, unsigned bh,
         uint32_t mod = k->mod;
 
         v = (mod >> (2 * (y * 4 + x / 2))) & 3;
-        /* the low bits of two texels tell how to interpolate */
+        /* the low bit of a texel, or of two, tells how to interpolate */
         if (x == 0 && y == 0) {
-            v = mod & 1 ? 3 : 0;
-        } else if (x == 4 && y == 2) {
+            v = mod & 2 ? 3 : 0;
+        } else if (x == 4 && y == 2 && mod & 1) {
             v = (mod >> 21) & 1 ? 3 : 0;
         }
         return four[v];
@@ -433,8 +432,8 @@ static void pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
     free(grid);
 }
 
-void texture_unpack(const Texture *t, const TexturePlan *p,
-                    const uint8_t *guest, uint8_t *host)
+static void unpack_face(const Texture *t, const TexturePlan *p,
+                        const uint8_t *guest, uint8_t *host)
 {
     for (unsigned l = 0; l < p->levels; l++) {
         unsigned w = p->level[l].width, h = p->level[l].height;
@@ -477,7 +476,8 @@ void texture_unpack(const Texture *t, const TexturePlan *p,
             for (unsigned x = 0; x < w; x += step) {
                 const uint8_t *from;
 
-                if (t->layout == LAYOUT_TWIDDLED) {
+                if (t->layout == LAYOUT_TWIDDLED ||
+                    t->layout == LAYOUT_CUBE) {
                     from = in + (size_t)texture_twiddle(x, y, pw, ph) * size;
                     step = 1;
                 } else if (t->layout == LAYOUT_TILED) {
@@ -501,6 +501,15 @@ void texture_unpack(const Texture *t, const TexturePlan *p,
     }
 }
 
+void texture_unpack(const Texture *t, const TexturePlan *p,
+                    const uint8_t *guest, uint8_t *host)
+{
+    for (unsigned n = 0; n < p->faces; n++) {
+        unpack_face(t, p, guest + n * (p->guest_size / p->faces),
+                    host + n * (p->host_size / p->faces));
+    }
+}
+
 /* ---- targets ---- */
 
 /* 8 bits to fewer, rounded */
@@ -511,19 +520,26 @@ static unsigned narrow(unsigned v, unsigned bits)
     return (v * max + 127) / 255;
 }
 
+/*
+ * Which channel (x is 0) the lowest component gets, the next one, and so on, by
+ * order: ABGR, ARGB, RGBA, BGRA, as in the textures. ARGB goes with the window
+ * buffers (seen), and is what undoes itself when the texture of the same order
+ * loads the target again.
+ */
+static const uint8_t target_order[4][4] = {
+    { 0, 1, 2, 3 }, { 2, 1, 0, 3 }, { 3, 2, 1, 0 }, { 3, 0, 1, 2 },
+};
+
+/* bit 23 with order 1 is the driver's alpha-only target (table) */
+static unsigned single_channel(const Target *t)
+{
+    return (t->format_word & 0x00800000) && t->swizzle ? 24 : 0;
+}
+
 void target_pack_row(const Target *t, const uint32_t *word, uint8_t *out,
                      unsigned count)
 {
-    /*
-     * Which channel (x is 0) the lowest component gets, the next one, and so
-     * on, by order: ABGR, ARGB, RGBA, BGRA, as in the textures. ARGB goes with
-     * the window buffers (seen), and is what undoes itself when the texture
-     * of the same order loads the target again.
-     */
-    static const uint8_t order[4][4] = {
-        { 0, 1, 2, 3 }, { 2, 1, 0, 3 }, { 3, 2, 1, 0 }, { 3, 0, 1, 2 },
-    };
-    const uint8_t *from = order[t->swizzle];
+    const uint8_t *from = target_order[t->swizzle];
 
     if (t->format == 0) {
         switch (t->swizzle) {
@@ -549,8 +565,7 @@ void target_pack_row(const Target *t, const uint32_t *word, uint8_t *out,
         return;
     }
     if (t->format == 8) {
-        /* bit 23 with order 1 is the driver's alpha-only target (table) */
-        unsigned shift = (t->format_word & 0x00800000) && t->swizzle ? 24 : 0;
+        unsigned shift = single_channel(t);
 
         for (unsigned i = 0; i < count; i++) {
             out[i] = word[i] >> shift;
@@ -578,5 +593,54 @@ void target_pack_row(const Target *t, const uint32_t *word, uint8_t *out,
         }
         out[i * 2] = v;
         out[i * 2 + 1] = v >> 8;
+    }
+}
+
+void target_unpack_row(const Target *t, const uint8_t *in, uint32_t *word,
+                       unsigned count)
+{
+    const uint8_t *to = target_order[t->swizzle];
+
+    for (unsigned i = 0; i < count; i++, in += t->bytes) {
+        unsigned v = in[0] | (t->bytes > 1 ? in[1] << 8 : 0);
+        unsigned c[4] = { 0, 0, 0, 255 };
+        uint32_t out = 0;
+
+        switch (t->format) {
+        case 0:
+            for (int k = 0; k < 4; k++) {
+                c[k] = in[k];
+            }
+            break;
+        case 3:
+            c[0] = widen(v, 5);
+            c[1] = widen(v >> 5, 6);
+            c[2] = widen(v >> 11, 5);
+            break;
+        case 5:
+            for (int k = 0; k < 4; k++) {
+                c[k] = widen(v >> (4 * k), 4);
+            }
+            break;
+        case 8:
+            word[i] = v << single_channel(t);
+            continue;
+        default:
+            if (t->swizzle & 2) {
+                c[0] = widen(v, 1);
+                c[1] = widen(v >> 1, 5);
+                c[2] = widen(v >> 6, 5);
+                c[3] = widen(v >> 11, 5);
+            } else {
+                c[0] = widen(v, 5);
+                c[1] = widen(v >> 5, 5);
+                c[2] = widen(v >> 10, 5);
+                c[3] = widen(v >> 15, 1);
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            out |= (uint32_t)c[k] << (8 * to[k]);
+        }
+        word[i] = out;
     }
 }

@@ -408,6 +408,11 @@ static void sync3_class_init(ObjectClass *oc, void *data)
     mc->init = sync3_init;
     mc->reset = sync3_machine_reset;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a15");
+    /*
+     * The guest's page size. Without this QEMU works with 1 KiB pages: every
+     * guest page is then a "large" one, whose invalidation flushes the TLB.
+     */
+    mc->minimum_page_bits = 12;
     mc->max_cpus = SYNC3_CPUS;
     mc->default_cpus = SYNC3_CPUS;
     mc->default_ram_size = 1 * GiB;

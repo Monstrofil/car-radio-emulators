@@ -1,7 +1,8 @@
 /*
  * A virtual PowerVR SGX544: takes the renders and transfers that the guest's
  * driver kicks, and draws them with Vulkan on the host. The guest's own shader
- * programs run, translated by ../usse.
+ * programs run, translated by ../usse. Vulkan itself is in another process,
+ * which is killed when it hangs and started again.
  *
  * Plain C11 without a dependency on QEMU. One thread at a time.
  *
@@ -11,6 +12,7 @@
 #ifndef SGX_GPU_H
 #define SGX_GPU_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,7 +47,12 @@ typedef struct {
                       UsseError *error);
     bool (*run_secondary)(void *opaque, uint32_t address, uint32_t code_base,
                           UsseRead read, void *read_opaque, uint32_t *sa,
-                          unsigned words, UsseError *error);
+                          unsigned words, unsigned *steps, UsseError *error);
+    /* one vertex: "out" gets the output registers */
+    bool (*run_vertex)(void *opaque, uint32_t address, uint32_t code_base,
+                       UsseRead read, void *read_opaque, uint32_t *pa,
+                       unsigned pa_words, uint32_t *sa, unsigned sa_words,
+                       unsigned *steps, uint32_t *out, UsseError *error);
 } SgxCompiler;
 
 typedef enum {
@@ -60,7 +67,12 @@ typedef struct {
     bool validation;            /* the Khronos layer, if it is installed */
     const char *cache_file;     /* pipeline cache; NULL: none */
     const SgxCompiler *compiler;        /* NULL: ../usse */
-    size_t texture_memory;      /* bytes kept in the cache; 0: 192 MiB */
+    size_t memory;              /* most device memory; 0: 400 MiB */
+    size_t texture_memory;      /* of this for textures; 0: 192 MiB */
+    const char *server;         /* the program "sgx-vulkan"; NULL: beside the
+                                 * one that runs */
+    /* set by another thread: be done soon, whatever is left out; or NULL */
+    const atomic_bool *cancel;
 } SgxOptions;
 
 /* NULL: no usable device; the log says why. */
@@ -74,6 +86,8 @@ const char *sgx_gpu_name(const SgxGpu *gpu);
 typedef struct {
     uint32_t scene;             /* what its kicks have in common: the address
                                  * of the block of 3D registers */
+    uint32_t context;           /* the hardware render context, for
+                                 * sgx_gpu_drop() */
     bool first, last;           /* flags bits 0 and 1 */
     uint32_t vdm;               /* control stream */
     uint32_t pixel_event;       /* PDS data of the pixel event */
@@ -85,10 +99,12 @@ typedef struct {
 
 /* A transfer queue command (SGXMKIF_TRANSFERCMD). */
 typedef struct {
-    uint32_t flags;             /* word 0, only for messages */
-    uint32_t stream_window;     /* word 6: its control stream is in the MiB
-                                 * from here */
+    uint32_t flags;             /* word 0; the lower half is where in the
+                                 * window its control stream is, over 16 */
+    uint32_t stream_window;     /* word 6 */
     uint32_t pixel_event;       /* word 9 */
+    uint32_t first_tile, last_tile;     /* words 12 and 13: x << 16 | y, both
+                                 * included, tiles of 32 pixels */
     uint32_t code_base[SGX_CODE_BASES];
 } SgxTransfer;
 
@@ -101,12 +117,27 @@ typedef struct {
 bool sgx_gpu_render(SgxGpu *gpu, const SgxRender *render);
 bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer);
 
-/* The client is gone, or the guest was reset: forget scenes, keep caches. */
+/* The guest was reset: forget scenes, keep caches. */
 void sgx_gpu_reset(SgxGpu *gpu);
+/* The guest frees something: scenes of this number or context will not go on. */
+void sgx_gpu_drop(SgxGpu *gpu, uint32_t address);
+
+/*
+ * For snapshots: what the scenes under way hand on from kick to kick, their
+ * pixels too. The scenes go on after both. Saving returns a block to free()
+ * and its size, 0 with NULL if it failed; loading replaces what is there, and
+ * returns false if the block is not one of this build's.
+ */
+void *sgx_gpu_save(SgxGpu *gpu, size_t *size);
+bool sgx_gpu_load(SgxGpu *gpu, const void *data, size_t size);
 
 typedef struct {
     unsigned renders, transfers, draws, skipped;    /* skipped: draws left out */
-    unsigned pipelines, programs, textures;         /* created */
+    unsigned pipelines;         /* there are */
+    unsigned programs, textures;        /* made */
+    unsigned programs_kept;
+    size_t texture_bytes;       /* kept */
+    unsigned losses;            /* of the device, since it last went well */
     uint64_t bytes_uploaded, bytes_written;
     double seconds_front, seconds_gpu, seconds_write;
 } SgxStats;

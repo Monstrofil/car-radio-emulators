@@ -35,7 +35,7 @@ typedef struct {
 /* A scene: what the kicks up to its last one have drawn */
 typedef struct {
     bool open;
-    uint32_t id;
+    uint32_t id, context;
     unsigned width, height;             /* from pixel 0,0 */
     uint32_t *colour;                   /* the register that programs see */
     float *depth;
@@ -50,8 +50,17 @@ struct SgxGpu {
     unsigned next_scene;
     Image *image[MAX_CACHED];           /* of the command being drawn */
     unsigned images;
+    unsigned steps;                     /* left for the command being drawn */
+    bool incomplete;                    /* something of it was left out */
+    const atomic_bool *cancel;
     SgxStats stats;
 };
+
+/*
+ * What the interpreter may run for one command: some 1000 instructions for each
+ * pixel of the screen. Chosen; nothing of the HMI has reached it.
+ */
+#define STEPS_PER_COMMAND   400000000
 
 typedef enum { SHADE_RUN, SHADE_COPY, SHADE_OVER } Shade;
 
@@ -308,7 +317,8 @@ static bool load_constants(SgxGpu *gpu, uint32_t reference, uint32_t *sa)
         }
     }
     if (c.code && !usse_run_secondary(c.code, c.code_base, read_code, f, sa,
-                                      USSE_MAX_SECONDARY, &error)) {
+                                      USSE_MAX_SECONDARY, &gpu->steps,
+                                      &error)) {
         say_program(f, "secondary", &error);
         return false;
     }
@@ -454,6 +464,7 @@ typedef struct {
 typedef struct {
     Fill *f;
     int top, bottom;
+    unsigned steps;
 } Band;
 
 static bool depth_passes(unsigned function, float z, float old)
@@ -540,6 +551,7 @@ static void *fill_rows(void *opaque)
     cpu->pa_words = USSE_MAX_REGS;
     cpu->sa = f->g ? (uint32_t *)f->g->sa : NULL;
     cpu->sa_words = f->g ? USSE_MAX_SECONDARY : 0;
+    cpu->steps = &band->steps;
     cpu->sample = sample_in_code;
     cpu->opaque = (void *)f->g;
     for (int y = band->top; y < band->bottom; y++) {
@@ -633,6 +645,7 @@ static void fill(SgxGpu *gpu, Fill *f, const int clip[4])
     pthread_t thread[THREADS];
     Band band[THREADS];
     int bands = 1, started = 0;
+    unsigned budget;
 
     for (int i = 0; i < 3; i++) {
         if (!(fabs(f->v[i].x) < 1e6 && fabs(f->v[i].y) < 1e6)) {
@@ -688,11 +701,16 @@ static void fill(SgxGpu *gpu, Fill *f, const int clip[4])
         f->bottom - f->top >= THREADS) {
         bands = THREADS;
     }
+    if (gpu->cancel && atomic_load(gpu->cancel)) {
+        gpu->incomplete = true;
+        return;
+    }
+    budget = gpu->steps / bands;
     for (int i = 0; i < bands; i++) {
         int rows = f->bottom - f->top;
 
         band[i] = (Band) { f, f->top + rows * i / bands,
-                           f->top + rows * (i + 1) / bands };
+                           f->top + rows * (i + 1) / bands, budget };
         if (i == bands - 1 ||
             pthread_create(&thread[started], NULL, fill_rows, &band[i])) {
             fill_rows(&band[i]);
@@ -703,6 +721,10 @@ static void fill(SgxGpu *gpu, Fill *f, const int clip[4])
     for (int i = 0; i < started; i++) {
         pthread_join(thread[i], NULL);
     }
+    for (int i = 0; i < bands; i++) {
+        gpu->steps -= budget - band[i].steps;
+    }
+    gpu->incomplete |= f->failed;
     if (f->failed && f->error.address) {
         say_program(&gpu->front, "fragment", &f->error);
     }
@@ -756,6 +778,7 @@ static bool run_vertex(SgxGpu *gpu, const State *st, Geometry *m,
     m->cpu->pa_words = USSE_MAX_REGS;
     m->cpu->sa = m->sa;
     m->cpu->sa_words = USSE_MAX_SECONDARY;
+    m->cpu->steps = &gpu->steps;
     if (!usse_run(&m->code, m->cpu, &error)) {
         say_program(&gpu->front, "vertex", &error);
         return false;
@@ -1050,7 +1073,8 @@ bool sgx_gpu_render(SgxGpu *gpu, const SgxRender *render)
     bool ok;
 
     f->code_base = render->code_base;
-    f->failed = false;
+    gpu->incomplete = false;
+    gpu->steps = STEPS_PER_COMMAND;
     gpu->stats.renders++;
     if (!front_target(f, render->pixel_event, &t)) {
         return false;
@@ -1073,7 +1097,9 @@ bool sgx_gpu_render(SgxGpu *gpu, const SgxRender *render)
                        render->background_depth)) {
             return false;
         }
-        background(gpu, render, s, &t);
+        s->context = render->context;
+        ok = background(gpu, render, s, &t);
+        gpu->incomplete |= !ok;
     }
     if (s->width < t.x + t.width || s->height < t.y + t.height) {
         front_say(f, SGX_GUEST, "the target of scene 0x%08x changes",
@@ -1089,7 +1115,7 @@ bool sgx_gpu_render(SgxGpu *gpu, const SgxRender *render)
         scene_free(s);
     }
     drop_images(gpu);
-    return ok && !f->failed;
+    return ok && !gpu->incomplete;
 }
 
 bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer)
@@ -1097,7 +1123,6 @@ bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer)
     Front *f = &gpu->front;
     Scene s = { 0 };
     TransferObject o;
-    uint32_t offset = 0;                /* clients differ: look every time */
     Fragment *g;
     Fill fi = { .isp = 7u << 22 | ISP_NO_DEPTH_WRITE };
     Target t;
@@ -1105,10 +1130,11 @@ bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer)
     bool ok = false;
 
     f->code_base = transfer->code_base;
-    f->failed = false;
+    gpu->incomplete = false;
+    gpu->steps = STEPS_PER_COMMAND;
     gpu->stats.transfers++;
     if (!front_target(f, transfer->pixel_event, &t) ||
-        !front_transfer(f, transfer->stream_window, &offset, &o)) {
+        !front_transfer(f, transfer->stream_window, transfer->flags, &o)) {
         return false;
     }
     g = fragment_new(gpu, o.primary, o.secondary);
@@ -1136,7 +1162,7 @@ bool sgx_gpu_transfer(SgxGpu *gpu, const SgxTransfer *transfer)
     scene_free(&s);
     fragment_free(g);
     drop_images(gpu);
-    return ok && !f->failed;
+    return ok && !gpu->incomplete;
 }
 
 /* ---- the whole ---- */
@@ -1145,8 +1171,8 @@ SgxGpu *sgx_gpu_new(const SgxHost *host, const SgxOptions *options)
 {
     SgxGpu *gpu = calloc(1, sizeof(*gpu));
 
-    (void)options;
     if (gpu) {
+        gpu->cancel = options->cancel;
         gpu->host = *host;
         gpu->front.host = &gpu->host;
         gpu->front.said = gpu->said;
@@ -1160,6 +1186,90 @@ void sgx_gpu_reset(SgxGpu *gpu)
         scene_free(&gpu->scene[i]);
     }
     drop_images(gpu);
+}
+
+void sgx_gpu_drop(SgxGpu *gpu, uint32_t address)
+{
+    for (int i = 0; i < MAX_SCENES; i++) {
+        Scene *s = &gpu->scene[i];
+
+        if (s->open && (s->id == address || s->context == address)) {
+            front_say(&gpu->front, SGX_GUEST, "scene 0x%x ends without its "
+                      "last kick", s->id);
+            scene_free(s);
+        }
+    }
+}
+
+/* {id, context, width, height}, colour, depth, allowed of each open scene */
+void *sgx_gpu_save(SgxGpu *gpu, size_t *size)
+{
+    uint8_t *data, *p;
+
+    *size = 4;
+    for (int i = 0; i < MAX_SCENES; i++) {
+        const Scene *s = &gpu->scene[i];
+
+        *size += s->open ? 16 + (size_t)s->width * s->height * 9 : 0;
+    }
+    data = p = calloc(1, *size);
+    if (!data) {
+        return NULL;
+    }
+    p += 4;
+    for (int i = 0; i < MAX_SCENES; i++) {
+        const Scene *s = &gpu->scene[i];
+        uint32_t head[4] = { s->id, s->context, s->width, s->height };
+        size_t n = (size_t)s->width * s->height;
+
+        if (s->open) {
+            data[0]++;
+            memcpy(p, head, 16);
+            memcpy(p + 16, s->colour, n * 4);
+            memcpy(p + 16 + n * 4, s->depth, n * 4);
+            memcpy(p + 16 + n * 8, s->allowed, n);
+            p += 16 + n * 9;
+        }
+    }
+    return data;
+}
+
+bool sgx_gpu_load(SgxGpu *gpu, const void *data, size_t size)
+{
+    const uint8_t *p = data, *end = p + size;
+    unsigned scenes;
+
+    sgx_gpu_reset(gpu);
+    if (size < 4 || p[0] > MAX_SCENES) {
+        return false;
+    }
+    scenes = p[0];
+    p += 4;
+    for (unsigned i = 0; i < scenes; i++) {
+        Scene *s = &gpu->scene[i];
+        uint32_t head[4];
+        size_t n;
+
+        if (end - p < 16) {
+            return false;
+        }
+        memcpy(head, p, 16);
+        p += 16;
+        if (head[2] > MAX_SIDE || head[3] > MAX_SIDE) {
+            return false;
+        }
+        n = (size_t)head[2] * head[3];
+        if ((size_t)(end - p) < n * 9 ||
+            !scene_new(s, head[0], head[2], head[3], 0)) {
+            return false;
+        }
+        s->context = head[1];
+        memcpy(s->colour, p, n * 4);
+        memcpy(s->depth, p + n * 4, n * 4);
+        memcpy(s->allowed, p + n * 8, n);
+        p += n * 9;
+    }
+    return true;
 }
 
 void sgx_gpu_free(SgxGpu *gpu)

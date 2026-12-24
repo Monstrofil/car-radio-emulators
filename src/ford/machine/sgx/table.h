@@ -4,10 +4,10 @@
  *
  * The bit strings are those of Vita3K (vita3k/shader/src/
  * usse_translator_entry.cpp, for the SGX543), except EMIT, which is from
- * captures of the SGX544 driver. KILL's 'w' is seen with GLSL's discard where
- * depth is not written; its lowest bits 'o' are then not 0 either. They change
- * nothing here. '?' marks bits whose meaning is not known but that are seen
- * set: the decoder reports them.
+ * captures of the SGX544 driver, as is WDF, whose name only is from Vita3K. '?'
+ * marks bits whose meaning is not known but that are seen set: the decoder
+ * reports them. KILL's 'w' and 'o' are seen with GLSL's discard on the SYNC 3's
+ * driver, 'w' where depth is not written.
  *
  * Copyright (c) 2026 vp4r project
  * Portions copyright (C) 2026 Vita3K team
@@ -40,7 +40,25 @@ X(BR,      "11111ppps000e-----wynba00r----------------iloooooooooooooooooooo") \
 X(SMLSI,   "11111010--01-n--ttttppppssssdrcieeeeeeeeaaaaaaaabbbbbbbbffffffff") \
 X(SMBO,    "11111011--01-n--ddddddddddddssssssssssssrrrrrrrrrrrrcccccccccccc") \
 X(KILL,    "11111001--110w0000000pp0000001101111oooooooooooooooooooooooooooo") \
+X(WDF,     "11111001001000000000n0000000000000000000000000000000000000000000") \
 X(LIMM,    "11111100sn10deiiiiiipppmmmmm--tt----uuuuuuuvvvvvvvvvvvvvvvvvvvvv") \
 X(DEPTHF,  "11111011s-11recb----npp---tffa--kkddggggggghhhhhhhiiiiiiijjjjjjj") \
 X(EMIT,    "11111011--10recb?ttt?????????a??kkddmmmmmmmhhhhhhhiiiiiiijjjjjjj") \
 X(LDST,    "111oopppsnmycrbakkkkddeetgffihjlqquuvvvvvvvwwwwwwwxxxxxxxzzzzzzz")
+
+/*
+ * Fields that are accepted with any value and have no effect here: those that
+ * Vita3K calls hints ("skipinv": not for pixels that only give derivatives,
+ * "nosched"), and those that are reported, see UsseNote. A field that is missing
+ * here makes tests/formats.c fail. VTST has a few more if it writes no result.
+ */
+#define USSE_IGNORED(X) \
+X(VMAD2, "sn", "y") X(V32NMAD, "sn", "y") X(V16NMAD, "sn", "y") \
+X(VMAD, "sn", "") X(VDP, "sn", "l") X(VDUAL, "k", "") X(VCOMP, "so", "y") \
+X(VMOV, "sn", "y") X(VPCK, "sn", "uy") X(VTST, "s", "oy") \
+X(VTSTMSK, "s", "oy") X(VBW, "sn", "ry") X(SOP2, "sn", "") \
+X(SOP2M, "sn", "") X(SOP3, "sn", "") X(I8MAD, "sn", "") X(I16MAD, "sn", "") \
+X(I32MAD, "n", "") X(I32MAD2, "n", "") X(SMP, "sn", "yh") X(PHAS, "", "") \
+X(NOP, "n", "") X(BR, "n", "swy") X(SMLSI, "n", "tps") X(SMBO, "n", "") \
+X(KILL, "", "wo") X(WDF, "n", "") X(LIMM, "sn", "") X(DEPTHF, "sn", "") \
+X(EMIT, "s", "") X(LDST, "sn", "mycjl")

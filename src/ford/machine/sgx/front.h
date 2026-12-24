@@ -19,7 +19,6 @@ typedef struct {
     const uint32_t *code_base;      /* registers EUR_CR_USE_CODE_BASE_n */
     uint64_t *said;                 /* hashes of messages given before */
     unsigned said_count;
-    bool failed;                    /* something was reported since cleared */
 } Front;
 
 #define FRONT_MAX_SAID      512
@@ -45,7 +44,7 @@ uint32_t front_code(const Front *f, uint32_t doutu, uint32_t *code_base);
 
 typedef enum {
     LAYOUT_TWIDDLED = 0, LAYOUT_CUBE = 2, LAYOUT_LINEAR = 3, LAYOUT_TILED = 4,
-    LAYOUT_STRIDED = 6,         /* GXM's numbers; 0, 4 and 6 are seen */
+    LAYOUT_STRIDED = 6,         /* bits 31:29 of the second word */
 } Layout;
 
 typedef struct {
@@ -53,7 +52,7 @@ typedef struct {
     Layout layout;
     unsigned format;            /* T1 bits 28:24; 0x20 | for the others */
     unsigned swizzle;
-    unsigned width, height, levels;
+    unsigned width, height, levels, faces;
     uint32_t stride;            /* bytes per row of the first level */
     uint32_t address;
     uint8_t wrap_s, wrap_t;     /* GXM's numbers */
@@ -71,7 +70,7 @@ typedef struct {
     unsigned bytes;             /* per pixel */
     uint32_t address, stride;   /* stride in pixels */
     unsigned x, y, width, height;       /* the rectangle that is written */
-    unsigned full_width, full_height;   /* twiddled: of the whole surface */
+    unsigned full_width, full_height;   /* of a twiddled one, the whole */
 } Target;
 
 bool front_target(Front *f, uint32_t pixel_event, Target *t);
@@ -141,9 +140,8 @@ typedef struct {
     unsigned clip[4];           /* pixels: left, top, right, bottom; the last
                                  * two not included */
     float view[6];
-    uint32_t output, clamp, mte, coord, f16;
+    uint32_t output, mte, coord;
     uint32_t constants;         /* PDS reference of the vertex constants */
-    unsigned constant_words;    /* secondary attributes they need */
 } State;
 
 #define ISP_HAS_B           0x00000200
@@ -156,7 +154,7 @@ typedef struct {
 #define ISP_OBJECT(a)       (((a) >> 15) & 7)
 #define ISP_LINE_WIDTH(a)   (((a) >> 28) + 1)
 #define ISP_STENCIL_REF(a)  ((a) & 0xff)
-#define ISP_COLOUR_MASK(b)  (((b) >> 12) & 15)
+#define ISP_COLOUR_MASK(b)  (((b) >> 12) & 15)      /* 1 A, 2 R, 4 G, 8 B */
 #define ISP_BIAS_FACTOR(b)  ((int32_t)((b) << 6) >> 27)
 #define ISP_BIAS_UNITS(b)   ((int32_t)((b) << 11) >> 27)
 #define ISP_C_ALLOW         0x02000000      /* mask passes */
@@ -165,7 +163,7 @@ typedef struct {
 
 void front_state_reset(State *s);
 
-/* outputs of the vertex program, from "output", "coord" and "f16" */
+/* outputs of the vertex program, from "output" and "coord" */
 unsigned front_varyings(Front *f, const State *s, UsseVarying *v);
 
 typedef struct {
@@ -190,7 +188,8 @@ typedef struct {
     float position[3][3];       /* pixels, depth */
     float coord[3][4][2];
 } TransferObject;
-bool front_transfer(Front *f, uint32_t window, uint32_t *offset,
+/* "word" is the command's first one */
+bool front_transfer(Front *f, uint32_t window, uint32_t word,
                     TransferObject *o);
 
 #endif

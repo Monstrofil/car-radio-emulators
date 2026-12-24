@@ -26,6 +26,16 @@ const char *const usse_format_name[FMT_COUNT] = {
     USSE_FORMATS(X)
 #undef X
 };
+const char *const usse_format_hints[FMT_COUNT] = {
+#define X(name, hints, unknown) [FMT_##name] = hints,
+    USSE_IGNORED(X)
+#undef X
+};
+const char *const usse_format_unknown[FMT_COUNT] = {
+#define X(name, hints, unknown) [FMT_##name] = unknown,
+    USSE_IGNORED(X)
+#undef X
+};
 
 const uint32_t usse_f32_constant[2][64] = { {
     0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x40000000, 0x41000000,
@@ -110,6 +120,16 @@ static void fail(Dec *d, const char *format, ...)
 }
 
 #define F(c) usse_field(d->code, d->bits, c)
+
+/* Note the fields that have no effect here, if they are not zero */
+static void unused(Dec *d, const char *letters)
+{
+    for (int i = 0; i < 64; i++) {
+        if (strchr(letters, d->bits[i])) {
+            d->insn->unused |= d->code & UINT64_C(1) << (63 - i);
+        }
+    }
+}
 
 static void need(Dec *d, char letter, uint32_t value, const char *what)
 {
@@ -850,6 +870,8 @@ static void decode_test(Dec *d)
         if (F('w')) {
             p->dst = dest(d, F('g'), F('b'), F('d'), v, width, t);
             p->mask = 1u << F('h');
+        } else {
+            unused(d, "dbg");
         }
     }
     if (F('v')) {
@@ -934,6 +956,48 @@ static void select_c10(Dec *d, Operand *o)
     }
 }
 
+/*
+ * Once the factors are known. Minimum and maximum take the sources themselves,
+ * as the blend equations of OpenGL do: the driver's sixteen programs for the
+ * colour masks are all "s1 * 0 max s1 * 0" and have to give s1. An operand that
+ * counts for nothing may be in any bank: the driver leaves zeros there.
+ */
+static void finish_sop(Dec *d)
+{
+    Part *p = &d->insn->part[0];
+    bool read[3] = { false };
+
+    for (int half = 0; half < 2; half++) {
+        SopHalf *h = half ? &d->insn->alpha : &d->insn->colour;
+
+        if (!(p->mask & (half ? 8 : 7))) {
+            continue;
+        }
+        for (int n = 0; n < 2; n++) {
+            SopTerm *t = &h->term[n];
+
+            if (h->op >= 2) {
+                if (t->factor != F_ZERO) {
+                    fail(d, "SOP: minimum or maximum with a factor not known");
+                }
+                t->complement = true;
+            }
+            if (t->factor != F_ZERO) {
+                read[(t->factor - F_SRC0) % 3] = true;
+            }
+            read[n + 1] |= t->factor != F_ZERO || t->complement;
+        }
+    }
+    select_c10(d, &p->dst);
+    for (int n = 0; n < 3; n++) {
+        if (!read[n]) {
+            p->src[n] = (Operand) { .bank = USSE_IMMEDIATE, .type = T_U8 };
+        } else {
+            select_c10(d, &p->src[n]);
+        }
+    }
+}
+
 static void decode_sop2(Dec *d)
 {
     static const Factor colour[8] = { F_ZERO, F_SRC1, F_SRC2, F_SRC1A, F_SRC2A };
@@ -952,9 +1016,6 @@ static void decode_sop2(Dec *d)
     p->dst = dest(d, F('q'), F('t'), F('d'), false, 7, T_U8);
     p->src[1] = src1(d, F('z'), F('k'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('A'), F('j'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('g') > 4 || F('h') > 4 || F('a') > 2 || F('l') > 2) {
         fail(d, "SOP2: factors %u %u, %u %u not known", F('g'), F('h'), F('a'),
              F('l'));
@@ -966,6 +1027,7 @@ static void decode_sop2(Dec *d)
     in->complement1[0] = F('u');
     in->complement1[1] = F('x');
     need(d, 'y', 0, "destination modifier");
+    finish_sop(d);
 }
 
 static Factor sop_factor(Dec *d, unsigned n)
@@ -1000,15 +1062,13 @@ static void decode_sop2m(Dec *d)
     p->dst = dest(d, F('u'), F('t'), F('d'), false, 7, T_U8);
     p->src[1] = src1(d, F('h'), F('k'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('i'), F('g'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('l') == 4 || F('l') == 5 || F('f') == 4 || F('f') == 5) {
         fail(d, "SOP2M: factors %u, %u not known", F('l'), F('f'));
     }
     in->colour = (SopHalf) { { { a, F('m') }, { b, F('o') } }, F('c') };
     in->alpha = (SopHalf) { { { alpha_of(a), F('m') },
                               { alpha_of(b), F('o') } }, F('a') };
+    finish_sop(d);
 }
 
 static void decode_sop3(Dec *d)
@@ -1028,16 +1088,13 @@ static void decode_sop3(Dec *d)
     p->src[0] = src0(d, F('v'), F('k'), 0, false, 7, T_U8);
     p->src[1] = src1(d, F('w'), F('j'), F('r'), false, 7, T_U8);
     p->src[2] = src2(d, F('x'), F('q'), F('b'), false, 7, T_U8);
-    select_c10(d, &p->dst);
-    select_c10(d, &p->src[0]);
-    select_c10(d, &p->src[1]);
-    select_c10(d, &p->src[2]);
     if (F('o') > 1 || F('g') > 1) {
         fail(d, "SOP3: operations %u, %u not known", F('o'), F('g'));
     }
     in->colour = (SopHalf) { { { a, F('c') }, { b, F('m') } }, F('o') };
     in->alpha = (SopHalf) { { { alpha[F('l')], F('a') },
                               { alpha_of(b), F('m') } }, F('g') };
+    finish_sop(d);
     need(d, 'f', 0, "destination modifier");
 }
 
@@ -1179,6 +1236,10 @@ static void decode_smp(Dec *d)
     p->src[2] = src2(d, F('v'), F('j'), F('e'), true, 8, types[F('g')]);
     in->smp.dim = F('d') + 1;
     in->smp.lod = F('l');
+    if (!F('l')) {
+        p->nsrc = 2;            /* and src[2] is any bank */
+        p->src[2] = (Operand) { .bank = USSE_IMMEDIATE, .type = T_U32 };
+    }
     in->smp.mode = F('b');
     in->smp.convert = F('f');
     if (F('g') > 1) {
@@ -1239,10 +1300,18 @@ static void decode_special(Dec *d)
             F('s')) {
             fail(d, "PHAS: form not known");
         }
+        unused(d, "a");         /* rates above 1 are not in the captures */
         break;
     case FMT_NOP:
         in->kind = K_NOP;
         in->end = F('e');
+        break;
+    case FMT_WDF:
+        /*
+         * "Wait for the data fence": seen three times, always between SMP or
+         * LD and the first use of what they fetch. Here they are done at once.
+         */
+        in->kind = K_NOP;
         break;
     case FMT_BR:
         in->kind = K_BRANCH;
@@ -1301,6 +1370,9 @@ static void decode_special(Dec *d)
         in->end = F('e');
         in->emit = F('t');
         in->emit_flags = F('?') << 7 | F('m');
+        if (in->emit) {
+            unused(d, "?");     /* of target 0 they are what is emitted */
+        }
         in->parts = 1;
         p->nsrc = 3;
         p->src[0] = src0(d, F('h'), F('a'), F('r'), true, 8, T_U32);
@@ -1392,6 +1464,7 @@ bool usse_decode(uint32_t address, uint64_t code, Insn *in, char reason[160])
         decode_special(d);
         break;
     }
+    unused(d, usse_format_unknown[f]);
     if (reserved(code, d->bits)) {
         fail(d, "%s: reserved bits set", usse_format_name[f]);
     }
@@ -1416,8 +1489,6 @@ static bool refuse(char reason[160], const char *what)
 static bool operand_known(const Insn *in, const Operand *o, bool written,
                           char reason[160])
 {
-    unsigned last = usse_step(in, o, in->count - 1) + o->num;
-
     if (o->type == T_BAD) {
         return refuse(reason, "type of an operand not known");
     }
@@ -1429,8 +1500,10 @@ static bool operand_known(const Insn *in, const Operand *o, bool written,
             o->type != T_S32) {
             return refuse(reason, "type of an internal register not done");
         }
-        if (last > 2) {
-            return refuse(reason, "internal register beyond i2");
+        for (unsigned i = 0; i < in->count; i++) {
+            if ((unsigned)(o->num + usse_step(in, o, i)) > 2) {
+                return refuse(reason, "internal register beyond i2");
+            }
         }
         return true;
     }
@@ -1441,7 +1514,8 @@ static bool operand_known(const Insn *in, const Operand *o, bool written,
         return refuse(reason, "constant as C10 not known");
     }
     if (o->bank == USSE_INDEX && (!written || o->type == T_U8 ||
-                                  is_float(o->type) || in->count > 1)) {
+                                  is_float(o->type) || in->count > 1 ||
+                                  in->part[0].mask != 1)) {
         return refuse(reason, "this use of an index register not known");
     }
     return true;
@@ -1468,7 +1542,8 @@ bool usse_supported(const Insn *in, char reason[160])
         const Part *q = &in->part[i];
         bool all = in->kind == K_PACK || in->kind == K_MOVE;
 
-        if (q->mask && !operand_known(in, &q->dst, true, reason)) {
+        if ((q->mask || in->kind == K_TESTMASK || in->kind == K_SAMPLE) &&
+            !operand_known(in, &q->dst, true, reason)) {
             return false;
         }
         for (unsigned s = 0; s < (all ? 3 : q->nsrc); s++) {
@@ -1478,6 +1553,10 @@ bool usse_supported(const Insn *in, char reason[160])
                 return false;
             }
         }
+    }
+    if (in->pred == P_PER_CHANNEL && in->kind != K_FLOAT &&
+        in->kind != K_MOVE && in->kind != K_PACK) {
+        return refuse(reason, "a predicate for each channel, but no channels");
     }
     switch (in->kind) {
     case K_MOVE:

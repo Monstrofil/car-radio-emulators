@@ -32,7 +32,8 @@ typedef struct {
         size_t guest, host;     /* offsets */
         uint32_t stride;        /* guest: bytes per row, for rows and tiles */
     } level[TEXTURE_MAX_LEVELS];
-    size_t guest_size, host_size;
+    unsigned faces;             /* 6: a cube */
+    size_t guest_size, host_size;       /* of all faces */
 } TexturePlan;
 
 /* False: the format is not supported; says so. */
@@ -56,5 +57,8 @@ static inline uint32_t texture_tile(uint32_t x, uint32_t y, uint32_t stride)
  */
 void target_pack_row(const Target *t, const uint32_t *word, uint8_t *out,
                      unsigned count);
+/* The other way round; channels that the target does not have are 0, alpha 1 */
+void target_unpack_row(const Target *t, const uint8_t *in, uint32_t *word,
+                       unsigned count);
 
 #endif
