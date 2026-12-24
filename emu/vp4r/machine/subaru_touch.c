@@ -29,6 +29,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruTouchState, SUBARU_TOUCH)
 
 /* The unit's graphics.conf: width=1024,height=1024 */
 #define SENSOR_SIZE     1024
+/*
+ * ... of which the display covers the first 780 rows, says the unit's
+ * scaling.conf. (640 on units with the file /fs/data/flags/touch_h640.)
+ */
+#define VISIBLE_ROWS    780
 
 /* Register 0 */
 #define MODE_BOOTLOADER 0x01
@@ -324,9 +329,9 @@ static void touch_report(SubaruTouchState *s, uint8_t event)
     touch_signal(s);
 }
 
-static uint32_t touch_moved(uint32_t old, int64_t by)
+static uint32_t touch_moved(uint32_t old, int64_t by, unsigned size)
 {
-    return MIN(MAX((int64_t)old + by, 0), SENSOR_SIZE - 1);
+    return MIN(MAX((int64_t)old + by, 0), size - 1);
 }
 
 static void touch_input(DeviceState *dev, QemuConsole *console,
@@ -338,16 +343,22 @@ static void touch_input(DeviceState *dev, QemuConsole *console,
     switch (evt->type) {
     case INPUT_EVENT_KIND_ABS:
         move = evt->u.abs.data;
-        *(move->axis == INPUT_AXIS_X ? &s->x : &s->y) =
-            qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
-                                  INPUT_EVENT_ABS_MAX, 0, SENSOR_SIZE - 1);
+        if (move->axis == INPUT_AXIS_X) {
+            s->x = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
+                                         INPUT_EVENT_ABS_MAX,
+                                         0, SENSOR_SIZE - 1);
+        } else {
+            s->y = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
+                                         INPUT_EVENT_ABS_MAX,
+                                         0, VISIBLE_ROWS - 1);
+        }
         break;
     case INPUT_EVENT_KIND_REL:          /* the monitor's mouse_move */
         move = evt->u.rel.data;
         if (move->axis == INPUT_AXIS_X) {
-            s->x = touch_moved(s->x, move->value);
+            s->x = touch_moved(s->x, move->value, SENSOR_SIZE);
         } else {
-            s->y = touch_moved(s->y, move->value);
+            s->y = touch_moved(s->y, move->value, VISIBLE_ROWS);
         }
         break;
     case INPUT_EVENT_KIND_BTN:
