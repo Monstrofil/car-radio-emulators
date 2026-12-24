@@ -40,6 +40,11 @@ combinations):
 | DE | 0 | Frequency (the same button) | 88.80 | after "95.3" the keypad offers 0 and 5; 95.35 is sent as 387 |
 | DE | 1 | TA | the station's name, "AF" | none on this page |
 
+The TA button is not the plain switch of the radio settings: it also controls the
+search for a station with a traffic programme. With TA on and a station without
+one (the HMI shows a struck-through "TA") a tap sent 2 again, or nothing; what a
+real ACM answers then is not known.
+
 With a second tuner for the list of stations there is "Browse" in that place.
 Values 31 and 28 are HD Radio and DAB.
 
@@ -71,7 +76,7 @@ followed by the idle value of all its signals.
 | `ee` | 1 stop, 2 seek up, 3 seek down, 6 and 7 the buttons held; 12 "Autoset" | firmware; 12 measured |
 | `ce` treble, `bf` middle, `cf` bass, `cc` fade, `cd` balance | value + 7, idle 15 | measured |
 | `c2` requester, `c3` operation, `c1` source, `c0` priority | who may use the loudspeakers, see below | measured |
-| `b5` TA: 2 on, 3 off; `b9` news: 1 on, 2 off; `b0` regional: 2 on, 1 off; `b6` AF: 3 on, 2 off; `b7` DAB service link | settings | firmware; the changes from off to on, AF and `b7` to off (2) measured |
+| `b5` TA: 2 on, 3 off; `b9` news: 1 on, 2 off; `b0` regional: 2 on, 1 off; `b6` AF: 3 on, 2 off; `b7` DAB service link | settings | firmware; TA and news measured both ways, regional to on, AF and `b7` to off |
 | `48` radio text, `4a` HD Radio | settings | firmware |
 
 ## ACM to APIM
