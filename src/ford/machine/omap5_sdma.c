@@ -15,6 +15,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
+#include "system/cpu-timers.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "omap5.h"
@@ -27,10 +28,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap5SdmaState, OMAP5_SDMA)
 /*
  * A run ends after so many elements, or so much of the host's time: an element
  * may be a block for a card. The channel that was cut goes on after a pause.
+ * With a counted clock (-icount) the host's time has no say, or two starts would
+ * not be alike: there the runs are shorter, and so are the pauses.
  */
 #define SDMA_BUDGET   65536
 #define SDMA_HOST_NS  (3 * SCALE_MS)
 #define SDMA_PAUSE_NS (250 * SCALE_US)    /* 1 GB/s */
+#define SDMA_COUNTED  16                  /* how much shorter */
 #define SDMA_PORTS    32
 
 /* channel registers, offsets from 0x80 + channel * 0x60 */
@@ -230,15 +234,16 @@ static uint64_t sdma_burst(SdmaChannel *c)
 
 /*
  * The channels take turns: each run begins behind the channel that was the last
- * in the run before. A run may end in the middle of a burst. The host's time
- * decides only where, never what is moved.
+ * in the run before. A run may end in the middle of a burst. The limit decides
+ * only where, never what is moved.
  */
 static void sdma_run(void *opaque)
 {
     Omap5SdmaState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t until = get_clock() + SDMA_HOST_NS;
-    int budget = SDMA_BUDGET, first = s->next;
+    int part = icount_enabled() ? SDMA_COUNTED : 1;
+    int64_t until = icount_enabled() ? INT64_MAX : get_clock() + SDMA_HOST_NS;
+    int budget = SDMA_BUDGET / part, first = s->next;
     bool again = false, pause = false;
 
     if (now >= s->resume) {
@@ -301,9 +306,10 @@ static void sdma_run(void *opaque)
         }
     }
     sdma_update(s);
+    /* from here: the run itself may have taken longer than the pause */
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (pause && now >= s->resume) {
-        /* from here: the run itself may have taken longer than the pause */
-        s->resume = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SDMA_PAUSE_NS;
+        s->resume = now + SDMA_PAUSE_NS / part;
     }
     if (again) {
         timer_mod(s->timer, s->resume);
