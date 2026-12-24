@@ -90,6 +90,54 @@ class Sgx(Test):
             self.assertEqual(gpu.get(POINTERS + 4), left, "goes on after the reset")
             self.works(m)
 
+    def test_no_memory(self):
+        """Addresses behind which there is no RAM: a reset, which holds the main lock and waits, does not hang"""
+        pages = lambda m, target: m.words(TABLE + (TARGET >> 12) * 4, *[target | 1] * 1024)
+        for name, change in (("target, nothing there", lambda m: pages(m, 0xC0000000)),
+                             ("target, a device", lambda m: pages(m, INTC)),
+                             ("page table", lambda m: m.words(DIRECTORY + 4, 0xC0000000 | 1))):
+            for end in "soft", "reset":
+                with self.subTest(name, end=end):
+                    m = self.machine(timeout=10)
+                    gpu = Gpu(m, width=1024, height=1024, commands=200)
+                    change(m)
+                    gpu.kick()
+                    time.sleep(.2)
+                    if end == "soft":
+                        m.write(SGX + 0x80, 1)
+                        m.write(SGX + 0x80, 0)
+                    else:
+                        m.reset()
+                    self.works(m)
+
+    def test_stopped(self):
+        """After the monitor's stop the GPU writes nothing, cont goes on with the rest, and a reset still ends it"""
+        for end in "cont", "reset":
+            m = self.machine(timeout=20)
+            gpu = Gpu(m, width=1024, height=1024, commands=40)
+            gpu.kick()
+            m.qmp("stop")
+            seen = [gpu.get(TARGET + 4 * i) for i in range(0, 1 << 20, 4099)], gpu.get(POINTERS + 4)
+            self.assertNotEqual(gpu.get(POINTERS), seen[1], "all done before the stop")
+            time.sleep(.5)
+            self.assertEqual(([gpu.get(TARGET + 4 * i) for i in range(0, 1 << 20, 4099)], gpu.get(POINTERS + 4)), seen)
+            if end == "reset":
+                m.reset()
+            m.qmp("cont")
+            finish = time.monotonic() + 30
+            while end == "cont" and gpu.get(POINTERS) != gpu.get(POINTERS + 4):
+                self.assertLess(time.monotonic(), finish)
+                time.sleep(.05)
+            self.works(m)
+        m = self.machine()                                      # a kick while it is stopped
+        gpu = Gpu(m)
+        m.qmp("stop")
+        gpu.kick()
+        time.sleep(.3)
+        self.assertEqual(gpu.get(POINTERS + 4), 0)
+        m.qmp("cont")
+        self.assertTrue(gpu.finished())
+
     def test_bad_sizes(self):
         """Commands whose sizes never lead to the write pointer"""
         for size in 0, 0x12A, 0x10000:

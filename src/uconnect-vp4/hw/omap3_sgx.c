@@ -13,8 +13,11 @@
  * that the microkernel reports (sgx_version, those of the driver of firmware 18.45.01), and the entry points.
  *
  * Like the GPU this works beside the CPU, in a thread of its own: a kick returns at once, the interrupt
- * comes when the work is done, and a soft reset ends it. The thread never takes the main lock, for
- * which the CPU may hold it up; the GPU's bus therefore has only RAM on it (cmc.c).
+ * comes when the work is done, a soft reset ends it, and it stands still while the machine is stopped.
+ * The thread must never take the main lock: whoever ends or stops it holds that and waits. An access to
+ * an address without RAM would take it, inside of QEMU, also where nothing is. So all of them say that
+ * they want memory only (ram_only) and go through address_space_read and _rw, which heed that before
+ * they lock; address_space_ldl and its like do not.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -31,6 +34,7 @@
 #include "exec/address-spaces.h"
 #include "hw/qdev-properties.h"
 #include "hw/irq.h"
+#include "system/runstate.h"
 #include "omap3.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sgx, OMAP3_SGX)
@@ -64,6 +68,8 @@ struct Omap3Sgx {
     struct SgxJob { uint32_t pd, kicker, pds, use; } next;      /* registers at the time of the kick */
     bool cancel;                    /* atomic; the thread gives up at the next line of a picture */
     uint32_t tasks;                 /* atomic: commands and lines of pictures done, runs of the timer task */
+    bool stopped;                   /* the machine is; atomic for a look without the lock */
+    bool parked;                    /* the thread stands still in the middle of its work, for that */
     bool started;                   /* the microkernel runs: from the first kick to the reset */
     int64_t idle_since;             /* virtual ms */
     /* of the thread; others change it only while that is idle */
@@ -91,13 +97,32 @@ static void sgx_unknown(Omap3Sgx *s, const char *what, const uint32_t *w, int n)
     }
 }
 
+/*
+ * The thread asks this after each piece of work, at the latest after a line of a picture: true if it is to give up.
+ * It waits here while the machine is stopped.
+ */
+static bool sgx_ended(Omap3Sgx *s)
+{
+    if (qatomic_read(&s->stopped)) {
+        QEMU_LOCK_GUARD(&s->lock);
+        s->parked = true;
+        qemu_cond_signal(&s->idle);
+        while (s->stopped && !qatomic_read(&s->cancel)) {
+            qemu_cond_wait(&s->work, &s->lock);
+        }
+        s->parked = false;
+    }
+    return qatomic_read(&s->cancel);
+}
+
 /* --- GPU memory: two level page tables, 4 KiB pages, 28 bit addresses --- */
+
+static const MemTxAttrs ram_only = { .memory = 1 };
 
 static uint32_t phys_ldl(Omap3Sgx *s, hwaddr a)
 {
-    MemTxResult r;
-    uint32_t v = address_space_ldl_le(&s->as, a, MEMTXATTRS_UNSPECIFIED, &r);
-    return r == MEMTX_OK ? v : 0;
+    uint32_t v;
+    return address_space_read(&s->as, a, ram_only, &v, 4) == MEMTX_OK ? le32_to_cpu(v) : 0;
 }
 
 static bool gpu_page(Omap3Sgx *s, uint32_t pd, uint32_t va, hwaddr *pa)
@@ -123,7 +148,7 @@ static bool gpu_rw(Omap3Sgx *s, uint32_t pd, uint32_t va, void *buf, uint32_t le
             }
             return false;
         }
-        if (address_space_rw(&s->as, pa, MEMTXATTRS_UNSPECIFIED, p, n, write) != MEMTX_OK) {
+        if (address_space_rw(&s->as, pa, ram_only, p, n, write) != MEMTX_OK) {
             qemu_log_mask(LOG_GUEST_ERROR, "sgx: no memory at %08x (GPU address %08x)\n", (unsigned)pa, va);
             if (!write) {
                 memset(p, 0, len);
@@ -345,7 +370,7 @@ static bool image_read(Omap3Sgx *s, uint32_t pd, const uint32_t *t, const float 
     int n = im->x1 - im->x0;
     g_autofree uint8_t *row = g_malloc((n + 1) * bpp);
     im->px = g_new(uint32_t, (size_t)n * (im->y1 - im->y0));
-    for (int y = im->y0; y < im->y1 && !qatomic_read(&s->cancel); y++) {
+    for (int y = im->y0; y < im->y1 && !sgx_ended(s); y++) {
         gpu_rw(s, pd, (t[2] & ~3u) + y * stride + im->x0 * bpp, row, ((n + 1) & ~1) * bpp, false);
         for (int x = 0; x < n; x++) {
             im->px[(size_t)(y - im->y0) * n + x] = tex_decode(im->fmt, row, x);
@@ -472,7 +497,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     }
     g_autofree uint8_t *row = g_malloc(MAX(stride, 16) + 16);
     bool reads = op != OP_COPY && op != OP_FILL;
-    for (int y = by0; y < by1 && bx1 * bpp <= stride && !qatomic_read(&s->cancel); y++) {
+    for (int y = by0; y < by1 && bx1 * bpp <= stride && !sgx_ended(s); y++) {
         uint32_t line = dst + y * stride + bx0 * bpp;
         if (reads) {
             gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, false);
@@ -554,7 +579,7 @@ static void sgx_transfer(Omap3Sgx *s, uint32_t ctx)
         if (!(cmd[0x1b] & 0x20)) {
             sgx_blit(s, pd, cmd);
         }
-        if (qatomic_read(&s->cancel)) {
+        if (sgx_ended(s)) {
             return;
         }
         smp_wmb();                              /* the picture before the word that says it is complete */
@@ -637,7 +662,7 @@ static void sgx_work(Omap3Sgx *s)
     }
 
     w = gpu_ldl(s, pd, ctl) & 0xff;
-    for (r = gpu_ldl(s, pd, ctl + 4) & 0xff; r != w && !qatomic_read(&s->cancel); r = (r + 1) & 0xff) {
+    for (r = gpu_ldl(s, pd, ctl + 4) & 0xff; r != w && !sgx_ended(s); r = (r + 1) & 0xff) {
         uint32_t c[8];
         gpu_words(s, pd, ccb + r * 32, c, 8);
         switch (c[0]) {
@@ -667,7 +692,7 @@ static void sgx_work(Omap3Sgx *s)
             break;
         }
         qatomic_inc(&s->tasks);
-        if (qatomic_read(&s->cancel)) {
+        if (sgx_ended(s)) {
             return;
         }
         gpu_stl(s, pd, ctl + 4, (r + 1) & 0xff);
@@ -698,7 +723,7 @@ static void *sgx_thread(void *opaque)
             s->busy = false;
             s->idle_since = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
             qemu_cond_signal(&s->idle);
-            while (!s->kicked) {
+            while (!s->kicked || s->stopped) {
                 qemu_cond_wait(&s->work, &s->lock);
             }
             s->kicked = false;
@@ -717,6 +742,7 @@ static void sgx_stop(Omap3Sgx *s)
     qatomic_set(&s->cancel, true);
     WITH_QEMU_LOCK_GUARD(&s->lock) {
         s->kicked = false;
+        qemu_cond_signal(&s->work);             /* it may be parked */
         while (s->busy) {
             qemu_cond_wait(&s->idle, &s->lock);
         }
@@ -726,6 +752,19 @@ static void sgx_stop(Omap3Sgx *s)
         s->control = 0;
     }
     qatomic_set(&s->cancel, false);
+}
+
+/* The machine goes on, or stops: then nobody writes to its memory any more */
+static void sgx_vm_state(void *opaque, bool running, RunState state)
+{
+    Omap3Sgx *s = opaque;
+
+    QEMU_LOCK_GUARD(&s->lock);
+    qatomic_set(&s->stopped, !running);
+    qemu_cond_signal(&s->work);
+    while (!running && s->busy && !s->parked) {
+        qemu_cond_wait(&s->idle, &s->lock);
+    }
 }
 
 static void sgx_update(Omap3Sgx *s)
@@ -830,6 +869,8 @@ static void sgx_realize(DeviceState *dev, Error **errp)
     qemu_cond_init(&s->idle);
     s->done_bh = qemu_bh_new(sgx_done_bh, s);
     s->busy = true;
+    s->stopped = !runstate_is_running();
+    qemu_add_vm_change_state_handler(sgx_vm_state, s);
     qemu_thread_create(&s->thread, "sgx", sgx_thread, s, QEMU_THREAD_DETACHED);
 }
 
