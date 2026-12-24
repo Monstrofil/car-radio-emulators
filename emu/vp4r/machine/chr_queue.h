@@ -24,6 +24,9 @@ typedef struct ChrQueue {
     size_t sent;                /* of the first one */
     guint watch;
     unsigned dropped;           /* since there was room last */
+    /* optional: some of it is sent. May be called while the machine is stopped */
+    void (*sent_some)(void *opaque);
+    void *opaque;
 } ChrQueue;
 
 /* @limit: most bytes that wait. Of the device's realize. */
@@ -32,6 +35,12 @@ void chr_queue_init(ChrQueue *q, CharBackend *chr, const char *name,
 /* @header and @data are one message. False: dropped, and logged once */
 bool chr_queue_send(ChrQueue *q, const void *header, size_t header_length,
                     const void *data, size_t length);
+/*
+ * Is there room for @size more bytes? For a device that can make the guest wait
+ * instead of losing something. The number of messages counts too: small ones
+ * take more memory than their bytes.
+ */
+bool chr_queue_has_room(const ChrQueue *q, size_t size);
 /*
  * The device was reset: forget what waits, but finish a message of which the
  * program has a part already.

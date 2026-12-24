@@ -10,6 +10,7 @@
 #include "hw/qdev-core.h"
 
 #define VP4R_USB_HOSTS 2
+#define TYPE_VP4R_MEDIA_HUB "vp4r-media-hub"
 
 /* Create both host controllers; their interrupts go into the GIC. */
 void vp4r_usb_init(DeviceState *gic, DeviceState *host[VP4R_USB_HOSTS]);

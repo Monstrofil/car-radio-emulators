@@ -11,6 +11,10 @@
  * +0x1000 and +0x2000, so both are shown again lower and RTSOFF/DBOFF say so.
  * With the offsets of QEMU the driver's writes never reach the controller.
  *
+ * The sockets of the car hang on a hub of the car, not on the radio, and the
+ * firmware looks for them only behind hubs that it knows. "vp4r-media-hub" is
+ * QEMU's hub with the numbers of one of these.
+ *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,8 +22,10 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "hw/usb.h"
 #include "hw/usb/hcd-xhci-sysbus.h"
 #include "exec/address-spaces.h"
+#include "../../usb/desc.h"
 #include "vp4r_usb.h"
 
 /* As on the guest's io-usb-otg command line: irq= is the GIC interrupt ID. */
@@ -84,9 +90,13 @@ void vp4r_usb_init(DeviceState *gic, DeviceState *host[VP4R_USB_HOSTS])
 
         qdev_prop_set_uint32(dev, "intrs", 1);
         qdev_prop_set_uint32(dev, "slots", 64);
-        /* two ports: with one, QEMU puts a full speed hub in front */
+        /*
+         * Two ports: with one, QEMU puts a full speed hub in front. None for
+         * SuperSpeed: QEMU would count them first, but on a DWC3 the USB 2 port
+         * is number 1, and the firmware looks for the car's hub there.
+         */
         qdev_prop_set_uint32(dev, "p2", 2);
-        qdev_prop_set_uint32(dev, "p3", 2);
+        qdev_prop_set_uint32(dev, "p3", 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, vp4r_xhci[i].base);
         compact_layout(sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0),
@@ -95,3 +105,29 @@ void vp4r_usb_init(DeviceState *gic, DeviceState *host[VP4R_USB_HOSTS])
                 qdev_get_gpio_in(gic, vp4r_xhci[i].irq - GIC_FIRST_SPI));
     }
 }
+
+/*
+ * /pas/scfg/media_ports*.cfg lists eleven hubs, this is the first. The car's
+ * sockets are its ports 3 and 4, or 3 and 2, depending on the car.
+ */
+static void media_hub_class_init(ObjectClass *klass, void *data)
+{
+    static USBDesc desc;
+    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
+
+    desc = *uc->usb_desc;                   /* of the parent */
+    desc.id.idVendor = 0x2996;
+    desc.id.idProduct = 0x0116;
+    uc->usb_desc = &desc;
+    uc->product_desc = "Hub with the USB sockets of the car";
+}
+
+static const TypeInfo media_hub_types[] = {
+    {
+        .name = TYPE_VP4R_MEDIA_HUB,
+        .parent = "usb-hub",
+        .class_init = media_hub_class_init,
+    },
+};
+
+DEFINE_TYPES(media_hub_types)

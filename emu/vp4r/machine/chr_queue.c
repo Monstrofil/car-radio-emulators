@@ -9,6 +9,8 @@
 #include "qemu/log.h"
 #include "chr_queue.h"
 
+#define MESSAGES_MAX 1024       /* for those who ask chr_queue_has_room() */
+
 static void drop_first(ChrQueue *q)
 {
     GByteArray *message = g_queue_pop_head(&q->messages);
@@ -32,6 +34,9 @@ static void chr_queue_write(ChrQueue *q)
             q->sent += n;
             if (q->sent == message->len) {
                 drop_first(q);
+                if (q->sent_some) {
+                    q->sent_some(q->opaque);
+                }
             }
             continue;
         }
@@ -91,6 +96,12 @@ bool chr_queue_send(ChrQueue *q, const void *header, size_t header_length,
         chr_queue_write(q);
     }
     return true;
+}
+
+bool chr_queue_has_room(const ChrQueue *q, size_t size)
+{
+    return size <= q->limit - q->used &&
+           g_queue_get_length((GQueue *)&q->messages) < MESSAGES_MAX;
 }
 
 void chr_queue_reset(ChrQueue *q)

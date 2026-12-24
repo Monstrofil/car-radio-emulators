@@ -50,6 +50,15 @@ GUEST_IP = "192.168.2.8"
 HOST_IP = "192.168.2.2"
 # The network is the host's, so only 127.0.0.1 is bound.
 FORWARD_PORT = int(os.environ.get("VP4R_VM_SSH_PORT") or 2222)
+# --android-auto: the telephone in the first of the car's two USB sockets, which
+# is port 3 of the car's hub (/pas/scfg/media_ports*.cfg, all car lines), and
+# where the program that plays the app gets its data. 18d1 is Google's number:
+# the firmware asks all makers' telephones the same.
+PHONE_SOCKET = "/tmp/android-auto/usb"
+PHONE = ["-device", "vp4r-media-hub,bus=usb-bus.0,port=1,ports=4",
+         "-chardev", "socket,id=phone,server=on,wait=off,path=" + PHONE_SOCKET,
+         "-device", "accessory-phone,bus=usb-bus.0,port=1.3,vendorid=0x18d1,"
+                    "chardev=phone"]
 # to the second request of this run: a resumed guest may still answer an old one
 HEARTBEAT_ANSWER = r"heartbeat answered \(\d+ of (?!1\))[1-9]"
 SETTLE_TIME = 30            # QEMU must survive this long after the last stage
@@ -204,6 +213,9 @@ def qemu_command(args, disk=STATE, discard=False):
                        "hostfwd=tcp:127.0.0.1:%d-%s:22"
                        % (GUEST_IP, HOST_IP, FORWARD_PORT, GUEST_IP),
             "-device", "usb-asix,netdev=net,bus=usb-bus.0"]
+    if args.android_auto:
+        os.makedirs(os.path.dirname(PHONE_SOCKET), exist_ok=True)
+        command += PHONE
     if args.gdb:
         command += ["-gdb", "tcp:127.0.0.1:1234"]
     if args.sdl:
@@ -591,6 +603,8 @@ def main():
     parser.add_argument("--test", action="store_true")
     parser.add_argument("--gdb", action="store_true")
     parser.add_argument("--net", action="store_true")
+    parser.add_argument("--android-auto", metavar="HOST:PORT|stand-in",
+                        help="an Android telephone in the car's USB socket")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--settle", type=int, default=30,
                         help="seconds after the system manager before the "
@@ -644,6 +658,12 @@ def main():
                 "-serial", "chardev:con", "-mon", "chardev=con",
                 "-qmp", "unix:%s,server=on,wait=off" % INPUT_QMP]
     command += start_companions(rh850_options)
+    if args.android_auto == "stand-in":     # else vp4r-vm has started the relay
+        subprocess.Popen(
+            [bt_boot.PYTHON, os.path.join(os.path.dirname(__file__),
+                                          "aa_phone.py"),
+             PHONE_SOCKET, "--log", "/work/android-auto.log"],
+            stdin=subprocess.DEVNULL)
     os.execvp(command[0], command)
 
 

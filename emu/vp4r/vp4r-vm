@@ -28,6 +28,7 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                    [--vnc [--panel]] [--sdl [--no-panel]]
                    [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
                    [--air FILE] [--audio] [--clock counted|host] [--display NAME]
+                   [--android-auto HOST:PORT|stand-in]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME] [--clock counted|host]
                     [--display NAME]
@@ -60,6 +61,11 @@ external-12; with --shell also mobis and melco. See docs/displays.md
 --clock counted (default): the radio's time follows what its processors have done, so
 that a slow or busy computer only makes it slower. --clock host: the computer's time;
 faster on a fast, idle computer, on others the firmware gives up on its programs
+--android-auto: an Android telephone in the car's USB socket. Its Android Auto app
+is behind HOST:PORT, the app's "head unit server": 127.0.0.1:5277 after
+"adb forward tcp:5277 tcp:5277". Only this one connection leaves the sandbox.
+"stand-in" is a program of this project: it gets as far as the radio's check of
+the certificate. See docs/android-auto.md
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
 (what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
 to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
@@ -235,9 +241,12 @@ enter() {
     [ -f "$bt/.complete" ] || {
         echo "run '$0 build' first (no Bumble in $bt)" >&2; exit 1; }
     mkdir -p "$logs" "$disks" "$state/tmp"
-    sdl= share_net=
+    sdl= share_net= phone=
     for word; do
+        [ "$phone" != next ] || phone=$word
         case "$word" in
+            --android-auto) phone=next ;;
+            --android-auto=*) phone=${word#*=} ;;
             --sdl) sdl=1; case "$DISPLAY" in :*) ;; *) share_net=1 ;; esac ;;
             --net|--vnc|--gdb) share_net=1 ;;       # a TCP port on 127.0.0.1
         esac
@@ -265,6 +274,17 @@ enter() {
             case "$node" in         # its driver's second node, for all cards
                 /dev/nvidia*) set -- --dev-bind /dev/nvidiactl /dev/nvidiactl "$@" ;;
             esac ;;
+    esac
+    case "$phone" in
+        ''|stand-in) ;;
+        *[!0-9]*:*[!0-9]*|*:|next) usage ;;
+        *:*)
+            mkdir -p "$state/tmp/android-auto"
+            # the VM itself stays without a network
+            (share_net=1; cage "$source" --ro-bind "$here/guest" /vm \
+                --ro-bind "$state/tmp/android-auto" /cable \
+                -- python3 /vm/aa_relay.py /cable/usb "$phone") & ;;
+        *) usage ;;
     esac
     cage "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
         --setenv VP4R_GPU_SERVER /src/build/$gpu_server \
