@@ -28,6 +28,7 @@
 #include "dra7_mcasp.h"
 #include "dra7_soc.h"
 #include "rh850_spi.h"
+#include "vp4r_panel.h"
 #include "vp4r_secure.h"
 #include "vp4r_touch.h"
 #include "dirana3.h"
@@ -61,6 +62,7 @@ struct Vp4rMachineState {
     uint32_t boot_option;
     uint32_t boot_mode;    /* RH850 pins on GPIO4[4:3] */
     char *rh850_spi;       /* chardev of the SPI master */
+    char *panel;           /* chardev of the car behind the front panel */
     char *secure_key;      /* file with the VM's secure world keys */
     char *fuses;           /* the unit's DIE_ID and MAC fuse words */
     char *audio;           /* directory for what the McASPs send */
@@ -207,6 +209,18 @@ static void vp4r_preset_ipl(DeviceState *regs)
     dra7_regfile_preset(regs, 0x4a005170, 1);
 }
 
+/* The chardev that a machine option names, or NULL for no option */
+static Chardev *vp4r_chardev(const char *option, const char *name)
+{
+    Chardev *chr = name ? qemu_chr_find(name) : NULL;
+
+    if (name && !chr) {
+        error_report("%s: no chardev '%s'", option, name);
+        exit(1);
+    }
+    return chr;
+}
+
 static void vp4r_init(MachineState *machine)
 {
     Vp4rMachineState *s = VP4R_MACHINE(machine);
@@ -219,6 +233,7 @@ static void vp4r_init(MachineState *machine)
     };
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
     DeviceState *dirana3, *edma;
+    Chardev *rh850;
 
     if (machine->ram_size != 2 * GiB) {
         error_report("the VP4R has exactly 2 GiB of RAM");
@@ -259,6 +274,8 @@ static void vp4r_init(MachineState *machine)
         vp4r_load_ifs(s, NULL);
     }
     dra7_soc_create_display(soc, false);
+    vp4r_panel_create(qemu_console_lookup_by_index(0),
+                      vp4r_chardev("panel", s->panel));
     vp4r_secure_create(s->secure_key, &soc->mpu_memory);
     edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_IRQ));
     for (int i = 0; i < DRA7_MCASPS; i++) {
@@ -269,14 +286,9 @@ static void vp4r_init(MachineState *machine)
             dra7_mcasp_listen(mcasp, dirana3_tdm1, dirana3);
         }
     }
-    if (s->rh850_spi) {
-        Chardev *master = qemu_chr_find(s->rh850_spi);
-
-        if (!master) {
-            error_report("rh850: no chardev '%s'", s->rh850_spi);
-            exit(1);
-        }
-        vp4r_rh850_spi_create(master, edma);
+    rh850 = vp4r_chardev("rh850", s->rh850_spi);
+    if (rh850) {
+        vp4r_rh850_spi_create(rh850, edma);
     }
 }
 
@@ -318,6 +330,16 @@ static char *vp4r_get_rh850(Object *obj, Error **errp)
 static void vp4r_set_rh850(Object *obj, const char *value, Error **errp)
 {
     VP4R_MACHINE(obj)->rh850_spi = g_strdup(value);
+}
+
+static char *vp4r_get_panel(Object *obj, Error **errp)
+{
+    return g_strdup(VP4R_MACHINE(obj)->panel);
+}
+
+static void vp4r_set_panel(Object *obj, const char *value, Error **errp)
+{
+    VP4R_MACHINE(obj)->panel = g_strdup(value);
 }
 
 #define VP4R_UINT32_PROP(name)                                                \
@@ -405,6 +427,10 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
                                   vp4r_set_rh850);
     object_class_property_set_description(oc, "rh850",
         "chardev of the RH850 as SPI master on McSPI1 (guest/rh850.py)");
+    object_class_property_add_str(oc, "panel", vp4r_get_panel,
+                                  vp4r_set_panel);
+    object_class_property_set_description(oc, "panel",
+        "chardev of the car behind the buttons and knobs (guest/car.py)");
 }
 
 static const TypeInfo vp4r_machine_type = {
