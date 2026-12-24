@@ -23,10 +23,13 @@
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "system/system.h"
+#include "hw/usb.h"
+#include "dcsd_touch.h"
 #include "dra7_devices.h"
 #include "dra7_edma.h"
 #include "dra7_mcasp.h"
 #include "dra7_soc.h"
+#include "fpdlink.h"
 #include "rh850_spi.h"
 #include "vp4r_secure.h"
 #include "vp4r_touch.h"
@@ -37,10 +40,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
 
 #define EDMA_IRQ           49           /* routed by the crossbar at boot */
 #define TOUCH_I2C          DRA7_I2C5    /* the guest's pasi2c4 */
-#define TOUCH_GPIO         2            /* index of GPIO3, the CHG line */
+#define TOUCH_GPIO         2            /* index of GPIO3, the interrupt line */
 #define TOUCH_PIN          9
 #define DIRANA3_I2C        DRA7_I2C4    /* the guest's pasi2c3 */
 #define DIRANA3_ADDRESS    0x1c
+
+/*
+ * Size of an external screen, as the firmware's gpiolib reads it: GPIO2 pin 27,
+ * high for the 12 inch one
+ */
+#define DISPLAY_SIZE_GPIO  1            /* index of GPIO2 */
+#define DISPLAY_SIZE_PIN   27
 
 /* eMMC layout */
 #define EMMC_NVM_OFFSET    0x1700000
@@ -54,6 +64,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
 #define STARTUP_INFO       0x40         /* startup_header.info[] */
 #define STARTUP_INFO_BOARD 0x8000
 
+typedef enum {
+    SCREEN_BUILT_IN,                    /* the head unit's own, 1024 x 768 */
+    SCREEN_EXTERNAL_10,                 /* with a USB touch panel, 1024 x 768 */
+    SCREEN_EXTERNAL_12,                 /* the same, 1280 x 800 */
+    SCREEN_MOBIS,                       /* on the FPD-Link cable, 1024 x 768 */
+    SCREEN_MELCO,                       /* the same, 800 x 1280 */
+} Vp4rScreen;
+
+static const char *const vp4r_screens[] = {
+    [SCREEN_BUILT_IN] = "built-in",
+    [SCREEN_EXTERNAL_10] = "external-10",
+    [SCREEN_EXTERNAL_12] = "external-12",
+    [SCREEN_MOBIS] = "mobis",
+    [SCREEN_MELCO] = "melco",
+};
+
 struct Vp4rMachineState {
     MachineState parent_obj;
     Dra7Soc soc;
@@ -64,6 +90,7 @@ struct Vp4rMachineState {
     char *secure_key;      /* file with the VM's secure world keys */
     char *fuses;           /* the unit's DIE_ID and MAC fuse words */
     char *audio;           /* directory for what the McASPs send */
+    Vp4rScreen screen;
     uint8_t *ifs;
     size_t ifs_size;
     BlockBackend *emmc;         /* where it came from, or NULL */
@@ -207,6 +234,58 @@ static void vp4r_preset_ipl(DeviceState *regs)
     dra7_regfile_preset(regs, 0x4a005170, 1);
 }
 
+/*
+ * What the 10 inch screen's touch panel reports at the edges of the picture.
+ * The start script gives devi-hid a resolution and a calibration file, but this
+ * devi-hid never uses the resolution and so finds no line for it in the file.
+ * What remains is its scaling without a calibration, raw * 639 / 1023 across and
+ * raw * 479 / 1023 down. These values become 1024 x 768 that way; see
+ * docs/displays.md.
+ */
+static void vp4r_create_usb_touch(USBBus *bus, Vp4rScreen screen)
+{
+    DeviceState *dev = qdev_new("usb-touchscreen");
+
+    if (screen == SCREEN_EXTERNAL_10) {
+        qdev_prop_set_uint32(dev, "max-x", 1639);
+        qdev_prop_set_uint32(dev, "max-y", 1640);
+    }
+    usb_realize_and_unref(USB_DEVICE(dev), bus, &error_fatal);
+}
+
+static void vp4r_create_touch(Vp4rMachineState *s)
+{
+    I2CBus *bus = I2C_BUS(qdev_get_child_bus(s->soc.i2c[TOUCH_I2C], "i2c"));
+    qemu_irq line = qdev_get_gpio_in(s->soc.gpio[TOUCH_GPIO], TOUCH_PIN);
+    unsigned build = extract32(s->board_info, 16, 8);
+    I2CBus *display;
+    qemu_irq display_line;
+
+    switch (s->screen) {
+    case SCREEN_BUILT_IN:
+        vp4r_touch_create(bus, line);
+        break;
+    case SCREEN_EXTERNAL_10:
+    case SCREEN_EXTERNAL_12:
+        /* on the second controller, so that usb-bus.0 stays free for others */
+        vp4r_create_usb_touch(USB_BUS(QLIST_FIRST(&s->soc.usb[1]->child_bus)),
+                              s->screen);
+        break;
+    case SCREEN_MOBIS:
+    case SCREEN_MELCO:
+        /*
+         * The serializer's address is a strap on the board. The firmware
+         * (libwfdcfg-Mobis.so) looks at the build status to know it.
+         */
+        display = fpdlink_create(bus, build == 1 || build == 2 ? 0x0d : 0x0c,
+                                 line, &display_line);
+        dcsd_touch_create(display, s->screen == SCREEN_MOBIS ? DCSD_MOBIS
+                                                             : DCSD_MELCO,
+                          display_line);
+        break;
+    }
+}
+
 static void vp4r_init(MachineState *machine)
 {
     Vp4rMachineState *s = VP4R_MACHINE(machine);
@@ -215,6 +294,8 @@ static void vp4r_init(MachineState *machine)
         .boot_entry = BOOT_IFS_ADDR,
         .secure_bridge = true,
         .straps[3] = s->boot_mode << 3,
+        .straps[DISPLAY_SIZE_GPIO] =
+            s->screen == SCREEN_EXTERNAL_12 ? 1u << DISPLAY_SIZE_PIN : 0,
         .ipu2 = true,
     };
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
@@ -232,8 +313,7 @@ static void vp4r_init(MachineState *machine)
     vp4r_preset_fuses(soc->regs, s->fuses);
     vp4r_preset_ipl(soc->regs);
 
-    vp4r_touch_create(I2C_BUS(qdev_get_child_bus(soc->i2c[TOUCH_I2C], "i2c")),
-                      qdev_get_gpio_in(soc->gpio[TOUCH_GPIO], TOUCH_PIN));
+    vp4r_create_touch(s);
     dirana3 = DEVICE(i2c_slave_new(TYPE_DIRANA3, DIRANA3_ADDRESS));
     if (s->audio) {
         qdev_prop_set_string(dirana3, "directory", s->audio);
@@ -298,6 +378,22 @@ static char *vp4r_get_audio(Object *obj, Error **errp)
 static void vp4r_set_audio(Object *obj, const char *value, Error **errp)
 {
     VP4R_MACHINE(obj)->audio = g_strdup(value);
+}
+
+static char *vp4r_get_screen(Object *obj, Error **errp)
+{
+    return g_strdup(vp4r_screens[VP4R_MACHINE(obj)->screen]);
+}
+
+static void vp4r_set_screen(Object *obj, const char *value, Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(vp4r_screens); i++) {
+        if (!strcmp(value, vp4r_screens[i])) {
+            VP4R_MACHINE(obj)->screen = i;
+            return;
+        }
+    }
+    error_setg(errp, "no screen '%s'", value);
 }
 
 static char *vp4r_get_secure_key(Object *obj, Error **errp)
@@ -401,6 +497,11 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
     object_class_property_add_str(oc, "audio", vp4r_get_audio, vp4r_set_audio);
     object_class_property_set_description(oc, "audio",
         "directory for WAV files of what each serial audio port sends");
+    object_class_property_add_str(oc, "screen", vp4r_get_screen,
+                                  vp4r_set_screen);
+    object_class_property_set_description(oc, "screen",
+        "built-in, external-10, external-12, mobis or melco; board-info has to "
+        "fit, see docs/displays.md");
     object_class_property_add_str(oc, "rh850", vp4r_get_rh850,
                                   vp4r_set_rh850);
     object_class_property_set_description(oc, "rh850",

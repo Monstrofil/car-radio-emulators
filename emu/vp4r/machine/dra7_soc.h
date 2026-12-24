@@ -14,6 +14,7 @@
 #include "hw/sd/sd.h"
 #include "chardev/char.h"
 #include "qom/object.h"
+#include "vp4r_usb.h"
 
 #define DRA7_CPUS           2
 #define DRA7_BOOTROM_BASE   0x40000000
@@ -56,6 +57,7 @@ typedef struct Dra7Soc {
     DeviceState *regs;          /* TYPE_DRA7_REGFILE */
     DeviceState *xbar, *ipu2;   /* only with Dra7SocConfig.ipu2 */
     DeviceState *gpio[DRA7_GPIOS], *i2c[DRA7_I2CS], *mmc[DRA7_MMCS];
+    DeviceState *usb[VP4R_USB_HOSTS];
 } Dra7Soc;
 
 /* CPUs, memories, interrupt controller and every peripheral with a model */

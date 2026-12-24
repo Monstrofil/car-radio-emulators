@@ -52,6 +52,17 @@ FORWARD_PORT = int(os.environ.get("VP4R_VM_SSH_PORT") or 2222)
 HEARTBEAT_ANSWER = r"heartbeat answered \(\d+ of (?!1\))[1-9]"
 SETTLE_TIME = 30            # QEMU must survive this long after the last stage
 
+# --display: the machine's screen, the board-info word that goes with it, and the
+# marker file that the start script looks for. No program of the firmware makes
+# such a file, so those screens need --shell. See docs/displays.md
+DISPLAYS = {
+    "built-in": (None, None, None),
+    "external-10": ("external-10", "0x02000002", None),
+    "external-12": ("external-12", "0x02000002", None),
+    "mobis": ("mobis", "0x02030002", "MOBISDISP"),
+    "melco": ("melco", "0x02030002", "MELCODISP"),
+}
+
 # console output that proves each stage, in boot order
 MILESTONES = [
     ("QNX startup", r"board_info = 0x"),
@@ -143,8 +154,11 @@ def fresh_secrets():
 
 def qemu_command(args, disk=STATE, discard=False):
     machine = "vp4r"
-    if args.board_info:
-        machine += ",board-info=" + args.board_info
+    screen, board_info, marker = DISPLAYS[args.display]
+    if screen:
+        machine += ",screen=" + screen
+    if args.board_info or board_info:
+        machine += ",board-info=" + (args.board_info or board_info)
     if args.boot_mode:
         machine += ",boot-mode=%d" % args.boot_mode
     machine += ",secure-key=" + secure_key()
@@ -178,7 +192,8 @@ def qemu_command(args, disk=STATE, discard=False):
     if args.shell:
         subprocess.check_call([sys.executable,
                                os.path.join(os.path.dirname(__file__), "..",
-                                            "ifs-shell.py"), IMAGE, SHELL_IFS])
+                                            "ifs-shell.py"), IMAGE, SHELL_IFS]
+                              + (["--marker", marker] if marker else []))
         command += ["-kernel", SHELL_IFS]
     if args.net:
         # restrict: the guest carries a unit's identity, it gets no way out
@@ -578,6 +593,8 @@ def main():
     parser.add_argument("--clock", choices=("counted", "host"), default="counted",
                         help="the guest's time: what its processors have done, "
                              "or the host's")
+    parser.add_argument("--display", choices=DISPLAYS, default="built-in",
+                        help="the screen that is connected")
     parser.add_argument("--board-info")
     parser.add_argument("--air", default="/vm/guest/air-us.ini",
                         help="the stations that the radio receives")
@@ -590,6 +607,9 @@ def main():
                         help="option for rh850.py, as --rh850=--can=FILE")
     parser.add_argument("qemu_args", nargs="*")
     args = parser.parse_args()
+    if DISPLAYS[args.display][2] and not args.shell:
+        parser.error("the firmware as it is never chooses this screen: "
+                     "--display %s needs --shell" % args.display)
     lock_vm()
     if args.fresh_secrets:
         fresh_secrets()
