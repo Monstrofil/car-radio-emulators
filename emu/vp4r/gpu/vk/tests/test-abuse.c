@@ -14,6 +14,7 @@
 #include "../confine.h"
 #include "../worker.h"
 #include "../../usse/tests/assemble.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -815,6 +816,53 @@ static void test_orphan(void)
 }
 
 /* what the Vulkan process gives up */
+/* On the CPU no GPU is opened, whatever drivers there are to choose from. */
+static void test_no_gpu(void)
+{
+    static const char *const names[] = { "VK_ICD_FILENAMES", "VK_DRIVER_FILES" };
+    SgxHost host = { NULL, host_read, host_write, message };
+    char *kept[2], path[300], to[200];
+    struct dirent *e;
+    ssize_t n;
+    DIR *d;
+
+    if (device != SGX_DEVICE_CPU) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        kept[i] = getenv(names[i]) ? strdup(getenv(names[i])) : NULL;
+        unsetenv(names[i]);
+    }
+    close_gpu();
+    gpu = sgx_gpu_new(&host, &(SgxOptions) { 0 });
+    if (!gpu) {
+        printf("  no lavapipe by default: not tested\n");
+    } else {
+        snprintf(path, sizeof(path), "/proc/%d/fd", (int)server());
+        d = opendir(path);
+        CHECK(d, "%s", path);
+        while (d && (e = readdir(d))) {
+            snprintf(path, sizeof(path), "/proc/%d/fd/%s", (int)server(),
+                     e->d_name);
+            n = readlink(path, to, sizeof(to) - 1);
+            to[n > 0 ? n : 0] = 0;
+            CHECK(strncmp(to, "/dev/nvidia", 11) && strncmp(to, "/dev/dri", 8),
+                  "drawing on the CPU has %s open", to);
+        }
+        if (d) {
+            closedir(d);
+        }
+    }
+    close_gpu();
+    for (int i = 0; i < 2; i++) {
+        if (kept[i]) {
+            setenv(names[i], kept[i], 1);
+        }
+        free(kept[i]);
+    }
+    open_gpu(0, 0);
+}
+
 static void test_confined(void)
 {
     pid_t child;
@@ -823,7 +871,7 @@ static void test_confined(void)
     fflush(stdout);
     child = fork();
     if (!child) {
-        const char *failed = confine(0);
+        const char *failed = confine(0, false);
         char *const argv[] = { "/bin/true", NULL };
         int bad = 0;
 
@@ -838,6 +886,8 @@ static void test_confined(void)
         bad |= socket(AF_INET, SOCK_STREAM, 0) >= 0 ? 8 : 0;
         bad |= kill(getppid(), 0) == 0 ? 16 : 0;
         bad |= open("/usr/lib", O_RDONLY) < 0 ? 32 : 0;
+        bad |= open("/dev/nvidiactl", O_RDWR) >= 0 ||
+               open("/dev/dri/renderD128", O_RDWR) >= 0 ? 64 : 0;
         execv(argv[0], argv);
         _exit(bad);
     }
@@ -1025,7 +1075,8 @@ int main(int argc, char **argv)
         { "constants", test_endless_constants }, { "killed", test_killed },
         { "faults", test_faults }, { "cancel", test_cancel },
         { "memory", test_memory }, { "orphan", test_orphan },
-        { "confined", test_confined }, { "worker", test_worker },
+        { "confined", test_confined },
+        { "no-gpu", test_no_gpu }, { "worker", test_worker },
         { "worker-stuck", test_worker_stuck },
     };
 

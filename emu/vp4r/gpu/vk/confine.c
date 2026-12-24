@@ -1,7 +1,7 @@
 /*
  * What the Vulkan process may still do. It holds a driver that compiles and
  * runs what the guest wrote, so it gets the files that a driver is loaded from
- * and the GPU's device nodes; nothing else can be opened, no socket made, no
+ * and, if it is to use a GPU, their device nodes; nothing else can be opened, no socket made, no
  * program started. Landlock and seccomp do that without privileges, and inside
  * other sandboxes as well.
  *
@@ -88,7 +88,7 @@ static void allow_list(int rules, const char *name, uint64_t access)
     free(list);
 }
 
-static const char *confine_files(void)
+static const char *confine_files(bool gpu)
 {
     static const char *const load[] = {
         "/usr/lib", "/usr/lib64", "/usr/lib32", "/usr/local/lib", "/lib",
@@ -103,7 +103,7 @@ static const char *confine_files(void)
     };
     static const char *const device[] = {
         "/dev/nvidia[0-9]*", "/dev/nvidiactl", "/dev/nvidia-uvm",
-        "/dev/nvidia-modeset", "/dev/dri", "/dev/dxg", "/dev/null",
+        "/dev/nvidia-modeset", "/dev/dri", "/dev/dxg",
     };
     static const char *const lists[] = {
         "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
@@ -136,8 +136,11 @@ static const char *confine_files(void)
     EACH(read, i) {
         allow(rules, read[i], FS_READ);
     }
+    allow(rules, "/dev/null", FS_DEVICE);
     EACH(device, i) {
-        allow_all(rules, device[i], FS_DEVICE);
+        if (gpu) {
+            allow_all(rules, device[i], FS_DEVICE);
+        }
     }
     EACH(lists, i) {
         allow_list(rules, lists[i], FS_LOAD);
@@ -209,7 +212,7 @@ static const char *confine_calls(void)
 #endif
 }
 
-const char *confine(size_t memory)
+const char *confine(size_t memory, bool gpu)
 {
     struct rlimit none = { 0, 0 }, most = { memory, memory };
     const char *files, *calls;
@@ -229,7 +232,7 @@ const char *confine(size_t memory)
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) {
         return "new privileges cannot be ruled out";
     }
-    files = confine_files();
+    files = confine_files(gpu);
     calls = confine_calls();
     return files ? files : calls;
 }
