@@ -806,8 +806,13 @@ static void wlan_find_version(Sync3WlanState *s, const uint8_t *buf,
 static void wlan_bus_write(Sync3WlanState *s, uint32_t addr, const uint8_t *buf,
                            uint32_t len)
 {
-    uint32_t value = len >= 4 ? ldl_le_p(buf) : 0;
+    /* the driver writes whole words; of a part the rest does nothing */
+    unsigned part = MIN(len, 4);
+    uint8_t word[4] = { 0 };
+    uint32_t value;
 
+    memcpy(word, buf, part);
+    value = ldl_le_p(word);
     if (addr == REG_DATA) {
         wlan_transmit(s, buf, len);
         return;
@@ -818,7 +823,7 @@ static void wlan_bus_write(Sync3WlanState *s, uint32_t addr, const uint8_t *buf,
     wlan_put(s, addr, buf, len);
     switch (addr) {
     case REG_IRQ_MASK:
-        s->mask = value;
+        s->mask = deposit32(s->mask, 0, part * 8, value);
         wlan_update(s);
         break;
     case REG_IRQ_ACK:

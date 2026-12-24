@@ -188,8 +188,9 @@ static void wav_open(Omap5McbspState *s, uint32_t channels, uint32_t bits)
 
         s->wav = fopen(path, "wbx");
         if (!s->wav && errno != EEXIST) {
-            warn_report("%s: cannot create %s: %s", s->name, path,
-                        strerror(errno));
+            warn_report("%s: cannot create %s: %s; there is no capture",
+                        s->name, path, strerror(errno));
+            s->wav_total = WAV_BYTES;           /* do not try again */
             return;
         }
     }

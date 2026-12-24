@@ -539,11 +539,13 @@ void sync3_acm_start(Sync3Acm *acm)
     if (acm->present) {
         acm->request = OP_INACTIVE;
         acm->stacked = 0;
-        for (int i = acm->stations->len - 1; i >= 0; i--) {
+        /* the first station to begin with; then it stays where it is */
+        for (int i = acm->stations->len - 1; i >= 0 && !acm->tuned; i--) {
             Sync3Station *st = &g_array_index(acm->stations, Sync3Station, i);
 
             acm->freq[st->am] = st->freq;
         }
+        acm->tuned = true;
         acm_send_tuner(acm);
         acm_send_action(acm, 0);
         acm_send_preset(acm, PRESET_NONE);

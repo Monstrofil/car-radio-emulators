@@ -42,6 +42,7 @@ typedef struct Sync3Acm {
     int stacked;
 
     /* sends a CAN frame */
+    bool tuned;                             /* since the car was set up */
     void (*send)(void *opaque, uint16_t id, const uint8_t *data);
     void *opaque;
 } Sync3Acm;

@@ -416,7 +416,8 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
             struct tm tm;
 
             qemu_get_timedate(&tm, 0);
-            s->rtc_offset = (int64_t)ldl_le_p(msg + 4) - mktimegm(&tm);
+            s->rtc_offset = (int64_t)(uint32_t)ldl_le_p(msg + 4) -
+                            mktimegm(&tm);
         }
         /* fall through */
     case PM_SET_GPS_STATUS:
@@ -780,7 +781,10 @@ static void vmcu_accept_input(Chardev *chr)
     vmcu_flush(SYNC3_VMCU(chr));
 }
 
-/* The SoC and its UART start again; the car goes on as it is. */
+/*
+ * The SoC and its UART start again; the car goes on as it is. What the SoC
+ * asked to be told ends with the next set-up of the link, as without a reset.
+ */
 void sync3_vmcu_reset(Chardev *chr, bool rebooted)
 {
     Sync3VmcuState *s = SYNC3_VMCU(chr);
@@ -789,8 +793,6 @@ void sync3_vmcu_reset(Chardev *chr, bool rebooted)
     s->up = s->told_state = false;
     s->in_len = s->cut_len = 0;
     fifo8_reset(&s->out);
-    g_hash_table_remove_all(s->registered);
-    g_hash_table_remove_all(s->missing);
     timer_del(&s->window_timer);
     timer_del(&s->missing_timer);
 }
