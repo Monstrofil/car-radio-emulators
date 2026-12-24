@@ -26,7 +26,7 @@ usage() {
 usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
        vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--sdl]
                    [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
-                   [--air FILE]
+                   [--air FILE] [--audio]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
                                       boot to the system manager, then discard
@@ -45,6 +45,7 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
 --air: the stations that the radio receives, like guest/air-us.ini (default) and
 guest/air-eu.ini; the running radio notices changes of the file
+--audio: a WAV file for each serial audio port, in the folder audio beside the logs
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
 (what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
 to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.

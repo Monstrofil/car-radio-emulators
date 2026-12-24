@@ -8,6 +8,7 @@ Usage: ./vp4r-vm check [NAME...]
 """
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -245,6 +246,16 @@ def test_edma_copy():
         m.write(EDMA + 0x1010, 1 << 3)
         equal("small copy is done at once", m.read(EDMA + 0x1068), 1 << 3)
         assert m.load(RAM + 0x20000, 4096) == data, "small copy differs"
+        entry = EDMA + 0x4000 + 32 * 7          # as the sound driver writes it
+        m.write(entry, 1 << 2 | 1 << 20 | 7 << 12)
+        m.write(entry + 4, RAM + 0x10000)
+        m.write(entry + 12, RAM + 0x28000)
+        for offset, value in ((8, 16), (10, 256), (16, 16), (18, 16),
+                              (22, 0), (20, 0xffff), (28, 1)):
+            m.commands("writew 0x%x %d" % (entry + offset, value))
+        equal("counts written by halves", m.read(entry + 8), 256 << 16 | 16)
+        m.write(EDMA + 0x1010, 1 << 7)
+        assert m.load(RAM + 0x28000, 4096) == data, "copy set up by halves differs"
         big = os.urandom(16 * MIB)
         for i in range(0, len(big), MIB):
             m.store(RAM + 0x1000000 + i, big[i:i + MIB])
@@ -545,6 +556,156 @@ def test_bluetooth_vendor_commands():
                 for size in range(6):
                     rest = [size - 2] + [0] * (size - 2) if size > 1 else []
                     chip.command(opcode, bytes([first, *rest][:size]))
+
+
+# -------------------------------------------------------------------- McASP
+
+MCASP3, MCASP3_DATA, DREQ = 0x48468000, 0x46000000, 0x4a002c78
+
+
+def samples(name):
+    """the data of a WAV file with 16-bit samples"""
+    with open(name, "rb") as f:
+        header, data = f.read(44), f.read()
+    assert header[:4] == b"RIFF" and header[36:40] == b"data", "no WAV file"
+    equal("bytes by the header", struct.unpack("<I", header[40:])[0], len(data))
+    return data
+
+
+def ring(m, channel, source, options, buffers, to_port):
+    """two sets that link to each other, 1024 bytes each, 64 with each event"""
+    m.commands("writew 0x%x %d" % (DREQ + channel * 2, source))
+    for i, (entry, buffer) in enumerate(((channel, 0), (100 + channel, 1),
+                                         (164 + channel, 0))):
+        link = 0x4000 + 32 * ((164 if buffer else 100) + channel)
+        if to_port:
+            param(m, entry, options, buffers + buffer * 1024, 2, 32, MCASP3_DATA,
+                  2, 0, link, 32, 16)
+        else:
+            param(m, entry, options, MCASP3_DATA, 2, 32, buffers + buffer * 1024,
+                  0, 2, link, 32, 16)
+
+
+def set_frame_steps(m, channel, source, destination):
+    for entry in (channel, 100 + channel, 164 + channel):
+        m.write(EDMA + 0x4000 + 32 * entry + 24, destination << 16 | source)
+
+
+def test_mcasp():
+    """what the EDMA feeds the port in a ring is in the WAV file, bit for bit"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        data = os.urandom(2048)
+        m.store(RAM + 0x10000, data)
+        m.store(RAM + 0x20000, b"\xff" * 2048)
+        options = 1 << 2 | 1 << 20
+        ring(m, 58, 133, options | 58 << 12, RAM + 0x10000, True)
+        ring(m, 59, 132, options | 59 << 12, RAM + 0x20000, False)
+        set_frame_steps(m, 58, 64, 0)
+        set_frame_steps(m, 59, 0, 64)
+        for half in (0x60, 0xa0):               # I2S, 16 bits in slots of 32
+            m.write(MCASP3 + half + 0x04, 0xffff)
+            m.write(MCASP3 + half + 0x08, 0x80f4)
+            m.write(MCASP3 + half + 0x0c, 0x110)
+            m.write(MCASP3 + half + 0x18, 3)
+        m.write(EDMA + 0x1064, 3 << 26)
+        m.write(MCASP3 + 0x1000, 1 << 16 | 32 << 8 | 1)
+        m.write(MCASP3 + 0x1008, 1 << 16 | 32 << 8 | 1)
+        m.write(MCASP3 + 0x180, 1)
+        m.write(MCASP3 + 0x184, 2)
+        m.write(MCASP3 + 0xa0, 0x400)
+        equal("asks for data", m.read(MCASP3 + 0xc0), 0x20)
+        m.write(EDMA + 0x1034, 1 << 26)         # after the request
+        equal("words in the FIFO", m.read(MCASP3 + 0x1004), 64)
+        equal("has data", m.read(MCASP3 + 0xc0), 0)
+        m.write(EDMA + 0x1034, 1 << 27)
+        m.write(MCASP3 + 0xa0, 0xc00)
+        m.write(MCASP3 + 0x60, 0x0c)
+        for _ in range(64):
+            m.step(1000000)
+        equal("completion interrupt", m.interrupt(EDMA_SPI), 1)
+        equal("both completed", m.read(EDMA + 0x106c), 3 << 26)
+        assert m.load(RAM + 0x20000, 2048) == bytes(2048), "received no silence"
+        equal("no underrun", m.read(MCASP3 + 0xc0) & 1, 0)
+        m.write(EDMA + 0x102c, 1 << 26)         # stop: let it run dry
+        m.write(MCASP3 + 0xbc, 1)
+        m.step(5000000)
+        equal("empty FIFO", m.read(MCASP3 + 0x1004), 0)
+        equal("underrun", m.read(MCASP3 + 0xc0), 0x21)
+        m.write(MCASP3 + 0xa0, 0)
+        m.write(MCASP3 + 0x60, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        assert len(sent) > 64 * 192, "%d bytes in 64 ms" % len(sent)
+        assert len(sent) < 75 * 192, "%d bytes in 69 ms" % len(sent)
+        for i in range(0, 64 * 192, 2048):
+            size = min(2048, 64 * 192 - i)
+            assert sent[i:i + size] == data[:size], "differs at %d" % i
+
+
+def test_mcasp_real_time():
+    """the driver's own accesses raise the events; the emulator stands still
+    for a while: nothing is lost and nothing comes at more than the bit rate"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path,
+                 program=struct.pack("<I", 0xeafffffe)) as m:       # b .
+        data = os.urandom(2048)
+        m.store(RAM + 0x10000, data)
+        ring(m, 58, 133, 1 << 2 | 1 << 20 | 58 << 12, RAM + 0x10000, True)
+        set_frame_steps(m, 58, 64, 0)
+        m.write(EDMA + 0x1034, 1 << 26)         # first the event, then the port
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x1000, 1 << 16 | 32 << 8 | 1),
+                              (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        start = time.monotonic()
+        m.write(MCASP3 + 0xa0, 0x400)
+        m.write(MCASP3 + 0xa0, 0xc00)
+        for _ in range(3):
+            for _ in range(300):
+                m.write(MCASP3 + 0xc0, 0x1)
+            m.process.send_signal(signal.SIGSTOP)
+            time.sleep(0.3)
+            m.process.send_signal(signal.SIGCONT)
+        for _ in range(300):
+            m.write(MCASP3 + 0xc0, 0x1)
+        m.write(MCASP3 + 0xa0, 0)
+        most = (time.monotonic() - start) * 192000 + 2048
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        assert 8192 < len(sent) < most, "%d bytes, at most %d fit" % (
+            len(sent), most)
+        for i in range(0, len(sent), 2048):
+            piece = sent[i:i + 2048]
+            assert piece == data[:len(piece)], "differs at %d of %d" % (
+                i, len(sent))
+
+
+def test_mcasp_odd_settings():
+    """no slots, all slots, events of any size: never a standstill"""
+    with Machine("vp4r") as m:
+        param(m, 58, 1 << 2, RAM, 4, 0xffff, MCASP3_DATA, 4, 0, 0x4000 + 32 * 58,
+              0, c=0xffff)
+        m.commands("writew 0x%x 133" % (DREQ + 58 * 2))
+        m.write(EDMA + 0x1034, 1 << 26)
+        for i in range(16):
+            m.write(MCASP3 + 0x180 + 4 * i, 1)
+        for slots in (0, 1, 0x1ff):
+            for event in (0, 1, 64, 255):
+                m.write(MCASP3 + 0xa0, 0)
+                m.write(MCASP3 + 0x1000, 0)
+                m.write(MCASP3 + 0xac, slots << 7)
+                m.write(MCASP3 + 0xb8, 0xffffffff)
+                m.write(MCASP3 + 0x1000, 1 << 16 | event << 8)
+                start = time.monotonic()
+                m.write(MCASP3 + 0xa0, 0x1f00)
+                m.step(20000000)
+                m.qmp("query-status")
+                took = time.monotonic() - start
+                assert took < 0.5, "%d slots, %d words: 20 ms take %.1f s" \
+                    % (slots, event, took)
 
 
 # ----------------------------------------- mailbox, interrupt crossbar, IPU2

@@ -1,7 +1,9 @@
 /*
  * EDMA3 channel controller of the DRA74x: A- and AB-synchronised transfers
- * with linking and completion interrupts. Not modelled: chaining, QDMA, missed
- * events, error interrupts, the event map (channel n takes event n).
+ * with linking and completion interrupts, and CTRL_CORE_DMA_EDMA_DREQ_x_y in the
+ * control module, which choose the source of each event. Not modelled: chaining,
+ * QDMA, missed events, error interrupts, the event map (channel n takes event n),
+ * regions of their own (DRAE; there is one interrupt for all channels).
  *
  * Transfers are done at once, one after the other. One that is large goes on
  * from the main loop, and events that come in the meantime wait for it.
@@ -30,6 +32,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
 #define EDMA_OPT_SYNCDIM (1u << 2)
 #define EDMA_OPT_TCINTEN (1u << 20)
 #define EDMA_LINK_NULL  0xffff
+#define EDMA_XBAR_BASE  0x4a002c78
+#define EDMA_CHANNELS   64
 /* work in one go: bytes, and what each access costs in addition */
 #define EDMA_TURN       (4 * MiB)
 #define EDMA_ACCESS     256
@@ -41,13 +45,15 @@ struct PaRam {
 
 struct Dra7EdmaState {
     SysBusDevice parent_obj;
-    MemoryRegion iomem;
+    MemoryRegion iomem, xbar;
     qemu_irq irq;
+    uint8_t source[EDMA_CHANNELS];      /* crossbar input of each event */
     uint64_t event, enabled, int_enabled, int_pending;
     uint64_t waiting;                   /* channels whose transfer is due */
     bool running;                       /* a transfer, on this channel: */
     uint32_t channel, arrays, frame_src, frame_dst;
     bool in_run;
+    uint32_t work;                      /* done in this turn of the main loop */
     QEMUBH *more;
     uint8_t buf[0x10000];               /* one array on its way */
     uint32_t regs[EDMA_SIZE / 4];       /* PaRAM and everything else */
@@ -99,18 +105,17 @@ static void edma_frame_done(Dra7EdmaState *s, struct PaRam *p)
 }
 
 /*
- * Do what is due, up to EDMA_TURN. One event moves ACNT bytes, or BCNT times
- * that if the set is AB-synchronised.
+ * Do what is due, up to EDMA_TURN in a turn of the main loop, however many
+ * events come. One event moves ACNT bytes, or BCNT times that if the set is
+ * AB-synchronised.
  */
-static void edma_run(void *opaque)
+static void edma_run(Dra7EdmaState *s)
 {
-    Dra7EdmaState *s = opaque;
-    uint32_t work = 0;
-
-    if (s->in_run) {
+    if (s->in_run || !(s->running || s->waiting)) {
         return;                 /* a transfer raised an event: it waits */
     }
     s->in_run = true;
+    qemu_bh_schedule(s->more);
     while (s->running || s->waiting) {
         struct PaRam *p;
         uint32_t acnt;
@@ -129,7 +134,7 @@ static void edma_run(void *opaque)
         }
         p = edma_param(s, s->channel);
         acnt = p->a_b_cnt & 0xffff;
-        while (s->arrays && work < EDMA_TURN) {
+        while (s->arrays && s->work < EDMA_TURN) {
             address_space_read(&address_space_memory, p->src,
                                MEMTXATTRS_UNSPECIFIED, s->buf, acnt);
             address_space_write(&address_space_memory, p->dst,
@@ -137,16 +142,24 @@ static void edma_run(void *opaque)
             p->src += (int16_t)p->src_dst_bidx;
             p->dst += (int16_t)(p->src_dst_bidx >> 16);
             s->arrays--;
-            work += acnt + EDMA_ACCESS;
+            s->work += acnt + EDMA_ACCESS;
         }
         if (s->arrays) {
-            qemu_bh_schedule(s->more);
             break;
         }
         s->running = false;
         edma_frame_done(s, p);
     }
     s->in_run = false;
+}
+
+/* The next turn */
+static void edma_more(void *opaque)
+{
+    Dra7EdmaState *s = opaque;
+
+    s->work = 0;
+    edma_run(s);
 }
 
 static void edma_start(Dra7EdmaState *s, uint64_t channels)
@@ -164,6 +177,22 @@ void dra7_edma_event(DeviceState *dev, unsigned ch)
     } else {
         s->event |= 1ull << ch;
     }
+}
+
+void dra7_edma_request(DeviceState *dev, unsigned source)
+{
+    Dra7EdmaState *s = DRA7_EDMA(dev);
+
+    for (int ch = 0; ch < EDMA_CHANNELS; ch++) {
+        if (s->source[ch] == source) {
+            dra7_edma_event(dev, ch);
+        }
+    }
+}
+
+bool dra7_edma_busy(DeviceState *dev)
+{
+    return DRA7_EDMA(dev)->running || DRA7_EDMA(dev)->waiting;
 }
 
 /* The 64-bit register pairs: low and high word of *value, chosen by offset. */
@@ -189,9 +218,8 @@ static int edma_region_reg(hwaddr offset)
     return -1;
 }
 
-static uint64_t edma_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t edma_read_word(Dra7EdmaState *s, hwaddr offset)
 {
-    Dra7EdmaState *s = opaque;
     int reg = edma_region_reg(offset);
 
     if (reg < 0) {
@@ -211,18 +239,25 @@ static uint64_t edma_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t edma_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return extract32(edma_read_word(opaque, offset & ~3), (offset & 3) * 8,
+                     size * 8);
+}
+
 static void edma_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
     Dra7EdmaState *s = opaque;
-    int reg = edma_region_reg(offset);
+    int reg = edma_region_reg(offset & ~3), shift = (offset & 3) * 8;
     uint64_t bits;
 
-    if (reg < 0) {
-        s->regs[offset / 4] = value;
+    if (reg < 0) {              /* drivers write the PaRAM by halfwords, too */
+        s->regs[offset / 4] = deposit32(s->regs[offset / 4], shift, size * 8,
+                                        value);
         return;
     }
-    bits = spread(value, reg);
+    bits = spread(value << shift, reg);
     switch (reg & ~4) {
     case 0x08:                          /* ECR */
         s->event &= ~bits;
@@ -235,6 +270,9 @@ static void edma_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 0x30:                          /* EESR */
         s->enabled |= bits;
+        bits &= s->event;               /* these came too early */
+        s->event &= ~bits;
+        edma_start(s, bits);
         break;
     case 0x58:                          /* IECR */
         s->int_enabled &= ~bits;
@@ -254,7 +292,25 @@ static const MemoryRegionOps edma_ops = {
     .write = edma_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static uint64_t xbar_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return DRA7_EDMA(opaque)->source[offset / 2];
+}
+
+static void xbar_write(void *opaque, hwaddr offset, uint64_t value,
+                       unsigned size)
+{
+    DRA7_EDMA(opaque)->source[offset / 2] = value;
+}
+
+static const MemoryRegionOps xbar_ops = {
+    .read = xbar_read,
+    .write = xbar_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 2, .max_access_size = 2 },
 };
 
 static void edma_reset(DeviceState *dev)
@@ -264,7 +320,11 @@ static void edma_reset(DeviceState *dev)
     s->event = s->enabled = s->int_enabled = s->int_pending = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->waiting = 0;
+    s->work = 0;
     s->running = false;
+    for (int ch = 0; ch < EDMA_CHANNELS; ch++) {
+        s->source[ch] = ch + 1;         /* inferred from McSPI1's channels */
+    }
     qemu_bh_cancel(s->more);
     edma_update(s);
 }
@@ -276,8 +336,11 @@ static void edma_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &edma_ops, s, TYPE_DRA7_EDMA,
                           EDMA_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->xbar, obj, &xbar_ops, s, TYPE_DRA7_EDMA "-xbar",
+                          EDMA_CHANNELS * 2);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->xbar);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
-    s->more = qemu_bh_new(edma_run, s);
+    s->more = qemu_bh_new(edma_more, s);
 }
 
 static void edma_finalize(Object *obj)
@@ -295,10 +358,11 @@ static int edma_post_load(void *opaque, int version_id)
 
 static const VMStateDescription edma_vmstate = {
     .name = TYPE_DRA7_EDMA,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .post_load = edma_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(source, Dra7EdmaState, EDMA_CHANNELS),
         VMSTATE_UINT64(event, Dra7EdmaState),
         VMSTATE_UINT64(enabled, Dra7EdmaState),
         VMSTATE_UINT64(int_enabled, Dra7EdmaState),
@@ -326,6 +390,7 @@ DeviceState *dra7_edma_create(qemu_irq irq)
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, DRA7_EDMA_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, EDMA_XBAR_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
     return dev;
 }

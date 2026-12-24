@@ -142,6 +142,9 @@ def qemu_command(args, disk=STATE, discard=False):
     fuses = unit_fuses()
     if fuses:
         machine += ",fuses=" + fuses
+    if args.audio:
+        os.makedirs("/work/audio", exist_ok=True)
+        machine += ",audio=/work/audio"
     command = [
         "qemu-system-arm", "-M", machine, "-display", "none",
         "-blockdev", "driver=qcow2,node-name=cache,file.driver=file,"
@@ -541,6 +544,8 @@ def main():
     parser.add_argument("--board-info")
     parser.add_argument("--air", default="/vm/guest/air-us.ini",
                         help="the stations that the radio receives")
+    parser.add_argument("--audio", action="store_true",
+                        help="write what the audio ports send to /work/audio")
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--fresh-secrets", action="store_true",
                         help="forget the VM's keys, disk and snapshots, and exit")
