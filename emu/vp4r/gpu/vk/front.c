@@ -107,6 +107,11 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
         front_say(f, SGX_UNKNOWN, "texture %08x %08x %08x %08x: bits not known",
                   t0, t1, word[2], t3);
     }
+    if (t->wrap_s > 2 || t->wrap_t > 2) {
+        /* 0 repeat, 1 mirror, 2 clamp; the others are drawn as one of these */
+        front_say(f, SGX_UNKNOWN, "texture %08x: wrap mode %u, %u is only "
+                  "similar", t0, t->wrap_s, t->wrap_t);
+    }
     if (t3 & 0x0fffdfff) {      /* bit 13 is mostly set, and not known (seen) */
         front_say(f, SGX_UNKNOWN, "texture's fourth word %08x: bits not known",
                   t3);
@@ -315,6 +320,7 @@ bool front_target(Front *f, uint32_t pixel_event, Target *t)
 typedef struct {
     uint32_t w[PDS_MAX_WORDS + 64];
     unsigned data, words;
+    Front *front;               /* for messages */
 } Pds;
 
 #define PDS_END             0xaf000000u
@@ -333,6 +339,7 @@ static bool pds_load(Front *f, uint32_t reference, unsigned data, Pds *p,
         data = PDS_MAX_WORDS;
     }
     p->data = data;
+    p->front = f;
     if (!front_words(f, address, p->w, data, what)) {
         return false;
     }
@@ -353,7 +360,11 @@ static bool pds_load(Front *f, uint32_t reference, unsigned data, Pds *p,
 
 static uint32_t pds_data(const Pds *p, unsigned word)
 {
-    return word < p->data ? p->w[word] : 0;
+    if (word >= p->data) {
+        front_say(p->front, SGX_GUEST, "a PDS program reads beyond its data");
+        return 0;
+    }
+    return p->w[word];
 }
 
 /* operand "which", 0 to 3, of a move: a word of one of its two pairs */
@@ -396,7 +407,9 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
         return false;
     }
     for (unsigned i = pds.data; i < pds.words - 1; i++) {
-        uint32_t insn = pds.w[i], w = pds_operand(&pds, insn, 0);
+        uint32_t insn = pds.w[i];
+        uint32_t w = PDS_IS_MOVE(insn) || PDS_IS_LAST_MOVE(insn) ?
+                     pds_operand(&pds, insn, 0) : 0;
 
         if (!PDS_IS_MOVE(insn)) {
             pds_unknown(f, "fragment PDS program", &pds, i);
@@ -511,7 +524,9 @@ bool front_constants(Front *f, uint32_t reference, Constants *c)
         return false;
     }
     for (unsigned i = pds.data; i < pds.words - 1; i++) {
-        uint32_t insn = pds.w[i], w = pds_operand(&pds, insn, 0);
+        uint32_t insn = pds.w[i];
+        uint32_t w = PDS_IS_MOVE(insn) || PDS_IS_LAST_MOVE(insn) ?
+                     pds_operand(&pds, insn, 0) : 0;
 
         if (PDS_IS_MOVE(insn) && (insn & 15) == PDS_DOUTD &&
             c->copies < MAX_COPIES) {
@@ -567,8 +582,11 @@ bool front_vertex_program(Front *f, uint32_t reference, unsigned data_words,
         uint32_t insn = pds.w[i];
         /* twice the number of a word of the second bank, counted through */
         unsigned n = FETCH_FIELD(insn);
-        uint32_t factor = pds_data(&pds, n / 4 * 4 + 2 + n / 2 % 2);
+        uint32_t factor = 0;
 
+        if (FETCH_IS_MUL(insn) || FETCH_IS_MUL_SHIFTED(insn)) {
+            factor = pds_data(&pds, n / 4 * 4 + 2 + n / 2 % 2);
+        }
         if ((FETCH_IS_MUL(insn) || FETCH_IS_MUL_SHIFTED(insn)) && n % 2) {
             pds_unknown(f, "vertex PDS program", &pds, i);
             return false;

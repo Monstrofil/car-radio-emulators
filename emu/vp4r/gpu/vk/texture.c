@@ -366,7 +366,7 @@ static int pvrtc_modulation(const PvrtcBlock *grid, unsigned bw, unsigned bh,
     }
 }
 
-static void pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
+static bool pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
                         unsigned width, unsigned height, bool two,
                         uint8_t *out)
 {
@@ -374,8 +374,7 @@ static void pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
     int w = two ? 8 : 4;
 
     if (!grid) {
-        memset(out, 0, (size_t)width * height * 4);
-        return;
+        return false;
     }
     for (unsigned y = 0; y < bh; y++) {
         for (unsigned x = 0; x < bw; x++) {
@@ -430,9 +429,10 @@ static void pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
         }
     }
     free(grid);
+    return true;
 }
 
-static void unpack_face(const Texture *t, const TexturePlan *p,
+static bool unpack_face(const Texture *t, const TexturePlan *p,
                         const uint8_t *guest, uint8_t *host)
 {
     for (unsigned l = 0; l < p->levels; l++) {
@@ -445,8 +445,10 @@ static void unpack_face(const Texture *t, const TexturePlan *p,
         if (t->format == PVRTC2 || t->format == PVRTC4) {
             unsigned bh = pow2(align(h, 4) / 4);
 
-            pvrtc_level(in, p->level[l].stride, bh < 2 ? 2 : bh, w, h,
-                        t->format == PVRTC2, out);
+            if (!pvrtc_level(in, p->level[l].stride, bh < 2 ? 2 : bh, w, h,
+                             t->format == PVRTC2, out)) {
+                return false;
+            }
             continue;
         }
         if (t->format == ETC1) {
@@ -499,15 +501,19 @@ static void unpack_face(const Texture *t, const TexturePlan *p,
             }
         }
     }
+    return true;
 }
 
-void texture_unpack(const Texture *t, const TexturePlan *p,
+bool texture_unpack(const Texture *t, const TexturePlan *p,
                     const uint8_t *guest, uint8_t *host)
 {
     for (unsigned n = 0; n < p->faces; n++) {
-        unpack_face(t, p, guest + n * (p->guest_size / p->faces),
-                    host + n * (p->host_size / p->faces));
+        if (!unpack_face(t, p, guest + n * (p->guest_size / p->faces),
+                         host + n * (p->host_size / p->faces))) {
+            return false;
+        }
     }
+    return true;
 }
 
 /* ---- targets ---- */

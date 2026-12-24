@@ -166,7 +166,7 @@ struct Vk {
     VkQueue queue;
     uint32_t family;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-    bool lost, wide_lines;
+    bool lost, wide_lines, thin_lines;  /* the last: it was said */
     float max_line;
     unsigned max_size;
     VkDeviceSize storage_align;
@@ -826,6 +826,7 @@ static bool make_device(Vk *vk, const Features *have)
     if (!(format.optimalTilingFeatures &
           VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         vk->depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        say(vk, SGX_HOST, "Vulkan: depth has only 24 bits on this device");
     }
     return true;
 }
@@ -1523,8 +1524,12 @@ static VkDescriptorSet descriptor_set(Vk *vk, Canvas *c, int layout)
 
     if (!c->sets_left) {
         if (c->pool_at == c->pools) {
-            if (c->pools == MAX_POOLS ||
-                !CHECK(CreateDescriptorPool(vk->device, &info, NULL,
+            if (c->pools == MAX_POOLS) {
+                say(vk, SGX_HOST, "Vulkan: more than %u draws in a scene",
+                    MAX_POOLS * SETS_PER_POOL / 2);
+                return VK_NULL_HANDLE;
+            }
+            if (!CHECK(CreateDescriptorPool(vk->device, &info, NULL,
                                             &c->sets[c->pools]))) {
                 return VK_NULL_HANDLE;
             }
@@ -1860,6 +1865,11 @@ static void bind_draw(Vk *vk, Canvas *c, const DrawCall *d, const Bound *b)
     vk->CmdSetDepthBias(commands, d->bias_constant, 0, d->bias_slope);
     line = !vk->wide_lines || line < 1 ? 1 :
            line > vk->max_line ? vk->max_line : line;
+    if (line < d->line_width && !vk->thin_lines) {
+        vk->thin_lines = true;
+        say(vk, SGX_HOST, "Vulkan: lines of %g pixels are %g wide on this "
+            "device", d->line_width, line);
+    }
     vk->CmdSetLineWidth(commands, line);
 }
 

@@ -505,7 +505,10 @@ static GpuTexture *find_texture(SgxGpu *g, const uint32_t word[4],
         free(c);
         return NULL;
     }
-    texture_unpack(&t, &plan, guest, texels);
+    if (!texture_unpack(&t, &plan, guest, texels)) {
+        front_say(&g->front, SGX_HOST, "no memory to unpack a texture");
+        memset(texels, 0, plan.host_size);
+    }
     memcpy(c->word, word, sizeof(c->word));
     c->hash = hash;
     c->bytes = plan.host_size;

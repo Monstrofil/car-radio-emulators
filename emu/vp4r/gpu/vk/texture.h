@@ -39,7 +39,8 @@ typedef struct {
 /* False: the format is not supported; says so. */
 bool texture_plan(Front *f, const Texture *t, TexturePlan *p);
 /* "guest" has guest_size bytes, "host" gets host_size bytes */
-void texture_unpack(const Texture *t, const TexturePlan *p,
+/* False: no memory */
+bool texture_unpack(const Texture *t, const TexturePlan *p,
                     const uint8_t *guest, uint8_t *host);
 
 /* index of a texel in a twiddled surface with sides that are powers of two */

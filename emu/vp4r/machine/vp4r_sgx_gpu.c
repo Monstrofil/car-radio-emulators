@@ -149,10 +149,7 @@ Vp4rSgxGpu *vp4r_sgx_gpu_open(QEMUBH *done)
         .end = thread_ends,
     };
     SgxOptions options = {
-        /*
-         * "auto" is to be a GPU if there is one. Until the limits on what the
-         * guest's programs can do to it have been reviewed it is the CPU.
-         */
+        /* "auto": others may be working on a GPU, so it has to be asked for */
         .device = SGX_DEVICE_CPU,
         .validation = getenv("VP4R_GPU_VALIDATION") != NULL,
         .server = getenv("VP4R_GPU_SERVER"),
