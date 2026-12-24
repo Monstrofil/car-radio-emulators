@@ -24,6 +24,16 @@
  * Channel 3 is the touch panel, 01 and the raw x and y as 16 bit numbers, both 0 when released
  * (libmtouch-cmc.so). The display's pointer drives it.
  *
+ * Channel 4 is the V850's own software (onoff/init.lua, onoff/main.lua, shutdown.lua). It runs either
+ * its application or its boot loader, "bolo", which an update uses. Requests of the radio:
+ *   11              reset, the V850 too, into the application
+ *   21 fd           the same into the boot loader
+ *   21 fe           what is running?  -> 61 fe, 1 boot loader, 2 application (3 the loader of the boot loader)
+ *   13              switch the unit off
+ *   21 fc           version of the boot loader: not known what a real one says, not answered
+ * How the V850 resets the board is not known (it owns the power supply); here it is a power-on reset.
+ * The boot loader has no model: only the answer to 21 fe is different until the next 11.
+ *
  * chardev: text, one message per line, "<channel> <hex bytes>". Lines starting with ">" are what
  * the radio sent; a line without it, written by the host, is delivered to the radio.
  *
@@ -41,6 +51,7 @@
 #include "hw/ssi/ssi.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "system/runstate.h"
 #include "chr_queue.h"
 #include "omap3.h"
 
@@ -72,6 +83,7 @@ struct CmcIoc {
     uint32_t last_len;
     int x, y;                                           /* pointer, 0..INPUT_EVENT_ABS_MAX */
     bool down, sent_down;
+    bool boot_loader;                                   /* not the application */
     uint8_t clients;                                    /* flow control byte of channel 2 */
 };
 
@@ -114,6 +126,29 @@ static void ioc_send(CmcIoc *s, const uint8_t *d, int len)
     ioc_kick(s);
 }
 
+/* Channel 4 */
+static void ioc_software(CmcIoc *s, const uint8_t *d, int len)
+{
+    int request = len == 1 ? d[0] : len == 2 ? d[0] << 8 | d[1] : 0;
+
+    switch (request) {
+    case 0x11:
+    case 0x21fd:
+        s->boot_loader = request != 0x11;
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        break;
+    case 0x13:
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        break;
+    case 0x21fe:
+        ioc_send(s, (uint8_t[]){ 4, 0x61, 0xfe, s->boot_loader ? 1 : 2 }, 4);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "cmc-ioc: request on channel 4 not known\n");
+        break;
+    }
+}
+
 static void ioc_message(CmcIoc *s)
 {
     g_autoptr(GString) t = g_string_new(NULL);
@@ -151,6 +186,9 @@ static void ioc_message(CmcIoc *s)
     g_string_append_c(t, '\n');
     qemu_log_mask(LOG_UNIMP, "ioc %s", t->str);
     chr_queue_send(&s->out, NULL, 0, t->str, t->len);
+    if (s->buf[0] == 4) {
+        ioc_software(s, s->buf + 1, s->need - 1);
+    }
 }
 
 static uint32_t ioc_transfer(SSIPeripheral *p, uint32_t v)
@@ -330,7 +368,7 @@ static void ioc_reset(DeviceState *dev)
     s->clients = 0;
     s->last_len = 0;
     s->down = s->sent_down = false;
-    timer_del(s->ack_timer);                /* the ignition stays as the car has it */
+    timer_del(s->ack_timer);                /* the ignition stays as the car has it, the V850 in its mode */
     timer_del(s->req_timer);
 }
 

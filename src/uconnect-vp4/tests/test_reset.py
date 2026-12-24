@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """What a reset of the machine or of a module reaches"""
-import unittest
+import time, unittest
 from cmc import *
 
 BANK, DSP_PIN, TUNER_PIN = GPIO[2], 1 << 28, 1 << 27          # GPIO 92 and 91
@@ -68,6 +68,51 @@ class Reset(Test):
         self.assertFalse(answers(m))
         self.release(m, TUNER_PIN)
         self.assertTrue(answers(m))
+
+    def test_companion(self):
+        """What the radio asks of the V850 on channel 4: a reset, which reaches the board, and what it runs"""
+        def exchange(m, *data):
+            got = []
+            for b in data:
+                m.write(SPI3 + 0x38, b)
+                got.append(m.read(SPI3 + 0x3C))
+            return got
+
+        def send(m, *message):
+            exchange(m, 0xA2, len(message), *message)
+
+        def mode(m):
+            m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
+            m.write(SPI3 + 0x34, 1)
+            exchange(m, 0x5E)
+            send(m, 0, 1, 5, *[0x81] * 5)                       # flow control: the link is up
+            send(m, 4, 0x21, 0xFE)
+            for _ in range(10):
+                exchange(m, 0xA1, 0)
+                data = exchange(m, *[0] * exchange(m, 0, 0)[1])
+                if data and data[0] == 4:
+                    return data[1:]
+
+        def marker(m):
+            return m.read(0x48002270) == 0x5555
+
+        m = self.machine("-no-shutdown")
+        self.assertEqual(mode(m), [0x61, 0xFE, 2])
+        for request, after in ([0x21, 0xFD], 1), ([0x11], 2):
+            m.write(0x48002270, 0x5555)
+            send(m, 4, *request)
+            time.sleep(.3)
+            self.assertFalse(marker(m))
+            self.assertEqual(mode(m), [0x61, 0xFE, after])
+        m.write(0x48002270, 0x5555)
+        for other in [0x12], [0x21, 0xFC], [0x11, 0], []:
+            send(m, 4, *other)
+        time.sleep(.3)
+        self.assertTrue(marker(m))
+        self.assertTrue(m.qmp("query-status")["running"])
+        send(m, 4, 0x13)
+        time.sleep(.3)
+        self.assertEqual(m.qmp("query-status")["status"], "shutdown")
 
     def test_gpio_module(self):
         """SYSCONFIG bit 1, and all registers"""
