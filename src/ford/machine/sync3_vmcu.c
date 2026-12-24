@@ -87,8 +87,14 @@ enum { KIND_DATA, KIND_PLAIN, KIND_ACK };
 #define STATE_OFF               7
 #define STATE_REBOOT            8
 
-#define REBOOT_SOURCE_POWER     0x40    /* the SoC's supply was switched on */
-#define START_NORMAL            0       /* 1 SoC reboot, 0x10 battery connected */
+/*
+ * SS_PowerManager tests the reboot source only for 0x40, "power"; which number
+ * a VMCU gives for a reboot that the SoC asked for is not known, 0 is ours.
+ */
+#define REBOOT_SOURCE_POWER     0x40
+#define REBOOT_SOURCE_OTHER     0
+#define START_NORMAL            0       /* 0x10 is "battery connected" */
+#define START_REBOOT            1
 #define WAKE_SOURCE_IGNITION    0x20
 
 /* CH_CAN_SIGNALS */
@@ -113,6 +119,7 @@ enum { KIND_DATA, KIND_PLAIN, KIND_ACK };
 #define IBD_GET                 0x02
 #define IBD_SET                 0x03
 #define IBD_NOT_SUPPORTED       9
+#define IBD_VALUE_MAX           64      /* our longest one */
 #define OID_VMCU_VERSION        210     /* minor 0 */
 
 /* BodyInformation_3: byte 0 bits 7..4 are the ignition status */
@@ -128,6 +135,7 @@ struct Sync3VmcuState {
     uint8_t cut[WIRE_MAX];              /* first part of an interrupted one */
     int cut_len;
     bool up, told_state, ignition;
+    bool rebooted;                      /* the SoC asked for its last start */
     uint8_t setup_id, transaction;
     uint16_t indication;
     uint8_t send_seq[64], expect_seq[64];
@@ -137,6 +145,12 @@ struct Sync3VmcuState {
     GHashTable *registered;             /* signal groups to tell the SoC about */
     GHashTable *missing;                /* ... and to tell if they stay away */
 };
+
+/*
+ * How many signal groups the SoC may ask about; the firmware asks about some
+ * hundred.
+ */
+#define GROUPS_MAX 4096
 
 /*
  * Our receive windows, from the firmware's table of channels (SS_SCM_IPC,
@@ -186,6 +200,7 @@ static void vmcu_send_frame(Sync3VmcuState *s, const uint8_t *msg, int len)
     int code = 1, n = 2;
     uint16_t sum = 0;
 
+    assert(len <= MESSAGE_MAX);
     memcpy(data, msg, len);
     for (int i = 0; i < len; i++) {
         sum += msg[i];
@@ -228,6 +243,7 @@ static void vmcu_send(Sync3VmcuState *s, int channel, uint8_t function,
     if (!s->up) {
         return;
     }
+    assert(len <= MESSAGE_MAX - 3);
     s->send_seq[channel] = (s->send_seq[channel] + 1) & 0x7f;
     memcpy(msg + 3, body, len);
     vmcu_send_frame(s, msg, len + 3);
@@ -361,14 +377,20 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
         return;
     }
     case PM_GET_REBOOT_SOURCE: {
-        uint8_t body[] = { tid, 0, 0, 0, REBOOT_SOURCE_POWER };
+        uint8_t body[] = {
+            tid, 0, 0, 0,
+            s->rebooted ? REBOOT_SOURCE_OTHER : REBOOT_SOURCE_POWER,
+        };
 
         vmcu_send(s, CH_POWER, PM_GET_REBOOT_SOURCE | ANSWER, body,
                   sizeof(body));
         return;
     }
     case PM_GET_WAKE_SOURCE: {
-        uint8_t body[] = { tid, 0, START_NORMAL, WAKE_SOURCE_IGNITION, 0 };
+        uint8_t body[] = {
+            tid, 0, s->rebooted ? START_REBOOT : START_NORMAL,
+            WAKE_SOURCE_IGNITION, 0,
+        };
 
         vmcu_send(s, CH_POWER, PM_GET_WAKE_SOURCE | ANSWER, body,
                   sizeof(body));
@@ -380,11 +402,11 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
 
         vmcu_log("power state request", msg + 3, len - 3);
         vmcu_send(s, CH_POWER, PM_SET_STATE | ANSWER, body, sizeof(body));
-        /* the VMCU switches the SoC's supply */
+        /* the VMCU switches the SoC's supply: a reboot is a cold start too */
         if (state == STATE_OFF) {
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
         } else if (state == STATE_REBOOT) {
-            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+            sync3_reboot(OMAP5_RESET_COLD);
         }
         return;
     }
@@ -435,6 +457,15 @@ static void vmcu_send_frame_value(Sync3VmcuState *s, uint8_t function,
     vmcu_send(s, CH_CAN_SIGNALS, function, body, sizeof(body));
 }
 
+static void vmcu_remember(GHashTable *groups, uint32_t group)
+{
+    if (g_hash_table_size(groups) < GROUPS_MAX) {
+        g_hash_table_add(groups, GUINT_TO_POINTER(group));
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "vmcu: too many signal groups\n");
+    }
+}
+
 static void vmcu_frame_changed(Sync3VmcuState *s, uint32_t group)
 {
     if (g_hash_table_contains(s->registered, GUINT_TO_POINTER(group))) {
@@ -456,7 +487,7 @@ static void vmcu_set_filter(Sync3VmcuState *s, uint32_t group, uint8_t filter)
         g_hash_table_remove(s->registered, GUINT_TO_POINTER(group));
         return;
     }
-    g_hash_table_add(s->registered, GUINT_TO_POINTER(group));
+    vmcu_remember(s->registered, group);
     /* the ECUs repeat their frames; the first one is new */
     vmcu_frame_changed(s, group);
 }
@@ -521,11 +552,12 @@ static void vmcu_can(Sync3VmcuState *s, const uint8_t *msg, int len)
             vmcu_set_filter(s, ldl_le_p(msg + 6), msg[10]);
         } else if (msg[2] == CAN_REGISTER && len >= 12 &&
                    msg[3] == WHEN_MISSING) {
-            g_hash_table_add(s->missing, GUINT_TO_POINTER(ldl_le_p(msg + 8)));
+            vmcu_remember(s->missing, ldl_le_p(msg + 8));
             timer_mod(&s->missing_timer, CAN_MISSING_MS +
                       qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
         } else {
-            vmcu_log("CAN signals", msg + 2, len - 2);
+            vmcu_log(msg[2] == CAN_SEND_SIGNALS ? "CAN signals" :
+                     "CAN request, answered but not done:", msg + 2, len - 2);
             if (msg[2] == CAN_SEND_SIGNALS && len > 8) {
                 sync3_acm_receive(&s->vehicle.acm, msg + 8, len - 8);
             }
@@ -541,11 +573,12 @@ static void vmcu_can(Sync3VmcuState *s, const uint8_t *msg, int len)
  * status (16 bits) before the count, and the length and value of each object.
  * The SoC holds back its other requests until the answer is there. It uses the
  * same messages to answer requests of the VMCU, where status 9 is "not
- * supported"; that is our answer for what we do not know.
+ * supported"; that is our answer for what we do not know, and for objects that
+ * no longer fit into the longest message.
  */
 static void vmcu_ibd(Sync3VmcuState *s, const uint8_t *msg, int len)
 {
-    uint8_t body[MESSAGE_MAX] = { len > 3 ? msg[3] : 0 };
+    uint8_t body[MESSAGE_MAX - 3] = { len > 3 ? msg[3] : 0 };
     int n = 5, found = 0, count = len > 5 ? lduw_le_p(msg + 4) : 0;
 
     switch (msg[2]) {
@@ -553,21 +586,25 @@ static void vmcu_ibd(Sync3VmcuState *s, const uint8_t *msg, int len)
         for (int i = 0; i < count && 10 + 4 * i <= len; i++) {
             const uint8_t *oid = msg + 6 + 4 * i;
             uint16_t major = lduw_le_p(oid), minor = lduw_le_p(oid + 2);
-            int bytes = sync3_vehicle_config(&s->vehicle, major, minor,
-                                             body + n + 6);
+            uint8_t value[IBD_VALUE_MAX];
+            int bytes = sync3_vehicle_config(&s->vehicle, major, minor, value);
 
             if (major == OID_VMCU_VERSION && minor == 0 &&
                 s->vehicle.vmcu_version) {
-                bytes = strlen(s->vehicle.vmcu_version) + 1;
-                bytes = MIN(bytes, 64);
-                memcpy(body + n + 6, s->vehicle.vmcu_version, bytes);
+                pstrcpy((char *)value, sizeof(value), s->vehicle.vmcu_version);
+                bytes = strlen((char *)value) + 1;
             }
             if (!bytes) {
                 vmcu_log("unknown object", oid, 4);
                 continue;
             }
+            if (n + 6 + bytes > sizeof(body)) {
+                vmcu_log("no room in the answer for", oid, 4);
+                continue;
+            }
             memcpy(body + n, oid, 4);
             stw_le_p(body + n + 4, bytes);
+            memcpy(body + n + 6, value, bytes);
             n += 6 + bytes;
             found++;
         }
@@ -577,7 +614,7 @@ static void vmcu_ibd(Sync3VmcuState *s, const uint8_t *msg, int len)
         return;
     case IBD_SET:
         /* what the SoC reports for the diagnostics that the VMCU answers */
-        vmcu_log("object", msg + 4, len - 4);
+        vmcu_log("object, not kept:", msg + 4, len - 4);
         vmcu_send(s, CH_IBD, IBD_SET | ANSWER, body, 3);
         return;
     }
@@ -682,6 +719,10 @@ static bool vmcu_frame(Sync3VmcuState *s, const uint8_t *in, int in_len)
     if (sum != lduw_le_p(msg + len)) {
         return false;
     }
+    if (len > MESSAGE_MAX) {            /* a code can stand for many zeros */
+        vmcu_log("too long:", msg, len);
+        return true;
+    }
     vmcu_message(s, msg, len);
     return true;
 }
@@ -735,6 +776,21 @@ static int vmcu_chr_write(Chardev *chr, const uint8_t *buf, int len)
 static void vmcu_accept_input(Chardev *chr)
 {
     vmcu_flush(SYNC3_VMCU(chr));
+}
+
+/* The SoC and its UART start again; the car goes on as it is. */
+void sync3_vmcu_reset(Chardev *chr, bool rebooted)
+{
+    Sync3VmcuState *s = SYNC3_VMCU(chr);
+
+    s->rebooted = rebooted;
+    s->up = s->told_state = false;
+    s->in_len = s->cut_len = 0;
+    fifo8_reset(&s->out);
+    g_hash_table_remove_all(s->registered);
+    g_hash_table_remove_all(s->missing);
+    timer_del(&s->window_timer);
+    timer_del(&s->missing_timer);
 }
 
 static bool vmcu_get_ignition(Object *obj, Error **errp)

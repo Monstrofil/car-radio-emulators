@@ -196,6 +196,29 @@ static void phone_reset(USBDevice *dev)
 {
 }
 
+/*
+ * The machine starts again: the telephone comes back as the one that charges.
+ * (A reset of the bus, phone_reset(), leaves an accessory device one.)
+ */
+static void phone_unplugged(DeviceState *qdev)
+{
+    USBDevice *dev = USB_DEVICE(qdev);
+    AccessoryPhone *s = ACCESSORY_PHONE(qdev);
+
+    s->named = false;
+    s->packets = 0;
+    if (!timer_pending(s->change) && dev->usb_desc == &phone_charging) {
+        return;
+    }
+    timer_del(s->change);
+    if (dev->attached) {
+        usb_device_detach(dev);
+    }
+    dev->usb_desc = &phone_charging;
+    usb_desc_init(dev);
+    usb_device_attach(dev, &error_abort);
+}
+
 static void phone_realize(USBDevice *dev, Error **errp)
 {
     AccessoryPhone *s = ACCESSORY_PHONE(dev);
@@ -228,6 +251,7 @@ static void phone_class_init(ObjectClass *klass, void *data)
     uc->handle_data = phone_data;
     uc->handle_attach = usb_desc_attach;
     DEVICE_CLASS(klass)->vmsd = &phone_vmstate;
+    device_class_set_legacy_reset(DEVICE_CLASS(klass), phone_unplugged);
     set_bit(DEVICE_CATEGORY_USB, DEVICE_CLASS(klass)->categories);
 }
 

@@ -28,6 +28,7 @@
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "target/arm/cpu-qom.h"
 #include "cpu.h"
@@ -59,6 +60,9 @@ struct Sync3MachineState {
     A15MPPrivState mpcore;
     MemoryRegion bootrom, sram;
     BlockBackend *emmc;
+    DeviceState *regs;
+    Chardev *vmcu, *bluetooth;
+    uint32_t reset_cause;               /* 0: not the guest's wish */
     uint8_t variant, revision;
     char *vehicle, *audio_capture;
 };
@@ -130,7 +134,7 @@ static DeviceState *sync3_create(const char *type, hwaddr base, qemu_irq irq)
  * configuration header (CHSETTINGS), and one sector later the GP header (size,
  * load address) with the image behind it.
  */
-static void sync3_load_mlo(Sync3MachineState *s)
+static void sync3_load_mlo(Sync3MachineState *s, uint32_t reset_cause)
 {
     uint8_t *rom = memory_region_get_ram_ptr(&s->bootrom);
     uint8_t *params = rom + (BOOTROM_PARAMS - BOOTROM_BASE);
@@ -156,7 +160,7 @@ static void sync3_load_mlo(Sync3MachineState *s)
             continue;
         }
         params[PARAMS_DEVICE] = BOOT_DEVICE_MMC2;
-        params[PARAMS_RESET] = 1;                       /* cold reset */
+        params[PARAMS_RESET] = reset_cause;
         stl_le_p(params + PARAMS_ENTRY, dest);
         memory_region_set_dirty(&s->sram, 0, SRAM_SIZE);
         memory_region_set_dirty(&s->bootrom, 0, BOOTROM_SIZE);
@@ -166,10 +170,24 @@ static void sync3_load_mlo(Sync3MachineState *s)
     exit(1);
 }
 
+void sync3_reboot(uint32_t cause)
+{
+    SYNC3_MACHINE(current_machine)->reset_cause = cause;
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
 static void sync3_machine_reset(MachineState *machine, ResetType type)
 {
+    Sync3MachineState *s = SYNC3_MACHINE(machine);
+    /* system_reset in the monitor is the unit's power switched off and on */
+    uint32_t cause = s->reset_cause ? s->reset_cause : OMAP5_RESET_COLD;
+
     qemu_devices_reset(type);
-    sync3_load_mlo(SYNC3_MACHINE(machine));
+    omap5_regs_add_reset(s->regs, cause);
+    sync3_vmcu_reset(s->vmcu, s->reset_cause != 0);
+    sync3_bluetooth_reset(s->bluetooth);
+    s->reset_cause = 0;
+    sync3_load_mlo(s, cause);
 }
 
 static void sync3_cpu_reset(void *opaque)
@@ -269,7 +287,6 @@ static void sync3_init(MachineState *machine)
     Sync3MachineState *s = SYNC3_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
-    Chardev *vmcu, *bluetooth;
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
     DeviceState *gpio[ARRAY_SIZE(sync3_gpio)], *cpld, *wlan;
 
@@ -307,7 +324,7 @@ static void sync3_init(MachineState *machine)
                            &error_fatal);
     memory_region_add_subregion(sysmem, SRAM_BASE, &s->sram);
 
-    regs = qdev_new(TYPE_OMAP5_REGS);
+    s->regs = regs = qdev_new(TYPE_OMAP5_REGS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(regs), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(regs), 0, OMAP5_REGS_BASE, -10);
     /*
@@ -321,8 +338,6 @@ static void sync3_init(MachineState *machine)
      * that Ford changed from TI's values.
      */
     omap5_regs_preset(regs, 0x4ae06110, 4);
-    /* PRM_RSTST: global cold reset */
-    omap5_regs_preset(regs, 0x4ae07c04, 1);
 
     object_initialize_child(OBJECT(machine), "mpcore", &s->mpcore,
                             TYPE_A15MPCORE_PRIV);
@@ -340,11 +355,12 @@ static void sync3_init(MachineState *machine)
                            qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
     }
 
-    vmcu = qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL, &error_fatal);
-    bluetooth = qemu_chardev_new("bluetooth", TYPE_SYNC3_BLUETOOTH, NULL, NULL,
-                                 &error_fatal);
+    s->vmcu = qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL,
+                               &error_fatal);
+    s->bluetooth = qemu_chardev_new("bluetooth", TYPE_SYNC3_BLUETOOTH, NULL,
+                                    NULL, &error_fatal);
     if (s->vehicle) {
-        object_property_set_str(OBJECT(vmcu), "vehicle", s->vehicle,
+        object_property_set_str(OBJECT(s->vmcu), "vehicle", s->vehicle,
                                 &error_fatal);
     }
     for (int i = 0; i < ARRAY_SIZE(sync3_uart); i++) {
@@ -352,8 +368,8 @@ static void sync3_init(MachineState *machine)
 
         /* UART1 leads to the vehicle microcontroller, UART5 to the radio chip */
         qdev_prop_set_chr(dev, "chardev",
-                          sync3_uart[i].base == 0x4806a000 ? vmcu :
-                          sync3_uart[i].base == 0x48066000 ? bluetooth :
+                          sync3_uart[i].base == 0x4806a000 ? s->vmcu :
+                          sync3_uart[i].base == 0x48066000 ? s->bluetooth :
                           serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_uart[i].base);

@@ -120,6 +120,7 @@ static const char peer_name[] = "Virtual Phone";
 #define PERSON_MS           2000            /* chosen: until "yes" is tapped */
 
 #define MAX_LATER   16
+#define VENDOR_LOG_MAX 1000
 
 /* places in the table bt_registers */
 #define SET_INQUIRY_MODE    8
@@ -131,6 +132,7 @@ struct Sync3BtState {
     Fifo8 out;
     uint8_t in[1 + 4 + 65536];
     int in_len;
+    unsigned vendor_logged;
     /* settings that can be read back, by command: see bt_registers */
     uint8_t *setting[16];
     QEMUTimer timer;
@@ -318,7 +320,9 @@ static void bt_link_event(Sync3BtState *s, int ms, uint16_t op, uint8_t code,
 {
     uint8_t body[255] = { status, HANDLE & 0xff, HANDLE >> 8 };
 
-    memcpy(body + 3, data, len);
+    if (len) {
+        memcpy(body + 3, data, len);
+    }
     bt_later(s, ms, op, code, body, 3 + len);
 }
 
@@ -330,7 +334,9 @@ static void bt_peer_event(Sync3BtState *s, int ms, uint8_t code, int status,
     int at = status >= 0;
 
     memcpy(body + at, peer_address, 6);
-    memcpy(body + at + 6, data, len);
+    if (len) {
+        memcpy(body + at + 6, data, len);
+    }
     bt_later(s, ms, OP_AUTHENTICATE, code, body, at + 6 + len);
 }
 
@@ -815,7 +821,14 @@ static void bt_command(Sync3BtState *s, uint16_t op, const uint8_t *data,
     }
     if (op >> 10 == 0x3f) {
         /* the driver's script: patches and settings of the radio, which the
-         * script itself expects to be answered like this */
+         * script itself expects to be answered like this. A script has some
+         * hundred of them. */
+        if (s->vendor_logged < VENDOR_LOG_MAX) {
+            qemu_log_mask(LOG_UNIMP, "bluetooth: vendor command %04x, %d "
+                          "bytes, answered but not done%s\n", op, len,
+                          ++s->vendor_logged < VENDOR_LOG_MAX ? "" :
+                          "; no more of these are logged");
+        }
         bt_complete(s, op, OK, NULL, 0);
         return;
     }
@@ -872,6 +885,17 @@ static int bt_chr_write(Chardev *chr, const uint8_t *buf, int len)
         }
     }
     return len;
+}
+
+/* The unit's supply goes off and on: the chip's too, but not the telephone's */
+void sync3_bluetooth_reset(Chardev *chr)
+{
+    Sync3BtState *s = SYNC3_BLUETOOTH(chr);
+
+    bt_reset(s);
+    s->in_len = 0;
+    s->vendor_logged = 0;
+    fifo8_reset(&s->out);
 }
 
 static void bt_accept_input(Chardev *chr)

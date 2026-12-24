@@ -18,11 +18,16 @@
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "migration/vmstate.h"
-#include "system/runstate.h"
 #include "cpu.h"
 #include "omap5.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap5RegsState, OMAP5_REGS)
+
+/*
+ * How many different words are kept, and how many accesses are logged. The
+ * firmware uses about 500 in all; more is a guest that runs wild.
+ */
+#define REGS_MAX              0x10000
 
 struct Omap5RegsState {
     SysBusDevice parent_obj;
@@ -30,6 +35,7 @@ struct Omap5RegsState {
     GHashTable *values;   /* word address -> value */
     GHashTable *presets;
     GHashTable *seen;     /* word address | is_write -> logged */
+    uint32_t rstst;       /* PRM_RSTST before the reset that is under way */
     DeviceState *pmic;
     /* "values" flattened, only while saving or loading a VM snapshot */
     uint32_t count, *addresses, *words;
@@ -105,6 +111,9 @@ static const uint32_t dss_pll[] = { 0x58004000, 0x58005000 };
 #define PRM_IRQSTATUS_MPU     0x4ae06010    /* bit 31: ABB_MM_DONE */
 #define PRM_IRQSTATUS_IPU     0x4ae06020    /* the same events for the IPU */
 #define PRM_RSTCTRL           0x4ae07c00
+#define RST_GLOBAL_WARM_SW    (1u << 0)
+#define RST_GLOBAL_COLD_SW    (1u << 1)
+#define PRM_RSTST             0x4ae07c04
 #define PRM_VC_VAL_BYPASS     0x4ae07ca0
 #define VC_BYPASS_VALID       (1u << 24)
 #define PRM_ABBLDO_MPU_CTRL   0x4ae07ce0
@@ -183,6 +192,12 @@ static uint32_t regs_get(Omap5RegsState *s, uint32_t addr)
 
 static void regs_set(Omap5RegsState *s, uint32_t addr, uint32_t value)
 {
+    if (g_hash_table_size(s->values) >= REGS_MAX &&
+        !g_hash_table_contains(s->values, GUINT_TO_POINTER(addr))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "omap5: 0x%08x is not stored: too many "
+                      "registers\n", addr);
+        return;
+    }
     g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),
                         GUINT_TO_POINTER(value));
 }
@@ -192,7 +207,8 @@ static void regs_log(Omap5RegsState *s, uint32_t addr, bool write,
 {
     void *key = GUINT_TO_POINTER(addr | write);
 
-    if (!qemu_loglevel_mask(LOG_UNIMP) || g_hash_table_contains(s->seen, key)) {
+    if (!qemu_loglevel_mask(LOG_UNIMP) || g_hash_table_contains(s->seen, key) ||
+        g_hash_table_size(s->seen) >= REGS_MAX) {
         return;
     }
     g_hash_table_add(s->seen, key);
@@ -292,11 +308,13 @@ static void regs_write(void *opaque, hwaddr offset, uint64_t value,
     }
     switch (addr) {
     case PRM_RSTCTRL:
-        if (word & 3) {
-            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        if (word & (RST_GLOBAL_WARM_SW | RST_GLOBAL_COLD_SW)) {
+            sync3_reboot(word & RST_GLOBAL_COLD_SW ? OMAP5_RESET_COLD
+                                                   : OMAP5_RESET_WARM_SW);
             return;
         }
         break;
+    case PRM_RSTST:
     case PRM_IRQSTATUS_MPU:
     case PRM_IRQSTATUS_MPU_2:
     case PRM_IRQSTATUS_IPU:
@@ -342,6 +360,14 @@ void omap5_regs_preset(DeviceState *dev, uint32_t addr, uint32_t value)
 {
     g_hash_table_insert(OMAP5_REGS(dev)->presets, GUINT_TO_POINTER(addr),
                         GUINT_TO_POINTER(value));
+}
+
+void omap5_regs_add_reset(DeviceState *dev, uint32_t bits)
+{
+    Omap5RegsState *s = OMAP5_REGS(dev);
+
+    s->rstst = bits & OMAP5_RESET_COLD ? OMAP5_RESET_COLD : s->rstst | bits;
+    regs_set(s, PRM_RSTST, s->rstst);
 }
 
 void omap5_regs_set_pmic(DeviceState *dev, DeviceState *pmic)
@@ -396,7 +422,10 @@ static const VMStateDescription regs_vmstate = {
 
 static void regs_reset(DeviceState *dev)
 {
-    g_hash_table_remove_all(OMAP5_REGS(dev)->values);
+    Omap5RegsState *s = OMAP5_REGS(dev);
+
+    s->rstst = regs_get(s, PRM_RSTST);          /* outlives a warm reset */
+    g_hash_table_remove_all(s->values);
 }
 
 static void regs_init(Object *obj)

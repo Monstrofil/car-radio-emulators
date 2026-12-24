@@ -6,7 +6,9 @@
 #ifndef HW_ARM_SYNC3_OMAP5_H
 #define HW_ARM_SYNC3_OMAP5_H
 
+#include "chardev/char.h"
 #include "hw/sysbus.h"
+#include "qemu/bitops.h"
 #include "qom/object.h"
 
 #define TYPE_OMAP5_REGS   "omap5-regs"
@@ -27,11 +29,47 @@
 #define TYPE_SYNC3_CODEC  "sync3-codec"
 #define TYPE_SYNC3_APPLEIC "sync3-appleic"
 
+/*
+ * For registers that software may access in parts: the word that a write of
+ * "size" bytes at "offset" leaves, if "old" is what it does not touch (0 for a
+ * register whose ones do something).
+ */
+static inline uint32_t omap5_merge(uint32_t old, hwaddr offset, uint64_t value,
+                                   unsigned size)
+{
+    return deposit32(old, (offset & 3) * 8, size * 8, value);
+}
+
+static inline uint32_t omap5_part(uint32_t word, hwaddr offset, unsigned size)
+{
+    return extract32(word, (offset & 3) * 8, size * 8);
+}
+
+/* No model's timer comes more often, whatever rate the guest sets. */
+#define OMAP5_TIMER_MIN_NS 50000
+
 #define OMAP5_REGS_BASE   0x40000000u
 #define OMAP5_REGS_SIZE   0x20000000u
 
 /* Value that a register of the register file has after reset. */
 void omap5_regs_preset(DeviceState *dev, uint32_t addr, uint32_t value);
+
+/*
+ * Causes of a reset, as in PRM_RSTST and in what the boot ROM hands over. A
+ * warm reset is one bit more there; here it resets the whole SoC all the same,
+ * though the real one spares parts of the PRCM and the memory controller.
+ */
+#define OMAP5_RESET_COLD      0x1
+#define OMAP5_RESET_WARM_SW   0x2
+
+/* The SoC or the VMCU, which switches the SoC's supply, starts it again. */
+void sync3_reboot(uint32_t cause);
+/* After the reset: "bits" are the causes of this one. */
+void omap5_regs_add_reset(DeviceState *dev, uint32_t bits);
+
+/* These two are no devices: the machine resets them. */
+void sync3_vmcu_reset(Chardev *chr, bool rebooted);
+void sync3_bluetooth_reset(Chardev *chr);
 
 /* The PRM voltage controller writes PMIC registers over its own I2C bus. */
 void omap5_regs_set_pmic(DeviceState *dev, DeviceState *pmic);
