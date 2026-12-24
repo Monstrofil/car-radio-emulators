@@ -203,7 +203,7 @@ class Console:
         # Guest time by instructions: the kernel sets its timer to "counter + n"
         # and does not check whether that has passed. When the host suspends the
         # emulator in between, the timer stands still until the counter wraps.
-        command = [qemu, "-M", "mazda-cmu", "-icount", "shift=0",
+        command = [qemu, "-M", "mazda-cmu", "-nic", "none", "-icount", "shift=0",
                    "-display", "none", "-monitor", "none"]
         for i, name in enumerate(("nor", "nand")):
             command += ["-drive", f"if=mtd,index={i},format=raw,file={out}/{name}.img"]
@@ -334,6 +334,8 @@ def main():
     if len(args) != 3:
         usage()
     qemu, package, out = args[0], args[1], os.path.abspath(args[2])
+    if "," in out:
+        usage("STORAGE_DIR: no commas in the path, QEMU splits options there")
     if region:
         set_region(region, qemu, package, out)
         return
@@ -368,4 +370,5 @@ def main():
     print("done")
 
 
-main()
+if __name__ == "__main__":
+    main()

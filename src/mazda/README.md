@@ -20,7 +20,8 @@ kernel of our own, a replaced init and fake graphics libraries. It is gone.
 `/srv/mazda-build`), and prints the path of the emulator. `PACKAGE_DIR` is the
 unpacked update package. `run.sh --help` lists the options. Changes to the
 flash chips are dropped at exit unless `--persist` is given. No network port
-is opened.
+is opened, and the guest has no network: the Ethernet controller is there, but
+nothing is connected to it.
 
 The mouse is the touch screen. The console of the firmware is on the terminal;
 it asks for a login.

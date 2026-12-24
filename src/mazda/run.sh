@@ -24,7 +24,7 @@
 # --log FILE  write accesses to hardware that is not modelled to FILE; it
 #             ends at 64 MiB
 #
-# No network port is opened.
+# No network port is opened, and the guest has no network.
 set -eu
 QEMU=${QEMU:-${MAZDA_BUILD:-/srv/mazda-build}/base/build/qemu-system-arm}
 snapshot=on
@@ -60,6 +60,7 @@ shift
 for f in nor nand emmc; do
     [ -f "$dir/$f.img" ] || { echo "$dir/$f.img is missing" >&2; exit 1; }
 done
+case $dir in *,*) echo "STORAGE_DIR: no commas in the path" >&2; exit 2 ;; esac
 case $vip in *[!A-Za-z0-9./,=_\ -]*) echo "--unit, --air: unusual characters in the path" >&2; exit 2 ;; esac
 case $wav,$usb in *,*,*) echo "--wav, --usb: no commas in the path" >&2; exit 2 ;; esac
 [ -z "$wav" ] || set -- -global "tlv320aic310x.capture=$wav" "$@"
@@ -78,7 +79,7 @@ if [ -n "$log" ]; then
 fi
 # UART1 is wired to the display unit inside the machine, so the first -serial
 # is not used.
-exec nice "$QEMU" -M mazda-cmu $icount -display "$display" $vip $sound \
+exec nice "$QEMU" -M mazda-cmu -nic none $icount -display "$display" $vip $sound \
     -drive "if=mtd,index=0,format=raw,file=$dir/nor.img,snapshot=$snapshot" \
     -drive "if=mtd,index=1,format=raw,file=$dir/nand.img,snapshot=$snapshot" \
     -drive "if=sd,index=0,format=raw,file=$dir/emmc.img,snapshot=$snapshot" \

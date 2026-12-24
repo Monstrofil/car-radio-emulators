@@ -27,7 +27,7 @@ def f2u(x):
 
 class VM:
     def __init__(self, opts, *extra):
-        self.threads = opts.threads
+        self.threads, self.qemu = opts.threads, opts.qemu
         self.dir = tempfile.mkdtemp(prefix='abuse.', dir=opts.work)
         nor = self.dir + '/nor.img'
         start, offset = 0x907000, 0x400
@@ -140,6 +140,43 @@ class VM:
                 text += f.read()[-1000:]
         shutil.rmtree(self.dir)
         return text
+
+
+# ---- no way out for the guest
+
+def t_no_network(vm):
+    """Nothing starts QEMU with its default network, and it has none."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([vm.qemu, '-M', 'mazda-cmu', '-netdev', 'help'],
+                       capture_output=True, text=True)
+    assert 'user' not in (r.stdout + r.stderr).split(), 'QEMU with slirp'
+    fake, said = vm.dir + '/fake', vm.dir + '/said'
+    with open(fake, 'w') as f:
+        f.write(f'#!/bin/sh\necho "$*" >> {said}\n')
+    os.chmod(fake, 0o755)
+    store = vm.dir + '/a store'
+    os.mkdir(store)
+    for name in 'nor', 'nand', 'emmc':
+        open(f'{store}/{name}.img', 'w').close()
+    ways = [], ['--realtime'], ['--headless', '--persist']
+    for way in ways:
+        subprocess.run(['sh', here + '/run.sh', *way, store], check=True,
+                       env={**os.environ, 'QEMU': fake})
+    os.rename(store, store + ',b')
+    r = subprocess.run(['sh', here + '/run.sh', store + ',b'],
+                       stderr=subprocess.PIPE, env={**os.environ, 'QEMU': fake})
+    assert r.returncode == 2, 'a comma in the path'
+    code = ('import importlib.util as u, sys; '
+            's = u.spec_from_file_location("m", sys.argv[1]); '
+            'm = u.module_from_spec(s); s.loader.exec_module(m); '
+            'm.Console(sys.argv[2], sys.argv[3]).vm.wait()')
+    subprocess.run([sys.executable, '-I', '-c', code,
+                    here + '/make_storage.py', fake, vm.dir], check=True)
+    with open(said) as f:
+        lines = f.read().splitlines()
+    assert len(lines) == len(ways) + 1
+    for line in lines:
+        assert ' -nic none ' in line, line
 
 
 # ---- the GPU cores

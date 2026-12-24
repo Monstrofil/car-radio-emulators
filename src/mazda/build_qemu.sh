@@ -3,7 +3,7 @@
 #   MAZDA_BUILD   build folder, default /srv/mazda-build
 #   QEMU_TARBALL  qemu-10.0.16.tar.xz; downloaded into the build folder if absent
 # Needs the packages that QEMU needs: ninja, flex, bison, and the development
-# files of glib, pixman, libfdt, libpng, libslirp, SDL2 and libvpx (found through
+# files of glib, pixman, libfdt, libpng, SDL2 and libvpx (found through
 # pkg-config; PKG_CONFIG_PATH may name an unpacked copy).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +20,11 @@ if [ ! -f "$tree/build/build.ninja" ]; then
     echo "$sha256  $tarball" | sha256sum -c -
     rm -rf "$tree"; mkdir -p "$tree/build"
     tar xf "$tarball" --no-same-owner -C "$tree" --strip-components=1 --exclude='qemu-*/roms/*/*'
-    (cd "$tree/build" && nice ../configure --target-list=arm-softmmu --enable-slirp \
+fi
+# Without slirp there is no user mode network that a guest could get by default.
+if [ ! -f "$tree/build/build.ninja" ] || \
+   grep -q '^#define CONFIG_SLIRP' "$tree/build/config-host.h"; then
+    (cd "$tree/build" && nice ../configure --target-list=arm-softmmu --disable-slirp \
         --enable-sdl --enable-vnc --enable-fdt=system --enable-png --disable-docs \
         --disable-werror --disable-user --disable-containers)
 fi
