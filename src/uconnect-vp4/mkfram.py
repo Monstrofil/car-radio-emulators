@@ -17,6 +17,10 @@ and indexed.
 stored). The tuner needs it to agree with the market of the product id: 334_EU_2014_0001_N_N_N goes with a European
 code such as 7 (Germany), and a NA radio with a European code never starts its tuner driver (Tuner/main.lua).
 
+--cabin is the number of the car's sound tuning (key CABIN_EQ), which the car sends as well: /fs/mmc0/eq/11/ has a file
+for each, named by the hexadecimal number. Without it the radio uses a flat curve that has no tables for bass, middle
+and treble, so those settings change nothing. 83 (0x53) is one of the numbers in use; the car it belongs to is not known.
+
 All else stays blank, among it the touch calibration and the rest of the vehicle
 configuration, for which persistency_mgr then takes the defaults in pmem_keyvalue.ini.
 Offsets are from fram.conf; a field is followed by its CRC-16/CCITT-FALSE.
@@ -49,6 +53,8 @@ def main():
     parser.add_argument("--part", default="00000000AA", help="8 digits and 2 letters; invented default")
     parser.add_argument("--ports", type=int, default=3, choices=range(6), help="sockets in the car (3)")
     parser.add_argument("--dest", type=int, choices=range(255), metavar="CODE", help="destination code (not stored)")
+    parser.add_argument("--cabin", type=lambda s: int(s, 0), choices=range(255), metavar="NUMBER",
+                        help="sound tuning (not stored)")
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"\w{3}_\w{2}_\w{4}_\w{4}_\w_\w_\w", args.product_id, re.A):
@@ -70,7 +76,8 @@ def main():
             (PMCFGVER, [(0, 0, ord("1"))]),     # layout version; if it differs, all is reset
             (VEHCFG, [(47, 47, args.ports),     # VC_EXT_PORT_TYPE, read for products 524 and MP4
                       (101, 103, 29)]           # VC_VEH_LINE, its default; boot.sh reads the byte itself
-             + ([] if args.dest is None else [(2, 2, args.dest)])),     # DEST
+             + ([] if args.dest is None else [(2, 2, args.dest)])     # DEST
+             + ([] if args.cabin is None else [(1, 1, args.cabin)])),     # CABIN_EQ
             (MISC1, [(63, 95, args.ports)])):   # ExternalPortType, read for products 333, 334 and 944
         data = bytearray(size)
         for key, position, value in keys:
