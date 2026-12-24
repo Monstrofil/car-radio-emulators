@@ -73,15 +73,17 @@ Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
 Install without `--host-time`: the updater's drivers have limits of 1 ms.
 
-Without it the guest's time follows its instructions, and QEMU runs the two processors in turn, in turns of 20 us
-(`../vp4r/patches/0008`): with longer ones the idle loop of QNX overflowed its
-stack and the kernel crashed during the update, in two of three runs.
+Without it the guest's time follows its instructions, and QEMU runs the two
+processors in turn, 2000 instructions each (`../vp4r/patches/0008`): with longer
+turns the idle loop of QNX overflowed its stack and wrote over the kernel's heap.
 
-With 0008 the complete installation from a blank eMMC was repeated on a shared,
-busy host: five of six runs went through, each with "Update completed
-successfully", three return values of 0, the RH850 application downloaded and no
-kernel crash. The bench takes 206 to 243 s, the update 1107 to 1192 s. The disk of
-the last run was cold booted to the home page and the radio.
+With the first version of 0008 (10000 instructions) the complete installation from a
+blank eMMC was repeated on a shared, busy host: five of six runs went through, each
+with "Update completed successfully", three return values of 0, the RH850 application
+downloaded and no kernel crash. The bench takes 206 to 243 s, the update 1107 to
+1192 s. The disk of the last run was cold booted to the home page and the radio.
+Later one cold start with that version ended in a kernel crash after the telephone
+was paired: an entry of a kernel list had been given out again and held a file name.
 
 The sixth run (the third in order) hung in the bench, before the update: the boot
 loader waited for the end of the image. The fault was in `host/bench.py`, not in the
