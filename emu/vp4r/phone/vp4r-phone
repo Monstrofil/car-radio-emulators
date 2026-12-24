@@ -34,9 +34,12 @@ usage: vp4r-phone build         prepare everything from public sources, once
        vp4r-phone adb ARGS...   for example: adb shell, adb forward tcp:5277 tcp:5277
        vp4r-phone ssh ARGS...   into the machine around Android
 For Android Auto; you accept Google's terms with it, see docs/android-phone.md:
-       vp4r-phone google        put Google Play services into the telephone, once
+       vp4r-phone google        put Google's Play services and Play Store into the
+                                telephone, once
        vp4r-phone app FILE      check that Google has signed this Android Auto
                                 (.apk, .apkm or .apks), and install it
+       vp4r-phone server        start the app's "head unit server" and forward its port;
+                                again after each start of Android and each session
        vp4r-phone screen        what is on the screen: the texts, and where to tap
 Private files: $home (VP4R_PHONE_HOME)
 USAGE
@@ -203,13 +206,14 @@ status() {
 toolbox() {
     docker image inspect "$toolbox" >/dev/null 2>&1 || docker build -q -t "$toolbox" - >/dev/null <<END
 FROM $box
-RUN apt-get update -qq && apt-get install -qq --no-install-recommends apksigner e2fsprogs >/dev/null
+RUN apt-get update -qq && apt-get install -qq --no-install-recommends \\
+    aapt apksigner e2fsprogs zipalign >/dev/null
 END
     docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
         --user "$(id -u):$(id -g)" --memory 3g --cpus "$processors" --env HOME=/work \
         --volume "$1:/work" --workdir /work "$toolbox" nice -n 10 sh -ec "$2"
 }
-toolbox=vp4r-phone-tools
+toolbox=vp4r-phone-tools:2
 
 # DIRECTORY DIGEST FILES...: is each signed with this certificate? A newer key is right if the
 # old one is there too: apksigner looks at it as Android 7 does, which knows only the old one
@@ -233,7 +237,7 @@ google() {
         echo "$google_sha1  $work/image.part" | sha1sum -c --quiet
         mv "$work/image.part" "$work/image.zip"
     fi
-    say "taking Play services out of it"
+    say "taking Play services, Play Store and the stub of Android Auto out of it"
     rm -rf "$work/x"; mkdir "$work/x"
     python3 -I -c 'import shutil, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]).open("x86_64/system.img") as a, open(sys.argv[2], "wb") as b:
@@ -242,6 +246,7 @@ with zipfile.ZipFile(sys.argv[1]).open("x86_64/system.img") as a, open(sys.argv[
     rm "$work/x/disk.img"
     set -- product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk \
         system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk \
+        product/priv-app/Phonesky/Phonesky.apk \
         product/priv-app/AndroidAutoStubPrebuilt/AndroidAutoStubPrebuilt.apk
     for f in "$@" product/etc/permissions/privapp-permissions-google-p.xml \
             product/etc/permissions/split-permissions-google.xml \
@@ -251,8 +256,20 @@ with zipfile.ZipFile(sys.argv[1]).open("x86_64/system.img") as a, open(sys.argv[
         toolbox "$work/x" "debugfs -R 'dump /${f#*/} system/$f' ${f%%/*}.img 2>/dev/null"
         [ -s "$work/x/system/$f" ] || die "$f is not in the image"
     done
-    signed_by "$work/x" "$play_signer" "system/$1" "system/$2"
-    signed_by "$work/x" "$auto_signer" "system/$3"
+    signed_by "$work/x" "$play_signer" "system/$1" "system/$2" "system/$3"
+    signed_by "$work/x" "$auto_signer" "system/$4"
+    # overlay/ of this folder, signed with a key that is thrown away: Android looks at the
+    # signature of an app of the system only to see that it is whole
+    cp -R "$here/overlay" "$work/x/"
+    phone exec-out cat /system/framework/framework-res.apk > "$work/x/framework-res.apk"
+    mkdir -p "$work/x/system/product/overlay"
+    toolbox "$work/x" 'aapt package -f -M overlay/AndroidManifest.xml -S overlay/res \
+            -I framework-res.apk -F plain.apk
+        zipalign -f 4 plain.apk aligned.apk
+        keytool -genkeypair -keystore key -storepass android -alias key -keyalg RSA \
+            -keysize 2048 -validity 10000 -dname CN=vp4r-phone 2>/dev/null
+        apksigner sign --ks key --ks-pass pass:android --min-sdk-version 34 \
+            --v4-signing-enabled false --out system/product/overlay/Vp4rPhoneConfig.apk aligned.apk'
     # Android must have them as parts of the system. They go into the container's own
     # layer, and stay there as long as the container.
     tar -C "$work/x" -c --owner=0 --group=0 --mode=u=rwX,go=rX system |
@@ -308,10 +325,33 @@ for n in tree.fromstring(text[text.index("<?xml"):]).iter("node"):
         print("%5d %5d  %s%s" % ((a + c) // 2, (b + d) // 2, says, on))'
 }
 
+# The server has no other way in than the app's menu, which is there after its user has
+# tapped the version in the settings ten times
+server() {
+    app=com.google.android.projection.gearhead
+    running || die "first: vp4r-phone start"
+    adb connect "127.0.0.1:$adb_port" >/dev/null
+    # after a session that failed, the server listens and never answers again
+    phone shell "am force-stop $app; svc power stayon true; input keyevent KEYCODE_WAKEUP
+        wm dismiss-keyguard; am start -n $app/.companion.settings.DefaultSettingsActivity" >/dev/null
+    sleep 5
+    set -- $(screen | grep ' More options$')
+    [ $# -gt 1 ] || die "the app's settings do not appear; look at: vp4r-phone screen"
+    phone shell input tap "$1" "$2"
+    sleep 2
+    set -- $(screen | grep ' Start head unit server$')
+    [ $# -gt 1 ] || die "no 'Start head unit server' in the menu; see docs/android-phone.md"
+    phone shell input tap "$1" "$2"
+    sleep 3
+    phone shell ss -ltn | grep -q '[:]5277 ' || die "the server did not start"
+    phone forward tcp:5277 tcp:5277 >/dev/null
+    say "ready for: vp4r-vm run --android-auto 127.0.0.1:5277"
+}
+
 command=${1:-}; [ $# = 0 ] || shift
 umask 077
 case $command in
-    build|start|stop|status|google|screen) [ $# = 0 ] || usage; $command ;;
+    build|start|stop|status|google|server|screen) [ $# = 0 ] || usage; $command ;;
     app) [ $# = 1 ] || usage; app "$1" ;;
     adb) phone "$@" ;;
     ssh) guest "$@" ;;

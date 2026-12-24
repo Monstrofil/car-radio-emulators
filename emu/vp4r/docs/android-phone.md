@@ -3,7 +3,8 @@
 `phone/vp4r-phone` makes and runs a virtual Android telephone. It is meant for the
 genuine Android Auto app, which `vp4r-vm --android-auto 127.0.0.1:5277` calls
 ([android-auto.md](android-auto.md)). Neither the app nor anything else of Google's is
-in it or in this repository: it is plain Android 14.
+in this repository: `build` makes a plain Android 14, and its user adds
+[Google's part](#google-play-services-and-android-auto).
 
 ```sh
 cd emu/vp4r/phone
@@ -16,7 +17,7 @@ cd emu/vp4r/phone
 ./vp4r-phone stop
 ```
 
-It needs Docker, `/dev/kvm`, `curl` and `ssh`. Disk, keys and tools are in
+It needs Docker, `/dev/kvm`, `curl`, `ssh` and Python 3. Disk, keys and tools are in
 `~/.cache/vp4r-phone`, or in `VP4R_PHONE_HOME`. Whoever installs apps there or signs in
 has their data in that folder: it is private.
 
@@ -48,7 +49,7 @@ asked of the computer. So there is a virtual machine between:
 | | |
 |---|---|
 | Android | 14 (API 34), `x86_64,arm64-v8a`; boot completed 22 to 36 s after `start`; what is stored survives `stop` and `start` |
-| ARM programs | Redroid's image has `libndk_translation`; not tried with a program |
+| ARM programs | Redroid's image has `libndk_translation`; Android Auto runs with it |
 | screen | 1080x1920; screenshots, swipes and taps work, seen in the Settings app |
 | H.264 | Android's software encoder `c2.android.avc.encoder`, through MediaCodec: `screenrecord` at 800x480 with movement gave 105 pictures in 7.6 s, Constrained Baseline, and ffmpeg decoded them. How many it can do at most was not measured |
 | sound | there is no sound card. Android's audio service has a loudspeaker, a microphone and the "remote submix" with which apps take sound from other apps. An audio file was played: 159488 frames written. Nobody hears the loudspeaker; recording was not tried |
@@ -62,35 +63,63 @@ no Wi-Fi network and no USB. The picture is drawn by the processor; no GPU is us
 The echo test, for repeating it: `./vp4r-phone adb shell toybox nc -s 127.0.0.1 -p 5277 -L cat`,
 then the `forward` above.
 
-## What the Android Auto app needs
+## Google Play services and Android Auto
 
-Read, not tried: the app was not installed here.
+Who does this accepts Google's terms: those of the Android SDK for the image, those of the
+apps for the apps. Nothing of it may be passed on. No account is needed, and none was used.
 
-| | what is known | from |
-|---|---|---|
-| processor | There are x86_64 builds, up to version 18.2 of December 2026. No translation of ARM code is needed for the app itself | the lists of [APKMirror](https://www.apkmirror.com/apk/google-inc/android-auto/) |
-| Android | The x86_64 builds since 15.9 at the latest want Android 12L (API 32). Google's help asks for Android 11, its developer page for 9. So 14 is enough | the same, [help](https://support.google.com/androidauto/answer/6348019), [developer page](https://developer.android.com/training/cars/testing/dhu) |
-| an emulator | works for others: an emulator with a side-loaded arm64 build of 16.2, developer mode, "Start head unit server", port 5277. Google's test head unit was at the other end, not a car's radio | [helw.net, March 2026](https://helw.net/2026/03/07/running-android-auto-on-an-emulator/) |
-| system app | Since Android 10 a small stub in the system is what makes the app a privileged one; an update goes on top. Guides for systems without it add the stub themselves | [aa4mg](https://github.com/sn-00-x/aa4mg), [android-auto-stub](https://github.com/SolidHal/android-auto-stub) |
-| other apps | Google Play services: GrapheneOS names them as a requirement, users of microG get along with that. Guides also install the Google app, Maps and Speech Services, or stubs of them. Which of them the app insists on is not clear | [GrapheneOS](https://grapheneos.org/usage#android-auto), aa4mg |
-| account | Google's page wants the owner signed in to the Play Store, to update the app. The guides that side-load it name no account | developer page, helw.net, [emulator guide](https://github.com/ckandroidproject/android-auto-ultimate-dev-unit) |
+```sh
+./vp4r-phone google                 # once; 1.4 GB from dl.google.com
+./vp4r-phone app FILE               # the Android Auto app, which you have downloaded
+./vp4r-phone adb shell am start -n \
+    com.google.android.projection.gearhead/.companion.settings.DefaultSettingsActivity
+./vp4r-phone screen                 # what can be tapped, and where
+./vp4r-phone adb shell input tap X Y
+./vp4r-phone server                 # after each start of Android and after each session
+```
 
-Google's packages for x86_64: LiteGapps has them for Android 14, MindTheGapps only up to
-13. Redroid's page on building images adds such a package before building.
+1. `google` takes four apps out of the Android 14 image that Google publishes for its
+   own emulator (`google_apis_playstore`, x86_64, r14): Play services, the Services
+   Framework, the Play Store and the stub of Android Auto. It compares the image with the
+   checksum in Google's list and the apps with the digests of Google's signing
+   certificates, and puts them into the system of the telephone. Only there do they get
+   the rights they have on a real one.
+2. The app itself is not in that image. [APKMirror](https://www.apkmirror.com/apk/google-inc/android-auto/)
+   has the versions; it answers programs with a test for humans, so download it in a
+   browser, a **current** version, for x86_64 or arm64-v8a. `app` takes an `.apk` or a
+   bundle (`.apkm`, `.apks`), installs it only if it is signed with Google's key for
+   Android Auto, and picks the parts for this telephone. The same digest is in the
+   permission files of Google's own image.
+3. In the app's settings, at the very end, tap "Version" ten times or more and allow the
+   development settings. This stays. `server` then chooses "Start head unit server" in the
+   menu and forwards port 5277.
 
-Where it is likely to fail:
+What the app was seen to demand (15.1.653424 for arm64-v8a, 2026-12-24):
 
-- **"Communication error 8"**, "authentication failure": reported with an
+| | without it |
+|---|---|
+| Google Play services | not tried without |
+| the Play Store | the app answers the car's version and then nothing: "requires the Google Play Store, but it is missing", "GMS not available!" in its log |
+| the role "automotive projection" | the app crashes when a car connects. Android gives the role only to the app that the system's configuration names. Google's images do that; Redroid does not, and `overlay/` does it here |
+| a current version | the car refuses the certificate in the app, see [android-auto.md](android-auto.md) |
+| Bluetooth, an account, the Google app, Maps | not demanded before the certificates are checked. What comes later is open |
+
+- Its ARM code runs, translated by Redroid. A build for x86_64 was not tried.
+- Terms and permissions were not asked for up to that point; the app asks for them when a
+  car has been accepted (our guess).
+- `server` ends the app first: after a session that failed, the server still listens, but
+  does not answer.
+- 15.1 has a newer signing key of Google. `app` looks for the older one, which must be there
+  too, with a valid signature for the older Androids.
+
+What others report:
+
+- **"Communication error 8"** with an
   [emulator and Google's test head unit](https://stackoverflow.com/questions/70847485),
-  cause not found. Guides mention a wrong clock and old Play services. The two sides check
-  each other's certificates here, so the clocks of telephone and radio both matter.
-- "This app isn't compatible with your device anymore": the version in the Play
-  Store's emulator images; installing a newer build by hand helped (helw.net).
-- "Communication error 17": permissions are missing (aa4mg).
-- The server has to be started again after each start of Android, and after a session that
-  got stuck. The screen must be unlocked, and the first connection asks for the terms and
-  the permissions there.
-- Our guess: the app may want Bluetooth, which this telephone does not have. The guides
-  for the test head unit do not mention it.
+  cause not found there. Here it was the car's refusal.
+- An emulator with a side-loaded arm64 build of 16.2 works with Google's test head unit
+  ([helw.net, March 2026](https://helw.net/2026/03/07/running-android-auto-on-an-emulator/)).
+- "Communication error 17": permissions are missing
+  ([aa4mg](https://github.com/sn-00-x/aa4mg)).
 - Redroid is not a device that Google has certified, and says so (`userdebug`, `test-keys`).
   The Play Store may refuse a sign-in until its owner registers the device with Google.
