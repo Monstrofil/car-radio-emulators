@@ -183,10 +183,11 @@ static void sync3_machine_reset(MachineState *machine, ResetType type)
     /* system_reset in the monitor is the unit's power switched off and on */
     uint32_t cause = s->reset_cause ? s->reset_cause : OMAP5_RESET_COLD;
 
-    qemu_devices_reset(type);
-    omap5_regs_add_reset(s->regs, cause);
+    /* before the UARTs, which take waiting bytes as soon as they have room */
     sync3_vmcu_reset(s->vmcu, s->reset_cause != 0);
     sync3_bluetooth_reset(s->bluetooth);
+    qemu_devices_reset(type);
+    omap5_regs_add_reset(s->regs, cause);
     s->reset_cause = 0;
     sync3_load_mlo(s, cause);
 }
