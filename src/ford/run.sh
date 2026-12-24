@@ -14,6 +14,9 @@
 #   VARIANT   board variant straps (see README), default 3
 #   AUDIO     path prefix of WAV files with what the sound links send; never
 #             overwrites one, and ends at 2 GiB for each link
+#   ICOUNT=0  counted clock: the guest's time follows its instructions, not the
+#             host's clock. Slower than real time, but no gaps in the sound
+#             (see README)
 #   TRACE=1   log each unmodelled register once to $LOGS/registers.log
 #   GDB=1     wait for a debugger on 127.0.0.1:$GDB_PORT (1234)
 #
@@ -70,6 +73,9 @@ args=(
     -monitor "unix:$(q "$LOGS/monitor.sock"),server=on,wait=off"
     -nic none                               # no way to the host's network
 )
+if [ -n "${ICOUNT:-}" ]; then
+    args+=(-icount "shift=$ICOUNT")
+fi
 # console: UART3, loader and boot messages; console2: UART2, /dev/console later
 # on; uart1 and uart5 stay empty: the microcontroller and Bluetooth are there
 for log in console uart1 console2 uart4 uart5 uart6; do

@@ -33,6 +33,7 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `DISPLAY_MODE` | `sdl` or `none` |
 | `VEHICLE` | the car, default `vehicles/us.conf` |
 | `AUDIO` | path prefix of WAV files with what the sound links send |
+| `ICOUNT=0` | counted clock: slower than real time, but no gaps in the sound (see below) |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
 | `GDB=1` | wait for a debugger on 127.0.0.1 |
@@ -135,7 +136,15 @@ place.
 A stick with music plays in the stock player. The sound leaves the SoC on McBSP3
 (48 kHz, 2 x 16 bit) and `AUDIO` writes it to a file: apart from the player's own
 fades at begin and end, and gaps when the emulated CPU falls behind, it is the
-file's content bit for bit. The other two links are modelled but were never used
+file's content bit for bit. The gaps come from speed: both processors are busy
+all the time here, and the firmware mixes sound in blocks of 16 ms, so a short
+delay is enough. `ICOUNT=0` gives the guest a counted clock instead of the
+host's: two captures made so (98 and 139 s, 4 and 6 repeats of the file) have no
+gap but the player's own pause of about 720 frames between two repeats, and no
+tap out of 50 was lost, where a busy host cost 1 to 3 of 19 to 50 otherwise. The
+price is time: the guest then runs at about 0.3 to 0.45 of real time, the start
+to the first page takes five to seven minutes, and the sound is only right in
+the file. The other two links are modelled but were never used
 by the firmware here. The radio's own sound is not among them: it stays in the
 ACM (`docs/acm.md`).
 
@@ -197,7 +206,8 @@ two interrupts of a timer and 5000 that wait, 50 microseconds between two steps
 of a sound link, 100 files and 2 GiB of captured sound for each link, 64 bytes
 from one pixel to the next, 4096 groups of CAN signals, 32 graphics contexts with
 commands, and for the UARTs 64 KiB that wait in the microcontroller, 16 KiB in
-the Bluetooth controller and 1024 bytes in the virtual telephone. QEMU says once on its standard error when one is met
+the Bluetooth controller, 1024 bytes in the virtual telephone and 1 MiB for the
+reader of a serial port. QEMU says once on its standard error when one is met
 ("limit of the model", or for the sound files "capture").
 
 Long DMA and eMMC transfers are done in parts, so that the emulator stays usable
