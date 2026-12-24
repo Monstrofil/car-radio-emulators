@@ -24,7 +24,7 @@ docs/
 │   ├── README.md              ← full Uconnect family tree
 │   ├── re2-rb5-delphi.md      ← Delphi/Aptiv units
 │   ├── vp2-continental.md     ← Continental 5-inch
-│   ├── vp3-vp4-vpr4-harman.md ← Harman 8.4" (UC3C era)
+│   ├── vp3-vp4-vpr4-harman.md ← Harman VP3/VP4 and Panasonic VP4R
 │   ├── uc4-uag-uas-uaq.md    ← Uconnect 4 family
 │   └── uc5-ubd-ubl-ubn-ubq.md ← Uconnect 5 family
 └── firmware/
@@ -34,33 +34,38 @@ docs/
 
 ## Quick Reference: All Platforms
 
-| Platform | SoC | Display | Wireless AA | FM Fix Available |
-|----------|-----|---------|-------------|------------------|
-| Ford SYNC 3 (APIM 3.4) | TI DRA7xx | 8" 800x480 | Yes | FORScan / CyanLabs |
-| Ford SYNC 3 (APIM 2.0) | TI DRA7xx | 8" 800x480 | No | FORScan / CyanLabs |
-| Mazda Connect CMU v1 | i.MX6 | 7" 800x480 | No | MZD-AIO (sw only, hw TAU swap needed) |
-| Mazda Connect CMU v2 | DRA821 | 8.8" 1280x480 | Yes | Software configurable |
-| Hyundai Gen5W | TCC8935 | 8"/10.25" 1280x720 | No (hackable) | Unknown |
-| Hyundai ccNC | SA8155P | 12.3" 1920x720 | Yes | Software configurable |
-| Toyota Entune 3.0 | R-Car E2 | 8"/10.1" 1280x720 | No | No known fix |
-| Toyota Audio Multimedia | SA8155P | 8-14" 1920x1080 | Yes | Software configurable |
-| VW MIB2 Standard | Jacinto 5e | 6.5" 800x480 | No | ODIS region coding |
-| VW MIB2 High | i.MX6Q + Jacinto 5e | 8-9.2" 1280x640 | No | ODIS region coding |
-| VW MIB3 | R-Car M3 | 8-10.1" 1540x720 | Yes | SFD/ODIS (feature-gated) |
-| GM IO6 | R-Car H3 | 8-10.2" 1280x720 | No | No known fix |
-| GM IOS | Atom x7 | 11.3-13.4" 2560x1440 | Yes | No known fix |
-| Stellantis UC RE2 | TI OMAP DM8148 | 8.4" 800x480 | No | AlfaOBD (unreliable) |
-| Stellantis UC RB5 | TI OMAP DM8148 | 8.4" 800x480 | No | AlfaOBD (unreliable) |
-| Stellantis UC VP2 | i.MX515 | 5" 400x240 | No | N/A (no WiFi) |
-| Stellantis UC VP3 | i.MX53 | 8.4" 800x480 | No | AlfaOBD (unreliable) |
-| Stellantis UC VP4 | i.MX53 | 8.4" 800x480 | No | AlfaOBD (unreliable) |
-| Stellantis UC VPR4 | i.MX53 | 8.4" 800x480 | No | Already EU-configured |
-| Stellantis UC UAG | i.MX6 Solo | 7" 800x480 | Wired only | Firmware flash |
-| Stellantis UC UAS | SH-4A | 8.4" 800x480 | Wired only | Firmware flash |
-| Stellantis UC UAQ | i.MX6 DualLite | 8.4" 800x480 | Wired only | Firmware flash |
-| Stellantis UC UBD | SA8155P | 8.4" 800x480 | Yes | OTA / firmware |
-| Stellantis UC UBL | SA8155P | 8.4" 800x480 | Yes | OTA / firmware |
-| Stellantis UC UBN | SA8155P | 10.1" 1920x1200 | Yes | OTA / firmware |
-| Stellantis UC UBQ | SA8155P | 12" 1920x1200 | Yes | OTA / firmware |
-| Subaru Starlink Gen3 | i.MX6 | 6.5-8" 800x480 | No | Closed system |
-| Subaru Starlink Gen4 | SA8155P | 11.6" 1920x1080 | Yes | Closed system |
+"Checked" says where the SoC and display come from: **firmware** = driver names, configuration and start scripts of a firmware package; **no** = early web research without a source, unverified. "Not verified" in a cell means that nothing reliable was found. FM fixes are untested everywhere.
+
+| Platform | SoC | Display | Wireless AA | FM Fix Available | Checked |
+|----------|-----|---------|-------------|------------------|---------|
+| Ford SYNC 3 | TI OMAP5432 | 8" 800x480 (other modules exist) | No | Three separate settings, in the APIM and in the ACM; no known fix; measured in an emulator, not on a car | firmware |
+| Mazda Connect CMU v1 | i.MX6 Quad | 7" 800x480 | No | None known | firmware |
+| Mazda Connect CMU v2 | DRA821 | 8.8" 1280x480 | Yes | Unverified | no |
+| Hyundai Gen5W | TCC8935 | 8"/10.25" 1280x720 | No (hackable) | Unknown | no |
+| Hyundai ccNC | SA8155P | 12.3" 1920x720 | Yes | Unverified | no |
+| Toyota Entune 3.0 | R-Car E2 | 8"/10.1" 1280x720 | No | No known fix | no |
+| Toyota Audio Multimedia | SA8155P | 8-14" 1920x1080 | Yes | Unverified | no |
+| VW MIB2 Standard | Jacinto 5e | 6.5" 800x480 | No | ODIS region coding (unverified) | no |
+| VW MIB2 High | i.MX6Q + Jacinto 5e | 8-9.2" 1280x640 | No | ODIS region coding (unverified) | no |
+| VW MIB3 | R-Car M3 | 8-10.1" 1540x720 | Yes | SFD/ODIS (unverified) | no |
+| GM IO6 | R-Car H3 | 8-10.2" 1280x720 | No | No known fix | no |
+| GM IOS | Atom x7 | 11.3-13.4" 2560x1440 | Yes | No known fix | no |
+| Stellantis UC RE2 | TI DM8148 | 8.4" 800x480 | No | AlfaOBD (unverified) | no |
+| Stellantis UC RB5 | TI DM8148 | 8.4" 800x480 | No | AlfaOBD (unverified) | no |
+| Stellantis UC VP2 | i.MX515 | 5" 400x240 | No | None known | no |
+| Stellantis UC VP3 | Probably OMAP3730 | 8.4", size not verified | No | AlfaOBD (unverified) | inferred from the VP4 software |
+| Stellantis UC VP4 | TI OMAP3730 | 8.4" 640x480 | No | US units: 200 kHz step. No known fix; measured in an emulator, not on a car | firmware |
+| Stellantis UC VP4R | TI DRA74x | 8.4" 1024x768 | Not verified | Step follows the car's country code: US 200 kHz, Germany 100 kHz with the USA build; measured in an emulator, not on a car | firmware |
+| Stellantis UC UAG | i.MX6 Solo | 7" 800x480 | Wired only | Unverified | no |
+| Stellantis UC UAS | SH-4A | 8.4" 800x480 | Wired only | Unverified | no |
+| Stellantis UC UAQ | i.MX6 DualLite (doubtful) | 8.4" 800x480 (doubtful) | Wired only | Unverified | no |
+| Stellantis UC UBD | Not verified | 8.4" 800x480 | Yes | Unverified | no |
+| Stellantis UC UBL | Not verified | 8.4" 800x480 | Yes | Unverified | no |
+| Stellantis UC UBN | Not verified | 10.1" 1920x1200 | Yes | Unverified | no |
+| Stellantis UC UBQ | Not verified | 12" 1920x1200 | Yes | Unverified | no |
+| Subaru Starlink Gen 3.0 High | TI DRA74x | 8" 800x480 | No | Market comes from the car, see [FM](platforms/subaru-starlink.md#fm-region) | no |
+| Subaru Starlink Gen4 | SA8155P | 11.6" 1920x1080 | Yes | Closed system | no |
+
+## Licence
+
+GNU General Public License, version 2 or (at your option) any later version (`GPL-2.0-or-later`). Text: [LICENSE](../LICENSE).
