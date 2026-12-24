@@ -114,6 +114,7 @@ struct Dra7IpuState {
     uint32_t cam[TLB_ENTRIES], ram[TLB_ENTRIES];
     int64_t counters_since;
     bool held[DRA7_IPU_RESETS];
+    bool line[DRA7_IPU_IRQS];           /* interrupt inputs, as they are now */
 };
 
 /* A core has translated nothing before it starts: its reset empties the TLB */
@@ -283,9 +284,10 @@ static uint64_t local_read(void *opaque, hwaddr offset, unsigned size)
                               s->counters_since, CORE_HZ,
                               NANOSECONDS_PER_SECOND);
         }
-        return offset & 4 ? cycles >> 32 : (uint32_t)cycles;
+        return (offset & 4 ? cycles >> 32 : (uint32_t)cycles) >>
+               (offset & 3) * 8;
     }
-    return s->local_regs[offset / 4];
+    return s->local_regs[offset / 4] >> (offset & 3) * 8;
 }
 
 static void local_write(void *opaque, hwaddr offset, uint64_t value,
@@ -294,6 +296,9 @@ static void local_write(void *opaque, hwaddr offset, uint64_t value,
     Dra7IpuState *s = opaque;
     uint32_t old = s->local_regs[offset / 4];
 
+    /* The cores write the interrupt register by halfwords, one for each core */
+    value = deposit32(old, (offset & 3) * 8, size * 8, value);
+    offset &= ~3;
     switch (offset) {
     case R_CACHE_MAINT:                         /* done at once */
         value &= ~CACHE_MAINT_BUSY;
@@ -324,7 +329,7 @@ static const MemoryRegionOps local_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
-    .impl.min_access_size = 4,
+    .impl.min_access_size = 1,
     .impl.max_access_size = 4,
 };
 
@@ -488,8 +493,6 @@ static void core_stop_work(CPUState *cs, run_on_cpu_data data)
     core->armv7m.cpu->power_state = PSCI_OFF;
     cs->halted = 1;
     cs->exception_index = EXCP_HLT;
-    device_cold_reset(DEVICE(&core->armv7m.nvic));
-    device_cold_reset(DEVICE(&core->armv7m.systick[M_REG_NS]));
 }
 
 static void core_start_work(CPUState *cs, run_on_cpu_data data)
@@ -497,7 +500,18 @@ static void core_start_work(CPUState *cs, run_on_cpu_data data)
     Dra7IpuCore *core = data.host_ptr;
 
     if (core_released(core)) {          /* no machine reset in between */
+        /*
+         * What came while the reset was held is not remembered, but a line that
+         * is active now counts.
+         */
+        device_cold_reset(DEVICE(&core->armv7m.nvic));
+        device_cold_reset(DEVICE(&core->armv7m.systick[M_REG_NS]));
         cpu_reset(cs);
+        for (int i = 16; i < DRA7_IPU_IRQS; i++) {
+            if (core->ipu->line[i]) {
+                qemu_set_irq(qdev_get_gpio_in(DEVICE(&core->armv7m), i - 16), 1);
+            }
+        }
         cs->halted = 0;
         core->armv7m.cpu->power_state = PSCI_ON;
     }
@@ -564,6 +578,7 @@ static void ipu_set_irq(void *opaque, int exception, int level)
 {
     Dra7IpuState *s = opaque;
 
+    s->line[exception] = level;
     for (int i = 0; i < DRA7_IPU_CORES && exception >= 16; i++) {
         qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->core[i].armv7m),
                                       exception - 16), level);
@@ -578,8 +593,8 @@ static int ipu_post_load(void *opaque, int version_id)
 
 static const VMStateDescription ipu_vmstate = {
     .name = TYPE_DRA7_IPU,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(local_regs, Dra7IpuState, LOCAL_SIZE / 4),
@@ -588,6 +603,7 @@ static const VMStateDescription ipu_vmstate = {
         VMSTATE_UINT32_ARRAY(ram, Dra7IpuState, TLB_ENTRIES),
         VMSTATE_INT64(counters_since, Dra7IpuState),
         VMSTATE_BOOL_ARRAY(held, Dra7IpuState, DRA7_IPU_RESETS),
+        VMSTATE_BOOL_ARRAY(line, Dra7IpuState, DRA7_IPU_IRQS),
         VMSTATE_UINT32(core[0].pid_value, Dra7IpuState),
         VMSTATE_UINT32(core[1].pid_value, Dra7IpuState),
         VMSTATE_CLOCK(clock, Dra7IpuState),

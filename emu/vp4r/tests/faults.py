@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """What a guest must not be able to do to the emulator: hang it, end it, or make
 it grow without a limit; and what a reset has to reset.
 
@@ -333,6 +334,19 @@ def test_edma_starts_card_commands():
                 m.qmp("query-status")
             took = time.monotonic() - start
             assert took < 1, "the emulator stood still for %.1f s" % took
+
+
+def test_edma_not_modelled():
+    """What the model leaves out is in the log, once."""
+    with Machine("vp4r", "-d", "unimp") as m:
+        for channel, option in ((3, 1 << 22), (4, 1 << 23), (5, 1)):
+            param(m, channel, option | channel << 12, RAM + 0x1000, 4, 1,
+                  RAM + 0x2000)
+            m.write(EDMA + 0x1010, 1 << channel)
+        m.write(EDMA + 0x108c, 1)
+        text = m.output()
+        for what in ("chaining", "constant address mode", "QDMA"):
+            equal(what, text.count("not modelled: " + what), 1)
 
 
 def test_edma_reset():
@@ -1080,6 +1094,33 @@ def test_ipu2():
         m.store(memory + 0x1000, bytes(8))
         time.sleep(0.1)
         equal("core 0 after a system reset", m.read(memory + 0x1000), 0)
+
+
+# Core 1 allows the interrupt of the other core (exception 19) and sleeps. Then
+# core 0 raises and lowers it with halfword stores to 0x40001002, the way the
+# radio's program does. The handler, at 0x50, writes 0x77 to 0x1014.
+M4_SIGNAL_PROGRAM = bytes.fromhex(
+    "1648006841f2100448b921680129fcd1134a012111800021118030bffde7114a"
+    "0821116062b601212160f6e70000000000000000000000000000000000000000"
+    "0000000000000000000000000000000041f214027721116070470000e0ff0fe0"
+    "0210004000e100e0")
+
+
+def test_ipu2_cores_signal():
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x251
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_SIGNAL_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
 
 
 def test_ipu2_fast_reset():
