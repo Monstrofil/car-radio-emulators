@@ -15,10 +15,9 @@
 #define DRA7_MCSPI1_BASE      0x48098000
 
 /*
- * Create the EDMA channel controller and McSPI1. The SPI master (the virtual
- * RH850) is on the other end of @master; @edma_irq is the GIC input of the
- * EDMA region completion interrupt.
+ * Create McSPI1. The SPI master (the virtual RH850) is on the other end of
+ * @master.
  */
-void vp4r_rh850_spi_create(Chardev *master, qemu_irq edma_irq);
+void vp4r_rh850_spi_create(Chardev *master, DeviceState *edma);
 
 #endif

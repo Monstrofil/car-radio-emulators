@@ -10,7 +10,7 @@ no public manual of the chip, and no radio was measured. "Inferred" and
 
 | chip | where | state |
 |---|---|---|
-| NXP Dirana3 (SAF775x): two AM/FM tuners, RDS, audio DSP | I2C4, address 0x1c, the guest's `/dev/pasi2c3` | `machine/dirana3.c`; no sound |
+| NXP Dirana3 (SAF775x): two AM/FM tuners, RDS, audio DSP | I2C4, address 0x1c, the guest's `/dev/pasi2c3` | `machine/dirana3.c`; stations have no sound, see [sound.md](sound.md) |
 | NXP TEF7006, traffic messages, Europe | named by the driver | not modelled |
 | "Saturn" DAB receiver, Europe | SPI | not modelled, DAB opens nothing |
 | HD Radio, USA | program on the SoC's DSP1, see [sound.md](sound.md) | not modelled, no station has it |

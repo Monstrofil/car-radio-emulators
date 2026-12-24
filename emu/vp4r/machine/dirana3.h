@@ -18,4 +18,11 @@ enum {
     DIRANA3_NUM_LINES
 };
 
+/*
+ * The sound at the chip's input TDM1: word @slot of a frame, from bit 31 down, at
+ * 48000 frames a second. @opaque is the chip. See "The way of the sound" in
+ * dirana3.c for what becomes of it.
+ */
+void dirana3_tdm1(void *opaque, unsigned slot, uint32_t sample);
+
 #endif

@@ -6,8 +6,9 @@
  * (docs/tuner.md). Values marked [assumed] do not come from there.
  *
  * What the model does: tuning, signal quality, stereo, RDS, from the stations
- * of a text file (radio_air.c). What it does not do: sound. The DSP programs
- * are not executed; writes to their memory are kept and read back. A register
+ * of a text file (radio_air.c). The DSP programs are not executed; writes to
+ * their memory are kept and read back, and an approximation of ours makes sound
+ * of a few of them. Stations have no sound. A register
  * or memory cell that nobody wrote and the model does not know is reported and
  * reads as zero.
  *
@@ -27,6 +28,8 @@
 #include "migration/vmstate.h"
 #include "dirana3.h"
 #include "radio_air.h"
+#include "system/system.h"
+#include "wav_file.h"
 #include <math.h>
 
 OBJECT_DECLARE_SIMPLE_TYPE(Dirana3State, DIRANA3)
@@ -43,6 +46,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dirana3State, DIRANA3)
 #define R_RDS_DATA      0x08    /* four blocks and their error counts */
 #define R_RDS_CONTROL   0x09    /* write */
 #define R_AGC           0x12
+#define R_INPUT         0x20    /* write: of the main channel */
+#define INPUT_TDM1      0x0d
 #define TUNER2          0x60
 #define R_HW_ID         0x13
 #define R_DIV_LEVEL     0x74    /* phase diversity: both levels */
@@ -98,6 +103,11 @@ struct Dirana3State {
     uint32_t dsp[DSP_WORDS];            /* as written, with DSP_KNOWN */
     Tuner tuner[2];
     GString *log;
+
+    char *directory;
+    WavFile speakers;
+    int32_t left;                       /* slot 0 of this frame */
+    Notifier exit;
 };
 
 /* ---------------------------------------------------------------- signals */
@@ -539,6 +549,59 @@ static uint8_t dirana3_recv(I2CSlave *i2c)
     return data;
 }
 
+/* ------------------------------------------------------ way of the sound */
+
+/*
+ * An approximation. The filter program is in the chip's ROM and was not
+ * available. Read from as_audio_service: the names and addresses of the cells, their
+ * number format (0x800 is -1) and the number of the input; seen from the knob: that the
+ * two volume cells are multiplied. Ours: that the others are too, and nothing else
+ * scales the sound. The loudness, tone, equalizer, limiter and delay
+ * blocks are left out. So is the mute, which the service leaves to the ROM (its
+ * cell MUTE_P is 0 even while music plays). The level is therefore right in
+ * its steps at best, not in its height. What other inputs would play is silence.
+ */
+#define VOL_FADER_FRONT 0xf44065
+#define VOL_FADER_REAR  0xf44066
+#define VOL_BALANCE     0xf44067        /* left, right */
+#define VOL_SOURCE      0xf4406d
+#define VOL_MAIN        0xf44084        /* two factors */
+
+static double dsp_factor(Dirana3State *s, uint32_t address)
+{
+    return sextract32(s->dsp[address - DSP_BASE], 0, 12) / 2048.0;
+}
+
+void dirana3_tdm1(void *opaque, unsigned slot, uint32_t sample)
+{
+    Dirana3State *s = opaque;
+    double volume = 0;
+
+    if (slot == 0) {
+        s->left = sample;
+    }
+    if (slot != 1 || !s->speakers.f) {
+        return;
+    }
+    if (s->api[R_INPUT] == INPUT_TDM1) {
+        volume = dsp_factor(s, VOL_SOURCE) * dsp_factor(s, VOL_MAIN) *
+                 dsp_factor(s, VOL_MAIN + 1);
+    }
+    for (int i = 0; i < 4; i++) {       /* front left and right, rear */
+        double side = dsp_factor(s, VOL_BALANCE + i % 2) *
+                      dsp_factor(s, i < 2 ? VOL_FADER_FRONT : VOL_FADER_REAR);
+        double value = (i % 2 ? (int32_t)sample : s->left) * volume * side;
+
+        /* each factor is within -1 and 1, so this fits */
+        wav_file_write(&s->speakers, (uint32_t)(int32_t)MIN(value, INT32_MAX));
+    }
+}
+
+static void speakers_exit(Notifier *notifier, void *data)
+{
+    wav_file_close(&container_of(notifier, Dirana3State, exit)->speakers);
+}
+
 /* ------------------------------------------------------------------ device */
 
 static void dirana3_reset(DeviceState *dev)
@@ -579,6 +642,14 @@ static void dirana3_realize(DeviceState *dev, Error **errp)
         t->tune_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tune_done, t);
     }
     radio_air_refresh(&s->air);
+    if (s->directory) {
+        g_autofree char *name = g_strdup_printf("%s/speakers-approximation.wav",
+                                                s->directory);
+
+        wav_file_open(&s->speakers, name, 32, 4, 48000);
+        s->exit.notify = speakers_exit;
+        qemu_add_exit_notifier(&s->exit);
+    }
 }
 
 static void dirana3_init(Object *obj)
@@ -610,7 +681,7 @@ static const VMStateDescription tuner_vmstate = {
 
 static const VMStateDescription dirana3_vmstate = {
     .name = TYPE_DIRANA3,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, Dirana3State),
@@ -622,6 +693,7 @@ static const VMStateDescription dirana3_vmstate = {
         VMSTATE_UINT8_ARRAY(api, Dirana3State, 256),
         VMSTATE_BOOL_ARRAY(reported, Dirana3State, 256),
         VMSTATE_UINT32_ARRAY(dsp, Dirana3State, DSP_WORDS),
+        VMSTATE_INT32_V(left, Dirana3State, 2),
         VMSTATE_STRUCT_ARRAY(tuner, Dirana3State, 2, 1, tuner_vmstate, Tuner),
         VMSTATE_END_OF_LIST()
     }
@@ -629,6 +701,8 @@ static const VMStateDescription dirana3_vmstate = {
 
 static const Property dirana3_properties[] = {
     DEFINE_PROP_STRING("air", Dirana3State, air.path),
+    /* for speakers-approximation.wav, if there is to be one */
+    DEFINE_PROP_STRING("directory", Dirana3State, directory),
     DEFINE_PROP_BOOL("trace", Dirana3State, trace, false),
     /* family 4, revision 0; SAF7755 in a QFP package [assumed, only logged] */
     DEFINE_PROP_UINT16("hw-id", Dirana3State, hw_id, 0x20a0),

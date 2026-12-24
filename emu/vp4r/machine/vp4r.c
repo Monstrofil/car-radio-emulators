@@ -22,6 +22,8 @@
 #include "system/blockdev.h"
 #include "system/system.h"
 #include "dra7_devices.h"
+#include "dra7_edma.h"
+#include "dra7_mcasp.h"
 #include "dra7_soc.h"
 #include "rh850_spi.h"
 #include "vp4r_secure.h"
@@ -59,9 +61,24 @@ struct Vp4rMachineState {
     char *rh850_spi;       /* chardev of the SPI master */
     char *secure_key;      /* file with the VM's secure world keys */
     char *fuses;           /* the unit's DIE_ID and MAC fuse words */
+    char *audio;           /* directory for what the McASPs send */
     uint8_t *ifs;
     size_t ifs_size;
 };
+
+/*
+ * Frame rates of the McASPs. The start script says which rate each port's driver
+ * expects from the outside; McASP5 (Bluetooth) can also run at 16 kHz.
+ */
+static const uint32_t vp4r_mcasp_rate[DRA7_MCASPS] = {
+    48000, 48000, 48000, 48000, 8000, 8000, 48000, 48000,
+};
+
+/*
+ * McASP7 is wired to the Dirana3's input TDM1: the audio service selects that
+ * input when the player starts to send there
+ */
+#define MEDIA_MCASP     6
 
 /*
  * GPIO1_2, GPIO1_3 and GPIO6_8 from the GPIO table of rs_radio, GPIO3_14 from
@@ -171,7 +188,7 @@ static void vp4r_init(MachineState *machine)
         .ipu2 = true,
     };
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
-    DeviceState *dirana3;
+    DeviceState *dirana3, *edma;
 
     if (machine->ram_size != 2 * GiB) {
         error_report("the VP4R has exactly 2 GiB of RAM");
@@ -187,9 +204,12 @@ static void vp4r_init(MachineState *machine)
 
     vp4r_touch_create(I2C_BUS(qdev_get_child_bus(soc->i2c[TOUCH_I2C], "i2c")),
                       qdev_get_gpio_in(soc->gpio[TOUCH_GPIO], TOUCH_PIN));
-    dirana3 = DEVICE(i2c_slave_create_simple(
-        I2C_BUS(qdev_get_child_bus(soc->i2c[DIRANA3_I2C], "i2c")), TYPE_DIRANA3,
-        DIRANA3_ADDRESS));
+    dirana3 = DEVICE(i2c_slave_new(TYPE_DIRANA3, DIRANA3_ADDRESS));
+    if (s->audio) {
+        qdev_prop_set_string(dirana3, "directory", s->audio);
+    }
+    i2c_slave_realize_and_unref(I2C_SLAVE(dirana3),
+        I2C_BUS(qdev_get_child_bus(soc->i2c[DIRANA3_I2C], "i2c")), &error_fatal);
     for (int i = 0; i < DIRANA3_NUM_LINES; i++) {
         qdev_connect_gpio_out_named(dirana3, DIRANA3_LINES, i,
             qdev_get_gpio_in(soc->gpio[vp4r_dirana3_line[i].gpio],
@@ -210,6 +230,15 @@ static void vp4r_init(MachineState *machine)
     }
     dra7_soc_create_display(soc, false);
     vp4r_secure_create(s->secure_key);
+    edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_IRQ));
+    for (int i = 0; i < DRA7_MCASPS; i++) {
+        DeviceState *mcasp = dra7_mcasp_create(i, edma, soc->xbar,
+                                               vp4r_mcasp_rate[i], s->audio);
+
+        if (i == MEDIA_MCASP) {
+            dra7_mcasp_listen(mcasp, dirana3_tdm1, dirana3);
+        }
+    }
     if (s->rh850_spi) {
         Chardev *master = qemu_chr_find(s->rh850_spi);
 
@@ -217,7 +246,7 @@ static void vp4r_init(MachineState *machine)
             error_report("rh850: no chardev '%s'", s->rh850_spi);
             exit(1);
         }
-        vp4r_rh850_spi_create(master, qdev_get_gpio_in(soc->gic, EDMA_IRQ));
+        vp4r_rh850_spi_create(master, edma);
     }
 }
 
@@ -229,6 +258,16 @@ static char *vp4r_get_fuses(Object *obj, Error **errp)
 static void vp4r_set_fuses(Object *obj, const char *value, Error **errp)
 {
     VP4R_MACHINE(obj)->fuses = g_strdup(value);
+}
+
+static char *vp4r_get_audio(Object *obj, Error **errp)
+{
+    return g_strdup(VP4R_MACHINE(obj)->audio);
+}
+
+static void vp4r_set_audio(Object *obj, const char *value, Error **errp)
+{
+    VP4R_MACHINE(obj)->audio = g_strdup(value);
 }
 
 static char *vp4r_get_secure_key(Object *obj, Error **errp)
@@ -302,6 +341,9 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
                                   vp4r_set_fuses);
     object_class_property_set_description(oc, "fuses",
         "chip identity: 5 DIE_ID words, MAC high and low, hex, ':' between");
+    object_class_property_add_str(oc, "audio", vp4r_get_audio, vp4r_set_audio);
+    object_class_property_set_description(oc, "audio",
+        "directory for WAV files of what each serial audio port sends");
     object_class_property_add_str(oc, "rh850", vp4r_get_rh850,
                                   vp4r_set_rh850);
     object_class_property_set_description(oc, "rh850",

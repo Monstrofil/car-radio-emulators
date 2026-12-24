@@ -36,6 +36,7 @@ SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
+RH850_KNOBS = "/tmp/rh850-knobs"  # for knob.py
 INPUT_QMP = "/tmp/input-qmp"      # for tap.py, while `run` is running
 DISK_SIZE = "32G"           # the emulated eMMC needs a power of two
 TEST_TIMEOUT = 420
@@ -142,6 +143,9 @@ def qemu_command(args, disk=STATE, discard=False):
     fuses = unit_fuses()
     if fuses:
         machine += ",fuses=" + fuses
+    if args.audio:
+        os.makedirs("/work/audio", exist_ok=True)
+        machine += ",audio=/work/audio"
     command = [
         "qemu-system-arm", "-M", machine, "-display", "none",
         "-blockdev", "driver=qcow2,node-name=cache,file.driver=file,"
@@ -200,8 +204,8 @@ def start_companions(rh850_options):
     # the RH850 must listen before QEMU connects
     rh850 = subprocess.Popen(
         [sys.executable, os.path.join(os.path.dirname(__file__), "rh850.py"),
-         "--uart", RH850_UART, "--spi", RH850_SPI, "--log", "/work/rh850.log"]
-        + rh850_options,
+         "--uart", RH850_UART, "--spi", RH850_SPI, "--log", "/work/rh850.log",
+         "--knobs", RH850_KNOBS] + rh850_options,
         stdout=subprocess.PIPE, text=True)
     if rh850.stdout.readline().strip() != "ready":
         sys.exit("the virtual RH850 did not start")
@@ -541,6 +545,8 @@ def main():
     parser.add_argument("--board-info")
     parser.add_argument("--air", default="/vm/guest/air-us.ini",
                         help="the stations that the radio receives")
+    parser.add_argument("--audio", action="store_true",
+                        help="write what the audio ports send to /work/audio")
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--fresh-secrets", action="store_true",
                         help="forget the VM's keys, disk and snapshots, and exit")

@@ -284,11 +284,11 @@ static void mcspi_class_init(ObjectClass *klass, void *data)
 }
 
 /* ------------------------------------------------------------------------ */
-void vp4r_rh850_spi_create(Chardev *master, qemu_irq edma_irq)
+void vp4r_rh850_spi_create(Chardev *master, DeviceState *edma)
 {
     DeviceState *spi = qdev_new(TYPE_DRA7_MCSPI_SLAVE);
 
-    DRA7_MCSPI_SLAVE(spi)->edma = dra7_edma_create(edma_irq);
+    DRA7_MCSPI_SLAVE(spi)->edma = edma;
     qdev_prop_set_chr(spi, "chardev", master);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(spi), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(spi), 0, DRA7_MCSPI1_BASE);
