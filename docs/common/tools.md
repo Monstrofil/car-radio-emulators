@@ -40,7 +40,9 @@
 |------|---------|------|
 | AlfaOBD | OBD2 diagnostic + region coding for Stellantis vehicles | [intouchgse.com](https://www.intouchgse.com/) |
 
-**AlfaOBD FM region change (from user reports, radio model unclear; the VP4 is being measured, see [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue)):**
+**AlfaOBD FM region change:** on a US VP4 it does not give European FM. With the destination code changed alone, the tuner software does not start ([measured in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car). Changing vehicle configuration can also have legal and safety effects.
+
+From user reports, radio model unclear:
 - Path: BodyComputer (BCM) → ECUConfig 3 → Country of Destination → Germany
 - Reported effect: EU frequencies can be tuned, but FM is silent
 - Workaround: Revert to USA to restore audio

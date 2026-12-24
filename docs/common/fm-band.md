@@ -17,7 +17,7 @@ A US-spec radio tunes in 200 kHz steps starting at 87.9 MHz. An EU radio tunes i
 ### Why This Matters
 
 - Moving a US-spec car to Europe = missing over half the FM stations
-- De-emphasis mismatch (75µs vs 50µs) causes audible treble distortion even on reachable frequencies
+- De-emphasis mismatch (75 µs in the radio, 50 µs at the station) makes the sound duller even on reachable frequencies: about 3 dB less from 5 kHz up (−2.8 dB at 5 kHz, −3.5 dB at 15 kHz, [measured for the VP4 in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue)). It is a change of level, not distortion
 - RBDS vs RDS: some station metadata won't decode correctly
 
 ### Sample Unreachable EU Frequencies
@@ -30,13 +30,15 @@ A US-spec radio tunes in 200 kHz steps starting at 87.9 MHz. An EU radio tunes i
 
 Worldwide tuner chips can usually do both steps, so the step is often set by software. That is a general statement, **not verified** for the radios here: which tuner chip a radio has is confirmed only for the Uconnect VP4 (Silicon Labs Si4761 and Si4769). Its firmware has tuning tables for both areas, 100 kHz for ECE and 200 kHz for the US.
 
+For the VP4 the choice is made by software. The unit's factory market code and the car's destination code together select one complete set: band, step, de-emphasis, AM step and programme type table. If the two disagree the radio does not work properly. This was [measured in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car.
+
 In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but in a separate audio unit (from the firmware of both), so firmware for the head unit alone may not change the FM step.
 
 **Unverified:** for the Mazda CMU v1, that the tuner unit (TAU) differs between US and EU cars and has to be swapped.
 
 ## Fix Methods by Platform
 
-"Sourced" says whether a public source for the method was found, not that it works. None of these methods has been tested in this project.
+"Sourced" says whether a public source for the method was found, not that it works. None of these methods has been tested on a car in this project.
 
 | Platform | Fix Method | Reliable? | Tool | Sourced? |
 |----------|------------|-----------|------|----------|
@@ -45,7 +47,7 @@ In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but i
 | Mazda CMU v2 | Software region config | Not verified | Dealer tool | No |
 | VW MIB2/MIB3 | Region coding | Not verified | ODIS / VCP | No |
 | Stellantis UC3/UC3C | Country of Destination coding | Silent FM reported by a user, radio model unclear | AlfaOBD | User report only ([RamForum](https://www.ramforum.com/threads/alfaobd.123982/page-705), read as a search extract) |
-| Stellantis VP4 | Country of Destination coding | **Being measured** | AlfaOBD | See [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue) |
+| Stellantis VP4 | None known. Country of Destination coding alone does not work: the tuner software does not start on a US unit | Measured in an emulator, not on a car | — | See [VP3/VP4](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue) |
 | Stellantis UC4 | Firmware flash | Not verified | Dealer / firmware | No |
 | Stellantis UC5 | OTA or firmware | Not verified | OTA / dealer | No |
 | Stellantis VP4R | Separate USA, Canada and Europe builds | Not verified | — | The builds, yes ([archive.org](https://archive.org/details/uconnect-vp4r-firmware-index)); FM, no |

@@ -129,7 +129,7 @@ The latest version is not verified. The newest one examined for the VP4 is **18.
 
 ### AlfaOBD Alternative (Region Coding Only)
 
-For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Destination without a full firmware flash. **Warning:** a user reports silent FM after this change (radio model unclear); the VP4 is being measured. See [VP3/VP4 docs](../uconnect/vp3-vp4-vpr4-harman.md).
+For VP3/VP4, AlfaOBD can change BodyComputer → ECUConfig 3 → Country of Destination without a full firmware flash. **Warning:** on a US VP4 this change alone stops the tuner software, because the unit's factory market code no longer agrees with it (measured in an emulator, not on a car). A user reports silent FM after such a change, radio model unclear. Changing vehicle configuration can also have legal and safety effects. See [VP3/VP4 docs](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue).
 
 ---
 

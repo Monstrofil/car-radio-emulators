@@ -57,7 +57,7 @@ Manufactured by Harman (from the firmware metadata of one package). **Wireless A
 
 ## FM Region Status
 
-Nothing in this table is tested. "Reported" means user reports; "unverified" means that no source was found. The default of 200 kHz is that of US-spec units.
+Nothing in this table is tested on a car. "Reported" means user reports; "unverified" means that no source was found. The default of 200 kHz is that of US-spec units.
 
 | Variant | Default FM Config | Fix Method | Reliable? |
 |---------|-------------------|------------|-----------|
@@ -65,7 +65,7 @@ Nothing in this table is tested. "Reported" means user reports; "unverified" mea
 | RB5 | US 200kHz | AlfaOBD | Unverified |
 | VP2 | US 200kHz | None known | Unverified |
 | VP3 | US 200kHz | AlfaOBD | Silent FM reported for a Uconnect radio of unknown model |
-| VP4 | US 200kHz | AlfaOBD | **Being measured**; silent FM reported for a Uconnect radio of unknown model |
+| VP4 | US 200kHz | None known. Changing only the destination code (AlfaOBD) stops the tuner software | [Measured in an emulator](vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car |
 | VP4R | Depends on the build (USA, Canada, Europe) | Not verified | Not verified |
 | UAG | US 200kHz | Firmware flash | Unverified |
 | UAS | US 200kHz | Firmware flash | Unverified |

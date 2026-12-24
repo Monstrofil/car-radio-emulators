@@ -54,7 +54,7 @@ docs/
 | Stellantis UC RB5 | TI DM8148 | 8.4" 800x480 | No | AlfaOBD (unverified) | no |
 | Stellantis UC VP2 | i.MX515 | 5" 400x240 | No | None known | no |
 | Stellantis UC VP3 | Probably OMAP3730 | 8.4", size not verified | No | AlfaOBD (unverified) | inferred from the VP4 software |
-| Stellantis UC VP4 | TI OMAP3730 | 8.4" 640x480 | No | Being measured | firmware |
+| Stellantis UC VP4 | TI OMAP3730 | 8.4" 640x480 | No | US units: 200 kHz step. No known fix; measured in an emulator, not on a car | firmware |
 | Stellantis UC VP4R | TI DRA74x | 8.4" 1024x768 | Not verified | Not verified (USA, Canada, Europe builds) | firmware |
 | Stellantis UC UAG | i.MX6 Solo | 7" 800x480 | Wired only | Unverified | no |
 | Stellantis UC UAS | SH-4A | 8.4" 800x480 | Wired only | Unverified | no |
