@@ -123,7 +123,7 @@ Render and transfer context: +0x0c client CCB address, +0x10 its control
 | 0x50+0x0c, +0x1c, +0x2c | TA-TQ, 3D-TQ, TA/3D sync pairs | layout only |
 | 0x50+0x44 | source sync count and objects | layout only |
 | 0x50+0x348 | TA status `{address, value}` pairs | C |
-| 0x50+0x448 | 3D status pairs | C |
+| 0x50+0x448 | 3D status pairs; the same in all kicks of a scene, so they are for the end of its 3D phase | C |
 
 `SGXMKIF_TRANSFERCMD` (size in the second word; shared part at 0xb4):
 
