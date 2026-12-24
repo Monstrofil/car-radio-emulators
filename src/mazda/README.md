@@ -25,13 +25,44 @@ is opened.
 The mouse is the touch screen. The console of the firmware is on the terminal;
 it asks for a login.
 
+### A car around the unit
+
+    ./run.sh --unit unit-us.ini --air air-us.ini STORAGE_DIR
+
+`--unit` connects a vehicle bus with a tuner and amplifier unit (TAU), `--air`
+says which stations it receives. Both files explain their keys and mark each
+value as known or chosen. Without `--unit` there is no vehicle bus; the
+firmware then takes the vehicle interface processor for hung and resets it once
+a minute.
+
+For a European unit the storage needs another region setting, once, before the
+first start with `--persist`:
+
+    ./make_storage.py --region 1 QEMU PACKAGE_DIR STORAGE_DIR
+    ./run.sh --unit unit-eu.ini --air air-eu.ini STORAGE_DIR
+
+### Sound and USB
+
+`--sound DRV` plays what the audio codec puts out, `--wav FILE` writes it to a
+file. FM is not in there: the TAU plays it in the car, the CMU never has it.
+`--usb FILE` puts a stick with this image into "USB 1".
+
+### Time
+
 By default guest time is counted in instructions (`-icount shift=0`, one per
-nanosecond, about what a 1 GHz Cortex-A9 does). The service manager gives up
-on the system when a service needs more than 45 s to start, and with real time
-an emulated CPU does not make that limit. The price is that the boot takes
-longer on the wall clock than in the guest. `--realtime` switches this off.
-Then the guest can also stop for up to 24 minutes: the stock kernel programs
-its timer without a check for "too late", which a suspended emulator is.
+nanosecond, about what a 1 GHz Cortex-A9 does), both processors take turns, and
+a run can be repeated. The menu comes after about 32 s of guest time. On our
+server that takes 134 to 143 s, about 125 to 134 s of it for the two
+processors.
+
+With `--realtime` guest time is wall time, the processors run in parallel, and
+each GPU core has a thread. The menu came after 98, 113 and 114 s in three
+starts. Before the GPU had threads, drawing kept QEMU's main lock for much of
+the start, and services missed their limit of 45 s; without any drawing they
+did not. In the three starts none was missed, but there is no guarantee on a
+slower or busier host. The guest can also stop for up to 24 minutes: the stock
+kernel programs its timer without a check for "too late", which a suspended
+emulator is.
 
 ## How the machine starts
 
@@ -54,6 +85,7 @@ differences from an update in the car.
 | Part | File | Source of the behaviour |
 |---|---|---|
 | i.MX6 Quad: CPU, GIC, timers, UART, I2C, eCSPI, uSDHC, USB, FEC | QEMU | QEMU, with `patches/` |
+| Vehicle bus, tuner and amplifier unit, virtual stations | `cmu_tau.c` `radio_air.c` | the CMU's side of the protocol, firmware of the vehicle interface processor |
 | Raw NAND 1 GiB, GPMI, BCH, APBH DMA | `nand_onfi.c` `imx6_gpmi.c` `bch_ecc.c` | reference manual, Linux |
 | Pin mux, power, fuses, SDMA, CAAM | `imx6_iomuxc.c` `imx6_gpc.c` `imx6_ocotp.c` `imx6_sdma.c` `imx6_caam.c` | reference manual, Linux |
 | IPUv3 scan-out, 800x480 panel | `imx6_ipu.c` `cmu_panel.c` | reference manual, Linux |
@@ -63,7 +95,9 @@ differences from an update in the car.
 | Video decoder (VPU), VP8 only | `imx6_vpu.c` | Linux coda driver, the player in the firmware |
 | Vehicle interface processor on eCSPI2 | `cmu_vip.c` | both sides of the firmware |
 | Display unit: GMSL link, brightness, touch on UART1 | `cmu_display.c` | the host side in the firmware |
-| Audio codec, registers only | `tlv320aic310x.c` | data sheet, Linux |
+| Sound output: SDMA script, SSI, AUDMUX, codec | `imx6_sdma.c` `imx6_ssi.c` `tlv320aic310x.c` | reference manual, data sheet, Linux, the script in the kernel |
+| Bluetooth controller with nobody around | `cmu_bt.c` | Bluetooth specification, scripts in the firmware |
+| Apple authentication chip without certificate and key | `mfi_auth.c` | driver in the firmware, public descriptions |
 
 Each file says at its top what it covers and what in it is guessed. Accesses
 to anything else are logged and not answered with invented values:
@@ -76,27 +110,76 @@ was wrong is measured, that it caused the stop is a conclusion.
 
 ## What is missing
 
-- Sound: SSI is not modelled, so nothing plays.
+- Sound input (microphone), and the analog part of the codec: levels, mixers,
+  filters.
 - Video decoder: other codecs than VP8. The decoder's own firmware is loaded
   but not executed; libvpx does its work.
-- The vehicle. Most messages to the vehicle interface processor get no answer
-  (they are logged with their numbers). A real one also sends on its own; here
-  it is silent once the start is over, so the firmware takes it for hung and
-  resets it once a minute ("VIP Rebooted -- Missing Messages").
-- Bluetooth, Wi-Fi, GNSS, radio tuner, video input (ADV7182), Apple
-  authentication chip, the IPU's image converter, the vector graphics core.
+- The vehicle interface processor's own firmware is not run. Messages that it
+  would answer from the vehicle, and that `cmu_vip.c` does not know, are logged
+  with their numbers.
+- Tuner: HD Radio, DAB, traffic announcements, the switch to an alternative
+  frequency.
+- Phones: no Bluetooth device is ever found, and an Apple device would refuse
+  the unit, as nobody but Apple can make the certificate. Android Auto was not
+  tried.
+- Wi-Fi, GNSS, video input (ADV7182), the IPU's image converter, the vector
+  graphics core.
 - 3D: only what the GUI uses. Depth and stencil tests, mip maps, branches in
   shaders, multisampling and compressed textures are reported in the log and
   the draw is skipped.
+
+## Tests
+
+    tests/test_abuse.py [--qemu FILE] [--threads] [--fuzz ROUNDS] [TEST...]
+
+They need no firmware and run no guest code. Each writes registers and memory
+as a wrong or hostile driver would (descriptor rings that point to themselves,
+sizes at the end of their field, addresses that are not memory, resets in the
+middle of work) and demands that the emulator answers within 2 s, stays alive,
+does not grow without limit and does the right thing afterwards. `sound_works`
+and `gc_draw_works` check the good case.
 
 ## Measured, and guessed
 
 Measured (from the firmware or from a run): boot chain, partitions of NOR and
 NAND, 1 GiB of RAM (a strap pin that the boot loader reads), board code,
 console on UART2, all wiring named in the source files, the protocols on
-eCSPI2 and UART1 as far as they are answered.
+eCSPI2 and UART1 as far as they are answered. A sound file from a USB stick
+came out of the codec with a constant level and an error of at most one step of
+16 bits, after the player's own fade-in.
 
 Guessed: silicon revision TO1.2, sizes of the two eMMC partitions, type of the
 deserializer (one without HDCP), period of the touch interrupt (the firmware
 only demands less than 100 ms), and what else is marked GUESSED in the
 sources. No real CMU was compared.
+
+### Chosen to satisfy the software
+
+These values and behaviours are here because the firmware needs some answer.
+None was compared with a real unit.
+
+| Where | Choice | Why |
+|---|---|---|
+| Fuses | all 0, except a made-up calibration of the temperature sensor | the kernel's thermal driver reads it |
+| GPC, VPU, IPU, SDMA, GPMI, GPU | resets and power switches are done at once | drivers poll for the end |
+| CAAM | block versions: one engine of each kind; no ciphers: such a job ends with an error, and the kernel uses its own code | the driver reads the versions and tests itself |
+| NAND, eMMC | the NAND is always ready, without bit errors and bad blocks; an erased eMMC reads as zeros | FlashFX formats what it finds |
+| GPU | an engine is done with the end of its command. "Idle" is shown unless work goes on. Idle queue looked at every 20 us, later every 500 us | the driver waits for both |
+| IPU | 60 pictures per second, whatever the timing registers say | the display software waits for the interrupts |
+| Video decoder | time per command, number of picture buffers | the player asks |
+| Vehicle link | a transfer is offered every 10 ms; the heartbeat clock starts with the first message of the host | the host drops its queue after 500 ms without an offer |
+| Vehicle | wheel speeds once a second. That 10000 means standstill, in steps of 0.01 km/h, is from the public opendbc project, not from the firmware | the message that keeps the link alive |
+| Tuner | 50 ms to tune, RDS from 18 dBuV, seek starts again at the other end of the band, 32 stations in the list, spectrum losses next to a station | only a real TAU would show it |
+| Display unit | type of the deserializer, status bytes, touch interrupt every 50 ms | see `cmu_display.c` |
+| Bluetooth | address 02:00:00:00:00:01, version 4.0, buffer sizes, feature bits; vendor commands and patches are acknowledged and ignored | the start scripts want an answer |
+| Authentication chip | version 5, no certificate, signing fails | without the chip no service for USB media starts |
+| USB | with `--usb`: hub 0424:2640, stick in port 2 | the firmware tells the model year by its hub: this one is "Desay MY14" |
+| SDMA script | known by its checksum. A descriptor without the "done" bit stops the channel; what the ROM of the block does there is concluded from the driver | the ROM is in no package |
+
+The emulator also has limits that no chip has, so that a guest cannot stop or
+fill the host. Work is cut into turns: GPU 2,000,000 units, then a pause of
+200 us; NAND chain 64 commands and CAAM 16 jobs or 1 MiB, then 100 us; SDMA 8
+bursts and 4 descriptors each; codec 256 frames. One draw may use 256 MB of
+textures. Log lines of one kind end after 64 (Bluetooth) or 200 (3D), the log
+file at 64 MiB, the sound file at 128 MiB. All DMA reaches memory only, never
+registers.
