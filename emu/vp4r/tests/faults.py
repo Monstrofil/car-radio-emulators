@@ -167,7 +167,9 @@ def wait_for(what, condition, seconds=10):
 
 
 def equal(what, value, expected):
-    assert value == expected, "%s: 0x%x, expected 0x%x" % (what, value, expected)
+    form = "0x%x" if isinstance(value, int) and isinstance(expected, int) else "%s"
+    assert value == expected, ("%s: " + form + ", expected " + form) % (
+        what, value, expected)
 
 
 # ---------------------------------------------------------------------- DMM
@@ -1473,6 +1475,413 @@ def test_slow_picture():
                 m.qmp("screendump", filename=m.directory.name + "/screen")
             taken = time.monotonic() - start
             assert taken < 4, "%.1f s for ten pictures" % taken
+
+
+# ----------------------------------------------------------- other screens
+
+I2C5, GPIO2, GPIO3, TOUCH_LINE = 0x4807c000, 0x48055000, 0x48057000, 1 << 9
+SERIALIZER, DESERIALIZER, DCSD = 0x0c, 0x2c, 0x70
+
+
+def i2c5_write(m, address, *data):
+    m.write(I2C5 + 0xac, address)
+    m.write(I2C5 + 0x98, len(data))
+    m.write(I2C5 + 0xa4, 0x8603)
+    if m.read(I2C5 + 0x24) & 2:
+        m.write(I2C5 + 0x28, 0xffff)
+        return False
+    for byte in data:
+        m.write(I2C5 + 0x9c, byte)
+    m.write(I2C5 + 0x28, 0xffff)
+    return True
+
+
+def i2c5_read(m, address, size):
+    m.write(I2C5 + 0xac, address)
+    m.write(I2C5 + 0x98, size)
+    m.write(I2C5 + 0xa4, 0x8403)
+    if m.read(I2C5 + 0x24) & 2:
+        m.write(I2C5 + 0x28, 0xffff)
+        return None
+    data = bytes(m.read(I2C5 + 0x9c) for _ in range(size))
+    m.write(I2C5 + 0x28, 0xffff)
+    return data
+
+
+def chip_read(m, chip, register):
+    assert i2c5_write(m, chip, register), "nothing at 0x%02x" % chip
+    return i2c5_read(m, chip, 1)[0]
+
+
+def finger(m, x, y, down):
+    """x and y from 0 to 1"""
+    events = [{"type": "abs", "data": {"axis": axis, "value":
+                                       round(value * 0x7fff)}}
+              for axis, value in (("x", x), ("y", y))]
+    events.append({"type": "btn", "data": {"button": "left", "down": down}})
+    assert "return" in m.qmp("input-send-event", events=events)
+
+
+def crc16(data):
+    crc = 0xffff
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x1021 if crc & 0x8000 else 0)) & 0xffff
+    return struct.pack(">H", crc)
+
+
+def dcsd_message(m, number, size):
+    assert i2c5_write(m, DCSD, number), "the display does not answer"
+    data = i2c5_read(m, DCSD, size)
+    equal("checksum", data[-2:] == crc16(data[:-2]), True)
+    return data
+
+
+def dcsd_touch(m, eleven_bits=False):
+    """sequence number, x, y, down"""
+    d = dcsd_message(m, 1, 8)
+    if eleven_bits:
+        x, y = (d[3] >> 2) << 5 | d[4] & 0x1f, (d[4] >> 5) << 8 | d[5]
+    else:
+        x, y = (d[3] >> 4) << 6 | d[4] & 0x3f, (d[4] >> 6) << 8 | d[5]
+    return d[0], x, y, d[3] & 1
+
+
+def dcsd_start(m):
+    """What libmtouch-dcsd-vp4.so does first"""
+    for register, value in (3, 0xda), (0x17, 0xde), (0xc6, 0x21), (4, 0x82):
+        assert i2c5_write(m, SERIALIZER, register, value), "no serializer"
+    chip_read(m, SERIALIZER, 0xc7)
+    m.write(GPIO3 + 0x14c, TOUCH_LINE)
+    m.write(GPIO3 + 0x24, 0)
+    m.write(GPIO3 + 0x2c, 0xffffffff)
+
+
+def line_fell(m):
+    fell = bool(m.read(GPIO3 + 0x24) & TOUCH_LINE)
+    m.write(GPIO3 + 0x2c, TOUCH_LINE)
+    return fell
+
+
+def snapshot(options, before, after):
+    """before(m) in one machine, after(m) in another that goes on from there"""
+    with tempfile.TemporaryDirectory() as directory:
+        state = "file:%s/state" % directory
+        with Machine("vp4r", *options) as m:
+            before(m)
+            m.qmp("migrate", uri=state)
+            wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
+                     .get("status") == "completed", 60)
+        with Machine("vp4r", *options, "-incoming", state) as m:
+            wait_for("the start", lambda: m.qmp("query-status")["return"]
+                     ["status"] not in ("inmigrate", "prelaunch"), 60)
+            after(m)
+
+
+def test_screen_straps():
+    """what the board tells about its screen"""
+    for screen, big in (("built-in", 0), ("external-10", 0),
+                        ("external-12", 1), ("mobis", 0)):
+        with Machine("vp4r", "-machine", "screen=" + screen) as m:
+            equal(screen + ": size pin", m.read(GPIO2 + 0x138) >> 27 & 1, big)
+            equal(screen + ": touch controller of the built-in screen",
+                  i2c5_write(m, 0x4a, 0, 0), screen == "built-in")
+            equal(screen + ": serializer", i2c5_write(m, SERIALIZER, 0),
+                  screen == "mobis")
+    with Machine("vp4r", "-machine",
+                 "screen=melco,board-info=0x02010002") as m:
+        equal("address with build status 1", chip_read(m, 0x0d, 0xf5), ord("5"))
+
+
+def test_fpdlink():
+    """the way to the display's I2C bus, and the serializer's registers"""
+    with Machine("vp4r", "-machine", "screen=mobis") as m:
+        for turn in "first start", "after a reset":
+            equal(turn + ": pass-through off", i2c5_write(m, DCSD, 5), False)
+            equal(turn + ": deserializer", chip_read(m, DESERIALIZER, 0xf5),
+                  ord("6"))
+            equal(turn + ": general status", chip_read(m, SERIALIZER, 0x0c), 5)
+            dcsd_start(m)
+            equal(turn + ": pass-through on", i2c5_write(m, DCSD, 5), True)
+            equal(turn + ": no other address", i2c5_write(m, 0x71, 5), False)
+            # another ID for the same chip, read only bits, a register of none
+            assert i2c5_write(m, SERIALIZER, 0x00, 0x0f << 1 | 1)
+            equal(turn + ": old ID", i2c5_write(m, SERIALIZER, 0), False)
+            assert i2c5_write(m, 0x0f, 0xf0, 0xff)
+            equal(turn + ": ID code", chip_read(m, 0x0f, 0xf0), ord("_"))
+            assert i2c5_write(m, 0x0f, 0xee, 0xff)
+            equal(turn + ": reserved", chip_read(m, 0x0f, 0xee), 0)
+            m.reset()
+        dcsd_start(m)
+        # one remote address under another, without the others
+        for register, value in (0x17, 0x5e), (0x07, DCSD << 1), (0x08, 0x40 << 1):
+            i2c5_write(m, SERIALIZER, register, value)
+        equal("the display's own address", i2c5_write(m, DCSD, 5), False)
+        equal("its alias", i2c5_write(m, 0x40, 5), True)
+        equal("version through it", i2c5_read(m, 0x40, 10)[4:6], b"\1\1")
+        i2c5_write(m, SERIALIZER, 1, 2)             # digital reset
+        equal("alias after a digital reset", i2c5_write(m, 0x40, 5), False)
+
+
+def test_dcsd_touch():
+    """touches in both formats, with the interrupt over the cable"""
+    for screen, eleven_bits, width, height in (("mobis", False, 1024, 768),
+                                               ("melco", True, 800, 1280)):
+        with Machine("vp4r", "-machine", "screen=" + screen) as m:
+            finger(m, 0.5, 0.5, True)               # nobody listens yet
+            finger(m, 0.5, 0.5, False)
+            dcsd_start(m)
+            equal("one touch in a message", dcsd_message(m, 5, 10)[4:6],
+                  b"\1\1")
+            sequence = dcsd_touch(m, eleven_bits)[0]
+            for x, y in (0, 0), (1, 0), (0, 1), (1, 1), (0.3, 0.7):
+                at = round(x * (width - 1)), round(y * (height - 1))
+                for down in True, False:
+                    finger(m, x, y, down)
+                    equal("interrupt", line_fell(m), True)
+                    equal("line", m.read(GPIO3 + 0x138) & TOUCH_LINE, 0)
+                    equal("cause", chip_read(m, SERIALIZER, 0xc7), 0x21)
+                    equal("line after it was read",
+                          m.read(GPIO3 + 0x138) & TOUCH_LINE, TOUCH_LINE)
+                    sequence = sequence + 1 & 0xff
+                    got = dcsd_touch(m, eleven_bits)
+                    assert (got[0] == sequence and got[3] == down and
+                            abs(got[1] - at[0]) <= 1 and
+                            abs(got[2] - at[1]) <= 1), "%s, expected %s %s" % (
+                                got, at, down)
+                    equal("no more", line_fell(m), False)
+            # both at once: the second brings an interrupt of its own
+            finger(m, 0.1, 0.1, True)
+            finger(m, 0.1, 0.1, False)
+            line_fell(m)
+            for down, more in (1, True), (0, False):
+                chip_read(m, SERIALIZER, 0xc7)
+                equal("contact", dcsd_touch(m, eleven_bits)[3], down)
+                equal("another one", line_fell(m), more)
+
+
+def test_dcsd_bad_requests():
+    """messages that do not exist, too long ones, and a driver that sleeps"""
+    with Machine("vp4r", "-machine", "screen=mobis") as m:
+        dcsd_start(m)
+        for number in 0, 2, 6, 0xff:
+            i2c5_write(m, DCSD, number)
+            equal("no message %d" % number, i2c5_read(m, DCSD, 21), b"\xff" * 21)
+        i2c5_write(m, DCSD, 1)
+        equal("behind the end", i2c5_read(m, DCSD, 200)[8:], b"\xff" * 192)
+        for i in range(200):
+            finger(m, i / 200, 0.5, i % 3 != 2)
+        finger(m, 1, 1, False)
+        last = None
+        for _ in range(16):
+            last = dcsd_touch(m)
+        equal("the newest is last", last[1:], (1023, 767, 0))
+        equal("the queue has an end", dcsd_touch(m)[0], last[0])
+        m.reset()
+        dcsd_start(m)
+        equal("after a reset", dcsd_touch(m), (0, 0, 0, 0))
+
+
+def test_dcsd_snapshot():
+    options = "-machine", "screen=mobis"
+
+    def before(m):
+        dcsd_start(m)
+        finger(m, 1, 1, True)
+
+    def after(m):
+        m.write(GPIO3 + 0x14c, TOUCH_LINE)
+        equal("line", m.read(GPIO3 + 0x138) & TOUCH_LINE, 0)
+        equal("cause", chip_read(m, SERIALIZER, 0xc7), 0x21)
+        equal("touch", dcsd_touch(m)[1:], (1023, 767, 1))
+        finger(m, 1, 1, False)
+        equal("the next one", dcsd_touch(m)[1:], (1023, 767, 0))
+    snapshot(options, before, after)
+
+
+class Xhci:
+    """As much of a driver as it takes to talk to one full speed device on the
+    second host controller: one command or transfer at a time."""
+    base, memory = 0x488d0000, RAM + 0x100000
+
+    def __init__(self, m, fresh=True):
+        self.m = m
+        r = self.regs = self.base + (m.read(self.base) & 0xff)
+        self.doorbell = self.base + m.read(self.base + 0x14)
+        runtime = self.base + m.read(self.base + 0x18)
+        self.dcbaa, self.commands, self.events, self.table, self.input, \
+            self.output, self.control, self.reports, self.buffer = (
+                self.memory + 0x1000 * i for i in range(9))
+        self.position = {}
+        self.seen = 0
+        if not fresh:
+            return
+        for area in range(9):
+            m.store(self.memory + 0x1000 * area, bytes(0x1000))
+        m.write(r, 2)                               # reset
+        m.write(r + 0x38, 8)                        # device slots
+        self.write64(r + 0x30, self.dcbaa)
+        self.write64(r + 0x18, self.commands | 1)
+        m.store(self.table, struct.pack("<QII", self.events, 256, 0))
+        m.write(runtime + 0x28, 1)
+        self.write64(runtime + 0x38, self.events)
+        self.write64(runtime + 0x30, self.table)
+        m.write(r, 1)                               # run
+
+    def write64(self, address, value):
+        self.m.write(address, value)
+        self.m.write(address + 4, value >> 32)
+
+    def put(self, ring, parameter, status, control):
+        at = self.position.get(ring, 0)
+        self.m.store(ring + 16 * at, struct.pack("<QII", parameter, status,
+                                                 control | 1))
+        self.position[ring] = at + 1
+
+    def event(self, kind):
+        """code and length of the next event of this kind, None if none comes"""
+        for _ in range(50):
+            _, status, control = struct.unpack(
+                "<QII", self.m.load(self.events + 16 * self.seen, 16))
+            if control & 1:
+                self.seen += 1
+                if control >> 10 & 63 == kind:
+                    self.slot = control >> 24
+                    return status >> 24, status & 0xffffff
+            else:
+                self.m.step()
+        return None
+
+    def command(self, kind, parameter=0, slot=0):
+        self.put(self.commands, parameter, 0, kind << 10 | slot << 24)
+        self.m.write(self.doorbell, 0)
+        code, _ = self.event(33)
+        equal("command %d" % kind, code, 1)
+
+    def attach(self):
+        port = next(p for p in range(4)
+                    if self.m.read(self.regs + 0x400 + 16 * p) & 1)
+        portsc = self.regs + 0x400 + 16 * port
+        self.m.write(portsc, 0x210)                 # port reset
+        equal("port enabled", self.m.read(portsc) >> 1 & 1, 1)
+        speed = self.m.read(portsc) >> 10 & 15
+        self.command(9)                             # enable a slot
+        self.number = self.slot
+        self.write64_memory(self.dcbaa + 8 * self.number, self.output)
+        context = struct.pack("<2I", 0, 3).ljust(32, b"\0")
+        context += struct.pack("<2I", speed << 20 | 1 << 27,
+                               port + 1 << 16).ljust(32, b"\0")
+        context += struct.pack("<IIQI", 0, 8 << 16 | 4 << 3 | 3 << 1,
+                               self.control | 1, 8).ljust(32, b"\0")
+        self.m.store(self.input, context)
+        self.command(11, self.input, self.number)   # address the device
+        self.request(0x00, 9, 1, 0, 0)              # configuration 1
+        self.m.store(self.input, struct.pack("<2I", 0, 1 << 3 | 1))
+        self.m.store(self.input + 32, struct.pack("<I", speed << 20 | 3 << 27))
+        self.m.store(self.input + 32 * 4, struct.pack(
+            "<IIQI", 6 << 16, 8 << 16 | 7 << 3 | 3 << 1, self.reports | 1, 8))
+        self.command(12, self.input, self.number)   # endpoint 1 in
+
+    def write64_memory(self, address, value):
+        self.m.store(address, struct.pack("<Q", value))
+
+    def request(self, kind, number, value, index, length):
+        """a control transfer; the data, or None after a stall"""
+        incoming = kind & 0x80
+        self.m.store(self.buffer, bytes(max(length, 1)))
+        self.put(self.control, struct.unpack("<Q", struct.pack(
+            "<BBHHH", kind, number, value, index, length))[0], 8,
+            2 << 10 | 1 << 6 | ((3 if incoming else 2) << 16 if length else 0))
+        if length:
+            self.put(self.control, self.buffer, length,
+                     3 << 10 | (1 << 16 if incoming else 0) | 1 << 2 | 1 << 5)
+        self.put(self.control, 0, 0,
+                 4 << 10 | 1 << 5 | (0 if incoming and length else 1 << 16))
+        self.m.write(self.doorbell + 4 * self.number, 1)
+        code, left = self.event(32)
+        if code == 6:                               # stalled: start over
+            at = self.control + 16 * self.position[self.control]
+            for kind, parameter in (14, 0), (16, at | 1):   # reset, dequeue
+                self.put(self.commands, parameter, 0,
+                         kind << 10 | 1 << 16 | self.number << 24)
+                self.m.write(self.doorbell, 0)
+                equal("endpoint command", self.event(33)[0], 1)
+            return None
+        if length:
+            self.event(32)                          # that of the status stage
+            return self.m.load(self.buffer, length - left)
+        return b""
+
+    def ask_report(self, size=8):
+        self.put(self.reports, self.buffer + 0x800, size, 1 << 10 | 1 << 5)
+        self.m.write(self.doorbell + 4 * self.number, 3)
+
+    def report(self):
+        """tip switch, x, y; None if there is no news"""
+        got = self.event(32)
+        return got and struct.unpack("<BHH",
+                                     self.m.load(self.buffer + 0x800, 5))
+
+
+def test_usb_touchscreen():
+    """A HID touch screen: what its driver sees, and wrong requests"""
+    with Machine("vp4r", "-machine", "screen=external-10") as m:
+        usb = Xhci(m)
+        usb.attach()
+        report = usb.request(0x81, 6, 0x2200, 0, 255)
+        equal("usage: touch screen", report[:4], b"\x05\x0d\x09\x04")
+        interface = usb.request(0x80, 6, 0x0200, 0, 255)
+        equal("length of the report descriptor", interface[9 + 9 + 7],
+              len(report))
+        equal("report on request", usb.request(0xa1, 1, 0x100, 0, 5)[0], 0)
+        equal("a short read", len(usb.request(0x81, 6, 0x2200, 0, 3)), 3)
+        # what the stock devi-hid makes of the raw values, see docs/displays.md
+        across, down = (639 << 16) // 1023, (479 << 16) // 1023
+        for x, y in (0, 0), (1023, 0), (0, 767), (1023, 767), (511, 200):
+            for touched in True, False:
+                usb.ask_report()
+                equal("no report without a touch", usb.report(), None)
+                finger(m, x / 1023, y / 767, touched)
+                tip, raw_x, raw_y = usb.report()
+                at = raw_x * across >> 16, raw_y * down >> 16
+                assert (tip == touched and abs(at[0] - x) < 2 and
+                        abs(at[1] - y) < 2), "%s, expected %d, %d" % (at, x, y)
+        for bad in (0xa1, 0x55, 0, 0, 8), (0x21, 9, 0x200, 0, 8), \
+                (0x81, 6, 0x2100, 9, 9), (0xc0, 1, 0, 0, 64):
+            equal("request %s" % (bad,), usb.request(*bad), None)
+        usb.ask_report(2)                           # a buffer too small for it
+        finger(m, 0, 0, True)
+        equal("the machine goes on", usb.event(32) is not None, True)
+        for i in range(200):
+            finger(m, i / 200, 0.5, i % 3 != 2)
+        assert "return" in m.qmp("query-status")
+        m.reset()
+        usb = Xhci(m)
+        usb.attach()
+        usb.ask_report()
+        equal("nothing of before the reset", usb.report(), None)
+
+
+def test_usb_touchscreen_snapshot():
+    options = "-machine", "screen=external-12"
+    position = {}
+
+    def before(m):
+        usb = Xhci(m)
+        usb.attach()
+        finger(m, 1, 0, True)
+        finger(m, 1, 0, False)
+        position.update(usb.position, seen=usb.seen, number=usb.number)
+
+    def after(m):
+        usb = Xhci(m, fresh=False)
+        usb.seen, usb.number = position.pop("seen"), position.pop("number")
+        usb.position = position
+        for down in 1, 0:
+            usb.ask_report()
+            equal("report", usb.report(), (down, 4095, 0))
+    snapshot(options, before, after)
 
 
 def test_reboot_reads_boot_area():
