@@ -938,7 +938,7 @@ static bool draw_textures(SgxGpu *g, const PixelProgram *pixel,
     for (unsigned i = 0; i < pixel->textures + r->textures; i++) {
         const uint32_t *word;
         unsigned unit = i;
-        bool cube = false;
+        bool cube = false, raw = false;
 
         if (i < pixel->textures) {
             word = pixel->texture[i];
@@ -946,12 +946,14 @@ static bool draw_textures(SgxGpu *g, const PixelProgram *pixel,
                 const UsseInput *in = &pixel->input[n];
 
                 cube |= in->sampled && in->unit == i && in->cube;
+                raw |= in->sampled && in->unit == i && in->format == USSE_U8;
             }
         } else {
             const UsseTexture *t = &r->texture[i - pixel->textures];
 
             unit = t->unit;
             word = sa + t->reg;
+            raw = t->raw;
             if (t->bank != USSE_SECONDARY_ATTR ||
                 t->reg + 4 > USSE_MAX_SECONDARY || unit >= USSE_MAX_TEXTURES) {
                 front_say(&g->front, SGX_UNKNOWN, "program 0x%08x: texture "
@@ -964,6 +966,12 @@ static bool draw_textures(SgxGpu *g, const PixelProgram *pixel,
             front_say(&g->front, SGX_UNKNOWN, "program 0x%08x: texture %08x "
                       "%08x is %s cube", program->config.address, word[0],
                       word[1], cube ? "no" : "a");
+            return false;
+        }
+        if (raw && !texture_in_bytes(word)) {
+            front_say(&g->front, SGX_UNKNOWN, "program 0x%08x: takes texels of "
+                      "%08x %08x as they are, and they are not of bytes",
+                      program->config.address, word[0], word[1]);
             return false;
         }
         call->texture[unit] = find_texture(g, word, &call->sampler[unit]);
