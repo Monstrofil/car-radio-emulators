@@ -367,6 +367,7 @@ static void mazda_cmu_class_init(ObjectClass *oc, void *data)
     mc->default_ram_size = 1 * GiB;
     mc->default_ram_id = "cmu.ram";
     mc->ignore_memory_transaction_failures = false;
+    mc->minimum_page_bits = 12;         /* ARMv7 has no smaller pages */
 }
 
 static const TypeInfo mazda_cmu_info = {
