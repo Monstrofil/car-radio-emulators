@@ -399,9 +399,23 @@ static uint32_t texel_get(const uint8_t *p, unsigned format)
     return (v & 0xff00ff00) | (v >> 16 & 255) | (v & 255) << 16;
 }
 
+/* BT.601, black at 16 and white at 235: GUESSED, the usual one for video */
+static uint32_t yuv_to_rgb(int y, int u, int v)
+{
+    int c = 298 * (y - 16) + 128, d = u - 128, e = v - 128;
+    int r = (c + 409 * e) >> 8, g = (c - 100 * d - 208 * e) >> 8;
+    int b = (c + 516 * d) >> 8;
+
+    return 0xff000000 | (uint32_t)MAX(0, MIN(b, 255)) << 16 |
+           (uint32_t)MAX(0, MIN(g, 255)) << 8 | (uint32_t)MAX(0, MIN(r, 255));
+}
+
 static bool texture_load(Imx6GcState *s, unsigned n, Texture *t)
 {
-    static const uint8_t bpp[] = { 0, 1, 1, 1, 2, 2, 2, 4, 4, 4, 4, 2, 2, 2 };
+    enum { YUY2 = 14 };
+    static const uint8_t bpp[] = {
+        0, 1, 1, 1, 2, 2, 2, 4, 4, 4, 4, 2, 2, 2, 2
+    };
     uint32_t c0 = ST(0x2000 + n * 4), c1 = ST(0x21c0 + n * 4);
     unsigned format = extract32(c0, 13, 5), halign = extract32(c1, 26, 3);
     unsigned min = extract32(c0, 7, 2), mag = extract32(c0, 11, 2);
@@ -448,7 +462,10 @@ static bool texture_load(Imx6GcState *s, unsigned n, Texture *t)
                 return false;
             }
             for (int i = 0; i < MIN(4, t->w - x); i++) {
-                out[x + i] = texel_get(p + i * f.bpp, format);
+                out[x + i] = format == YUY2 ?
+                    yuv_to_rgb(p[i * 2], p[(i & ~1) * 2 + 1],
+                               p[(i & ~1) * 2 + 3]) :
+                    texel_get(p + i * f.bpp, format);
             }
         }
     }
@@ -1199,6 +1216,50 @@ void gc3d_draw(Imx6GcState *s, bool indexed, unsigned type, uint32_t start,
     draw(s, type, index, prims);
 }
 
+/* Planes of a YUV 4:2:0 picture to a tiled YUY2 texture, on a resolve kick */
+static bool yuv_tiler(Imx6GcState *s)
+{
+    uint32_t cfg = ST(0x1678), y_base = ST(0x1680), y_stride = ST(0x1684);
+    unsigned w = ST(0x167c) & 0xffff, h = ST(0x167c) >> 16;
+    unsigned format = extract32(cfg, 4, 2), step = format == 1 ? 2 : 1;
+    uint32_t c_base[2] = { ST(0x1688), format == 1 ? ST(0x1688) + 1 :
+                                                     ST(0x1690) };
+    uint32_t c_stride[2] = { ST(0x168c), format == 1 ? ST(0x168c) :
+                                                       ST(0x1694) };
+    int swap = !!(cfg & 0x100);
+    Surface dst = {
+        .addr = { ST(0x1698) }, .stride = ST(0x169c) * 4, .bpp = 2,
+        .layout = TILED,
+    };
+
+    if (format > 1 || (y_base & 3) || (y_stride & 3)) {
+        return missing("YUV tiler with configuration 0x%08x", cfg);
+    }
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < w; x += 4) {
+            const uint8_t *luma = gc_host(s, y_base + y * y_stride + x, false);
+            uint8_t *out = gc_host(s, surface_addr(&dst, x, y), true);
+
+            if (!luma || !out) {
+                return false;
+            }
+            for (int i = 0; i < 4; i++) {   /* Y U Y V */
+                int plane = (i & 1) ^ swap;
+                const uint8_t *c = gc_host(s, c_base[plane] +
+                                           y / 2 * c_stride[plane] +
+                                           (x + i) / 2 * step, false);
+
+                if (!c) {
+                    return false;
+                }
+                out[i * 2] = luma[i];
+                out[i * 2 + 1] = *c;
+            }
+        }
+    }
+    return true;
+}
+
 void gc3d_write_state(Imx6GcState *s, unsigned state, uint32_t value)
 {
     switch (state * 4) {
@@ -1209,7 +1270,11 @@ void gc3d_write_state(Imx6GcState *s, unsigned state, uint32_t value)
     }
     s->state[state] = value;
     if (state * 4 == 0x1600) {
-        resolve(s);
+        if (ST(0x1678) & 1) {
+            yuv_tiler(s);
+        } else {
+            resolve(s);
+        }
     } else if (state * 4 == 0x16b0 && value) {
         missing("resolve in place");
     }
