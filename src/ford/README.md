@@ -152,8 +152,9 @@ page of the one before is still being made for the first time: on the busy host
 3 of 100, all of them at the first two pages; in shorter tours of 19 taps 1 to 3,
 the last one among them once.
 
-`ICOUNT=0` gives the guest a counted clock, so that the host's load does not
-matter: two captures (98 and 139 s, 4 and 6 repeats of the file) have no gap but
+`ICOUNT=0` gives the guest a counted clock: its processors get the time they need
+however busy the host is. The drawing alone still takes the host's time, so two
+starts are not alike to the last instruction. Two captures (98 and 139 s, 4 and 6 repeats of the file) have no gap but
 the player's own pause of about 720 frames between two repeats, and each of 50
 taps had its effect. (With `ICOUNT=2`, processors of a quarter of the speed, 5 of
 50 had none.) The price is time: the guest runs at about 0.3 to 0.45 of real

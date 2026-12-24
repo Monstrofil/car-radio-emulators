@@ -23,6 +23,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -545,6 +546,32 @@ class Adma(Case):
         self.assertLess(m.seconds() - used, 0.5)
 
 
+class Counted(Case):
+    def test_copies(self):
+        """with a counted clock, a copy takes the same time each time"""
+        m = self.machine('-S', '-icount', 'shift=0', accel='tcg',
+                         loader=struct.pack(
+            '<18I', 0xe59f0030, 0xe59f1030, 0xe59f5030, 0xe59f4030,
+            0xe5804000, 0xe3a02000,             # copy: start the channel
+            0xe2822001, 0xe5903000,             # count until it is ready
+            0xe3130080, 0x1afffffb,
+            0xe4812004, 0xe1510005, 0x1afffff6, # store the number, again
+            0xeafffffe, SDMA + 0x80, RAM + 0x3000, RAM + 0x3040, 0x5080))
+        for register, value in ((0x10, 2), (0x14, 1 << 18), (0x18, 1),
+                                (0x1c, RAM + 0x1000000),
+                                (0x20, RAM + 0x2000000)):
+            m.write(SDMA + 0x80 + register, value)
+        m.qmp('cont')
+        for _ in range(3000):
+            time.sleep(0.01)
+            if m.read(RAM + 0x303c):
+                break
+        counts = struct.unpack('<16I', m.load(RAM + 0x3000, 64))
+        self.assertGreater(min(counts), 0)
+        # the first ones translate the program
+        self.assertLess(max(counts[2:]) - min(counts[2:]), 20, counts)
+
+
 class Masters(Adma, Sdma):
     """A read of the GIC by another than a CPU ended the emulator: it asks which
     CPU it is. Only with a CPU that runs, not with qtest"""
@@ -664,6 +691,29 @@ class Dmm(Case):
                     break
             self.assertEqual(m.read(RAM + 0x3000), i * 0x11111111)
 
+    def test_refused_page_under_a_cpu(self):
+        """a CPU found it in the table, between its store and its check"""
+        m = self.machine('-S', accel='tcg', loader=struct.pack(
+            '<21I', 0xea000003, 0, 0, 0,        # b start
+            0xe25ef004,                         # data abort: subs pc, lr, #4
+            0xe59f002c, 0xee0c0f10,             # start: these are the vectors
+            0xe59f0028, 0xe59f1028, 0xe3a03000,
+            0xe3a02000, 0xe5902000, 0xe3520000, # loop: a word of the view
+            0x12833001, 0xe5813000,             # r3: how often there was one
+            0xe2844001, 0xe5814004, 0xeafffff7, # r4: how often it looked
+            0x40300000, PAGE_VIEW + 0xff000, RAM + 0x3000))
+        m.store(RAM + 0x1000, struct.pack('<I', 0x40300000) * 256)
+        descriptor = 0x80ff8000, 1, RAM + 0x1000        # the view's first row
+        m.store(RAM + 0x2000, struct.pack('<4I', RAM + 0x2000, *descriptor))
+        for i, value in enumerate((RAM + 0x2000, *descriptor[:1])):
+            m.write(DMM + 0x500 + 4 * i, value)
+        m.write(DMM + 0x50c, RAM + 0x1000)
+        m.qmp('cont')
+        for _ in range(200):
+            m.write(DMM + 0x508, 1)
+        self.assertGreater(m.read(RAM + 0x3004), 100)
+        self.assertEqual(m.read(RAM + 0x3000), 0)
+
 
 # ---- memory and disk ----
 
@@ -734,6 +784,34 @@ class Limits(Case):
                 used = m.seconds()
                 self.assertIn('return', m.qmp('screendump', filename=path))
                 self.assertLess(m.seconds() - used, 1.5)
+
+    def test_soft_reset_after_a_big_picture(self):
+        """is no way round the pause"""
+        m = self.machine()
+        path = os.path.join(m.directory, 'screen.ppm')
+        size = 2047 << 16 | 2047
+
+        def picture(pixels):
+            m.write(DISPC + 0x7c, pixels)
+            for pipe in ((0x80, 0x8c, 0xb0, 0xac, 0xa0),
+                         (0xbc, 0xe4, 0xdc, 0xd8, 0xcc),
+                         (0x14c, 0x174, 0x16c, 0x168, 0x15c),
+                         (0x308, 0x394, 0x398, 0x3a4, 0x370)):
+                for register, value in zip(pipe, (0x60000000, size, 61, 1,
+                                                  8 << 1 | 1)):
+                    m.write(DISPC + register, value)
+            m.write(DISPC + 0x40, 1)
+            self.assertIn('return', m.qmp('screendump', filename=path))
+            with open(path, 'rb') as f:
+                return f.read(12).split()[1:3]
+        self.assertEqual(picture(size), [b'2048', b'2048'])
+        if 'a picture took' not in ' '.join(m.limits()):
+            self.skipTest('this host is too fast')
+        # the small one has to wait
+        m.write(DISPC + 0x10, 2)
+        self.assertEqual(picture(479 << 16 | 799), [b'2048', b'2048'])
+        m.reset()
+        self.assertEqual(picture(479 << 16 | 799), [b'800', b'480'])
 
     def test_picture_of_tiles(self):
         """the largest that there is, and nothing is said about it"""
@@ -866,6 +944,16 @@ class Timer(Case):
         for _ in range(100):
             m.step(7000)
             self.assertGreaterEqual(m.read(TIMER + 0x3c), load)
+
+
+    def test_single_shot(self):
+        """ends once; the guest that looked at the end got a second one"""
+        m = self.machine()
+        self.start(m, 1)
+        m.step(1000000)
+        self.assertEqual(self.interrupts(m), 1)
+        m.step(1000000)
+        self.assertEqual(m.read(TIMER + 0x24), 0)
 
 
 # ---- resets ----
@@ -1160,6 +1248,7 @@ class Vmcu(Case):
         self.assertEqual(self.values(m, 0x2d5)[0][4:6], second)
 
     def test_clock_after_2038(self):
+        """was right before the cast in the model, too: modulo 2^32"""
         m = self.machine()
         self.link(m)
         self.send(m, 8 << 2, 0, 0x82, 0, 0)     # the state is known
@@ -1488,6 +1577,21 @@ class Phone(Case):
         got = self.later(m)
         self.assertTrue(got.startswith(b'\x04\x05\x04\x00\x01\x00\x16'))
         self.assertIn(b'\x04\x07\xff\x04' + self.OTHER, got)
+
+    def test_order_after_a_stall(self):
+        """events come in the order of their times, not of their places"""
+        m = self.machine(accel='tcg')           # a clock that can jump
+        for _ in range(3):
+            self.connect(m)
+            self.assertIn(self.CONNECTED, self.later(m, 1))
+            self.hci(m, 1, 0x19, self.PEER + bytes(4))  # first place, 300 ms
+            self.hci(m, 1, 6, b'\x01\x00\x13')          # second, 50 ms
+            m.process.send_signal(signal.SIGSTOP)
+            time.sleep(0.5)
+            m.process.send_signal(signal.SIGCONT)
+            got = self.later(m, 1)
+            self.assertLess(got.index(b'\x04\x05\x04\x00\x01\x00\x16'),
+                            got.index(b'\x04\x07\xff\x00' + self.PEER))
 
     def test_reset_of_the_controller(self):
         """nothing comes of what was asked before it"""

@@ -41,8 +41,8 @@ typedef struct Sync3Acm {
     } stack[ACM_STACK];
     int stacked;
 
+    bool tuned;                         /* to the first station, once */
     /* sends a CAN frame */
-    bool tuned;                             /* since the car was set up */
     void (*send)(void *opaque, uint16_t id, const uint8_t *data);
     void *opaque;
 } Sync3Acm;
