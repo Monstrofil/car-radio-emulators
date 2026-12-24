@@ -39,6 +39,7 @@
 #include "vp4r_usb.h"
 #include "hw/i2c/i2c.h"
 #include "vp4r_touch.h"
+#include "dirana3.h"
 
 #define TYPE_VP4R_MACHINE MACHINE_TYPE_NAME("vp4r")
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
@@ -49,6 +50,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Vp4rMachineState, VP4R_MACHINE)
 #define TOUCH_I2C          4            /* index of I2C5, the guest's pasi2c4 */
 #define TOUCH_GPIO         2            /* index of GPIO3, the CHG line */
 #define TOUCH_PIN          9
+#define DIRANA3_I2C        3            /* index of I2C4, the guest's pasi2c3 */
+#define DIRANA3_ADDRESS    0x1c
 #define BOOTROM_BASE       0x40000000
 #define BOOTROM_SIZE       0x1000
 #define OCMC_BASE          0x40300000
@@ -103,6 +106,17 @@ static const struct { hwaddr base; int spi; } vp4r_uart[] = {
     { 0x4ae18000, 37 }, { 0x48032000, 38 }, { 0x48034000, 39 },
     { 0x48036000, 40 }, { 0x4803e000, 45 }, { 0x48086000, 46 },
     { 0x48088000, 47 },
+};
+
+/*
+ * GPIO1_2, GPIO1_3 and GPIO6_8 from the GPIO table of rs_radio, GPIO3_14 from
+ * libpasi2cabs
+ */
+static const struct {
+    uint8_t gpio, pin;                  /* gpio: index in vp4r_gpio */
+} vp4r_dirana3_line[] = {
+    [DIRANA3_RDS1] = { 0, 2 }, [DIRANA3_RDS2] = { 0, 3 },
+    [DIRANA3_QUALITY] = { 5, 8 }, [DIRANA3_READY] = { 2, 14 },
 };
 
 static DeviceState *vp4r_create(const char *type, hwaddr base, qemu_irq irq)
@@ -216,7 +230,7 @@ static void vp4r_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *rom = g_new(MemoryRegion, 1), *ocmc = g_new(MemoryRegion, 1);
     MemoryRegion *tiler = g_new(MemoryRegion, 1);
-    DeviceState *regs, *mp;
+    DeviceState *regs, *mp, *dirana3;
     DeviceState *gpio[ARRAY_SIZE(vp4r_gpio)], *i2c[ARRAY_SIZE(vp4r_i2c)];
     BlockBackend *emmc = NULL;
 
@@ -326,6 +340,14 @@ static void vp4r_init(MachineState *machine)
     }
     vp4r_touch_create(I2C_BUS(qdev_get_child_bus(i2c[TOUCH_I2C], "i2c")),
                       qdev_get_gpio_in(gpio[TOUCH_GPIO], TOUCH_PIN));
+    dirana3 = DEVICE(i2c_slave_create_simple(
+        I2C_BUS(qdev_get_child_bus(i2c[DIRANA3_I2C], "i2c")), TYPE_DIRANA3,
+        DIRANA3_ADDRESS));
+    for (int i = 0; i < DIRANA3_NUM_LINES; i++) {
+        qdev_connect_gpio_out_named(dirana3, DIRANA3_LINES, i,
+            qdev_get_gpio_in(gpio[vp4r_dirana3_line[i].gpio],
+                             vp4r_dirana3_line[i].pin));
+    }
     for (int i = 0; i < ARRAY_SIZE(vp4r_timer); i++) {
         vp4r_create(TYPE_DRA7_TIMER, vp4r_timer[i].base,
                     qdev_get_gpio_in(mp, vp4r_timer[i].spi));
