@@ -73,7 +73,9 @@ to anything else are logged and not answered with invented values:
 - Video decoder: other codecs than VP8. The decoder's own firmware is loaded
   but not executed; libvpx does its work.
 - The vehicle. Most messages to the vehicle interface processor get no answer
-  (they are logged with their numbers).
+  (they are logged with their numbers). A real one also sends on its own; here
+  it is silent once the start is over, so the firmware takes it for hung and
+  resets it once a minute ("VIP Rebooted -- Missing Messages").
 - Bluetooth, Wi-Fi, GNSS, radio tuner, video input (ADV7182), Apple
   authentication chip, the IPU's image converter, the vector graphics core.
 - 3D: only what the GUI uses. Depth and stencil tests, mip maps, branches in
