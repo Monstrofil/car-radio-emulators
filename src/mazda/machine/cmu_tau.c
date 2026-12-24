@@ -29,9 +29,11 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qapi/error.h"
 #include "cmu_tau.h"
 #include <math.h>
 
@@ -546,61 +548,79 @@ void cmu_tau_reset(CmuTau *t)
     timer_mod(t->group, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GROUP_NS);
 }
 
-static int key_int(GKeyFile *k, const char *name, int def, int max)
+/* a number from 0 to max; without the key the value stays */
+static bool key_int(GKeyFile *k, const char *name, int max, int *to,
+                    Error **errp)
 {
     g_autofree char *v = g_key_file_get_string(k, "tau", name, NULL);
-    long n = v ? strtol(v, NULL, 0) : def;
+    long n;
 
-    if (n < 0 || n > max) {
-        warn_report("unit file: [tau] %s = %ld is out of range", name, n);
-        n = def;
+    if (!v) {
+        return true;
     }
-    return n;
+    if (qemu_strtol(g_strstrip(v), NULL, 0, &n) || n < 0 || n > max) {
+        error_setg(errp, "unit file: [tau] %s = %s: not a number from 0 to %d",
+                   name, v, max);
+        return false;
+    }
+    *to = n;
+    return true;
 }
 
 /* "lowest; highest; spacing" */
-static void key_band(GKeyFile *k, const char *name, TauBand *b)
+static bool key_band(GKeyFile *k, const char *name, TauBand *b, Error **errp)
 {
     gsize n = 0;
     g_autofree double *v = g_key_file_get_double_list(k, "tau", name, &n, NULL);
 
-    if (!v) {
-        return;
+    if (!v && !g_key_file_has_key(k, "tau", name, NULL)) {
+        return true;
     }
     if (n != 3 || !(v[0] > 0 && v[1] > v[0] && v[2] > 0) ||
         !((v[1] - v[0]) / v[2] < 65535)) {
-        warn_report("unit file: [tau] %s needs lowest; highest; spacing", name);
-        return;
+        error_setg(errp, "unit file: [tau] %s: needs lowest; highest; spacing",
+                   name);
+        return false;
     }
     *b = (TauBand) { v[0], v[1], v[2] };
+    return true;
 }
 
-void cmu_tau_init(CmuTau *t, GKeyFile *k, const char *air, TauSend send,
-                  void *opaque)
+bool cmu_tau_init(CmuTau *t, GKeyFile *k, const char *air, TauSend send,
+                  void *opaque, Error **errp)
 {
+    int rds = 1, type = 0, destination = 0, seek_level = 20, volume = 10;
+
     memset(t, 0, sizeof(*t));
     t->send = send;
     t->opaque = opaque;
+    if (k && g_key_file_has_group(k, "tau")) {
+        if (!key_band(k, "fm", &t->raster[TAU_FM], errp) ||
+            !key_band(k, "am", &t->raster[TAU_AM], errp) ||
+            !key_band(k, "lw", &t->raster[TAU_LW], errp) ||
+            !key_int(k, "rds", 1, &rds, errp) ||
+            !key_int(k, "type", 255, &type, errp) ||
+            !key_int(k, "destination", 255, &destination, errp) ||
+            !key_int(k, "seek_level", 120, &seek_level, errp) ||
+            !key_int(k, "volume", VOLUME_MAX, &volume, errp)) {
+            return false;
+        }
+        if (!t->raster[TAU_FM].step) {
+            error_setg(errp, "unit file: [tau] needs an fm band");
+            return false;
+        }
+        t->rds = rds;
+        t->type = type;
+        t->destination = destination;
+        t->seek_level = seek_level;
+        t->volume = volume;
+        t->connected = true;
+        t->air.path = g_strdup(air);
+        for (int i = 0; i < TAU_BANDS; i++) {
+            t->step[i] = 1;
+        }
+    }
     t->group = timer_new_ns(QEMU_CLOCK_VIRTUAL, tau_group, t);
     t->retune = timer_new_ms(QEMU_CLOCK_VIRTUAL, tau_retune, t);
-    if (!k || !g_key_file_has_group(k, "tau")) {
-        return;
-    }
-    t->air.path = g_strdup(air);
-    key_band(k, "fm", &t->raster[TAU_FM]);
-    key_band(k, "am", &t->raster[TAU_AM]);
-    key_band(k, "lw", &t->raster[TAU_LW]);
-    if (!t->raster[TAU_FM].step) {
-        warn_report("unit file: a [tau] without an fm band is not connected");
-        return;
-    }
-    t->connected = true;
-    t->rds = key_int(k, "rds", 1, 1);
-    t->type = key_int(k, "type", 0, 255);
-    t->destination = key_int(k, "destination", 0, 255);
-    t->seek_level = key_int(k, "seek_level", 20, 120);
-    t->volume = key_int(k, "volume", 10, VOLUME_MAX);
-    for (int i = 0; i < TAU_BANDS; i++) {
-        t->step[i] = 1;
-    }
+    return true;
 }

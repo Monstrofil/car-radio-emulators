@@ -51,9 +51,9 @@ typedef struct CmuTau {
     int listed;
 } CmuTau;
 
-/* the [tau] group of a unit file; k may be NULL: no TAU */
-void cmu_tau_init(CmuTau *t, GKeyFile *k, const char *air, TauSend send,
-                  void *opaque);
+/* the [tau] group of a unit file; k may be NULL: no TAU. False: bad values */
+bool cmu_tau_init(CmuTau *t, GKeyFile *k, const char *air, TauSend send,
+                  void *opaque, Error **errp);
 void cmu_tau_reset(CmuTau *t);
 /* everything it has to report, as the VIP asks for at the start of the host */
 void cmu_tau_report(CmuTau *t);
