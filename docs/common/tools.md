@@ -58,7 +58,7 @@ No known community tools for FM region change. GM systems (IO6, IOS) have no doc
 
 ### Subaru
 
-Closed system. No known community tools for region change or feature enablement.
+No known community tools for region change or feature enablement. What decides the FM region of the Gen 3.0 High unit is described in [Subaru STARLINK](../platforms/subaru-starlink.md#fm-region).
 
 ### Toyota / Lexus
 

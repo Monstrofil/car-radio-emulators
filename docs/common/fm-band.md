@@ -52,7 +52,7 @@ In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but i
 | GM IO6 / IOS | No known fix | — | — | No |
 | Toyota Entune 3.0 | No known fix | — | — | No |
 | Hyundai Gen5W | Unknown | — | — | No |
-| Subaru Starlink | Closed system, no known fix | — | — | No |
+| Subaru Starlink Gen 3.0 High | One firmware for all markets; the market comes from the car. No known fix for a car | De-emphasis inferred | — | In an emulator only, see [Subaru](../platforms/subaru-starlink.md#fm-region) |
 
 ### Claims withdrawn
 

@@ -48,7 +48,7 @@ Chips of Ford SYNC 3, Mazda CMU v1, VP4 and VP4R come from driver names in their
 | **Stellantis UBL** | QCA6390 | Yes | Yes | **Yes** | UC5 |
 | **Stellantis UBN** | QCA6390 | Yes | Yes | **Yes** | UC5 |
 | **Stellantis UBQ** | QCA6390 | Yes | Yes | **Yes** | UC5 |
-| Subaru Gen3 | BCM4356 | HW capable | Yes | No | Firmware-locked |
+| Subaru Gen 3.0 High | BCM4339 | Not verified | Not verified | No | [Not in the software](../platforms/subaru-starlink.md#wireless-android-auto) |
 | Subaru Gen4 | QCA6390 | Yes | Yes | **Yes** | 2023+ models |
 
 ## Common WiFi/BT Combo Chips
