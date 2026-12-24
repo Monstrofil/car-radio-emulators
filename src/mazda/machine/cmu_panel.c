@@ -26,6 +26,9 @@ struct CmuPanelState {
     QemuConsole *con;
     Imx6IomuxcState *iomuxc;
     Imx6IpuState *ipu[2];
+    unsigned mux;
+    bool blank;                 /* no picture, and that has been drawn */
+    bool all;                   /* the next picture is to be drawn anew */
 };
 
 static void panel_update(void *opaque)
@@ -35,22 +38,38 @@ static void panel_update(void *opaque)
     unsigned mode = imx6_iomuxc_gpr(s->iomuxc, 2) & 3;
     unsigned mux = imx6_iomuxc_gpr(s->iomuxc, 3) >> 6 & 3;
     Imx6IpuState *ipu = s->ipu[mux >> 1];
-    int w, h;
+    bool all = s->all || mux != s->mux || s->blank;
+    int w, h, top, bottom;
 
     if (!(mode & 1) || !imx6_ipu_size(ipu, mux & 1, &w, &h)) {
-        memset(surface_data(surface), 0,
-               surface_stride(surface) * surface_height(surface));
-    } else {
-        if (w != surface_width(surface) || h != surface_height(surface)) {
-            qemu_console_resize(s->con, w, h);
-            surface = qemu_console_surface(s->con);
+        if (!s->blank || s->all) {
+            memset(surface_data(surface), 0,
+                   surface_stride(surface) * surface_height(surface));
+            dpy_gfx_update_full(s->con);
         }
-        imx6_ipu_render(ipu, mux & 1, surface);
+        s->blank = true;
+        s->all = false;
+        return;
     }
-    dpy_gfx_update_full(s->con);
+    if (w != surface_width(surface) || h != surface_height(surface)) {
+        qemu_console_resize(s->con, w, h);
+        surface = qemu_console_surface(s->con);
+        all = true;
+    }
+    s->mux = mux;
+    s->all = s->blank = false;
+    if (imx6_ipu_render(ipu, mux & 1, surface, all, &top, &bottom)) {
+        dpy_gfx_update(s->con, 0, top, w, bottom - top);
+    }
+}
+
+static void panel_invalidate(void *opaque)
+{
+    CMU_PANEL(opaque)->all = true;
 }
 
 static const GraphicHwOps panel_ops = {
+    .invalidate = panel_invalidate,
     .gfx_update = panel_update,
 };
 

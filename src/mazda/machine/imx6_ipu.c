@@ -22,6 +22,7 @@
 #include "exec/address-spaces.h"
 #include "system/dma.h"
 #include "imx6_ipu.h"
+#include "dma_ram.h"
 
 #define FRAME_NS    (NANOSECONDS_PER_SECOND / 60)
 #define CHANNELS    64
@@ -74,19 +75,28 @@ enum {
 
 enum { CH_BG = 23, CH_FG = 27, CH_DC = 28 };
 
+typedef struct {
+    hwaddr base;
+    unsigned width, height, stride, bpp, format, u_off, v_off, uv_stride;
+    uint8_t comp_off[4], comp_len[4];   /* red, green, blue, alpha */
+} Plane;
+
+typedef struct {
+    Plane bg, fg;
+    bool overlay;
+    uint32_t conf, ctrl;        /* of the display processor */
+    unsigned fx, fy, width, height;
+} Picture;
+
 struct Imx6IpuState {
     SysBusDevice parent_obj;
     MemoryRegion io;
     qemu_irq sync_irq, err_irq;
     QEMUTimer *frame;
     uint32_t *regs;             /* the whole range, each block stored */
+    Picture shown;              /* what imx6_ipu_render() has drawn last, */
+    uint8_t *shown_raw;         /* and the bytes that it was made from */
 };
-
-typedef struct {
-    hwaddr base;
-    unsigned width, height, stride, bpp, format, u_off, v_off, uv_stride;
-    uint8_t comp_off[4], comp_len[4];   /* red, green, blue, alpha */
-} Plane;
 
 static uint32_t *block(Imx6IpuState *s, uint32_t offset)
 {
@@ -142,7 +152,7 @@ static unsigned current_buffer(Imx6IpuState *s, unsigned ch)
     const uint32_t *cm = block(s, CM);
 
     if (channel_bit(cm, IPU_TRB_MODE, ch)) {
-        return cm[IPU_TRI_CUR_BUF + ch * 2 / 32] >> (ch * 2 % 32) & 3;
+        return (cm[IPU_TRI_CUR_BUF + ch * 2 / 32] >> (ch * 2 % 32) & 3) % 3;
     }
     return channel_bit(cm, IPU_CUR_BUF, ch);
 }
@@ -275,34 +285,89 @@ static uint32_t yuv(int y, int u, int v)
            (g < 0 ? 0 : MIN(g, 255)) << 8 | (b < 0 ? 0 : MIN(b, 255));
 }
 
-static void read_mem(hwaddr addr, void *buf, size_t len)
+#define MAX_WIDTH   4096
+#define MAX_RAW     (MAX_WIDTH * 4)
+
+static unsigned plane_width(const Plane *p)
 {
-    if (dma_memory_read(&address_space_memory, addr, buf, len,
-                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-        memset(buf, 0, len);
-    }
+    return MIN(p->width, MAX_WIDTH);
 }
 
-/* One line of a plane as ARGB 8888 */
-static void fetch_line(const Plane *p, unsigned y, uint32_t *out)
+/* How many bytes line_read() gives for a line, 0: unknown format */
+static unsigned raw_size(const Plane *p)
 {
-    uint8_t line[0x4000 + 8], u[0x2000], v[0x2000];
-    hwaddr row = p->base + (hwaddr)y * p->stride;
-    unsigned w = MIN(p->width, 4096);
+    unsigned w = plane_width(p);
 
     switch (p->format) {
     case 7:                             /* RGB, packed as described */
-        read_mem(row, line, w * p->bpp / 8);
+        return p->bpp == 16 || p->bpp == 24 || p->bpp == 32 ? w * p->bpp / 8
+                                                            : 0;
+    case 8:                             /* YUYV */
+    case 10:                            /* UYVY */
+        return ROUND_UP(w, 2) * 2;
+    case 1:                             /* 4:2:2 planar */
+    case 2:                             /* 4:2:0 planar */
+    case 4:                             /* 4:2:0, U and V interleaved */
+        return ROUND_UP(w, 2) * 2;
+    }
+    return 0;
+}
+
+/* The bytes of one line; for planar formats Y, U and V one after the other */
+static void line_read(const Plane *p, unsigned y, uint8_t *raw)
+{
+    hwaddr row = p->base + (hwaddr)y * p->stride;
+    unsigned w = ROUND_UP(plane_width(p), 2);
+
+    switch (p->format) {
+    case 1:
+    case 2:
+    case 4:
+        ram_read(row, raw, w);
+        row = p->base + (hwaddr)(p->format == 1 ? y : y / 2) * p->uv_stride;
+        if (p->format == 4) {
+            ram_read(row + p->u_off, raw + w, w);
+        } else {
+            ram_read(row + p->u_off, raw + w, w / 2);
+            ram_read(row + p->v_off, raw + w + w / 2, w / 2);
+        }
+        break;
+    default:
+        ram_read(row, raw, raw_size(p));
+    }
+}
+
+/* The same line as ARGB 8888 */
+static void line_convert(const Plane *p, const uint8_t *raw, uint32_t *out)
+{
+    static const uint8_t argb_off[4] = { 8, 16, 24, 0 };
+    static const uint8_t argb_len[4] = { 8, 8, 8, 8 };
+    unsigned w = plane_width(p), even = ROUND_UP(w, 2);
+    const uint8_t *u = raw + even, *v = u + even / 2;
+    unsigned bytes = p->bpp / 8;
+
+    if (!raw_size(p)) {
+        memset(out, 0, w * 4);
+        return;
+    }
+    switch (p->format) {
+    case 7:
+        if (bytes == 4 && !memcmp(p->comp_off, argb_off, 4) &&
+            !memcmp(p->comp_len, argb_len, 4)) {
+            for (unsigned x = 0; x < w; x++) {
+                out[x] = ldl_le_p(raw + x * 4);
+            }
+            break;
+        }
         for (unsigned x = 0; x < w; x++) {
-            unsigned bytes = p->bpp / 8;
-            uint32_t raw = 0, c[4];
+            uint32_t pixel = 0, c[4];
 
             for (unsigned i = 0; i < bytes; i++) {      /* big endian */
-                raw = raw << 8 | line[x * bytes + (bytes - 1 - i)];
+                pixel = pixel << 8 | raw[x * bytes + (bytes - 1 - i)];
             }
-            raw <<= 32 - p->bpp;
+            pixel <<= 32 - p->bpp;
             for (unsigned i = 0; i < 4; i++) {
-                uint32_t f = raw << p->comp_off[i] >> (32 - p->comp_len[i]);
+                uint32_t f = pixel << p->comp_off[i] >> (32 - p->comp_len[i]);
 
                 f <<= 8 - p->comp_len[i];
                 c[i] = f | f >> p->comp_len[i];
@@ -311,35 +376,20 @@ static void fetch_line(const Plane *p, unsigned y, uint32_t *out)
                      c[1] << 8 | c[2];
         }
         break;
-    case 8:                             /* YUYV */
-    case 10:                            /* UYVY */
-        read_mem(row, line, w * 2);
+    case 8:
+    case 10:
         for (unsigned x = 0; x < w; x++) {
-            const uint8_t *q = line + (x & ~1) * 2;
+            const uint8_t *q = raw + (x & ~1) * 2;
             bool uyvy = p->format == 10;
 
-            out[x] = yuv(line[x * 2 + uyvy], q[uyvy ? 0 : 1], q[uyvy ? 2 : 3]);
-        }
-        break;
-    case 1:                             /* 4:2:2 planar */
-    case 2:                             /* 4:2:0 planar */
-    case 4:                             /* 4:2:0, U and V interleaved */
-        read_mem(row, line, w);
-        row = p->base + (hwaddr)(p->format == 1 ? y : y / 2) * p->uv_stride;
-        if (p->format == 4) {
-            read_mem(row + p->u_off, u, MIN(w, sizeof(u)));
-        } else {
-            read_mem(row + p->u_off, u, w / 2);
-            read_mem(row + p->v_off, v, w / 2);
-        }
-        for (unsigned x = 0; x < w; x++) {
-            out[x] = p->format == 4 ? yuv(line[x], u[x & ~1], u[x | 1])
-                                    : yuv(line[x], u[x / 2], v[x / 2]);
+            out[x] = yuv(raw[x * 2 + uyvy], q[uyvy ? 0 : 1], q[uyvy ? 2 : 3]);
         }
         break;
     default:
-        qemu_log_mask(LOG_UNIMP, "ipu: pixel format %u\n", p->format);
-        memset(out, 0, w * 4);
+        for (unsigned x = 0; x < w; x++) {
+            out[x] = p->format == 4 ? yuv(raw[x], u[x & ~1], u[x | 1])
+                                    : yuv(raw[x], u[x / 2], v[x / 2]);
+        }
     }
 }
 
@@ -351,54 +401,98 @@ bool imx6_ipu_size(Imx6IpuState *s, unsigned di, int *width, int *height)
     if (!ch || !get_plane(s, ch, &p)) {
         return false;
     }
-    *width = MIN(p.width, 4096);
+    *width = plane_width(&p);
     *height = p.height;
     return true;
 }
 
-void imx6_ipu_render(Imx6IpuState *s, unsigned di, DisplaySurface *surface)
+/* Lay the foreground over a line of the background */
+static void line_combine(const Picture *k, const uint32_t *fg, uint32_t *bg)
+{
+    for (unsigned x = k->fx; x < k->width && x < k->fx + k->fg.width; x++) {
+        uint32_t f = fg[x - k->fx], b = bg[x], mix = 0;
+        uint32_t graphics = k->conf & DP_GWSEL ? f : b;
+        unsigned a = k->conf & DP_GWAM ? k->ctrl >> 24 : graphics >> 24;
+
+        if ((k->conf & DP_GWCKE) && !((graphics ^ k->ctrl) & 0xffffff)) {
+            a = 0;
+        }
+        /* alpha is that of the graphics plane, the other is under */
+        a += a >> 7;
+        for (unsigned i = 0; i < 24; i += 8) {
+            uint32_t g = graphics >> i & 0xff;
+            uint32_t o = (k->conf & DP_GWSEL ? b : f) >> i & 0xff;
+
+            mix |= (g * a + o * (256 - a)) >> 8 << i;
+        }
+        bg[x] = mix;
+    }
+}
+
+bool imx6_ipu_render(Imx6IpuState *s, unsigned di, DisplaySurface *surface,
+                     bool all, int *top, int *bottom)
 {
     const uint32_t *dp = block(s, SRM);
-    uint32_t conf = dp[DP_COM_CONF], ctrl = dp[DP_WIND_CTRL];
-    unsigned fx = dp[DP_FG_POS] >> 16 & 0x7ff, fy = dp[DP_FG_POS] & 0x7ff;
-    unsigned ch = source(s, di);
-    g_autofree uint32_t *fg_line = g_new(uint32_t, 4096);
-    g_autofree uint32_t *bg_line = g_new(uint32_t, 4096);
-    Plane bg, fg;
-    bool overlay;
+    unsigned ch = source(s, di), bg_size, size;
+    uint32_t fg_line[MAX_WIDTH], bg_line[MAX_WIDTH];
+    uint8_t raw[2 * MAX_RAW];
+    Picture k;
 
-    if (!ch || !get_plane(s, ch, &bg)) {
-        return;
+    *top = *bottom = 0;
+    memset(&k, 0, sizeof(k));           /* compared below, with the gaps */
+    if (!ch || !get_plane(s, ch, &k.bg)) {
+        return false;
     }
-    overlay = ch == CH_BG && foreground(s) && get_plane(s, CH_FG, &fg);
-    for (int y = 0; y < surface_height(surface) && y < bg.height; y++) {
-        uint32_t *out = surface_data(surface) + y * surface_stride(surface);
-        int w = MIN(surface_width(surface), bg.width);
+    if (ch == CH_BG && foreground(s) && get_plane(s, CH_FG, &k.fg)) {
+        k.overlay = true;
+        k.conf = dp[DP_COM_CONF];
+        k.ctrl = dp[DP_WIND_CTRL];
+        k.fx = dp[DP_FG_POS] >> 16 & 0x7ff;
+        k.fy = dp[DP_FG_POS] & 0x7ff;
+    }
+    k.width = MIN(surface_width(surface), plane_width(&k.bg));
+    k.height = MIN(surface_height(surface), k.bg.height);
+    bg_size = raw_size(&k.bg);
+    size = bg_size + (k.overlay ? raw_size(&k.fg) : 0);
 
-        fetch_line(&bg, y, bg_line);
-        if (overlay && y >= fy && y < fy + fg.height) {
-            fetch_line(&fg, y - fy, fg_line);
-            for (unsigned x = fx; x < w && x < fx + fg.width; x++) {
-                uint32_t f = fg_line[x - fx], b = bg_line[x], mix = 0;
-                uint32_t graphics = conf & DP_GWSEL ? f : b;
-                unsigned a = conf & DP_GWAM ? ctrl >> 24 : graphics >> 24;
+    if (memcmp(&k, &s->shown, sizeof(k))) {
+        g_free(s->shown_raw);
+        s->shown_raw = g_try_malloc0((size_t)size * k.height);
+        s->shown = k;
+        all = true;
+        if (!bg_size || (k.overlay && size == bg_size)) {
+            const Plane *p = bg_size ? &k.fg : &k.bg;
 
-                if ((conf & DP_GWCKE) && !((graphics ^ ctrl) & 0xffffff)) {
-                    a = 0;
-                }
-                /* alpha is that of the graphics plane, the other is under */
-                a += a >> 7;
-                for (unsigned i = 0; i < 24; i += 8) {
-                    uint32_t g = graphics >> i & 0xff;
-                    uint32_t o = (conf & DP_GWSEL ? b : f) >> i & 0xff;
-
-                    mix |= (g * a + o * (256 - a)) >> 8 << i;
-                }
-                bg_line[x] = mix;
-            }
+            qemu_log_mask(LOG_UNIMP, "ipu: pixel format %u with %u bits\n",
+                          p->format, p->bpp);
         }
-        memcpy(out, bg_line, w * 4);
     }
+    for (unsigned y = 0; y < k.height; y++) {
+        bool both = k.overlay && y >= k.fy && y < k.fy + k.fg.height;
+        unsigned n = both ? size : bg_size;
+        uint8_t *old = s->shown_raw ? s->shown_raw + (size_t)size * y : NULL;
+
+        line_read(&k.bg, y, raw);
+        if (both) {
+            line_read(&k.fg, y - k.fy, raw + bg_size);
+        }
+        if (!all && old && !memcmp(raw, old, n)) {
+            continue;
+        }
+        if (old) {
+            memcpy(old, raw, n);
+        }
+        line_convert(&k.bg, raw, bg_line);
+        if (both) {
+            line_convert(&k.fg, raw + bg_size, fg_line);
+            line_combine(&k, fg_line, bg_line);
+        }
+        memcpy(surface_data(surface) + y * surface_stride(surface), bg_line,
+               k.width * 4);
+        *top = *bottom ? *top : y;
+        *bottom = y + 1;
+    }
+    return *bottom > 0;
 }
 
 static uint64_t ipu_read(void *opaque, hwaddr offset, unsigned size)
