@@ -199,6 +199,11 @@ class Machine:
         return ((int(fields[11]) + int(fields[12])) /
                 os.sysconf('SC_CLK_TCK') / SLOW)
 
+    def limits(self):
+        """what it said about limits of the model, without a log"""
+        self.errors.seek(0)
+        return re.findall('limit of the model: (.*)', self.errors.read())
+
     def report(self):
         try:
             self.process.wait(5)
@@ -311,6 +316,58 @@ class Sdma(Case):
         m.step(10000000)
         self.assertLess(m.seconds() - used, 0.05)
 
+    def test_registers(self):
+        """each element started a refill of the DMM or 1 MiB from the card"""
+        for name, target, value in (
+                ('eMMC command', EMMC + 0x20c, 18 << 24 | 1 << 21 | 0x33),
+                ('DMM refill', DMM + 0x508, 1),
+                ('sDMA channel', SDMA + 0x80 + 0x60, 1 << 7),
+                ('GPIO', GPIO + 0x13c, 0x55)):
+            with self.subTest(name):
+                m = self.machine()
+                m.store(RAM + 0x1000, b''.join(
+                    struct.pack('<HHI', 0x21, 0, RAM + 0x100000)
+                    for _ in range(16)))
+                m.write(EMMC + 0x12c, 1 << 20)
+                m.write(EMMC + 0x204, 512 | 2048 << 16)
+                m.write(EMMC + 0x258, RAM + 0x1000)
+                m.write(DMM + 0x504, 0xffff0000)
+                m.write(DMM + 0x50c, RAM + 0x100000)
+                before = m.read(target)
+                m.write(SDMA + 0x88, 1 << 8)
+                used = m.seconds()
+                self.channel(m, 2, 65536, 1, 0, target, 1 << 16, value)
+                m.step(1000)
+                self.assertLess(m.seconds() - used, 0.2)
+                self.assertEqual(m.read(target), before)
+                self.assertEqual(m.read(SDMA + 0x80) & 1 << 7, 0)
+                self.assertEqual(m.read(SDMA + 0x8c), 1 << 8, 'the event')
+        m = self.machine()              # and no reading
+        self.channel(m, 2, 1, 1, RSTST, RAM + 0x2000, 1 << 14 | 1 << 12)
+        m.step(1000)
+        self.assertEqual(m.read(RAM + 0x2000), 0)
+
+    def test_turns(self):
+        """32 MiB on channel 0 kept the others waiting until their end"""
+        m = self.machine()
+        self.channel(m, 2, 1 << 20, 8, RAM, RAM + 0x10000000,
+                     1 << 14 | 1 << 12)
+        base = SDMA + 0x80 + 0x60
+        for register, value in ((0x10, 2), (0x14, 16), (0x18, 1),
+                                (0x20, RAM + 0x20000000), (0x44, 0x55),
+                                (0x00, 1 << 14 | 1 << 16 | 1 << 7)):
+            m.write(base + register, value)
+        m.step(1000000)
+        self.assertEqual(m.read(RAM + 0x2000003c), 0x55)
+        self.assertEqual(m.read(SDMA + 0x80) >> 7 & 1, 1, 'still busy')
+        m.store(RAM + 0x1fffffc, b'last')
+        for _ in range(100):            # how long depends on the host's speed
+            m.step(100000000)
+            if not m.read(SDMA + 0x80) >> 7 & 1:
+                break
+        self.assertEqual(m.read(SDMA + 0x80) >> 7 & 1, 0)
+        self.assertEqual(m.load(RAM + 0x11fffffc, 4), b'last')
+
 
 class Adma(Case):
     def start(self, m, base, index, argument, flags, response=2):
@@ -331,6 +388,18 @@ class Adma(Case):
         self.start(m, EMMC, 3, 1 << 16, 0)
         self.start(m, EMMC, 7, 1 << 16, 0)
 
+    # read many blocks, count, automatic stop, with DMA
+    READ = 1 << 21 | 1 << 5 | 1 << 4 | 1 << 2 | 1 << 1 | 1
+
+    def table(self, m, length):
+        """65536 bytes for each entry, to RAM + 16 MiB"""
+        m.store(RAM + 0x1000, b''.join(
+            struct.pack('<HHI', 0x21 | (2 if at + 65536 >= length else 0), 0,
+                        RAM + 0x1000000 + at)
+            for at in range(0, length, 65536)))
+        m.write(EMMC + 0x204, 512 | length // 512 << 16)
+        m.write(EMMC + 0x258, RAM + 0x1000)
+
     def fetch(self, m, address, blocks):
         chunk = 32768
         table = b''.join(
@@ -341,8 +410,7 @@ class Adma(Case):
         m.write(EMMC + 0x204, 512 | blocks << 16)
         m.write(EMMC + 0x258, RAM + 0x1000)
         # a card of up to 2 GiB is addressed by bytes
-        self.start(m, EMMC, 18, address,
-                   1 << 21 | 1 << 5 | 1 << 4 | 1 << 2 | 1 << 1 | 1)
+        self.start(m, EMMC, 18, address, self.READ)
         for _ in range(100):
             if m.read(EMMC + 0x230) & 2:
                 break
@@ -356,6 +424,70 @@ class Adma(Case):
         self.card(m)
         self.assertEqual(self.fetch(m, PATTERN + 1024, 8000),
                          pattern(1)[1024:1024 + 8000 * 512])
+
+    def test_slave_dma(self):
+        """the other way: the sDMA takes the data from the data register"""
+        m = self.machine()
+        self.card(m)
+        m.write(EMMC + 0x12c, 0)
+        m.write(EMMC + 0x204, 512 | 64 << 16)
+        for register, value in ((0x10, 2), (0x14, 128), (0x18, 64),
+                                (0x1c, EMMC + 0x220), (0x20, RAM + 0x1000000),
+                                (0x00, 48 & 31 | 48 >> 5 << 19 | 1 << 5 |
+                                 1 << 14 | 1 << 7)):
+            m.write(SDMA + 0x80 + register, value)
+        self.start(m, EMMC, 18, PATTERN, self.READ)
+        m.step(10000000)
+        self.assertEqual(m.load(RAM + 0x1000000, 64 * 512),
+                         pattern(1)[:64 * 512])
+
+    def test_card_that_sends_nothing(self):
+        m = self.machine()
+        m.write(EMMC + 0x234, 0xffffffff)
+        m.write(EMMC + 0x12c, 1 << 20)
+        self.table(m, 1 << 20)
+        used = m.seconds()
+        for _ in range(20):             # an idle card, and no answer expected
+            m.write(EMMC + 0x258, RAM + 0x1000)
+            self.start(m, EMMC, 18, 0, self.READ, 0)
+            self.assertEqual(m.read(EMMC + 0x230) & 0x100002, 0x100000)
+        self.assertLess(m.seconds() - used, 0.5)
+        self.card(m)
+        m.command('memset 0x81000000 0x10000 0xee')
+        self.table(m, 1 << 20)
+        self.start(m, EMMC, 17, PATTERN, self.READ)     # sends one block only
+        self.assertEqual(m.read(EMMC + 0x230) & 0x100002, 0x100000)
+        self.assertEqual(m.load(RAM + 0x1000000, 1024),
+                         pattern(1)[:512] + b'\xee' * 512)
+        self.assertEqual(self.fetch(m, PATTERN, 8), pattern(1)[:4096])
+
+    def test_stop(self):
+        """CMD12 ends a transfer of which a part is still to come"""
+        m = self.machine()
+        self.card(m)
+        m.command('memset 0x81000000 0x1000000 0xee')
+        self.table(m, 16 << 20)
+        self.start(m, EMMC, 18, 0, self.READ)
+        self.assertEqual(m.read(EMMC + 0x224) & 4, 4)   # data line active
+        self.start(m, EMMC, 12, 0, 0, 3)
+        self.assertEqual(m.read(EMMC + 0x224) & 4, 0)
+        m.step(50000000)
+        self.assertEqual(m.load(RAM + 0x1ff0000, 65536), b'\xee' * 65536)
+        self.assertEqual(self.fetch(m, PATTERN, 8), pattern(1)[:4096])
+
+    def test_registers(self):
+        """neither descriptors nor data come from registers or go there"""
+        m = self.machine()
+        self.card(m)
+        self.table(m, 65536)
+        m.store(RAM + 0x1000, struct.pack('<HHI', 0x23, 512, EMMC + 0x200))
+        self.start(m, EMMC, 18, PATTERN, self.READ)
+        self.assertEqual(m.read(EMMC + 0x230) & 0x2000002, 0x2000000)
+        self.assertEqual(m.read(EMMC + 0x204), 512 | 128 << 16)
+        self.card(m)
+        m.write(EMMC + 0x258, EMMC + 0x200)
+        self.start(m, EMMC, 18, PATTERN, self.READ)
+        self.assertEqual(m.read(EMMC + 0x230) & 0x2000002, 0x2000000)
 
     def test_medium_change(self):
         """what was read ahead belongs to the medium before"""
@@ -406,6 +538,7 @@ class Dmm(Case):
         used = m.seconds()
         m.write(DMM + 0x508, 1)
         self.assertLess(m.seconds() - used, 0.2)
+        self.assertRegex(' '.join(m.limits()), 'refill')
 
 
 # ---- memory and disk ----
@@ -416,6 +549,7 @@ class Limits(Case):
         before = m.resident()
         m.command('memset 0x50000000 0x2000000 0x5a', 120)
         self.assertLess(m.resident() - before, 64)
+        self.assertRegex(' '.join(m.limits()), 'register')
 
     def port(self, m, bits, period=255):
         m.write(MCBSP3 + 0x10, 0)
@@ -453,6 +587,28 @@ class Limits(Case):
         used = m.seconds()
         m.step(1000000000)
         self.assertLess(m.seconds() - used, 0.5, 'timer')
+        self.assertRegex(' '.join(m.limits()), 'sound link.*timer')
+
+    def test_unread_uart(self):
+        """the Bluetooth controller goes on when nobody reads its answers"""
+        m = self.machine()
+        for _ in range(3000):
+            for byte in b'\x01\x03\x0c\x00':
+                m.write(UART5, byte, 'b')
+        self.assertEqual(len(m.limits()), 1)
+        self.assertRegex(m.limits()[0], 'Bluetooth')
+
+    def test_nothing_said(self):
+        """about limits, when none was met"""
+        m = self.machine()
+        self.port(m, 2)
+        m.write(TIMER + 0x40, 0xffff0000)
+        m.write(TIMER + 0x3c, 0xffff0000)
+        m.write(TIMER + 0x38, 3)
+        for _ in range(100):
+            m.step(10000000)
+            m.write(TIMER + 0x28, 2)
+        self.assertEqual(m.limits(), [])
 
 
 # ---- resets ----
@@ -561,6 +717,20 @@ class Registers(Case):
                 self.assertEqual(m.read(register + 1, 'b'), 0x24)
                 m.write(register, 0x1526, 'w')
                 self.assertEqual(m.read(register), 0x1526)
+
+    def test_missing_display_functions(self):
+        """are told; NV12 needs a 1 in the rotation field (erratum i631)"""
+        m = self.machine(log=True)
+        m.write(DISPC + 0xcc, 1 << 12)
+        self.assertNotIn('not modelled', m.logged())
+        for offset, value, what in ((0xcc, 1 << 12 | 8 << 1, 'rotated'),
+                                    (0x15c, 2 << 12, 'rotated'),
+                                    (0x44, 1 << 10, 'key'),
+                                    (0x570, 1, 'writeback')):
+            m.write(DISPC + offset, value)
+            m.write(DISPC + offset, value)
+            self.assertEqual(len(re.findall('0x%03x .* %s.*not modelled' % (
+                offset, what), m.logged())), 1)
 
     def test_mirrored_picture(self):
         """PIXEL_INC is a signed number of 16 bits"""
@@ -673,6 +843,24 @@ class Vmcu(Case):
         m.reset()
         self.assertEqual(self.reboot_source(m), 0x40)
 
+    def test_waiting_bytes(self):
+        """what a chip had to say before a reboot is not said after it"""
+        for uart in UART1, UART5:
+            with self.subTest('%#x' % uart):
+                m = self.machine()
+                if uart == UART1:
+                    self.link(m)
+                    self.send(m, 0x26 << 2, 0, 2, 1, 30, 0,
+                              *struct.pack('<HH', 210, 0) * 30)
+                else:
+                    for byte in b'\x01\x03\x0c\x00' * 12:
+                        m.write(uart, byte, 'b')
+                self.assertGreater(m.read(uart + 0x64), 0)
+                m.reset()
+                self.assertEqual(m.read(uart + 0x64), 0)
+                m.step(1000000)
+                self.assertEqual(m.read(uart + 0x64), 0)
+
     def test_fifo_clear(self):
         """what the clear drops must not stop what comes after it"""
         m = self.machine()
@@ -686,6 +874,138 @@ class Vmcu(Case):
 
 
 # ---- the telephone behind Bluetooth on UART5 ----
+
+# ---- USB: control transfers whose answer takes 5 ms ----
+
+SETUP, DATA, STATUS = 2, 3, 4                   # kinds of TRBs
+SUCCESS, STALL = 1, 6                           # completion codes
+
+
+class Xhci(Case):
+    BASE = 0x4a030000
+    CONTEXTS, COMMANDS, EVENTS, SEGMENTS, INPUT, OUTPUT, RING, DATA = (
+        RAM + 0x10000 + i * 0x1000 for i in range(8))
+
+    def setUp(self):
+        """a small driver: one slot, one event ring, one control endpoint"""
+        m = self.machine()
+        types = m.qmp('qom-list-types', implements='usb-device')['return']
+        if 'usb-late-answer' not in [t['name'] for t in types]:
+            self.skipTest('only in a SANITIZE=1 build')
+        self.m = m = self.machine('-device', 'usb-late-answer,port=1')
+        self.commands = self.events = self.stages = 0
+        m.store(self.CONTEXTS, struct.pack('<QQ', 0, self.OUTPUT))
+        m.store(self.SEGMENTS, struct.pack('<QII', self.EVENTS, 64, 0))
+        operational = self.BASE + 0x40
+        interrupter = self.BASE + 0x480 + 0x20
+        for register, value in (
+                (operational + 0x30, self.CONTEXTS), (operational + 0x34, 0),
+                (operational + 0x38, 1),
+                (operational + 0x18, self.COMMANDS | 1),
+                (operational + 0x1c, 0), (interrupter + 0x08, 1),
+                (interrupter + 0x18, self.EVENTS), (interrupter + 0x1c, 0),
+                (interrupter + 0x10, self.SEGMENTS), (interrupter + 0x14, 0),
+                (operational, 1)):
+            m.write(register, value)
+        self.slot = 0
+        self.slot = self.command(9)[1] >> 24            # enable slot
+        context = bytearray(0x100)
+        struct.pack_into('<II', context, 0, 0, 3)
+        struct.pack_into('<II', context, 32, 1 << 27 | 3 << 20, 1 << 16)
+        struct.pack_into('<IIQ', context, 64, 0, 64 << 16 | 4 << 3 | 3 << 1,
+                         self.RING | 1)
+        m.store(self.INPUT, bytes(context))
+        self.assertEqual(self.command(11, self.INPUT)[0], SUCCESS)
+
+    def command(self, kind, parameter=0, endpoint=0):
+        """The code and the last word of the event that answers"""
+        self.m.store(self.COMMANDS + 16 * self.commands, struct.pack(
+            '<QII', parameter, 0,
+            self.slot << 24 | endpoint << 16 | kind << 10 | 1))
+        self.commands += 1
+        self.m.write(self.BASE + 0x500, 0)
+        return [e[2:] for e in self.new_events() if e[0] == 33][-1]
+
+    def new_events(self):
+        """(kind, address of the TRB, code, last word)"""
+        events = []
+        while True:
+            address, status, control = struct.unpack('<QII', self.m.load(
+                self.EVENTS + 16 * self.events, 16))
+            if not control & 1:
+                return events
+            events.append((control >> 10 & 63, address, status >> 24, control))
+            self.events += 1
+
+    def queue(self, *stages, request=2, length=18):
+        """Each stage wants an event. Then the doorbell"""
+        for stage in stages:
+            parameter, status, flags = {
+                SETUP: (struct.unpack('<Q', struct.pack(
+                    '<BBHHH', 0xc0, request, 0, 0, length))[0], 8,
+                    1 << 6 | (3 << 16 if length else 0)),
+                DATA: (self.DATA, length, 1 << 16),
+                STATUS: (0, 0, 0)}[stage]
+            self.m.store(self.RING + 16 * self.stages, struct.pack(
+                '<QII', parameter, status, flags | stage << 10 | 1 << 5 | 1))
+            self.stages += 1
+        self.m.write(self.BASE + 0x500 + 4 * self.slot, 1)
+
+    def ended(self):
+        """(number of the stage, its code) of all that ended since"""
+        return [((address - self.RING) // 16, code)
+                for kind, address, code, _ in self.new_events() if kind == 32]
+
+    def wait(self):
+        self.m.step(6000000)
+        return self.ended()
+
+    def test_stage_by_stage(self):
+        """Status was acknowledged before the data had come"""
+        self.queue(SETUP)
+        self.assertEqual(self.ended(), [(0, SUCCESS)])
+        self.queue(DATA)
+        self.queue(STATUS)
+        self.assertEqual(self.ended(), [])
+        self.assertEqual(self.wait(), [(1, SUCCESS), (2, SUCCESS)])
+        self.assertEqual(self.m.load(self.DATA, 19), b'\x5a' * 18 + b'\0')
+
+    def test_next_request(self):
+        """behind a transfer that came whole, its Setup was acknowledged"""
+        self.queue(SETUP, DATA, STATUS)
+        self.queue(SETUP, request=4)
+        self.assertEqual(self.ended(), [])
+        ended = self.wait()
+        self.assertEqual(ended[-1], (3, SUCCESS))
+        self.assertIn((2, SUCCESS), ended[:-1])
+        self.queue(DATA, STATUS)
+        self.assertEqual(self.wait()[-1], (5, SUCCESS))
+
+    def test_late_stall(self):
+        self.queue(SETUP, request=3)
+        self.queue(DATA)
+        self.queue(STATUS)
+        self.assertEqual(self.ended(), [(0, SUCCESS)])
+        self.assertEqual([code for _, code in self.wait()], [STALL])
+        self.assertEqual(self.command(14, endpoint=1)[0], SUCCESS)
+        self.assertEqual(self.command(
+            16, self.RING + 16 * self.stages | 1, 1)[0], SUCCESS)
+        self.queue(SETUP, DATA, STATUS)
+        self.assertEqual(self.wait()[-1], (5, SUCCESS))
+
+    def test_without_data(self):
+        self.queue(SETUP, length=0)
+        self.queue(STATUS)
+        self.assertEqual(self.ended(), [(0, SUCCESS)])
+        self.assertEqual(self.wait(), [(1, SUCCESS)])
+
+    def test_reset_meanwhile(self):
+        self.queue(SETUP)
+        self.queue(DATA)
+        self.m.reset()
+        self.m.step(6000000)
+        self.assertIn('return', self.m.qmp('query-status'))
+
 
 class Phone(Case):
     def send(self, m, data):
