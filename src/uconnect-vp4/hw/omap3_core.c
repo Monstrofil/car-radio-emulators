@@ -217,6 +217,18 @@ uint32_t omap3_prcm_timer_clk(DeviceState *dev, int t)
     return ((s->prm[0x1270 / 4] >> 6) & 3) == 2 ? OMAP3_SYS_CLK / 2 : OMAP3_SYS_CLK;
 }
 
+uint32_t omap3_prcm_dss_clk(DeviceState *dev)
+{
+    Omap3Prcm *s = OMAP3_PRCM(dev);
+    uint32_t pll = s->cm[0xd44 / 4], m4 = s->cm[0xe40 / 4] & 0x3f;      /* CM_CLKSEL2_PLL, CM_CLKSEL_DSS */
+    uint32_t in = ((s->prm[0x1270 / 4] >> 6) & 3) == 2 ? OMAP3_SYS_CLK / 2 : OMAP3_SYS_CLK;
+
+    if (s->prm[0x1270 / 4] & (1 << 8)) {        /* DPLL4_CLKINP_DIV: by 6.5 */
+        in = in * 2 / 13;
+    }
+    return m4 ? (uint64_t)in * extract32(pll, 8, 12) / ((pll & 0x7f) + 1) / m4 : 0;
+}
+
 static uint64_t cm_read(void *opaque, hwaddr a, unsigned size)
 {
     Omap3Prcm *s = opaque;

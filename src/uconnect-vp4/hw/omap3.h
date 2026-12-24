@@ -108,5 +108,7 @@ static inline void omap3_reg_write(Omap3RegRead *read, Omap3RegWrite *write, Oma
 
 /* Clock of a general purpose timer, from the PRCM clock selectors. */
 uint32_t omap3_prcm_timer_clk(DeviceState *prcm, int timer);
+/* Hz of DSS1_ALWON_FCLK, 0 if it is not set up */
+uint32_t omap3_prcm_dss_clk(DeviceState *prcm);
 
 #endif

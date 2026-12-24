@@ -387,7 +387,12 @@ static void cmc_init(MachineState *m)
     i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
 
     add_master(TYPE_OMAP3_SGX, ram_bus, 0x50000000, 21);
-    add_master(TYPE_OMAP3_DSS, ram_bus, 0x48050000, 25);
+    d = qdev_new(TYPE_OMAP3_DSS);
+    object_property_set_link(OBJECT(d), "memory", OBJECT(ram_bus), &error_fatal);
+    object_property_set_link(OBJECT(d), "prcm", OBJECT(prcm), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48050000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(25));
     d = qdev_new(TYPE_EXYNOS4210_EHCI);         /* same register layout as OMAP3 */
     usb_as = g_new(AddressSpace, 1);
     address_space_init(usb_as, usb_bus, "omap3-ehci");

@@ -22,7 +22,9 @@ struct Omap3Dss {
     MemoryRegion *memory;               /* property: what the display controller reaches */
     AddressSpace as;
     QemuConsole *con;
+    DeviceState *prcm;                  /* property: where the pixel clock comes from */
     QEMUTimer *vsync;
+    int64_t frame;                      /* start of the vertical synchronisation */
     qemu_irq irq;
     uint32_t regs[0x1000 / 4];
     uint32_t live[0x400 / 4];           /* DISPC registers latched by GOLCD */
@@ -33,9 +35,35 @@ static void dss_irq(Omap3Dss *s)
     qemu_set_irq(s->irq, !!(R(0x18) & R(0x1c)));
 }
 
+/* Time of one frame, from the pixel clock and the blanking; 1/60 s as long as these make no sense */
+static int64_t dss_period(Omap3Dss *s)
+{
+    uint32_t h = s->live[0x64 / 4], v = s->live[0x68 / 4], size = s->live[0x7c / 4], div = s->live[0x70 / 4];
+    uint64_t pixels = (uint64_t)((size & 0x7ff) + 1 + (h & 0xff) + 1 + extract32(h, 8, 12) + 1 + (h >> 20) + 1) *
+                      (extract32(size, 16, 11) + 1 + (v & 0xff) + 1 + extract32(v, 8, 12) + (v >> 20));
+    uint32_t clock = omap3_prcm_dss_clk(s->prcm) / MAX(extract32(div, 16, 8), 1) / MAX(div & 0xff, 1);
+    uint64_t ns = clock ? muldiv64(pixels, NANOSECONDS_PER_SECOND, clock) : 0;
+
+    return ns >= 2000000 && ns <= NANOSECONDS_PER_SECOND ? ns : NANOSECONDS_PER_SECOND / 60;
+}
+
+/* The line that the panel gets; it stands still in the blanking */
+static uint32_t dss_line(Omap3Dss *s)
+{
+    uint32_t v = s->live[0x68 / 4], lines = extract32(s->live[0x7c / 4], 16, 11) + 1;
+    uint32_t before = (v & 0xff) + 1 + (v >> 20), all = before + lines + extract32(v, 8, 12);
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->frame;
+    uint32_t at = MIN(muldiv64(MAX(t, 0), all, dss_period(s)), all - 1);
+
+    return !(R(0x40) & 1) ? 0x7ff : at < before ? lines - 1 : MIN(at - before, lines - 1);
+}
+
 static void dss_vsync(void *opaque)
 {
     Omap3Dss *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), period = dss_period(s);
+
+    s->frame = now - s->frame < 2 * period ? s->frame + period : now;       /* no drift; a late host skips frames */
     if (R(0x40) & 1) {
         R(0x18) |= 1 << 1;
         if (R(0x40) & (1 << 5)) {
@@ -44,7 +72,7 @@ static void dss_vsync(void *opaque)
         }
         dss_irq(s);
     }
-    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    timer_mod(s->vsync, s->frame + period);
 }
 
 static uint64_t dss_read(void *opaque, hwaddr a, unsigned size)
@@ -54,7 +82,7 @@ static uint64_t dss_read(void *opaque, hwaddr a, unsigned size)
     case 0x000: return 0x20;
     case 0x014: case 0x414: case 0x814: return 1;
     case 0x400: return 0x30;
-    case 0x45c: return R(0x7c) >> 17;            /* line status: middle of the panel */
+    case 0x45c: return dss_line(s);
     }
     return s->regs[a / 4];
 }
@@ -72,6 +100,12 @@ static void dss_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         }
         if (v & (1 << 6)) {                      /* no digital output: GODIGITAL completes */
             v &= ~(1 << 6);
+        }
+        if ((v & 1) && !(R(0x40) & 1)) {         /* enabled: the shadow registers take effect at once */
+            v &= ~(1 << 5);
+            memcpy(s->live, &R(0), sizeof(s->live));
+            s->frame = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod(s->vsync, s->frame + dss_period(s));
         }
         s->regs[a / 4] = v;
         break;
@@ -142,7 +176,7 @@ static uint32_t fetch(const uint8_t *line, int x, int f)
 
 static void draw_layer(Omap3Dss *s, uint32_t *fb, int w, int h, uint32_t base, uint32_t pos,
                        uint32_t size, uint32_t pic, int fmt, int32_t rowinc, int32_t pixinc,
-                       bool blend, uint32_t galpha)
+                       bool blend, bool premultiplied, uint32_t galpha)
 {
     int dw = (size & 0x7ff) + 1, dh = ((size >> 16) & 0x7ff) + 1;
     int sw = (pic & 0x7ff) + 1, sh = ((pic >> 16) & 0x7ff) + 1;
@@ -160,12 +194,15 @@ static void draw_layer(Omap3Dss *s, uint32_t *fb, int w, int h, uint32_t base, u
             uint32_t v = fetch(line, x * sw / dw, fmt);
             uint32_t *d = &fb[(y0 + y) * w + x0 + x];
             uint32_t al = blend ? (v >> 24) * galpha / 255 : 255;
+            uint32_t by = blend && premultiplied ? galpha : al;         /* TRM figure 7-82 */
             if (al == 255) {
                 *d = v & 0xffffff;
-            } else if (al) {
-                uint32_t rb = ((v & 0xff00ff) * al + (*d & 0xff00ff) * (255 - al)) >> 8;
-                uint32_t g = ((v & 0xff00) * al + (*d & 0xff00) * (255 - al)) >> 8;
-                *d = (rb & 0xff00ff) | (g & 0xff00);
+            } else if (by) {
+                uint32_t c = 0;
+                for (int i = 0; i < 24; i += 8) {
+                    c |= MIN(((v >> i & 255) * by + (*d >> i & 255) * (255 - al)) >> 8, 255) << i;
+                }
+                *d = c;
             }
         }
     }
@@ -194,18 +231,24 @@ static void dss_update(void *opaque)
         fb[i] = L(0x4c) & 0xffffff;
     }
     if (R(0x40) & 1) {
-        uint32_t at = L(0xa0);
         uint32_t ga = L(0x74);
-        if (at & 1) {
-            draw_layer(s, fb, w, h, L(0x80), L(0x88), L(0x8c), L(0x8c), (at >> 1) & 15,
-                       L(0xac), L(0xb0), blend, ga & 0xff ?: 255);
-        }
-        for (int i = 0; i < 2; i++) {
-            uint32_t o = 0xbc + 0x90 * i;
-            at = L(o + 0x10);
-            if (at & 1) {
-                draw_layer(s, fb, w, h, L(o), L(o + 8), L(o + 0xc), L(o + 0x28), (at >> 1) & 15,
-                           L(o + 0x1c), L(o + 0x20), blend && i, i ? (ga >> 16) & 0xff : 255);
+        /* Bottom to top. The alpha blender puts the graphics above the video pipelines, TRM 7.4.2.4.1 */
+        for (int i = 0; i < 3; i++) {
+            int layer = blend ? (i + 1) % 3 : i;            /* 0 graphics, 1 and 2 video */
+            uint32_t o = 0xbc + 0x90 * (layer - 1);
+            uint32_t at = layer ? L(o + 0x10) : L(0xa0);
+            int fmt = (at >> 1) & 15;
+            bool premultiplied = (at & (1 << 28)) && (fmt == 5 || fmt == 12 || fmt == 13);
+
+            if (!(at & 1)) {
+                continue;
+            }
+            if (!layer) {
+                draw_layer(s, fb, w, h, L(0x80), L(0x88), L(0x8c), L(0x8c), fmt, L(0xac), L(0xb0), blend,
+                           premultiplied, ga & 0xff);
+            } else {                                        /* video 1 knows no alpha */
+                draw_layer(s, fb, w, h, L(o), L(o + 8), L(o + 0xc), L(o + 0x28), fmt, L(o + 0x1c), L(o + 0x20),
+                           blend && layer == 2, premultiplied, (ga >> 16) & 0xff);
             }
         }
     }
@@ -222,15 +265,15 @@ static void dss_reset(DeviceState *dev)
     Omap3Dss *s = OMAP3_DSS(dev);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->live, 0, sizeof(s->live));
-    R(0x74) = 0x00ff00ff;
-    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    s->frame = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    timer_mod(s->vsync, s->frame + NANOSECONDS_PER_SECOND / 60);
 }
 
 static void dss_realize(DeviceState *dev, Error **errp)
 {
     Omap3Dss *s = OMAP3_DSS(dev);
-    if (!s->memory) {
-        error_setg(errp, "omap3-dss: the memory property is not set");
+    if (!s->memory || !s->prcm) {
+        error_setg(errp, "omap3-dss: the memory or the prcm property is not set");
         return;
     }
     address_space_init(&s->as, s->memory, "omap3-dss");
@@ -251,6 +294,7 @@ static void dss_init(Object *obj)
 
 static const Property dss_props[] = {
     DEFINE_PROP_LINK("memory", Omap3Dss, memory, TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_LINK("prcm", Omap3Dss, prcm, TYPE_DEVICE, DeviceState *),
 };
 
 static void dss_class_init(ObjectClass *oc, void *data)
@@ -258,6 +302,7 @@ static void dss_class_init(ObjectClass *oc, void *data)
     device_class_set_props(DEVICE_CLASS(oc), dss_props);
     DEVICE_CLASS(oc)->realize = dss_realize;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), dss_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 static const TypeInfo omap3_dss_types[] = {
@@ -266,4 +311,3 @@ static const TypeInfo omap3_dss_types[] = {
       .class_init = dss_class_init },
 };
 DEFINE_TYPES(omap3_dss_types)
-    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
