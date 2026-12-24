@@ -82,8 +82,8 @@ from half a second to 30 s, and start again from none after 10 good seconds. It
 never stops trying. Running out of memory is not a loss: textures are dropped and
 the command is done once more.
 
-What the process can still reach: the GPU as far as the kernel's driver lets it,
-CPU time, and reading libraries, driver settings, `/proc` and `/sys`. It has no
+What the process can still reach: the GPU, if it is to draw on one, as far as the
+kernel's driver lets it, CPU time, and reading libraries, driver settings, `/proc` and `/sys`. It has no
 network, starts nothing, writes no files, and has none of the guest's memory, disks
 or keys (Landlock and seccomp; without Landlock in the kernel a message says so). It
 dies with QEMU.
@@ -221,7 +221,9 @@ to bring:
    Vulkan 1.3 headers, a kernel with memfd and seccomp, at run time `libvulkan.so.1`
    and Mesa's lavapipe. `sgx-vulkan` has to be beside the program, or
    `SgxOptions.server` says where. `.compiler` stays NULL.
-7. **The device**: options that are all zero mean the CPU. `SGX_DEVICE_GPU` is for a
+7. **The device**: options that are all zero mean the CPU. Then no GPU's driver is
+   loaded, unless `VK_ICD_FILENAMES` or `VK_DRIVER_FILES` names one, and none can be
+   opened: only listing the devices would keep a GPU open while the VM runs. `SGX_DEVICE_GPU` is for a
    user who asks for it, on a card with nothing else to do, and a sandbox then has to
    let its nodes in, as `vp4r-vm` does.
 
