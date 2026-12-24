@@ -2,7 +2,7 @@
 
 Three 8.4-inch units with similar names and two different platforms. VP3 and VP4 are Harman's "CMC" board. VP4R is a later Panasonic unit with other hardware; earlier versions of this page called it "VPR4" and described it as the EU variant of the VP4, which the firmware contradicts.
 
-**Sources.** "Firmware" below means driver names, driver command lines, configuration files and start scripts of VP4 software 18.45.01 (North America) and VP4R software QR40.1 (USA). No board was opened. *Not verified* means that nothing reliable was found; *unverified* marks a value from early web research without a source.
+**Sources.** "Firmware" below means driver names, driver command lines, configuration files and start scripts of VP4 software 18.45.01 (North America) and VP4R software QR40.1 (USA; for the FM section also QR39.2, Europe). No board was opened. *Not verified* means that nothing reliable was found; *unverified* marks a value from early web research without a source.
 
 ## VP3 (RA3) — 8.4-inch, No Navigation
 
@@ -64,7 +64,7 @@ No VP3 was examined. The VP4 package is built for both models: its package list 
 
 ## VP4R — 8.4-inch, Panasonic, With Navigation
 
-Not a variant of the VP4: another manufacturer, SoC, QNX version and display. It is not an EU unit either. Update packages exist for the USA, Canada and Europe (see [VP4R firmware](../firmware/uconnect-vp4r-firmware.md)); the one examined is the USA build. The model years (2017-2022), the screen size and the navigation would fit the "Uconnect 4C NAV With 8.4 Display", sales codes UAQ, UCQ, UAV and UCV ([NHTSA MC-10198456](https://static.nhtsa.gov/odi/tsbs/2021/MC-10198456-9999.pdf)), of the [UC4 generation](uc4-uag-uas-uaq.md). This is a guess: no source linking the VP4R to that name or to a sales code was found.
+Not a variant of the VP4: another manufacturer, SoC, QNX version and display. It is not an EU unit either. Update packages exist for the USA, Canada and Europe (see [VP4R firmware](../firmware/uconnect-vp4r-firmware.md)); the hardware values below are from the USA build. The model years (2017-2022), the screen size and the navigation would fit the "Uconnect 4C NAV With 8.4 Display", sales codes UAQ, UCQ, UAV and UCV ([NHTSA MC-10198456](https://static.nhtsa.gov/odi/tsbs/2021/MC-10198456-9999.pdf)), of the [UC4 generation](uc4-uag-uas-uaq.md). This is a guess: no source linking the VP4R to that name or to a sales code was found.
 
 | Spec | Value | Source |
 |------|-------|--------|
@@ -78,7 +78,7 @@ Not a variant of the VP4: another manufacturer, SoC, QNX version and display. It
 | Storage | 32 GB eMMC plus 8 MB NOR | flash images |
 | RAM | 2 GB (value used by the emulator, not checked on a board) | — |
 | Display | 8.4-inch, **1024x768** | firmware: `graphics.conf`, touch configuration |
-| FM Tuner | Not verified | — |
+| FM Tuner | NXP SAF775x ("Dirana3"), two tuners and the audio DSP in one chip | firmware: `rs_radio`, `as_audio_service`; exact type not verified |
 | Bluetooth | Qualcomm ROME family (QCA6174 class) | firmware: `devc-seromap_hci-qcabt` and its chip table; exact part not verified |
 | WiFi | Qualcomm, same class | firmware: `devnp-qcwlan-j6`; bands and WiFi Direct on the real unit not verified |
 | Android Auto | Not verified | — |
@@ -161,7 +161,50 @@ AlfaOBD region change, as reported by users:
 
 ### VP4R
 
-The boot configuration holds an area code, and there are separate USA, Canada and Europe packages. How the area code affects FM is not verified. The former statement that this unit "is the only UC3-era unit with correct EU FM" had no source and is withdrawn.
+This section is about the VP4R with the USA build QR40.1 and the Europe build QR39.2. The Canada build was not examined.
+
+**How this was measured:** the unmodified firmware of both builds ran in an emulator, with an emulated tuner chip and invented stations. Each build ran with the USA and with Germany as the country of the car. **Nobody has tested any of this on a car or on a real radio.**
+
+#### One value chooses the region
+
+The VP4R has no factory market code that has to agree, as the VP4 has. It takes the **country code of the car** (2 is the USA, 7 is Germany; the meaning of 7 is taken from the VP4's table), stores it, and uses it from its next start. Both builds hold the same tables for all markets. So here, unlike on the VP4, the country code alone gives the European band and steps, also with the USA build:
+
+| | USA build, USA | USA build, Germany | Europe build, Germany | Europe build, USA |
+|---|---|---|---|---|
+| FM band | 87.75–107.9 MHz | 87.5–108.0 MHz | 87.5–108.0 MHz | 87.75–107.9 MHz |
+| FM manual step | 200 kHz | 100 kHz | 50 kHz | 50 kHz on the screen, 100 kHz at the tuner |
+| 98.4 MHz | cannot be tuned | received, station name shown | received, station name shown | received, station name shown |
+| AM | 530–1710 kHz, step 10 | 531–1611 kHz, step 9 | 531–1611 kHz, step 9 | 530–1710 kHz, step 10 |
+| De-emphasis (inferred, see below) | 75 µs | 50 µs | 50 µs | 75 µs |
+| Programme type names | US table (RBDS) | European table (RDS) | European table (RDS) | US table (RBDS) |
+| Sources offered | AM, FM, SiriusXM, HD Radio | FM, AM | FM, AM, DAB | AM, FM, SiriusXM, HD Radio |
+
+The **de-emphasis** was not heard or measured: the emulator has no sound. The software writes one setting of the tuner chip differently for North America, South America and Korea/Taiwan than for Europe, Japan, China and the rest, which fits the split between 75 and 50 µs. That setting follows the country code, not the build. That it is the de-emphasis is a conclusion from this pattern.
+
+#### What stays American in the USA build
+
+These are switched in read-only files of the firmware and do not follow the country code:
+
+- no 50 kHz steps
+- traffic announcements and TMC messages, the programme type alarm and RadioText Plus are off
+- service following and phase diversity (second antenna) are off
+- no stereo sign on the screen
+
+#### What does not work in the USA build with Germany as the country
+
+- **The station list** does not refresh: "Refresh" had not ended after 90 seconds, while the Europe build makes its list by itself. Seek follows the stored list, so stations stored elsewhere make it stop on empty channels.
+- **DAB** does not work. The DAB button does not come from the country code but from the car's equipment data; when that data claims DAB, the button appears and does nothing. The software is told that there is no DAB receiver, and a US unit probably has none.
+- **The language of the screen** can change. The radio normally takes the language from the car, which the emulator does not send. Another country selects another list of languages, and a language stored before can then come up as a different one. In the emulator this happened once, and deleting the stored screen settings ended it. What a real car does was not tested.
+
+The country was sent together with equipment data chosen for the test. For the USA build with Germany as the country, two variants of that data were compared, and only the DAB button differed. Band, steps and the other rows were not compared for every variant.
+
+Not covered by the test: the antenna and tuner circuit of a real unit, the sound, HD Radio and SiriusXM reception, the maps, and how the rest of the car reacts to another country code.
+
+This is a finding about the software in an emulator, **not a method for a car**.
+
+> **Warning.** The country code is part of the car's own configuration, and what else depends on it was not examined. Changing vehicle or immobiliser configuration can stop the car from starting, change safety functions, end the warranty or approval, and be illegal in some countries. This page describes no way to do it and does not recommend it.
+
+The former statement that this unit "is the only UC3-era unit with correct EU FM" had no source and is withdrawn.
 
 ## Firmware
 
