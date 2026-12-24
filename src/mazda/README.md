@@ -143,6 +143,15 @@ QEMU's fixed 100 MHz one installation stopped for good in an `umount`, waiting
 for the kernel's RCU; the next one with the patch went through. That the clock
 was wrong is measured, that it caused the stop is a conclusion.
 
+## Open fault
+
+One start of the European unit ended with a black screen (busy host, counted
+clock). The menu came, but 81 s after the start, in guest time, the firmware's
+service manager found that several of its programs had not answered its heartbeat
+since second 60, and ended them; at 124 s the user interface was gone. The guest's
+clock had not jumped. Why the answers were missing is not known, nor how often
+this happens.
+
 ## What is missing
 
 - Sound input (microphone), and the analog part of the codec: levels, mixers,
