@@ -9,7 +9,9 @@
 
 #include "hw/qdev-core.h"
 
+#define VP4R_USB_HOSTS 2
+
 /* Create both host controllers; their interrupts go into the GIC. */
-void vp4r_usb_init(DeviceState *gic);
+void vp4r_usb_init(DeviceState *gic, DeviceState *host[VP4R_USB_HOSTS]);
 
 #endif

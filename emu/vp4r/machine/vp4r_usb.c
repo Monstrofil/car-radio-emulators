@@ -23,7 +23,7 @@
 #include "vp4r_usb.h"
 
 /* As on the guest's io-usb-otg command line: irq= is the GIC interrupt ID. */
-static const struct { hwaddr base; int irq; } vp4r_xhci[] = {
+static const struct { hwaddr base; int irq; } vp4r_xhci[VP4R_USB_HOSTS] = {
     { 0x48890000, 108 },    /* USB1: usb-bus.0 */
     { 0x488d0000, 110 },    /* USB2: usb-bus.1 */
 };
@@ -77,10 +77,10 @@ static void compact_layout(MemoryRegion *xhci, hwaddr base)
     show_at(doorbell, base + OFF_DOORBELL);
 }
 
-void vp4r_usb_init(DeviceState *gic)
+void vp4r_usb_init(DeviceState *gic, DeviceState *host[VP4R_USB_HOSTS])
 {
-    for (int i = 0; i < ARRAY_SIZE(vp4r_xhci); i++) {
-        DeviceState *dev = qdev_new(TYPE_XHCI_SYSBUS);
+    for (int i = 0; i < VP4R_USB_HOSTS; i++) {
+        DeviceState *dev = host[i] = qdev_new(TYPE_XHCI_SYSBUS);
 
         qdev_prop_set_uint32(dev, "intrs", 1);
         qdev_prop_set_uint32(dev, "slots", 64);

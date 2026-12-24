@@ -328,7 +328,7 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
         soc->xbar = qdev_new(TYPE_DRA7_XBAR);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(soc->xbar), &error_fatal);
     }
-    vp4r_usb_init(soc->gic);
+    vp4r_usb_init(soc->gic, soc->usb);
     for (int i = 0; i < DRA7_UARTS; i++) {
         DeviceState *dev = qdev_new(TYPE_DRA7_UART);
 
