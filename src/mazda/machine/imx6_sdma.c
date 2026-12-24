@@ -317,6 +317,10 @@ static void sdma_start(Imx6SdmaState *s, uint32_t channels)
                           "at %u that is not modelled\n", c, pc);
             s->ram[c * CTX_WORDS + CTX_PC] = 0;
         }
+        if ((channels & s->regs[EVTOVR]) >> c & 1) {
+            qemu_log_mask(LOG_UNIMP, "sdma: channel %d started with EVTOVR: "
+                          "it still waits for its request line\n", c);
+        }
     }
 }
 

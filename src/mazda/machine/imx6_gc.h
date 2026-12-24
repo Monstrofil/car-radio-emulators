@@ -36,6 +36,7 @@ struct Imx6GcState {
     uint32_t *told;             /* the other bits that were logged */
     uint32_t *initial;          /* states after a reset */
     unsigned told_lines;
+    bool told_mmu;
     GHashTable *seen;           /* what gc_missing() has said */
     uint32_t pending;           /* events not yet acknowledged */
     bool running;               /* the front end executes commands */

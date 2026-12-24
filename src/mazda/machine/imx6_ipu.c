@@ -6,7 +6,9 @@
  * The timing generators (DI), the DC microcode and the DMFC are only stored.
  * A frame takes 1/60 s whatever their registers say. The image converter,
  * the rotator, the de-interlacer and the camera inputs are not there; when
- * one is switched on, the log says so.
+ * one is switched on, the log says so. It also does for two functions of the
+ * display processor: gamma, and colour conversion with its own coefficients.
+ * YUV planes are converted all the same, by the usual formula.
  *
  * Register offsets and bits: Freescale's GPL driver, drivers/mxc/ipu3.
  *
@@ -66,6 +68,8 @@ enum { DP_COM_CONF = 0, DP_WIND_CTRL = 1, DP_FG_POS = 2 };
 #define DP_GWSEL    0x2         /* the graphics plane: 1 foreground */
 #define DP_GWAM     0x4         /* alpha: 1 global, 0 from the pixels */
 #define DP_GWCKE    0x8         /* colour key */
+#define DP_CSC      0x300       /* colour conversion, of which planes */
+#define DP_GAMMA    0x3000
 
 /* interrupts, numbered through the 15 status registers */
 enum {
@@ -96,6 +100,7 @@ struct Imx6IpuState {
     uint32_t *regs;             /* the whole range, each block stored */
     Picture shown;              /* what imx6_ipu_render() has drawn last, */
     uint8_t *shown_raw;         /* and the bytes that it was made from */
+    uint32_t told;              /* bits of DP_COM_CONF that the log has named */
 };
 
 static uint32_t *block(Imx6IpuState *s, uint32_t offset)
@@ -554,6 +559,22 @@ static void cm_write(Imx6IpuState *s, unsigned r, uint32_t value)
     }
 }
 
+static void dp_check(Imx6IpuState *s, uint32_t conf)
+{
+    uint32_t bits = conf & (DP_CSC | DP_GAMMA) & ~s->told;
+
+    s->told |= bits;
+    if (bits & DP_CSC) {
+        qemu_log_mask(LOG_UNIMP, "ipu: colour conversion of the display "
+                      "processor, DP_COM_CONF 0x%08x: its coefficients are not "
+                      "used\n", conf);
+    }
+    if (bits & DP_GAMMA) {
+        qemu_log_mask(LOG_UNIMP, "ipu: gamma correction, DP_COM_CONF 0x%08x: "
+                      "not carried out\n", conf);
+    }
+}
+
 static void ipu_write(void *opaque, hwaddr offset, uint64_t value,
                       unsigned size)
 {
@@ -562,6 +583,9 @@ static void ipu_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset < IDMAC) {
         cm_write(s, offset / 4 % CM_REGS, value);
     } else {
+        if (offset == SRM + DP_COM_CONF * 4) {
+            dp_check(s, value);
+        }
         s->regs[offset / 4] = value;
     }
     update_irq(s);

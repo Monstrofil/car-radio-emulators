@@ -154,9 +154,8 @@ static void ssi_reset(Ssi *p)
     ssi_update(p);
 }
 
-static uint64_t ssi_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t ssi_word(Ssi *p, hwaddr offset)
 {
-    Ssi *p = opaque;
     unsigned r = offset / 4;
 
     switch (r) {
@@ -173,12 +172,27 @@ static uint64_t ssi_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t ssi_read(void *opaque, hwaddr offset, unsigned size)
+{
+    unsigned lane = offset % 4 * 8;
+
+    return extract32(ssi_word(opaque, offset - offset % 4), lane, size * 8);
+}
+
+/*
+ * A narrow write changes its own bytes only. To the bits that a one clears, and
+ * to a FIFO, the others are zero.
+ */
 static void ssi_write(void *opaque, hwaddr offset, uint64_t value,
                       unsigned size)
 {
     Ssi *p = opaque;
-    unsigned r = offset / 4;
+    unsigned r = offset / 4, lane = offset % 4 * 8;
 
+    value <<= lane;
+    if (size < 4 && r < SSI_REGS && r != STX0 && r != STX1 && r != SISR) {
+        value |= p->regs[r] & ~(((1u << size * 8) - 1) << lane);
+    }
     switch (r) {
     case STX0:
     case STX1:
@@ -216,7 +230,7 @@ static const MemoryRegionOps ssi_ops = {
     .read = ssi_read,
     .write = ssi_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 

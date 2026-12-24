@@ -130,7 +130,11 @@ static bool gc_is_memory(hwaddr phys, hwaddr len, bool write)
     return memory_access_is_direct(mr, write, ram_only) && size >= len;
 }
 
-/* MMU version 1: below 2 GiB base + address, above it one flat page table */
+/*
+ * MMU version 1: below 2 GiB base + address, above it one flat page table. The
+ * chip has a base and a table for each of its units; the driver gives all the
+ * same ones, and those of the front end serve for all here.
+ */
 static bool gc_translate(Imx6GcState *s, uint32_t addr, hwaddr *phys)
 {
     uint32_t entry;
@@ -762,6 +766,23 @@ static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static void gc_check_mmu(Imx6GcState *s)
+{
+    bool same = true;
+
+    for (unsigned r = MC_FE_PAGE_TABLE; r <= MC_RA_PAGE_TABLE; r++) {
+        same = same && s->hi[r] == s->hi[MC_FE_PAGE_TABLE];
+    }
+    for (unsigned r = MC_BASE_RA; r <= MC_BASE_PE; r++) {
+        same = same && s->hi[r] == s->hi[MC_BASE_FE];
+    }
+    if (!same && !s->told_mmu) {
+        s->told_mmu = true;
+        qemu_log_mask(LOG_UNIMP, "gc%x: not carried out: a memory base or page "
+                      "table that is not the front end's\n", s->model);
+    }
+}
+
 static void gc_io_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size)
 {
@@ -782,6 +803,7 @@ static void gc_io_write(void *opaque, hwaddr offset, uint64_t value,
     case FE_COMMAND_CONTROL:
         s->hi[r] = value;
         if (value & (1u << 16)) {
+            gc_check_mmu(s);
             gc_fe_start(s, s->hi[FE_COMMAND_ADDRESS], false);
         } else {
             gc_fe_halt(s);
