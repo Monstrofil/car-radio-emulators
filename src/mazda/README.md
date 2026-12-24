@@ -145,7 +145,9 @@ as a wrong or hostile driver would (descriptor rings that point to themselves,
 sizes at the end of their field, addresses that are not memory, resets in the
 middle of work) and demands that the emulator answers within 2 s, stays alive,
 does not grow without limit and does the right thing afterwards. `sound_works`
-and `gc_draw_works` check the good case.
+and `gc_draw_works` check the good case. `bch_corrects` compares the parity on
+the flash with a second implementation, written in the test from the definition
+of the code, and puts every number of wrong bits up to the limit into a page.
 
 ## Measured, and guessed
 
@@ -171,7 +173,8 @@ None was compared with a real unit.
 | Fuses | all 0, except a made-up calibration of the temperature sensor | the kernel's thermal driver reads it |
 | GPC, VPU, IPU, SDMA, GPMI, GPU | resets and power switches are done at once | drivers poll for the end |
 | CAAM | block versions: one engine of each kind; no ciphers: such a job ends with an error, and the kernel uses its own code | the driver reads the versions and tests itself |
-| NAND, eMMC | one of the two chip types that the boot loader accepts; an operation takes the typical time of its data sheet, there are no bit errors and no bad blocks; an erased eMMC reads as zeros | FlashFX formats what it finds |
+| NAND, eMMC | one of the two chip types that the boot loader accepts; an operation takes the typical time of its data sheet; the chip makes no bit errors and no bad blocks of its own; an erased eMMC reads as zeros | FlashFX formats what it finds |
+| NAND at a reset | the chip has its power-on state when the emulator starts. A warm reset does not reach it, as it has no reset pin: it keeps its feature settings until the software sends command 0xff | the power stays on in a warm reset. Whether the CMU cuts the power of the chip then is not known |
 | GPU | an engine is done with the end of its command. "Idle" is shown unless work goes on. Idle queue looked at every 20 us, later every 500 us | the driver waits for both |
 | IPU | 60 pictures per second, whatever the timing registers say | the display software waits for the interrupts |
 | Video decoder | time per command, number of picture buffers. Its firmware is loaded, not executed; the version that it would report is taken from the loaded code, at an instruction that sets it | the player asks |
@@ -196,19 +199,64 @@ textures. Log lines of one kind end after 64 (Bluetooth) or 200 (3D), the log
 file at 64 MiB, the sound file at 128 MiB. DMA reaches memory, and the
 SDMA the transmit registers of the three SSIs besides, never other registers.
 
+A page takes its time on the bus, 25 ns per byte of the layout, and on top what
+the host needs for a strong code (more than 208 bits of parity per chunk) and
+for correcting errors: 4 ns for each step of the search. The real unit is
+faster there.
+
 Snapshots and migration are refused, as the state of the devices is not saved.
+
+## A dump of a real chip
+
+`nand.img` has the order of a raw dump: each page 4096 bytes and then its 224
+spare bytes. Such a dump has bit errors, and the BCH unit corrects them as the
+i.MX6 does: up to the limit of the layout, with the number of corrected bits in
+the status of each chunk. The firmware uses chunks of 512 bytes with 16
+correctable bits, over GF(2^13). Its field polynomial and the order of the bits
+are those of Freescale's flashing tool (imx-kobs), and the results are the same
+as those of `lib/bch.c` in Linux. Not confirmed is the polynomial for
+GF(2^14), 0x4443; the firmware does not use that field. No dump of a real chip
+was at hand, so this has been tested with pages of the emulator only.
+
+A chunk counts as erased when it has no more zero bits than BCH_MODE allows.
+The firmware leaves that at 0. An erased chunk with a flipped bit is then an
+uncorrectable one, and its data go to memory as they are on the chip.
 
 ## What the log says about the picture
 
 The two GPU engines know which bits of their states they carry out. Any other
 bit that the guest sets is logged once ("have no effect here"), and a drawing
-that needs something missing is logged and left out ("not carried out"). In a
-tour through the menus, the settings and the FM radio the stock software caused
-no line of the second kind. Of the first there were ten, for eight states: two of
-the 2D engine (0x1234 bit 31 and 0x1324) and six of the 3D engine (0x0a80,
-0x0a84, 0x0a8c, 0x14a4, 0x1654, 0x2080). Their meaning is not in the public
-register lists, so whether they change the picture is not known. Not every page
-was opened, and no picture was compared with a real unit.
+that needs something missing is logged and left out ("not carried out"). There
+are two exceptions, which are logged with the same words but drawn: without
+dithering, when a 16 bit surface asks for it, and without the clip
+rectangle in a filter blit, about which the sources disagree. Transparency and
+raster operations other than a copy are left out in filter blits.
+
+In a tour through the menus, the settings and the FM radio the stock software
+caused no line "not carried out" of a GPU. Of the first kind there were ten, for
+eight states: two of the 2D engine (0x1234 bit 31 and 0x1324) and six of the 3D
+engine (0x0a80, 0x0a84, 0x0a8c, 0x14a4, 0x1654, 0x2080). Their meaning is not in
+the public register lists, so whether they change the picture is not known. Not
+every page was opened, and no picture was compared with a real unit.
+
+The GPUs have a memory base and a page table for each of their units. The driver
+gives all units the same ones; the model uses those of the front end for all, and
+says so in the log when another unit has a different one.
+
+The display processor of the IPU lays two planes over each other. Two of its
+functions are not modelled, and the log says so when the software switches
+them on, which the stock software does during the start:
+
+- Colour conversion of the video plane. YUV pictures are converted, but by the
+  usual formula for BT.601 and not with the coefficients that are loaded.
+- Gamma correction. It is still on at the home menu. If the table is read
+  as 16 straight pieces of 16 levels each (every constant in it is the one
+  before plus the slope, which fits), everything below level 80 becomes black
+  and everything from 240 on white. So the panel of a real unit probably gets a
+  picture with more contrast than the window shows.
+
+Of the SDMA, the override of request lines (EVTOVR) is only stored. The log says
+so when a channel other than 0 is started with it.
 
 ## Origin and licence
 
