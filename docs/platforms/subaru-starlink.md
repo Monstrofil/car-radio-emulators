@@ -6,7 +6,7 @@
 
 ### Gen 3.0 (Harman, 2017-2018)
 
-**Sources.** "Firmware" below means the update package Rel_A2.20.07.20 for the High unit, North America: boot files, driver names and command lines, configuration files. "Emulator" means that this unmodified software was installed by its own updater and started in an emulator. No board was opened. "Bulletin" is [Subaru service bulletin 15-211-17R](https://static.nhtsa.gov/odi/tsbs/2020/MC-10185086-0001.pdf) (revised 2020-12-18), which names Harman, the models and this software version.
+**Sources.** "Firmware" below means the update package Rel_A2.20.07.20 for the High unit, North America: boot files, driver names and command lines, configuration files. "Emulator" means that this unmodified software was installed by its own updater and started in an emulator. Only for preparing the blank storage before that was a start script of the boot image replaced; that image was not installed. No board was opened. "Bulletin" is [Subaru service bulletin 15-211-17R](https://static.nhtsa.gov/odi/tsbs/2020/MC-10185086-0001.pdf) (revised 2020-12-18), which names Harman, the models and this software version.
 
 | Spec | High (navigation) | Source |
 |------|-------------------|--------|
