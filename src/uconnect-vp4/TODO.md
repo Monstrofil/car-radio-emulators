@@ -98,7 +98,7 @@ side by side on a busy PC).
 
 ## Not started
 
-- Clicking in the SDL window is not confirmed by a test (VNC and `cmc-vm touch` are).
+- The window in the sandbox was tried on an X server (picture, mouse), not on WSLg or Wayland. PulseAudio in the sandbox: not tried.
 - Vehicle data: CAN on V850 channel 6, buttons, climate, the rest of the vehicle configuration in FRAM.
 - HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
 - 3D graphics (OpenGL ES), needed for maps. The 2D part is a replacement too: a model of the SGX530 would execute the
