@@ -63,5 +63,5 @@ docs/
 | Stellantis UC UBL | Not verified | 8.4" 800x480 | Yes | Unverified | no |
 | Stellantis UC UBN | Not verified | 10.1" 1920x1200 | Yes | Unverified | no |
 | Stellantis UC UBQ | Not verified | 12" 1920x1200 | Yes | Unverified | no |
-| Subaru Starlink Gen3 | i.MX6 | 6.5-8" 800x480 | No | Closed system | no |
+| Subaru Starlink Gen 3.0 High | TI DRA74x | 8" 800x480 | No | Market comes from the car, see [FM](platforms/subaru-starlink.md#fm-region) | no |
 | Subaru Starlink Gen4 | SA8155P | 11.6" 1920x1080 | Yes | Closed system | no |
