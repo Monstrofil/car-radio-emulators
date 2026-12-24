@@ -75,11 +75,16 @@ CAN bus the tuner application does nothing. Measured on the tuners' SPI bus:
 | FM scan | 87.7 to 107.9 MHz, 200 kHz steps | 87.5 to 108.0 MHz, 100 kHz steps |
 | AM scan | from 530 kHz, 10 kHz steps | from 522 kHz, 9 kHz steps |
 | Chip property 2400, `DemodDeemphasis` | 0 | 1 |
-| Chip property 2600, `HdChannelFilter` | 1 | 0 |
+| Chip property 2600, probably `HdChannelFilter` | 1 | 0 |
 | Radio page | HD Radio, Scan | AF, TA, Station List, Autostore |
 
+A frequency typed on the unit's keypad (98.0, Europe) and the AM button reach the
+main tuner.
+
 Band and step are in `sys1/etc/tuner/tuner.json`, the chip's settings in
-`dev-tuner-amfm_<vehicle>_settings.xml`. That 0 is 75 us and 1 is 50 us follows
+`dev-tuner-amfm_<vehicle>_settings.xml`. The names of the two properties come from
+comparing the values: de-emphasis is the only FM setting that goes from 0 to 1, but
+three go from 1 to 0. That 0 is 75 us and 1 is 50 us follows
 from the regions that use them; no file says it. If the cluster sends market 0,
 the unit takes the name in `/fs/data/dest` instead (read in the firmware, not
 tried).
@@ -108,6 +113,6 @@ tried).
 | EDMA interrupt 49 for McSPI1 | G, works |
 | Touch panel: 1024 columns, 780 rows (640 with `/fs/data/flags/touch_h640`) | F |
 
-Not modelled: the camera's video decoder (I2C 0x45), Wi-Fi and Bluetooth, the
-satellite radio, the processors of the DSP and IPU. The unit logs their absence and
-goes on. The phase diversity tuner stays off: `tuner.json` says so.
+Not modelled: the camera's video decoder (I2C 0x45), Wi-Fi (BCM4339 on SDIO, by its
+firmware file) and Bluetooth, the satellite radio, the processors of the DSP and
+IPU. The unit goes on without them. The phase diversity tuner stays off: `tuner.json` says so.
