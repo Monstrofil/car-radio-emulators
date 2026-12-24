@@ -37,7 +37,7 @@
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -eu
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-QEMU=${QEMU:-${MAZDA_BUILD:-/srv/mazda-build}/base/build/qemu-system-arm}
+QEMU=${QEMU:-${MAZDA_BUILD:-${XDG_CACHE_HOME:-$HOME/.cache}/mazda-cmu}/base/build/qemu-system-arm}
 snapshot=on
 time=(-icount shift=0)
 display=sdl

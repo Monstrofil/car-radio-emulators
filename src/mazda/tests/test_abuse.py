@@ -2372,7 +2372,8 @@ def fuzz_round(vm, rnd):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    build = os.environ.get('MAZDA_BUILD', '/srv/mazda-build')
+    build = os.environ.get('MAZDA_BUILD') or os.path.join(
+        os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'mazda-cmu')
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--qemu', default=build + '/base/build/qemu-system-arm')
     p.add_argument('--work', default=build + '/tmp')

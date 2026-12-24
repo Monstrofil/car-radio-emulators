@@ -17,7 +17,7 @@ kernel of our own, a replaced init and fake graphics libraries. It is gone.
     ./run.sh STORAGE_DIR                          # window with the panel
 
 `build_qemu.sh` builds outside of the repository, in `$MAZDA_BUILD` (default
-`/srv/mazda-build`), and prints the path of the emulator. `PACKAGE_DIR` is the
+`~/.cache/mazda-cmu`), and prints the path of the emulator. `PACKAGE_DIR` is the
 unpacked update package. `run.sh --help` lists the options. Changes to the
 flash chips are dropped at exit unless `--persist` is given. No network port
 is opened, and the guest has no network: the Ethernet controller is there, but
