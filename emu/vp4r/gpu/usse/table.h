@@ -4,7 +4,9 @@
  *
  * The bit strings are those of Vita3K (vita3k/shader/src/
  * usse_translator_entry.cpp, for the SGX543), except EMIT, which is from
- * captures of the SGX544 driver, as is WDF, whose name only is from Vita3K. '?'
+ * captures of the SGX544 driver, as is WDF, whose name only is from Vita3K, and
+ * x in the tests: Vita3K has it as reserved, a program of the navigation sets it,
+ * and in the formats around it is "nosched" there. '?'
  * marks bits whose meaning is not known but that are seen set: the decoder
  * reports them.
  *
@@ -22,8 +24,8 @@ X(VDUAL,   "0010cgsskdtpuuuunaaalriiiiwwwwmmffeebbbbbbbooohhjqvvxxyyyzzzzzzz") \
 X(VCOMP,   "00110pppsddyenr-aaaaobbccmmff-ttkk--ggggggg-------hhhhhhh---wwww") \
 X(VMOV,    "00111pppstrydecbmmaanoooiwwwwkllffgghhhhjjjjjjqqqqqquuuuuuvvvvvv") \
 X(VPCK,    "01000pppsnuydercaaaaffftttmmmmbbkkllgggggggoohiijjqqqqqqvwwwwwwx") \
-X(VTST,    "01001ppps-oydrceavttiizzmhhhnnbbkkffgggggggwlluuuujjjjjjjqqqqqqq") \
-X(VTSTMSK, "01111ppps-oydtrcevuuiizzm-aa--bbnnkkfffffffwllgggghhhhhhhjjjjjjj") \
+X(VTST,    "01001pppsxoydrceavttiizzmhhhnnbbkkffgggggggwlluuuujjjjjjjqqqqqqq") \
+X(VTSTMSK, "01111pppsxoydtrcevuuiizzm-aa--bbnnkkfffffffwllgggghhhhhhhjjjjjjj") \
 X(VBW,     "01ooopppsnrydecxaaaaittttthhbwkkffggjjjjjjjlllllllmmmmmmmqqqqqqq") \
 X(SOP2,    "10000ppcsnaaderbmooofllggghhhittkkjjqqqqqqquvvwwxyzzzzzzzAAAAAAA") \
 X(SOP2M,   "10010ppmsnccderbowwwwaalllfff-ttkkgguuuuuuu-------hhhhhhhiiiiiii") \
@@ -54,8 +56,8 @@ X(LDST,    "111oopppsnmycrbakkkkddeetgffihjlqquuvvvvvvvwwwwwwwxxxxxxxzzzzzzz")
 #define USSE_IGNORED(X) \
 X(VMAD2, "sn", "y") X(V32NMAD, "sn", "y") X(V16NMAD, "sn", "y") \
 X(VMAD, "sn", "") X(VDP, "sn", "l") X(VDUAL, "k", "") X(VCOMP, "so", "y") \
-X(VMOV, "sn", "y") X(VPCK, "sn", "uy") X(VTST, "s", "oy") \
-X(VTSTMSK, "s", "oy") X(VBW, "sn", "ry") X(SOP2, "sn", "") \
+X(VMOV, "sn", "y") X(VPCK, "sn", "uy") X(VTST, "sx", "oy") \
+X(VTSTMSK, "sx", "oy") X(VBW, "sn", "ry") X(SOP2, "sn", "") \
 X(SOP2M, "sn", "") X(SOP3, "sn", "") X(I8MAD, "sn", "") X(I16MAD, "sn", "") \
 X(I32MAD, "n", "") X(I32MAD2, "n", "") X(SMP, "sn", "yh") X(PHAS, "", "") \
 X(NOP, "n", "") X(BR, "n", "swy") X(SMLSI, "n", "tps") X(SMBO, "n", "") \

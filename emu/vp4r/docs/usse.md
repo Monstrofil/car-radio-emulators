@@ -143,7 +143,10 @@ values: no conversion that Vulkan has gives the same bits on every GPU.
 
 Bits that are set but have no effect here are listed in `UsseReflection.notes`, but
 for "skipinv" and "nosched", which nearly every program has. In the captures these
-are bit 53 of VPCK and of VBW (Vita3K: unknown, and "repeat_sel"). The bits of EMIT
+are bit 53 of VPCK and of VBW (Vita3K: unknown, and "repeat_sel"). Bit 54 of VTST
+and VTSTMSK, which Vita3K has as reserved, is taken as "nosched": it is that in most
+other formats, and a program of the navigation sets it in VTSTMSK, beside others that
+have it set. The bits of EMIT
 that are not known are not set in the vertex programs.
 
 An index register that points beyond the secondary attributes reads the last one, in
