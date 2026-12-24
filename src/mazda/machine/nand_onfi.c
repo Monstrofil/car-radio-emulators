@@ -247,6 +247,7 @@ void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
     case 0xff:
         s->status = STATUS_READY;
         s->out = OUT_STATUS;
+        s->cache_read = false;
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "nand: unimplemented command 0x%02x\n", cmd);
@@ -341,7 +342,10 @@ static void nand_onfi_reset(DeviceState *dev)
     s->status = STATUS_READY;
     s->out = OUT_NONE;
     s->cmd = 0xff;
-    s->naddr = 0;
+    s->naddr = s->column = s->row = 0;
+    s->cache_read = false;
+    s->table_len = s->table_pos = 0;
+    memset(s->page, 0xff, sizeof(s->page));
     memset(s->features, 0, sizeof(s->features));
 }
 

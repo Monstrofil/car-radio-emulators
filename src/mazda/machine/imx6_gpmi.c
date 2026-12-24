@@ -15,6 +15,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -23,6 +24,7 @@
 #include "bch_ecc.h"
 #include "nand_onfi.h"
 #include "imx6_gpmi.h"
+#include "dma_ram.h"
 
 #define SFTRST  0x80000000u
 #define CLKGATE 0x40000000u
@@ -36,6 +38,8 @@ enum {
     APBH_VERSION = REG(0x800),
 };
 #define APBH_CHANNELS 16
+#define TURN_COMMANDS   64      /* of a chain, before the main loop's turn */
+#define TURN_NS         100000
 #define CH_CURCMDAR 0
 #define CH_NXTCMDAR 1
 #define CH_CMD      2
@@ -70,6 +74,8 @@ struct Imx6GpmiState {
     uint32_t gpmi[REG(0x130)];
     uint32_t bch[REG(0x170)];
     uint32_t pending, filled;           /* transfer under way */
+    QEMUTimer *more;                    /* a long chain goes on */
+    uint32_t chains;                    /* on which channels */
     uint8_t buf[0x10000];
 };
 
@@ -188,11 +194,9 @@ static void bch_page(Imx6GpmiState *s, bool encode)
         }
         if (encode) {
             if (meta) {
-                dma_memory_read(&address_space_memory, aux, msg, meta,
-                                MEMTXATTRS_UNSPECIFIED);
+                ram_read(aux, msg, meta);
             }
-            dma_memory_read(&address_space_memory, payload + done, msg + meta,
-                            size, MEMTXATTRS_UNSPECIFIED);
+            ram_read(payload + done, msg + meta, size);
             copy_bits(raw, bit, msg, 0, len * 8);
             if (code) {
                 bch_encode(code, msg, len, parity);
@@ -228,17 +232,13 @@ static void bch_page(Imx6GpmiState *s, bool encode)
                 }
             }
             if (meta) {
-                dma_memory_write(&address_space_memory, aux, msg, meta,
-                                 MEMTXATTRS_UNSPECIFIED);
+                ram_write(aux, msg, meta);
             }
             if (mask == 0x1ff) {
-                dma_memory_write(&address_space_memory, payload + done,
-                                 msg + meta, size, MEMTXATTRS_UNSPECIFIED);
+                ram_write(payload + done, msg + meta, size);
             }
             /* one status byte per chunk, after the metadata, word aligned */
-            dma_memory_write(&address_space_memory,
-                             aux + ROUND_UP(l.meta, 4) + i, &status, 1,
-                             MEMTXATTRS_UNSPECIFIED);
+            ram_write(aux + ROUND_UP(l.meta, 4) + i, &status, 1);
             if (status == 0xfe) {
                 s->bch[BCH_STATUS0] |= 1u << 2;
             }
@@ -252,7 +252,6 @@ static void bch_page(Imx6GpmiState *s, bool encode)
     s->bch[BCH_CTRL] |= 1;              /* COMPLETE_IRQ */
 }
 
-/* Run the command in GPMI_CTRL0; bufaddr is the buffer of the DMA command */
 /* All bytes of a write are there: hand them to the chip. */
 static void gpmi_send(Imx6GpmiState *s)
 {
@@ -282,7 +281,7 @@ static void gpmi_run(Imx6GpmiState *s)
     unsigned mode = ctrl0 >> 24 & 3, line = ctrl0 >> 17 & 3;
 
     s->gpmi[GPMI_CTRL0] &= ~(1u << 29);
-    s->filled = 0;
+    s->filled = s->pending = 0;
     if ((ctrl0 >> 20 & 7) != 0) {
         qemu_log_mask(LOG_UNIMP, "gpmi: chip select %u has no chip\n",
                       ctrl0 >> 20 & 7);
@@ -324,11 +323,9 @@ static void gpmi_dma(Imx6GpmiState *s, uint32_t addr, uint32_t len,
     s->pending -= len;
     if (to_memory) {
         nand_onfi_read(s->nand, s->buf, len);
-        dma_memory_write(&address_space_memory, addr, s->buf, len,
-                         MEMTXATTRS_UNSPECIFIED);
+        ram_write(addr, s->buf, len);
     } else {
-        dma_memory_read(&address_space_memory, addr, s->buf + s->filled, len,
-                        MEMTXATTRS_UNSPECIFIED);
+        ram_read(addr, s->buf + s->filled, len);
         s->filled += len;
         if (!s->pending) {
             gpmi_send(s);
@@ -349,22 +346,24 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
         s->apbh[APBH_CHANNEL] & (1u << n)) {
         return;
     }
-    while (ch[CH_SEMA] >> 16 & 0xff) {
+    for (int turn = 0; ch[CH_SEMA] >> 16 & 0xff; turn++) {
         uint32_t ccw[3], cmd, pio;
 
+        if (turn == TURN_COMMANDS) {    /* a chain may be a ring */
+            s->chains |= 1u << n;
+            timer_mod(s->more, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TURN_NS);
+            break;
+        }
         ch[CH_CURCMDAR] = ch[CH_NXTCMDAR];
         if (!ch[CH_CURCMDAR]) {
             break;
         }
-        dma_memory_read(&address_space_memory, ch[CH_CURCMDAR], ccw,
-                        sizeof(ccw), MEMTXATTRS_UNSPECIFIED);
+        ram_read(ch[CH_CURCMDAR], ccw, sizeof(ccw));
         ch[CH_NXTCMDAR] = le32_to_cpu(ccw[0]);
         ch[CH_CMD] = cmd = le32_to_cpu(ccw[1]);
         ch[CH_BAR] = le32_to_cpu(ccw[2]);
         for (unsigned i = 0; i < (cmd >> 12 & 0xf); i++) {
-            dma_memory_read(&address_space_memory,
-                            ch[CH_CURCMDAR] + 12 + i * 4, &pio, 4,
-                            MEMTXATTRS_UNSPECIFIED);
+            ram_read(ch[CH_CURCMDAR] + 12 + i * 4, &pio, 4);
             if (i <= GPMI_AUXILIARY) {
                 s->gpmi[i] = le32_to_cpu(pio);
             } else {
@@ -392,6 +391,19 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
     update_irq(s);
 }
 
+static void apbh_more(void *opaque)
+{
+    Imx6GpmiState *s = opaque;
+    uint32_t chains = s->chains;
+
+    s->chains = 0;
+    for (unsigned n = 0; n < APBH_CHANNELS; n++) {
+        if (chains & (1u << n)) {
+            apbh_run(s, n);
+        }
+    }
+}
+
 static uint64_t apbh_read(void *opaque, hwaddr offset, unsigned size)
 {
     Imx6GpmiState *s = opaque;
@@ -413,6 +425,8 @@ static void apbh_reset(Imx6GpmiState *s)
 {
     memset(s->apbh, 0, sizeof(s->apbh));
     memset(s->chan, 0, sizeof(s->chan));
+    s->chains = 0;
+    timer_del(s->more);
     s->apbh[APBH_CTRL0] = 0xe0000000;
     s->apbh[APBH_VERSION] = 0x03010000;
 }
@@ -464,6 +478,7 @@ static void apbh_write(void *opaque, hwaddr offset, uint64_t value,
 static void gpmi_reset(Imx6GpmiState *s)
 {
     memset(s->gpmi, 0, sizeof(s->gpmi));
+    s->pending = s->filled = 0;
     s->gpmi[GPMI_CTRL0] = SFTRST | CLKGATE;
     s->gpmi[GPMI_CTRL1] = 4;
     s->gpmi[GPMI_TIMING0] = 0x00010203;
@@ -572,6 +587,7 @@ static void imx6_gpmi_reset(DeviceState *dev)
     apbh_reset(s);
     gpmi_reset(s);
     bch_reset(s);
+    update_irq(s);
 }
 
 static void imx6_gpmi_realize(DeviceState *dev, Error **errp)
@@ -592,6 +608,7 @@ static void imx6_gpmi_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->apbh_irq);
     sysbus_init_irq(sbd, &s->gpmi_irq);
     sysbus_init_irq(sbd, &s->bch_irq);
+    s->more = timer_new_ns(QEMU_CLOCK_VIRTUAL, apbh_more, s);
 }
 
 static const Property imx6_gpmi_props[] = {

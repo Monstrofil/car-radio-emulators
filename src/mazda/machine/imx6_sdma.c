@@ -12,10 +12,10 @@
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
-#include "exec/cpu-common.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "qom/object.h"
+#include "dma_ram.h"
 
 #define TYPE_IMX6_SDMA "imx6-sdma"
 OBJECT_DECLARE_SIMPLE_TYPE(Imx6SdmaState, IMX6_SDMA)
@@ -58,11 +58,11 @@ static void sdma_channel0(Imx6SdmaState *s)
 {
     uint32_t ccb[2], bd[3];
 
-    cpu_physical_memory_read(s->regs[C0PTR], ccb, sizeof(ccb));
+    ram_read(s->regs[C0PTR], ccb, sizeof(ccb));
     hwaddr at = le32_to_cpu(ccb[0]) ?: le32_to_cpu(ccb[1]);
 
     for (int n = 0; n < 256; n++) {
-        cpu_physical_memory_read(at, bd, sizeof(bd));
+        ram_read(at, bd, sizeof(bd));
         uint32_t mode = le32_to_cpu(bd[0]);
         uint32_t buf = le32_to_cpu(bd[1]), ext = le32_to_cpu(bd[2]);
         uint32_t count = mode & 0xffff, status = extract32(mode, 16, 8);
@@ -91,13 +91,13 @@ static void sdma_channel0(Imx6SdmaState *s)
             qemu_log_mask(LOG_UNIMP, "sdma: boot command 0x%02x address "
                           "0x%04x count %u\n", command, ext, count);
         } else if (command & (C0_SETPM | C0_SETDM)) {
-            cpu_physical_memory_read(buf, &s->ram[word - 0x800], bytes);
+            ram_read(buf, &s->ram[word - 0x800], bytes);
         } else {
-            cpu_physical_memory_write(buf, &s->ram[word - 0x800], bytes);
+            ram_write(buf, &s->ram[word - 0x800], bytes);
         }
         mode &= ~(BD_DONE << 16);
         bd[0] = cpu_to_le32(mode);
-        cpu_physical_memory_write(at, bd, 4);
+        ram_write(at, bd, 4);
         if (status & BD_WRAP) {
             break;
         }
@@ -105,6 +105,16 @@ static void sdma_channel0(Imx6SdmaState *s)
     }
     s->regs[INTR] |= 1;
     s->regs[STATSTOP] &= ~1u;
+    sdma_update_irq(s);
+}
+
+static void sdma_reset(DeviceState *dev)
+{
+    Imx6SdmaState *s = IMX6_SDMA(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    s->regs[CONFIG] = 3;
+    s->regs[CHN0ADDR] = 0x50;
     sdma_update_irq(s);
 }
 
@@ -156,7 +166,9 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     case RESET_:
-        s->regs[r] = 0;                 /* a reset is over at once */
+        if (value & 1) {                /* over at once; the RAM stays */
+            sdma_reset(DEVICE(s));
+        }
         break;
     case C0PTR:
     case EVTOVR ... HOSTOVR:
@@ -179,15 +191,6 @@ static const MemoryRegionOps sdma_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
-
-static void sdma_reset(DeviceState *dev)
-{
-    Imx6SdmaState *s = IMX6_SDMA(dev);
-
-    memset(s->regs, 0, sizeof(s->regs));
-    s->regs[CONFIG] = 3;
-    s->regs[CHN0ADDR] = 0x50;
-}
 
 static void sdma_init(Object *obj)
 {

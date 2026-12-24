@@ -23,10 +23,10 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "exec/cpu-common.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "qom/object.h"
+#include "dma_ram.h"
 #include <vpx/vpx_decoder.h>
 #include <vpx/vp8dx.h>
 
@@ -71,6 +71,9 @@ enum { CODEC_VPX = 7, AUX_VP8 = 2 };
 enum { INT_BIT_BUF_EMPTY = 14 };
 enum { STREAM_END = 1 << 2 };
 
+/* The decoder is made for 1080p; a compressed picture is never that long */
+enum { MAX_W = 1920, MAX_H = 1088, MAX_PICTURE = 4 << 20 };
+
 typedef struct VpuInstance {
     bool open;
     vpx_codec_ctx_t codec;
@@ -107,8 +110,8 @@ static void stream_peek(Imx6VpuState *s, VpuInstance *v, uint32_t skip,
     uint32_t at = (REG(s, RD_PTR) - v->start + skip) % v->size;
     uint32_t first = MIN(n, v->size - at);
 
-    cpu_physical_memory_read(v->start + at, to, first);
-    cpu_physical_memory_read(v->start, to + first, n - first);
+    ram_read(v->start + at, to, first);
+    ram_read(v->start, to + first, n - first);
 }
 
 static void stream_skip(Imx6VpuState *s, VpuInstance *v, uint32_t n)
@@ -122,7 +125,7 @@ static void store_plane(uint32_t to, uint32_t stride, const uint8_t *from,
                         int from_stride, unsigned width, unsigned height)
 {
     for (unsigned y = 0; y < height; y++) {
-        cpu_physical_memory_write(to + y * stride, from + y * from_stride,
+        ram_write(to + y * stride, from + y * from_stride,
                                   width);
     }
 }
@@ -144,7 +147,7 @@ static void store_picture(Imx6VpuState *s, const vpx_image_t *img, uint32_t y,
                 line[x * 2] = u[x];
                 line[x * 2 + 1] = v[x];
             }
-            cpu_physical_memory_write(cb + i * stride, line, cw * 2);
+            ram_write(cb + i * stride, line, cw * 2);
         }
     } else {
         store_plane(cb, stride / 2, img->planes[1], img->stride[1], cw, ch);
@@ -174,6 +177,7 @@ static bool picture(Imx6VpuState *s, VpuInstance *v)
     g_autofree uint8_t *data = NULL;
     uint8_t head[12];
     vpx_codec_iter_t iter = NULL;
+    vpx_codec_stream_info_t info = { };
     vpx_image_t *img;
     int n;
 
@@ -183,6 +187,10 @@ static bool picture(Imx6VpuState *s, VpuInstance *v)
     if (level >= sizeof(head)) {
         stream_peek(s, v, 0, head, sizeof(head));
         len = ldl_le_p(head);
+    }
+    if (level >= sizeof(head) && len > MAX_PICTURE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "vpu: picture of %u bytes\n", len);
+        return true;
     }
     if (level < sizeof(head) || len > level - sizeof(head)) {
         REG(s, PIC_SUCCESS) = end;      /* with no picture: end of the film */
@@ -196,6 +204,13 @@ static bool picture(Imx6VpuState *s, VpuInstance *v)
     data = g_malloc(len);
     stream_peek(s, v, sizeof(head), data, len);
     stream_skip(s, v, sizeof(head) + len);
+    info.sz = sizeof(info);
+    if (vpx_codec_peek_stream_info(vpx_codec_vp8_dx(), data, len, &info) ==
+        VPX_CODEC_OK && info.is_kf && (info.w > MAX_W || info.h > MAX_H)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "vpu: picture of %ux%u\n", info.w,
+                      info.h);
+        return true;
+    }
     if (vpx_codec_decode(&v->codec, data, len, NULL, 0) != VPX_CODEC_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "vpu: picture %u: %s\n", v->count,
                       vpx_codec_error(&v->codec));
@@ -283,7 +298,7 @@ static void set_frames(Imx6VpuState *s, VpuInstance *v)
         qemu_log_mask(LOG_UNIMP, "vpu: tiled frame buffers, mode 0x%x\n",
                       REG(s, FRAME_MEM_CTRL));
     }
-    cpu_physical_memory_read(REG(s, PARA_BUF), t, sizeof(t) & ~7);
+    ram_read(REG(s, PARA_BUF), t, sizeof(t) & ~7);
     for (unsigned i = 0; i < v->frames; i++) {
         /* the table is in 64 bit words, high half first */
         v->y[i] = le32_to_cpu(t[(i * 3) ^ 1]);
@@ -424,6 +439,8 @@ static void vpu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
         timer_del(&s->done);
         s->waiting = false;
         REG(s, BUSY) = 0;
+        REG(s, INT_STATUS) = REG(s, INT_REASON) = 0;
+        qemu_irq_lower(s->irq);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "vpu: write 0x%04x = 0x%08x\n",
@@ -443,6 +460,7 @@ static void vpu_reset(DeviceState *dev)
     Imx6VpuState *s = IMX6_VPU(dev);
 
     timer_del(&s->done);
+    qemu_irq_lower(s->irq);
     memset(s->regs, 0, sizeof(s->regs));
     s->running = s->waiting = false;
     for (unsigned i = 0; i < INSTANCES; i++) {

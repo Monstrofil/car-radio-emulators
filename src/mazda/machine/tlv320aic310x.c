@@ -98,7 +98,11 @@ static uint8_t aic310x_recv(I2CSlave *i2c)
 
 static void aic310x_reset(DeviceState *dev)
 {
-    aic310x_reset_registers(TLV320AIC310X(dev));
+    Aic310xState *s = TLV320AIC310X(dev);
+
+    aic310x_reset_registers(s);
+    s->address = 0;
+    s->addressed = false;
 }
 
 static void aic310x_class_init(ObjectClass *klass, void *data)

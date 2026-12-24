@@ -15,10 +15,11 @@
 #include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
-#include "exec/cpu-common.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "qom/object.h"
+#include "dma_ram.h"
 
 #define TYPE_IMX6_CAAM "imx6-caam"
 OBJECT_DECLARE_SIMPLE_TYPE(Imx6CaamState, IMX6_CAAM)
@@ -34,6 +35,8 @@ enum {      /* of a job ring page */
 
 typedef struct CaamRing {
     uint32_t regs[RING_REGS];
+    uint32_t waiting;                   /* jobs added and not yet taken */
+    QEMUTimer *more;
     qemu_irq irq;
 } CaamRing;
 
@@ -45,6 +48,14 @@ struct Imx6CaamState {
     CaamRing ring[RINGS];
 };
 
+#define RING_SIZE_MASK  0x3ff           /* the size registers have 10 bits */
+#define MCR_RESETS      0x90000000      /* SWRST, DMA_RST: clear themselves */
+
+/* what is done before the main loop gets a turn, and the break after it */
+#define TURN_JOBS       16
+#define TURN_BYTES      (1 << 20)
+#define TURN_NS         100000
+
 #define STATUS_DECO_INVALID_COMMAND 0x40000004
 
 /* ---- descriptors ---- */
@@ -54,11 +65,12 @@ typedef struct CaamJob {
     unsigned len;
     uint32_t seq_out, seq_out_len;
     bool rng;                           /* class 1 operation is the RNG */
+    uint32_t *bytes;                    /* counts what has been written */
 } CaamJob;
 
 static void read_words(uint32_t addr, uint32_t *w, unsigned n)
 {
-    cpu_physical_memory_read(addr, w, n * 4);
+    ram_read(addr, w, n * 4);
     for (unsigned i = 0; i < n; i++) {
         w[i] = le32_to_cpu(w[i]);
     }
@@ -78,7 +90,7 @@ static void store_random(uint32_t addr, uint32_t len)
         uint32_t n = MIN(len, sizeof(buf));
 
         qemu_guest_getrandom_nofail(buf, n);
-        cpu_physical_memory_write(addr, buf, n);
+        ram_write(addr, buf, n);
         addr += n;
         len -= n;
     }
@@ -110,6 +122,7 @@ static uint32_t run_commands(CaamJob *job, const uint32_t *d, unsigned i,
                 return unsupported(cmd, at);
             }
             store_random(job->seq_out, n);
+            *job->bytes += n;
             job->seq_out += n;
             job->seq_out_len -= n;
             break;
@@ -128,6 +141,9 @@ static uint32_t run_commands(CaamJob *job, const uint32_t *d, unsigned i,
             if (cmd & 0x01e00000) {
                 return unsupported(cmd, at);
             }
+            if (i == len) {
+                return unsupported(cmd, at);    /* the address is missing */
+            }
             job->seq_out = d[i++];
             job->seq_out_len = cmd & 0xffff;
             break;
@@ -138,9 +154,9 @@ static uint32_t run_commands(CaamJob *job, const uint32_t *d, unsigned i,
     return 0;
 }
 
-static uint32_t run_job(uint32_t addr)
+static uint32_t run_job(uint32_t addr, uint32_t *bytes)
 {
-    CaamJob job = { 0 };
+    CaamJob job = { .bytes = bytes };
     uint32_t hdr, shared[64], status;
     unsigned start = 1, shlen = 0;
 
@@ -173,17 +189,25 @@ static void ring_update_irq(CaamRing *r)
     qemu_set_irq(r->irq, (r->regs[JRINT] & 1) && !(r->regs[JRCFG_LO] & 1));
 }
 
-static void ring_run(CaamRing *r, uint32_t jobs)
+static void ring_run(CaamRing *r)
 {
-    while (jobs-- && r->regs[IRS] && r->regs[ORS] &&
-           r->regs[ORSF] < r->regs[ORS]) {
+    uint32_t bytes = 0;
+
+    for (int n = 0; r->waiting && r->regs[IRS] && r->regs[ORSF] < r->regs[ORS];
+         n++) {
         uint32_t addr, out[2];
 
+        if (n == TURN_JOBS || bytes > TURN_BYTES) {
+            timer_mod(r->more,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TURN_NS);
+            break;
+        }
+        r->waiting--;
         read_words(r->regs[IRBA_LO] + r->regs[IRRI] * 4, &addr, 1);
         r->regs[IRRI] = (r->regs[IRRI] + 1) % r->regs[IRS];
         out[0] = cpu_to_le32(addr);
-        out[1] = cpu_to_le32(run_job(addr));
-        cpu_physical_memory_write(r->regs[ORBA_LO] + r->regs[ORWI] * 8, out, 8);
+        out[1] = cpu_to_le32(run_job(addr, &bytes));
+        ram_write(r->regs[ORBA_LO] + r->regs[ORWI] * 8, out, 8);
         r->regs[ORWI] = (r->regs[ORWI] + 1) % r->regs[ORS];
         r->regs[ORSF]++;
         r->regs[JRINT] |= 1;
@@ -191,11 +215,24 @@ static void ring_run(CaamRing *r, uint32_t jobs)
     ring_update_irq(r);
 }
 
+static void ring_more(void *opaque)
+{
+    ring_run(opaque);
+}
+
+static void ring_reset(CaamRing *r)
+{
+    timer_del(r->more);
+    r->waiting = 0;
+    memset(r->regs, 0, sizeof(r->regs));
+    ring_update_irq(r);
+}
+
 static uint64_t ring_read(CaamRing *r, unsigned reg)
 {
     switch (reg) {
     case IRSA:
-        return r->regs[IRS];            /* jobs are taken at once */
+        return r->regs[IRS] - r->waiting;
     case JRCR:
         return 0;
     case IRBA_LO: case IRS: case ORBA_LO: case ORS: case ORSF: case JRINT:
@@ -211,10 +248,12 @@ static void ring_write(CaamRing *r, unsigned reg, uint32_t v)
 {
     switch (reg) {
     case IRJA:
-        ring_run(r, v);
+        r->waiting = MIN((uint64_t)r->waiting + v, r->regs[IRS]);
+        ring_run(r);
         break;
     case ORJR:
         r->regs[ORSF] -= MIN(v, r->regs[ORSF]);
+        ring_run(r);                    /* there is room again */
         break;
     case JRINT:
         r->regs[JRINT] &= ~v;
@@ -226,6 +265,7 @@ static void ring_write(CaamRing *r, unsigned reg, uint32_t v)
             if ((r->regs[JRINT] & 0xc) == 0x8) {
                 r->regs[JRINT] = 0;
                 r->regs[IRRI] = r->regs[ORWI] = r->regs[ORSF] = 0;
+                r->waiting = 0;
             } else {
                 r->regs[JRINT] = 0x8;
             }
@@ -236,7 +276,11 @@ static void ring_write(CaamRing *r, unsigned reg, uint32_t v)
         r->regs[reg] = v;
         ring_update_irq(r);
         break;
-    case IRBA_LO: case IRS: case ORBA_LO: case ORS: case JRCFG_HI:
+    case IRS: case ORS:
+        r->regs[reg] = v & RING_SIZE_MASK;
+        r->waiting = MIN(r->waiting, r->regs[IRS]);
+        break;
+    case IRBA_LO: case ORBA_LO: case JRCFG_HI:
         r->regs[reg] = v;
         break;
     case IRBA_LO - 1: case ORBA_LO - 1:
@@ -295,7 +339,10 @@ static void caam_write(void *opaque, hwaddr offset, uint64_t value,
     if (page >= 1 && page <= RINGS && reg < RING_REGS) {
         ring_write(&s->ring[page - 1], reg, value);
     } else if (offset == 0x004) {
-        s->mcr = value;
+        s->mcr = value & ~MCR_RESETS;
+        for (int i = 0; (value & MCR_RESETS) && i < RINGS; i++) {
+            ring_reset(&s->ring[i]);
+        }
     } else if (offset >= 0x600 && offset < 0x700) {
         s->rng[(offset - 0x600) / 4] = value;   /* RNG self test limits */
     } else {
@@ -318,7 +365,7 @@ static void caam_reset(DeviceState *dev)
     s->mcr = 0;
     memset(s->rng, 0, sizeof(s->rng));
     for (int i = 0; i < RINGS; i++) {
-        memset(s->ring[i].regs, 0, sizeof(s->ring[i].regs));
+        ring_reset(&s->ring[i]);
     }
 }
 
@@ -331,6 +378,8 @@ static void caam_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->io);
     for (int i = 0; i < RINGS; i++) {
         sysbus_init_irq(sbd, &s->ring[i].irq);
+        s->ring[i].more = timer_new_ns(QEMU_CLOCK_VIRTUAL, ring_more,
+                                       &s->ring[i]);
     }
 }
 
