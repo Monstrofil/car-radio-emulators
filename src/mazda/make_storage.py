@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Install a stock CMU150 update package on empty emulated flash chips.
 
-usage: make_storage.py QEMU PACKAGE_DIR OUTPUT_DIR
-       make_storage.py --region N QEMU PACKAGE_DIR STORAGE_DIR
+usage: make_storage.py [--no-sandbox] QEMU PACKAGE_DIR OUTPUT_DIR
+       make_storage.py [--no-sandbox] --region N QEMU PACKAGE_DIR STORAGE_DIR
 
 PACKAGE_DIR is the unpacked update package (main_instructions.ini and its
 directories). Nothing in it is changed. The result:
@@ -41,6 +41,9 @@ uses that copy from then on. So the stock service runs once in the fail-safe
 system, and there finds a defaults file with N in place of the package's value
 (a bind mount for that moment). The system volume is mounted read only. How a
 factory does it is not known.
+
+The emulator runs in the sandbox of cage.sh, which needs bubblewrap: it has the
+images and nothing else. --no-sandbox runs it with all rights of the caller.
 """
 import atexit
 import gzip
@@ -197,6 +200,8 @@ def write_stick(package, path):
 class Console:
     """The serial console of the emulated unit."""
 
+    sandbox = True
+
     def __init__(self, qemu, out):
         self.log = open(os.path.join(out, "install.log"), "wb")
         self.sock, theirs = socket.socketpair()
@@ -204,16 +209,33 @@ class Console:
         # Guest time by instructions: the kernel sets its timer to "counter + n"
         # and does not check whether that has passed. When the host suspends the
         # emulator in between, the timer stands still until the counter wraps.
-        command = [qemu, "-M", "mazda-cmu", "-nic", "none", "-icount", "shift=0",
-                   "-display", "none", "-monitor", "none"]
+        command, cage = [], []
+        program = shutil.which(qemu) or sys.exit(f"no emulator {qemu}")
+
+        def path(name, at, how="--bind"):
+            name = os.path.realpath(name)
+            if not self.sandbox:
+                return name.replace(",", ",,")
+            cage.extend((how, name, at))
+            return at
+
         for i, name in enumerate(("nor", "nand")):
-            command += ["-drive", f"if=mtd,index={i},format=raw,file={out}/{name}.img"]
-        command += ["-drive", f"if=sd,index=0,format=raw,file={out}/emmc.img"]
+            command += ["-drive", f"if=mtd,index={i},format=raw,file="
+                        + path(f"{out}/{name}.img", f"/cmu/{name}.img")]
+        command += ["-drive", "if=sd,index=0,format=raw,file="
+                    + path(f"{out}/emmc.img", "/cmu/emmc.img")]
         if os.path.exists(f"{out}/stick.img"):
-            command += ["-drive", f"if=none,id=stick,format=raw,readonly=on,file={out}/stick.img",
+            command += ["-drive", "if=none,id=stick,format=raw,readonly=on,file="
+                        + path(f"{out}/stick.img", "/cmu/stick.img", "--ro-bind"),
                         "-device", "usb-storage,bus=usb-bus.1,drive=stick"]
         command += ["-serial", "null", "-serial", "chardev:con",
                     "-chardev", f"socket,id=con,fd={theirs.fileno()}"]
+        if self.sandbox:
+            program = path(program, "/cmu/qemu-system-arm", "--ro-bind")
+            here = os.path.dirname(os.path.realpath(__file__))
+            cage = [here + "/cage.sh", "--keep-fd", str(theirs.fileno()), *cage, "--"]
+        command = [*cage, program, "-M", "mazda-cmu", "-nic", "none", "-icount",
+                   "shift=0", "-display", "none", "-monitor", "none", *command]
         self.vm = subprocess.Popen(command, pass_fds=[theirs.fileno()])
         atexit.register(self.vm.kill)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
@@ -328,6 +350,8 @@ def set_region(region, qemu, package, out):
 def main():
     args = sys.argv[1:]
     region = None
+    if args[:1] == ["--no-sandbox"]:
+        Console.sandbox, args = False, args[1:]
     if args[:1] == ["--region"]:
         region, args = "".join(args[1:2]), args[2:]
         if region not in tuple("12345"):
@@ -335,8 +359,6 @@ def main():
     if len(args) != 3:
         usage()
     qemu, package, out = args[0], args[1], os.path.abspath(args[2])
-    if "," in out:
-        usage("STORAGE_DIR: no commas in the path, QEMU splits options there")
     if region:
         set_region(region, qemu, package, out)
         return
