@@ -24,9 +24,10 @@
  *              configuration.
  *   messages   byte 2 function, answers have bit 7 set; byte 3 transaction.
  *
- * What the model says is the state of a car with the ignition on and nothing
- * on its CAN buses. Requests whose answer is not known are logged and stay
- * unanswered.
+ * What the model says about the car (its configuration and what its ECUs send)
+ * comes from a file, see sync3_vehicle.c; without one it is a car with the
+ * ignition on, no configuration and nothing on its CAN buses. Requests whose
+ * answer is not known are logged and stay unanswered.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -36,10 +37,13 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "chardev/char.h"
+#include "system/rtc.h"
 #include "system/runstate.h"
 #include "omap5.h"
+#include "sync3_vehicle.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Sync3VmcuState, SYNC3_VMCU)
 
@@ -72,6 +76,7 @@ enum { KIND_DATA, KIND_PLAIN, KIND_ACK };
 #define PM_ACTIVITY             0x06
 #define PM_ACTIVITY_PHONE       0x07
 #define PM_SET_RTC              0x09
+#define PM_RTC_TIMER            0x0a    /* from the VMCU */
 #define PM_SET_GPS_STATUS       0x0b
 #define PM_ACTIVITY_LBI         0x0c
 #define PM_SET_NM_STATUS        0x42
@@ -88,8 +93,29 @@ enum { KIND_DATA, KIND_PLAIN, KIND_ACK };
 
 /* CH_CAN_SIGNALS */
 #define CAN_SEND_SIGNALS        0x02
+#define CAN_RECEIVE_SIGNALS     0x04    /* what is the last value? */
 #define CAN_SET_FILTER          0x05
 #define CAN_REGISTER            0x06
+#define WHEN_MISSING            0x14    /* tell if the frame stays away */
+#define CAN_INDICATE            0x0a    /* from the VMCU: a new value */
+#define CAN_GET_CAPABILITIES    0x0b
+#define CAN_MISSING             0x88    /* status of an indication */
+/* Chosen by us; the firmware does not tell how long a VMCU waits. */
+#define CAN_MISSING_MS          3000
+
+/* the signal database of this firmware; it logs an error if ours differs */
+#define CAN_DATABASE            0x031b
+
+/* CH_IBD: get and set objects, named by a major and a minor number */
+#define IBD_GET                 0x02
+#define IBD_SET                 0x03
+#define IBD_NOT_SUPPORTED       9
+#define OID_VMCU_VERSION        210     /* minor 0 */
+
+/* BodyInformation_3: byte 0 bits 7..4 are the ignition status */
+#define FRAME_IGNITION          0x018003b3
+#define IGNITION_OFF            0x1
+#define IGNITION_RUN            0x4
 
 struct Sync3VmcuState {
     Chardev parent_obj;
@@ -100,8 +126,13 @@ struct Sync3VmcuState {
     int cut_len;
     bool up, told_state, ignition;
     uint8_t setup_id, transaction;
+    uint16_t indication;
     uint8_t send_seq[64], expect_seq[64];
-    QEMUTimer window_timer;
+    QEMUTimer window_timer, rtc_timer, missing_timer;
+    int64_t rtc_offset;                 /* of the VMCU's clock to -rtc, in s */
+    Sync3Vehicle vehicle;
+    GHashTable *registered;             /* signal groups the SoC listens to */
+    GHashTable *missing;                /* ... and wants to know if they stay away */
 };
 
 /*
@@ -242,6 +273,27 @@ static void vmcu_set_state(Sync3VmcuState *s)
     vmcu_send(s, CH_POWER, PM_SET_STATE, body, sizeof(body));
 }
 
+/*
+ * The battery-backed clock is the VMCU's: it reports UTC in seconds. That it
+ * does so every second follows from the receiver, VS_Clock, which has no clock
+ * of its own and logs only the reports with second 0.
+ */
+static void vmcu_send_rtc(void *opaque)
+{
+    Sync3VmcuState *s = opaque;
+    uint8_t body[5] = { 0 };
+
+    if (s->up && s->told_state) {
+        struct tm tm;
+
+        qemu_get_timedate(&tm, s->rtc_offset);
+        body[0] = ++s->transaction;
+        stl_le_p(body + 1, mktimegm(&tm));
+        vmcu_send(s, CH_POWER, PM_RTC_TIMER, body, sizeof(body));
+    }
+    timer_mod(&s->rtc_timer, 1000 + qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+}
+
 /* ---- messages ---- */
 
 static void vmcu_link(Sync3VmcuState *s, const uint8_t *msg, int len)
@@ -259,6 +311,8 @@ static void vmcu_link(Sync3VmcuState *s, const uint8_t *msg, int len)
          * the one of its board type, which we take from its request.
          */
         s->up = s->told_state = false;
+        g_hash_table_remove_all(s->registered);
+        g_hash_table_remove_all(s->missing);
         memset(s->send_seq, 0, sizeof(s->send_seq));
         memset(s->expect_seq, 0, sizeof(s->expect_seq));
         answer[2] = LINK_SETUP;
@@ -331,6 +385,13 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
         return;
     }
     case PM_SET_RTC:
+        if (len >= 8) {
+            struct tm tm;
+
+            qemu_get_timedate(&tm, 0);
+            s->rtc_offset = (int64_t)ldl_le_p(msg + 4) - mktimegm(&tm);
+        }
+        /* fall through */
     case PM_SET_GPS_STATUS:
     case PM_SET_NM_STATUS: {
         uint8_t body[] = { tid, 0 };
@@ -346,20 +407,150 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
     vmcu_log("unknown power message", msg, len);
 }
 
+/*
+ * Signal arrays: status, transaction (16 bits), count (16 bits), then for each
+ * a number (32 bits) and its value. What the SoC receives are whole CAN frames
+ * of 8 bytes; what it sends are single signals of a length that only the
+ * signal database knows.
+ */
+static void vmcu_send_frame_value(Sync3VmcuState *s, uint8_t function,
+                                  uint16_t transaction, uint32_t group)
+{
+    const uint8_t *data = sync3_vehicle_frame(&s->vehicle, group);
+    uint8_t body[17] = { 0 };
+
+    if (!data) {
+        return;
+    }
+    stw_le_p(body + 1, transaction);
+    stw_le_p(body + 3, 1);
+    stl_le_p(body + 5, group);
+    memcpy(body + 9, data, 8);
+    vmcu_send(s, CH_CAN_SIGNALS, function, body, sizeof(body));
+}
+
+static void vmcu_frame_changed(Sync3VmcuState *s, uint32_t group)
+{
+    if (g_hash_table_contains(s->registered, GUINT_TO_POINTER(group))) {
+        vmcu_send_frame_value(s, CAN_INDICATE, ++s->indication, group);
+    }
+}
+
+/* Nobody sends these frames on the buses of this car. */
+static void vmcu_send_missing(void *opaque)
+{
+    Sync3VmcuState *s = opaque;
+    GHashTableIter iter;
+    gpointer group;
+
+    g_hash_table_iter_init(&iter, s->missing);
+    while (s->up && g_hash_table_iter_next(&iter, &group, NULL)) {
+        if (!sync3_vehicle_frame(&s->vehicle, GPOINTER_TO_UINT(group))) {
+            uint8_t body[17] = { CAN_MISSING };
+
+            stw_le_p(body + 1, ++s->indication);
+            stw_le_p(body + 3, 1);
+            stl_le_p(body + 5, GPOINTER_TO_UINT(group));
+            vmcu_send(s, CH_CAN_SIGNALS, CAN_INDICATE, body, sizeof(body));
+        }
+    }
+    g_hash_table_remove_all(s->missing);
+}
+
 static void vmcu_can(Sync3VmcuState *s, const uint8_t *msg, int len)
 {
-    switch (len > 5 ? msg[2] : 0xff) {
+    switch (len > 3 ? msg[2] : 0xff) {
+    case CAN_GET_CAPABILITIES: {
+        uint8_t body[13] = { 0, msg[3] };
+
+        stw_le_p(body + 3, CAN_DATABASE);
+        vmcu_send(s, CH_CAN_SIGNALS, msg[2] | ANSWER, body, sizeof(body));
+        return;
+    }
+    case CAN_RECEIVE_SIGNALS:
+        if (len < 12 || lduw_le_p(msg + 6) != 1 ||
+            !sync3_vehicle_frame(&s->vehicle, ldl_le_p(msg + 8))) {
+            break;
+        }
+        vmcu_send_frame_value(s, msg[2] | ANSWER, lduw_le_p(msg + 4),
+                              ldl_le_p(msg + 8));
+        return;
     case CAN_SEND_SIGNALS:
     case CAN_SET_FILTER:
     case CAN_REGISTER: {
-        uint8_t body[] = { 0, msg[4], msg[5] };
+        uint8_t body[3] = { 0 };
 
+        if (len < 6) {
+            break;
+        }
+        memcpy(body + 1, msg + 4, 2);
         vmcu_log("CAN signals", msg + 2, len - 2);
         vmcu_send(s, CH_CAN_SIGNALS, msg[2] | ANSWER, body, sizeof(body));
+        if (msg[2] == CAN_REGISTER && len >= 12) {
+            uint32_t group = ldl_le_p(msg + 8);
+
+            g_hash_table_add(s->registered, GUINT_TO_POINTER(group));
+            if (sync3_vehicle_frame(&s->vehicle, group)) {
+                /* the ECUs repeat their frames; the first one is new */
+                vmcu_frame_changed(s, group);
+            } else if (msg[3] == WHEN_MISSING) {
+                g_hash_table_add(s->missing, GUINT_TO_POINTER(group));
+                timer_mod(&s->missing_timer, CAN_MISSING_MS +
+                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+            }
+        }
         return;
     }
     }
     vmcu_log("unknown CAN message", msg, len);
+}
+
+/*
+ * Get: transaction, count, then major and minor of each. The answer has a
+ * status (16 bits) before the count, and the length and value of each object.
+ * The SoC holds back its other requests until the answer is there. It uses the
+ * same messages to answer requests of the VMCU, where status 9 is "not
+ * supported"; that is our answer for what we do not know.
+ */
+static void vmcu_ibd(Sync3VmcuState *s, const uint8_t *msg, int len)
+{
+    uint8_t body[MESSAGE_MAX] = { len > 3 ? msg[3] : 0 };
+    int n = 5, found = 0, count = len > 5 ? lduw_le_p(msg + 4) : 0;
+
+    switch (msg[2]) {
+    case IBD_GET:
+        for (int i = 0; i < count && 10 + 4 * i <= len; i++) {
+            const uint8_t *oid = msg + 6 + 4 * i;
+            uint16_t major = lduw_le_p(oid), minor = lduw_le_p(oid + 2);
+            int bytes = sync3_vehicle_config(&s->vehicle, major, minor,
+                                             body + n + 6);
+
+            if (major == OID_VMCU_VERSION && minor == 0 &&
+                s->vehicle.vmcu_version) {
+                bytes = strlen(s->vehicle.vmcu_version) + 1;
+                bytes = MIN(bytes, 64);
+                memcpy(body + n + 6, s->vehicle.vmcu_version, bytes);
+            }
+            if (!bytes) {
+                vmcu_log("unknown object", oid, 4);
+                continue;
+            }
+            memcpy(body + n, oid, 4);
+            stw_le_p(body + n + 4, bytes);
+            n += 6 + bytes;
+            found++;
+        }
+        stw_le_p(body + 1, found == count ? 0 : IBD_NOT_SUPPORTED);
+        stw_le_p(body + 3, found);
+        vmcu_send(s, CH_IBD, IBD_GET | ANSWER, body, n);
+        return;
+    case IBD_SET:
+        /* what the SoC reports for the diagnostics that the VMCU answers */
+        vmcu_log("object", msg + 4, len - 4);
+        vmcu_send(s, CH_IBD, IBD_SET | ANSWER, body, 3);
+        return;
+    }
+    vmcu_log("unknown object message", msg, len);
 }
 
 static void vmcu_message(Sync3VmcuState *s, const uint8_t *msg, int len)
@@ -396,6 +587,9 @@ static void vmcu_message(Sync3VmcuState *s, const uint8_t *msg, int len)
         break;
     case CH_CAN_SIGNALS:
         vmcu_can(s, msg, len);
+        break;
+    case CH_IBD:
+        vmcu_ibd(s, msg, len);
         break;
     default:
         vmcu_log("unknown message", msg, len);
@@ -522,10 +716,33 @@ static void vmcu_set_ignition(Object *obj, bool value, Error **errp)
     Sync3VmcuState *s = SYNC3_VMCU(obj);
 
     if (s->ignition != value) {
+        uint8_t *frame = sync3_vehicle_frame(&s->vehicle, FRAME_IGNITION);
+
         s->ignition = value;
+        if (frame) {
+            frame[0] = (frame[0] & 0xf) |
+                       (value ? IGNITION_RUN : IGNITION_OFF) << 4;
+            vmcu_frame_changed(s, FRAME_IGNITION);
+        }
         if (s->up && s->told_state) {
             vmcu_set_state(s);
         }
+    }
+}
+
+static void vmcu_set_vehicle(Object *obj, const char *value, Error **errp)
+{
+    sync3_vehicle_load(&SYNC3_VMCU(obj)->vehicle, value, errp);
+}
+
+/* An ECU sends another value; for experiments: "0x3b3 40 00 ..." */
+static void vmcu_set_can_frame(Object *obj, const char *value, Error **errp)
+{
+    Sync3VmcuState *s = SYNC3_VMCU(obj);
+    uint32_t group = sync3_vehicle_set_frame(&s->vehicle, value, errp);
+
+    if (group) {
+        vmcu_frame_changed(s, group);
     }
 }
 
@@ -536,12 +753,25 @@ static void vmcu_init(Object *obj)
     s->ignition = true;
     fifo8_create(&s->out, 64 * 1024);
     timer_init_ms(&s->window_timer, QEMU_CLOCK_VIRTUAL, vmcu_send_windows, s);
+    timer_init_ms(&s->rtc_timer, QEMU_CLOCK_VIRTUAL, vmcu_send_rtc, s);
+    timer_mod(&s->rtc_timer, 1000 + qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+    timer_init_ms(&s->missing_timer, QEMU_CLOCK_VIRTUAL, vmcu_send_missing, s);
+    s->registered = g_hash_table_new(NULL, NULL);
+    s->missing = g_hash_table_new(NULL, NULL);
+    sync3_vehicle_init(&s->vehicle);
 }
 
 static void vmcu_finalize(Object *obj)
 {
-    timer_del(&SYNC3_VMCU(obj)->window_timer);
-    fifo8_destroy(&SYNC3_VMCU(obj)->out);
+    Sync3VmcuState *s = SYNC3_VMCU(obj);
+
+    timer_del(&s->window_timer);
+    timer_del(&s->rtc_timer);
+    timer_del(&s->missing_timer);
+    fifo8_destroy(&s->out);
+    g_hash_table_destroy(s->registered);
+    g_hash_table_destroy(s->missing);
+    sync3_vehicle_free(&s->vehicle);
 }
 
 static void vmcu_class_init(ObjectClass *oc, void *data)
@@ -553,6 +783,8 @@ static void vmcu_class_init(ObjectClass *oc, void *data)
     cc->chr_accept_input = vmcu_accept_input;
     object_class_property_add_bool(oc, "ignition", vmcu_get_ignition,
                                    vmcu_set_ignition);
+    object_class_property_add_str(oc, "vehicle", NULL, vmcu_set_vehicle);
+    object_class_property_add_str(oc, "can-frame", NULL, vmcu_set_can_frame);
 }
 
 static const TypeInfo vmcu_info = {

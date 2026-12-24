@@ -60,6 +60,7 @@ struct Sync3MachineState {
     MemoryRegion bootrom, sram;
     BlockBackend *emmc;
     uint8_t variant, revision;
+    char *vehicle;
 };
 
 static const struct { hwaddr base; int spi; } sync3_uart[] = {
@@ -226,6 +227,7 @@ static void sync3_init(MachineState *machine)
     Sync3MachineState *s = SYNC3_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
+    Chardev *vmcu;
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
     DeviceState *gpio[ARRAY_SIZE(sync3_gpio)];
 
@@ -296,13 +298,17 @@ static void sync3_init(MachineState *machine)
                            qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
     }
 
+    vmcu = qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL, &error_fatal);
+    if (s->vehicle) {
+        object_property_set_str(OBJECT(vmcu), "vehicle", s->vehicle,
+                                &error_fatal);
+    }
     for (int i = 0; i < ARRAY_SIZE(sync3_uart); i++) {
         DeviceState *dev = qdev_new(TYPE_OMAP5_UART);
 
         /* UART1 leads to the vehicle microcontroller */
         qdev_prop_set_chr(dev, "chardev", sync3_uart[i].base == 0x4806a000 ?
-                          qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL,
-                                           &error_fatal) : serial_hd(i));
+                          vmcu : serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_uart[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -373,6 +379,19 @@ static void sync3_set_u8(Object *obj, Visitor *v, const char *name,
     }
 }
 
+static char *sync3_get_vehicle(Object *obj, Error **errp)
+{
+    return g_strdup(SYNC3_MACHINE(obj)->vehicle);
+}
+
+static void sync3_set_vehicle(Object *obj, const char *value, Error **errp)
+{
+    Sync3MachineState *s = SYNC3_MACHINE(obj);
+
+    g_free(s->vehicle);
+    s->vehicle = g_strdup(value);
+}
+
 static void sync3_instance_init(Object *obj)
 {
     Sync3MachineState *s = SYNC3_MACHINE(obj);
@@ -405,6 +424,10 @@ static void sync3_class_init(ObjectClass *oc, void *data)
                               sync3_set_u8, NULL, NULL);
     object_class_property_set_description(oc, "revision",
         "board revision straps 1..7 (A..G)");
+    object_class_property_add_str(oc, "vehicle", sync3_get_vehicle,
+                                  sync3_set_vehicle);
+    object_class_property_set_description(oc, "vehicle",
+        "file with the car's configuration and CAN frames");
 }
 
 static const TypeInfo sync3_machine = {
