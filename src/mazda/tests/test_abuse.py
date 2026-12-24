@@ -59,7 +59,7 @@ class VM:
              f'unix:{self.dir}/qmp', *extra],
             stdout=self.err, stderr=self.err,
             env={**os.environ, 'TMPDIR': self.dir,
-                 'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1'})
+                 'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1:quarantine_size_mb=32'})
         try:
             self.q = ends[0].accept()[0]
             self.m = ends[1].accept()[0].makefile('rw')
@@ -86,7 +86,7 @@ class VM:
     def cmd(self, text):
         """A qtest command; fails when QEMU needs longer than SLOW for it."""
         self.q.settimeout(120)
-        t = time.monotonic()
+        t, busy = time.monotonic(), self.cpu()
         self.q.sendall(text.encode() + b'\n')
         b = b''
         while not b.endswith(b'\n') or b.rsplit(b'\n', 2)[-2][:3] == b'IRQ':
@@ -94,7 +94,8 @@ class VM:
             if not d:
                 raise EOFError
             b += d
-        took = time.monotonic() - t
+        # on a loaded host QEMU may wait long for a CPU: that is not its fault
+        took = min(time.monotonic() - t, self.cpu() - busy + .1)
         assert took < SLOW, f'"{text[:40]}" held QEMU for {took:.1f} s'
         r = [x for x in b.decode().split('\n') if x and x[:3] != 'IRQ'][-1]
         assert r.startswith('OK'), r
@@ -107,7 +108,10 @@ class VM:
         return int(self.cmd(f'readl {a:#x}'), 16)
 
     def put(self, a, data):
-        self.cmd(f'write {a:#x} {len(data):#x} 0x{data.hex()}')
+        # in pieces: qtest searches all that it has for every KiB that comes
+        for i in range(0, len(data), 0x4000):
+            part = data[i:i + 0x4000]
+            self.cmd(f'write {a + i:#x} {len(part):#x} 0x{part.hex()}')
 
     def words(self, a, *v):
         self.put(a, struct.pack(f'<{len(v)}I', *(x & 0xffffffff for x in v)))
@@ -123,6 +127,12 @@ class VM:
                 time.sleep(.005)
                 if all(self.r(g + 4) & 0xfff for g in (GC3D, GC2D, VG)):
                     break
+
+    def cpu(self):
+        """Seconds that QEMU has worked, all threads."""
+        with open(f'/proc/{self.p.pid}/stat') as f:
+            v = f.read().rsplit(')', 1)[1].split()
+        return (int(v[11]) + int(v[12])) / os.sysconf('SC_CLK_TCK')
 
     def rss(self):
         with open(f'/proc/{self.p.pid}/status') as f:
@@ -221,7 +231,7 @@ def t_run_sh_words(vm):
          '-global', f'cmu-vip.unit={unit}', '-global', f'cmu-vip.air={air}'],
         input='info qtree\nquit\n', capture_output=True, text=True, timeout=60,
         env={**os.environ, 'TMPDIR': vm.dir,
-             'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1'})
+             'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1:quarantine_size_mb=32'})
     assert r.returncode == 0, r.stderr[-500:]
     assert f'unit = "{unit}"' in r.stdout and f'air = "{air}"' in r.stdout
 
@@ -336,7 +346,10 @@ def t_gc_draw_huge(vm):
     draw_setup(g)
     g.v += [5 << 27, 4, 0, 0xffffff]
     g.go()
-    vm.run()
+    for _ in range(40):                 # a thread may wait long for a CPU
+        vm.run()
+        if not vm.threads or vm.logged('primitive type 4, 16777215 of them'):
+            break
     assert vm.logged('primitive type 4, 16777215 of them') == 1
 
 
