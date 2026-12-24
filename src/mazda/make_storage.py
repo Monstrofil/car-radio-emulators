@@ -1,4 +1,5 @@
 #!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Install a stock CMU150 update package on empty emulated flash chips.
 
 usage: make_storage.py QEMU PACKAGE_DIR OUTPUT_DIR

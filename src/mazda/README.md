@@ -42,6 +42,11 @@ first start with `--persist`:
     ./make_storage.py --region 1 QEMU PACKAGE_DIR STORAGE_DIR
     ./run.sh --unit unit-eu.ini --air air-eu.ini STORAGE_DIR
 
+This is a change to the storage, not to the firmware: for this one session the
+defaults file of the stock settings service is covered by a copy with the other
+region, and the service itself stores it. How a factory sets the region is not
+known, so the result was not compared with that of a real European unit.
+
 ### Sound and USB
 
 `--sound DRV` plays what the audio codec puts out, `--wav FILE` writes it to a
@@ -51,8 +56,10 @@ file. FM is not in there: the TAU plays it in the car, the CMU never has it.
 ### Time
 
 By default guest time is counted in instructions (`-icount shift=0`, one per
-nanosecond, about what a 1 GHz Cortex-A9 does), both processors take turns, and
-a run can be repeated. The menu comes after about 32 s of guest time. On our
+nanosecond, about what a 1 GHz Cortex-A9 does), and both processors take turns.
+How fast the host is does not change what the guest sees. Two runs are still not
+identical: the clock starts at the host's time and the random numbers are the
+host's. The menu comes after about 32 s of guest time. On our
 server that takes 134 to 143 s, about 125 to 134 s of it for the two
 processors.
 
@@ -164,14 +171,16 @@ None was compared with a real unit.
 | Fuses | all 0, except a made-up calibration of the temperature sensor | the kernel's thermal driver reads it |
 | GPC, VPU, IPU, SDMA, GPMI, GPU | resets and power switches are done at once | drivers poll for the end |
 | CAAM | block versions: one engine of each kind; no ciphers: such a job ends with an error, and the kernel uses its own code | the driver reads the versions and tests itself |
-| NAND, eMMC | the NAND is always ready, without bit errors and bad blocks; an erased eMMC reads as zeros | FlashFX formats what it finds |
+| NAND, eMMC | one of the two chip types that the boot loader accepts; an operation takes the typical time of its data sheet, there are no bit errors and no bad blocks; an erased eMMC reads as zeros | FlashFX formats what it finds |
 | GPU | an engine is done with the end of its command. "Idle" is shown unless work goes on. Idle queue looked at every 20 us, later every 500 us | the driver waits for both |
 | IPU | 60 pictures per second, whatever the timing registers say | the display software waits for the interrupts |
-| Video decoder | time per command, number of picture buffers | the player asks |
+| Video decoder | time per command, number of picture buffers. Its firmware is loaded, not executed; the version that it would report is taken from the loaded code, at an instruction that sets it | the player asks |
+| Temperature | always 40 degrees | the kernel's thermal driver reads it |
+| AIPSTZ, MMDC, USB non-core | registers that read back what was written, and do nothing | drivers change single bits in them |
 | Vehicle link | a transfer is offered every 10 ms; the heartbeat clock starts with the first message of the host | the host drops its queue after 500 ms without an offer |
 | Vehicle | wheel speeds once a second. That 10000 means standstill, in steps of 0.01 km/h, is from the public opendbc project, not from the firmware | the message that keeps the link alive |
 | Tuner | 50 ms to tune, RDS from 18 dBuV, seek starts again at the other end of the band, 32 stations in the list, spectrum losses next to a station | only a real TAU would show it |
-| Display unit | type of the deserializer, status bytes, touch interrupt every 50 ms | see `cmu_display.c` |
+| Display unit | type of the deserializer, the contents of its registers after power-on, status bytes, touch interrupt every 50 ms | see `cmu_display.c` |
 | Bluetooth | address 02:00:00:00:00:01, version 4.0, buffer sizes, feature bits; vendor commands and patches are acknowledged and ignored | the start scripts want an answer |
 | Authentication chip | version 5, no certificate, signing fails | without the chip no service for USB media starts |
 | USB | with `--usb`: hub 0424:2640, stick in port 2 | the firmware tells the model year by its hub: this one is "Desay MY14" |
@@ -179,8 +188,30 @@ None was compared with a real unit.
 
 The emulator also has limits that no chip has, so that a guest cannot stop or
 fill the host. Work is cut into turns: GPU 2,000,000 units, then a pause of
-200 us; NAND chain 64 commands and CAAM 16 jobs or 1 MiB, then 100 us; SDMA 8
+200 us; NAND chain 64 commands or 1 ms of
+the chip's work, then as long as that would take; CAAM 16 jobs or 1 MiB, then
+100 us; SDMA 8
 bursts and 4 descriptors each; codec 256 frames. One draw may use 256 MB of
 textures. Log lines of one kind end after 64 (Bluetooth) or 200 (3D), the log
-file at 64 MiB, the sound file at 128 MiB. All DMA reaches memory only, never
-registers.
+file at 64 MiB, the sound file at 128 MiB. DMA reaches memory, and the
+SDMA the transmit registers of the three SSIs besides, never other registers.
+
+Snapshots and migration are refused, as the state of the devices is not saved.
+
+## What the log says about the picture
+
+The two GPU engines know which bits of their states they carry out. Any other
+bit that the guest sets is logged once ("have no effect here"), and a drawing
+that needs something missing is logged and left out ("not carried out"). In a
+tour through the menus, the settings and the FM radio the stock software caused
+no line of the second kind. Of the first there were ten, for eight states: two of
+the 2D engine (0x1234 bit 31 and 0x1324) and six of the 3D engine (0x0a80,
+0x0a84, 0x0a8c, 0x14a4, 0x1654, 0x2080). Their meaning is not in the public
+register lists, so whether they change the picture is not known. Not every page
+was opened, and no picture was compared with a real unit.
+
+## Origin and licence
+
+GPL-2.0-or-later, as each file says; the patches have the licence of the QEMU
+files that they change. Names and meaning of the GPU's registers come from the
+etnaviv project's rnndb (MIT licence, The Etnaviv Project).

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """What a guest may do to the models without hanging or harming the emulator.
 
 usage: test_abuse.py [--qemu FILE] [--work DIR] [--fuzz ROUNDS] [--seed N] [TEST...]
@@ -129,6 +130,11 @@ class VM:
     def logged(self, text):
         with open(self.log, errors='replace') as f:
             return f.read().count(text)
+
+    def written(self):
+        """How many bytes this QEMU has written to files so far."""
+        with open(f'/proc/{self.p.pid}/io') as f:
+            return int(next(x for x in f if x[:6] == 'wchar:').split()[1])
 
     def end(self):
         self.p.kill()
@@ -266,6 +272,7 @@ def draw_setup(g, shader=(0x11 | 1 << 12 | 15 << 23, 0, 0, 0), length=512, size=
     g.state(0x0808, 1)
     g.state(0x085c, 511 << 16 | 511)    # vertex shader: nothing
     g.floats(0x0a00, 1, 1, 1, 0, 0, 0)
+    g.state(0x0a28, 0x11)               # as OpenGL has it
     g.state(0x0a34, 0x2000)
     g.floats(0x0c00, 0, 0, size, size)
     g.state(0x101c, (length - 1) << 16)
@@ -429,6 +436,184 @@ def t_gc_write_to_rom(vm):
     assert vm.get(0, 4096) == before
 
 
+MOV_U = 9 | 1 << 12 | 15 << 23, 0, 0, 1 << 3 | 0xe4 << 14 | 2 << 28
+
+
+def t_gc_draw_or_say(vm):
+    """What the 3D engine cannot do is logged, and the picture stays."""
+    out = RAM + 0x1000000
+
+    def go(change=lambda g: None, z=0.0, shader=MOV_U):
+        g = GC(vm, GC3D)
+        draw_setup(g, shader, 1, 16.0)
+        g.floats(0x7000, 1, 0, 1, 1)
+        g.state(0x14a4, 0x000e400c)
+        g.state(0x14a8, 0xffffffff, 0xffffffff)
+        g.state(0x1008, 1)
+        g.state(0x0a40, 0)
+        g.state(0x1400, 0)
+        vm.put(RAM, struct.pack('<12f', 0, 0, z, 1, 32, 0, z, 1, 0, 32, z, 1))
+        vm.put(out, b'\x11' * 4096)
+        change(g)
+        g.v += [5 << 27, 4, 0, 1]
+        g.go()
+        vm.run()
+        assert not g.busy()
+        return vm.get(out, 4)
+    old = b'\x11' * 4
+    assert go() == b'\xff\x00\xff\xff'
+    n = vm.logged('gc2000')
+    for change, text in (
+            (lambda g: g.state(0x14a4, 0x000e4000), 'logic operation 0'),
+            (lambda g: g.state(0x14a4, 0x000e4006), 'logic operation 6'),
+            (lambda g: g.state(0x14a4, 0x000c600c), 'colour channels'),
+            (lambda g: g.state(0x0a28, 0), 'their centre at the corner'),
+            (lambda g: g.state(0x1008, 2), 'flat shading'),
+            (lambda g: g.state(0x1400, 0x1101), 'depth or stencil'),
+            (lambda g: g.state(0x142c, 0x01000f06), 'colour format')):
+        assert go(change) == old, text
+        assert vm.logged(text) == 1, text
+        n += 1
+    for z in 5.0, -1.0:
+        assert go(z=z) == old
+    assert vm.logged('near or far plane') == 1
+    texld = 0x18 | 1 << 12 | 15 << 23, 1 << 11 | 0xe4 << 22, 0, 0
+
+    def texture(g):
+        g.state(0x2000, 2 | 1 << 7 | 1 << 11 | 7 << 13)
+        g.state(0x2040, 4 | 4 << 16)
+        g.state(0x2400, RAM + 0x3000000)
+        g.state(0x1720, status)
+    vm.put(RAM + 0x3000000, b'\x33' * 64)
+    status = 0
+    assert go(texture, shader=texld) == b'\x33' * 4
+    status = 1
+    assert go(texture, shader=texld) == old
+    assert vm.logged('texture with tile status') == 1
+    assert vm.logged('gc2000') == n + 2
+
+
+def t_gc2d_draw_or_say(vm):
+    """The same for the 2D engine."""
+    src, out = RAM + 0x100000, RAM + 0x280000
+    picture = struct.pack('<64I', *(0xff000000 | i for i in range(64)))
+    vm.put(src, picture)
+    old, copy = b'\x11' * 256, 0x20cccc
+
+    def go(*states, rop=copy):
+        g = GC(vm, GC2D)
+        g.state(0x1200, src, 32, 0, 6 << 24, 0, 8 | 8 << 16)
+        g.state(0x1228, out, 32, 0, 6 | 2 << 12, RAM + 0x180000, 0)
+        g.state(0x1260, 0, 0x7fff7fff)
+        g.state(0x125c, rop)
+        g.state(0x126c, 0)
+        g.state(0x1300, 0)
+        g.state(0x12bc, 0)
+        g.state(0x12d4, 0)
+        g.state(0x12e4, 0)
+        for s in states:
+            g.state(*s)
+        vm.put(out, old)
+        g.v += [4 << 27 | 1 << 8, 0, 0, 8 | 8 << 16]
+        g.go()
+        vm.run()
+        assert not g.busy()
+        return vm.get(out, 256)
+    assert go() == picture
+    # a pattern that the operation does not look at is no reason to stop
+    assert go((0x123c, 0x16)) == picture
+    assert not vm.logged('gc320')
+    pattern = 0x20f0f0
+    assert go((0x1254, 0x55555555), rop=pattern) == b'\x55' * 256
+    for n, (text, rop, *states) in enumerate((
+            ('colour pattern', pattern, (0x123c, 0x16)),
+            ('colour pattern', 0x000c0c, (0x123c, 0x15)),
+            ('rotation or mirror', copy, (0x12bc, 1)),
+            ('rotation or mirror', copy, (0x12bc, 1 << 12)),
+            ('rotation or mirror', copy, (0x126c, 1)),
+            ('rotation or mirror', copy, (0x1208, 1 << 16)),
+            ('super or minor tiles', copy, (0x1300, 8)),
+            ('super or minor tiles', copy, (0x1234, 6 | 2 << 12 | 1 << 26)),
+            ('byte order', copy, (0x120c, 6 << 24 | 1 << 30)),
+            ('source format 11', copy, (0x120c, 11 << 24)),
+            ('source format 19', copy, (0x120c, 19 << 24)),
+            ('source in the command', copy, (0x120c, 6 << 24 | 1 << 8)),
+            ('destination format 7', copy, (0x1234, 7 | 2 << 12)),
+            ('transparency by', copy, (0x12d4, 1)),
+            ('command 1', copy, (0x1234, 6 | 1 << 12)),
+            ('command 5', copy, (0x1234, 6 | 5 << 12)))):
+        assert go(*states, rop=rop) == old, text
+        assert vm.logged(text) and vm.logged('gc320') == n + 1, text
+
+
+def t_gc_unknown_states(vm):
+    """A state or bit that nothing here looks at does not pass in silence."""
+    g = GC(vm, GC2D)
+    g.state(0x1234, 1 << 24 | 6)
+    g.state(0x130c, 3)
+    g.state(0x130c, 3)
+    g.go()
+    vm.run()
+    assert vm.logged('gc320: state 0x1234 = 0x01000006: bits 0x01000000') == 1
+    assert vm.logged('gc320: state 0x130c') == 1
+    g = GC(vm, GC3D)
+    g.state(0x14bc, 1 << 24)
+    g.state(0x5000, 0xffffffff)
+    g.state(0x3860, *[0xffffffff] * 40)
+    g.v += [1 << 27 | 0xfff0 | 32 << 16, *[5] * 33]     # past the last one
+    g.go()
+    vm.run()
+    assert vm.logged('gc2000: state 0x14bc') == 1
+    assert vm.logged('gc2000: state 0x5000') == 0
+    assert vm.logged('gc2000: state 0x38') == 40
+    assert vm.logged('gc2000: state 0x3ffc0') == 1
+
+
+def t_gc_states_cost_time(vm):
+    """Streams of nothing but states, or events, come in small turns."""
+    for base in GC3D, GC2D:
+        for first, n in (0xc000, 1022), (0x3800, 1022), (0x3804, 1):
+            g = GC(vm, base)
+            g.state(first, *[0] * n)
+            vm.words(g.at, *g.v, 8 << 27 | 1, g.at)
+            vm.w(base + 0x654, g.at)
+            vm.w(base + 0x658, 0x10000)
+            for _ in range(4):
+                t = time.monotonic()
+                vm.run(.2, 1)
+                t = time.monotonic() - t
+                assert t < .15, f'{base:#x} {first:#x} {n}: {t * 1000:.0f} ms'
+            g.reset()
+
+
+def t_gc_stands_still(vm):
+    """A stopped VM does not draw, with threads neither."""
+    g, out = GC(vm, GC2D), RAM + 0x2000000
+    g.state(0x1228, out, 0x400, 0, 6)
+    g.state(0x1260, 0, 0x7fff7fff)
+    g.state(0x12c0, 0xa5a5a5a5)
+    g.v += [4 << 27 | 1 << 8, 0, 0, 64 | 64 << 16]
+    vm.words(g.at, *g.v, 8 << 27 | 1, g.at)
+    vm.w(GC2D + 0x654, g.at)
+    vm.w(GC2D + 0x658, 0x10000)
+    vm.run()
+    for i in range(20):
+        vm.qmp('stop')
+        vm.put(out, b'\x11' * 64)
+        time.sleep(.01)
+        assert vm.get(out, 64) == b'\x11' * 64, 'drawn while stopped'
+        if i == 10:
+            vm.w(GC2D, 0x1000)          # a reset has to get through
+            vm.w(GC2D, 0)
+            vm.w(GC2D + 0x654, g.at)
+            vm.w(GC2D + 0x658, 0x10000)
+            assert vm.get(out, 64) == b'\x11' * 64
+        vm.qmp('cont')
+        vm.run()
+        assert vm.get(out, 64) == b'\xa5' * 64, 'does not go on'
+    g.reset()
+
+
 def t_gc_stop_and_start(vm):
     """A second start, a stop and a machine reset, all during a draw."""
     g = GC(vm, GC3D)
@@ -483,6 +668,7 @@ def t_gpmi_lengths(vm):
             vm.words(a + 0x80, 0, 0x40 | 0xfff0 << 16 | direction, RAM)
             vm.w(APBH + 0x110, a)
             vm.w(APBH + 0x140, 1)
+            vm.run()
             assert vm.r(APBH + 0x140) == 0
     vm.w(GPMI + 4, 0x80000000)
     for bits in 0xffffffff, 0x00000000, 0xff07ffff:     # page layouts
@@ -491,6 +677,98 @@ def t_gpmi_lengths(vm):
         vm.words(a, 0, 0x40 | 3 << 12, RAM, 0x0100ffff, 0, 0x1000 | 0x1ff)
         vm.w(APBH + 0x110, a)
         vm.w(APBH + 0x140, 1)
+
+
+NAND_BLOCK = 128 * 4320
+
+
+def nand_chain(vm, at, cle, following=0, data=RAM + 0x100000):
+    """One descriptor: command bytes, the rest addresses."""
+    vm.put(data, bytes(cle))
+    n = len(cle)
+    vm.words(at, following, (4 if following else 0x40) | n << 16 | 1 << 12 | 2,
+             data, 1 << 17 | 1 << 16 | n)
+
+
+def t_nand_erases(vm):
+    """A block is erased by the usual sequence, in one or in two transfers; and
+    a command transfer full of erase commands does not do what no chip can."""
+    a = RAM + 0x1000
+    vm.w(APBH + 8, 0xc0000000)
+
+    def page(block):
+        with open(vm.nand, 'rb') as f:
+            f.seek(block * NAND_BLOCK)
+            return f.read(4096)
+
+    def go(first=a):
+        t = time.monotonic()
+        vm.w(APBH + 0x110, first)
+        vm.w(APBH + 0x140, 1)
+        return time.monotonic() - t
+    nand_chain(vm, a, [0x60, 0x80, 1, 0], a + 0x40)     # row 0x180: block 3
+    vm.words(a + 0x40, 0, 0x40 | 1 << 16 | 1 << 12 | 2, RAM + 0x100100,
+             1 << 17 | 1)
+    vm.put(RAM + 0x100100, b'\xd0')
+    go()
+    assert page(3) == b'\xff' * 4096
+    assert page(4) == bytes(4096)
+    # commands only, 16 of them: the chip is busy after the first
+    vm.put(RAM + 0x100000, b'\xd0' * 65535)
+    vm.words(a, 0, 0x40 | 16 << 16 | 1 << 12 | 2, RAM + 0x100000, 1 << 17 | 16)
+    go()
+    assert vm.logged('nand: command 0xd0 while busy') == 15
+    vm.words(a, 0, 0x40 | 65535 << 16 | 1 << 12 | 2, RAM + 0x100000,
+             1 << 17 | 65535)
+    assert go() < .1
+    vm.run()
+    assert vm.logged('65535 command and address bytes') == 1
+
+
+t_nand_erases.nand = True
+
+
+def t_nand_erase_ring(vm):
+    """A ring of erases runs as fast as the chip would be, and QEMU answers."""
+    a = RAM + 0x1000
+    vm.w(APBH + 8, 0xc0000000)
+    vm.put(RAM + 0x100000, b'\xd0')
+    vm.words(a, a, 4 | 1 << 16 | 1 << 12 | 2, RAM + 0x100000, 1 << 17 | 1)
+    vm.w(APBH + 0x110, a)
+    vm.w(APBH + 0x140, 1)
+    wrote = vm.written()
+    for _ in range(10):
+        t = time.monotonic()
+        vm.cmd('clock_step 10000000')
+        assert time.monotonic() - t < .5
+    erases = (vm.written() - wrote) / NAND_BLOCK
+    assert 100 < erases <= 160, f'{erases:.0f} erases in 100 ms'
+
+
+t_nand_erase_ring.nand = True
+
+
+def t_no_snapshots(vm):
+    """Their state would be incomplete, so they are refused."""
+    for command in 'savevm x', 'migrate -d exec:cat>/dev/null':
+        r = vm.qmp('human-monitor-command', **{'command-line': command})
+        assert 'cannot be saved' in r['return'], r
+    assert vm.qmp('query-status')['return']['status'] == 'running'
+
+
+def t_boot_flash_destroyed(vm):
+    """The guest erases its boot flash and restarts: it hangs, QEMU does not."""
+    e = ECSPI2 - 0x4000
+    vm.w(0x020e008c, 1)                 # pad EIM_EB2: chip select 0
+    for byte in 6, 0xc7:
+        vm.w(e + 8, 0x00700019)
+        vm.w(e + 4, byte)
+        vm.w(e + 8, 0)
+    vm.qmp('system_reset')
+    vm.run()
+    assert vm.qmp('query-status')['return']['status'] == 'running'
+    vm.qmp('system_reset')
+    vm.run()
 
 
 def t_caam_ring(vm):
@@ -722,16 +1000,21 @@ def t_sound_descriptors(vm):
 
 def t_sound_peripheral(vm):
     """The channel writes to a register of the SDMA, of the codec's bus, to
-    RAM: only the shared peripherals can be reached."""
+    RAM, to the port of the boot flash, a UART and the SSI's own set-up: the
+    script serves the transmit registers of an SSI, so nothing else works."""
     before = vm.get(RAM + 0x20000, 64)
     vm.put(RAM + 0x10000, bytes([255]) * 4096)
-    for per in SDMA + 12, I2C1 + 8, RAM + 0x20000, 0x0203fffe, 0xfffffffc:
+    flash = vm.r(ECSPI2 - 0x4000 + 8), vm.r(UART1 + 0x84)
+    for per in (SDMA + 12, I2C1 + 8, RAM + 0x20000, 0x0203fffe, 0xfffffffc,
+                ECSPI2 - 0x4000 + 4, UART1 + 0x80, SSI1 + 4, SSI1 + 0x10):
         sound_on(vm, per=per)
         buffers(vm, (0x1000 | 0x0f << 16 | 2 << 24, RAM + 0x10000))
         sound_go(vm)
         vm.run(1, 5)
-        assert vm.logged('is no shared peripheral')
         vm.w(SDMA + 0x24, 1)
+        vm.w(SSI1 + 0x10, 0)
+    assert vm.logged('it does not write to an SSI') == 9
+    assert flash == (vm.r(ECSPI2 - 0x4000 + 8), vm.r(UART1 + 0x84))
     assert vm.get(RAM + 0x20000, 64) == before
 
 
@@ -942,10 +1225,15 @@ def main():
             image.truncate(4 << 30)
             extra = ['-drive', f'if=sd,format=raw,file={image.name},'
                      'snapshot=on']
+        if hasattr(test, 'nand'):
+            chip = tempfile.NamedTemporaryFile(dir=opts.work, suffix='.nand')
+            chip.truncate(2048 * NAND_BLOCK)
+            extra += ['-drive', f'if=mtd,index=1,format=raw,file={chip.name}']
         if hasattr(test, 'wav'):
             wav = tempfile.NamedTemporaryFile(dir=opts.work)
             extra += ['-global', f'tlv320aic310x.capture={wav.name}']
         vm = VM(opts, *extra)
+        vm.nand = chip.name if hasattr(test, 'nand') else None
         vm.wav = wav.name if hasattr(test, 'wav') else None
         t, why = time.monotonic(), ''
         try:

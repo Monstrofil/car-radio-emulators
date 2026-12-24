@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Run the stock CMU150 firmware on the emulated Mazda Connect CMU.
 #
 # usage: run.sh [--persist] [--headless] [--log FILE] STORAGE_DIR [QEMU options]
@@ -48,7 +49,7 @@ while [ $# -gt 0 ]; do
     --wav)      wav=$(realpath "$2"); shift ;;
     --usb)      usb=$(realpath "$2"); shift ;;
     --log)      log=$2; shift ;;
-    -h|--help)  sed -n '2,/^set/s/^# \{0,1\}//p' "$0"; exit ;;
+    -h|--help)  sed -n '3,/^set/s/^# \{0,1\}//p' "$0"; exit ;;
     -*)         echo "unknown option $1" >&2; exit 2 ;;
     *)          break ;;
     esac

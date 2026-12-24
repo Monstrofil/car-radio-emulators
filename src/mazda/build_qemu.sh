@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Build QEMU with the Mazda CMU machine (machine/) outside of this repository.
 #   MAZDA_BUILD   build folder, default /srv/mazda-build
 #   QEMU_TARBALL  qemu-10.0.16.tar.xz; downloaded into the build folder if absent
