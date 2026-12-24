@@ -276,15 +276,17 @@ enter() {
             esac ;;
     esac
     case "$phone" in
-        ''|stand-in) ;;
+        '') ;;
         *[!0-9]*:*[!0-9]*|*:|next) usage ;;
-        *:*)
-            mkdir -p "$state/tmp/android-auto"
-            # the VM itself stays without a network
-            (share_net=1; cage "$source" --ro-bind "$here/guest" /vm \
-                --ro-bind "$state/tmp/android-auto" /cable \
-                -- python3 /vm/aa_relay.py /cable/usb "$phone") & ;;
+        stand-in|*:*)           # the telephone's socket, in a folder of its own
+            mkdir -p "$state/cable"
+            set -- --bind "$state/cable" /cable "$@" ;;
         *) usage ;;
+    esac
+    case "$phone" in *:*)       # the VM itself stays without a network
+        (share_net=1; cage "$source" --ro-bind "$here/guest" /vm \
+            --ro-bind "$state/cable" /cable \
+            -- python3 /vm/aa_relay.py /cable/usb "$phone") & ;;
     esac
     cage "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
         --setenv VP4R_GPU_SERVER /src/build/$gpu_server \

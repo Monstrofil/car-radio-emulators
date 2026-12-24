@@ -54,7 +54,7 @@ FORWARD_PORT = int(os.environ.get("VP4R_VM_SSH_PORT") or 2222)
 # is port 3 of the car's hub (/pas/scfg/media_ports*.cfg, all car lines), and
 # where the program that plays the app gets its data. 18d1 is Google's number:
 # the firmware asks all makers' telephones the same.
-PHONE_SOCKET = "/tmp/android-auto/usb"
+PHONE_SOCKET = "/cable/usb"
 PHONE = ["-device", "vp4r-media-hub,bus=usb-bus.0,port=1,ports=4",
          "-chardev", "socket,id=phone,server=on,wait=off,path=" + PHONE_SOCKET,
          "-device", "accessory-phone,bus=usb-bus.0,port=1.3,vendorid=0x18d1,"
@@ -212,9 +212,9 @@ def qemu_command(args, disk=STATE, discard=False):
             "-netdev", "user,id=net,restrict=on,net=%s/24,host=%s,"
                        "hostfwd=tcp:127.0.0.1:%d-%s:22"
                        % (GUEST_IP, HOST_IP, FORWARD_PORT, GUEST_IP),
-            "-device", "usb-asix,netdev=net,bus=usb-bus.0"]
+            # port 1 is for the car's hub, see PHONE
+            "-device", "usb-asix,netdev=net,bus=usb-bus.0,port=2"]
     if args.android_auto:
-        os.makedirs(os.path.dirname(PHONE_SOCKET), exist_ok=True)
         command += PHONE
     if args.gdb:
         command += ["-gdb", "tcp:127.0.0.1:1234"]
