@@ -84,6 +84,11 @@ downloaded and no kernel crash. The bench takes 206 to 243 s, the update 1107 to
 1192 s. The disk of the last run was cold booted to the home page and the radio.
 Later one cold start with that version ended in a kernel crash after the telephone
 was paired: an entry of a kernel list had been given out again and held a file name.
+With the present version a cold start, pairing and playback went through once, without
+a crash.
+
+With `--host-time` on a busy host (load 25 on 20 threads) a start stayed black for
+more than ten minutes; the reason is not known.
 
 The sixth run (the third in order) hung in the bench, before the update: the boot
 loader waited for the end of the image. The fault was in `host/bench.py`, not in the
@@ -112,6 +117,9 @@ Tests, all without firmware: `tests/links.py` (a program at the other side of a 
 or RH850 link that ends, does not read or closes only its ear neither stops nor hangs QEMU),
 `tests/devices.py` (Bluetooth chip and telephone, touch panel, PMIC, video decoder, tuners),
 `tests/host.py` (wrong lengths in the links' programs), `tests/sandbox.py`.
+
+Keep the logs and `ioc.json` of the programs in `host/` out of `vm` and `scratch`: the
+sandbox can write there, and could put a link in the place of a file.
 
 ## FM: what the market changes
 
@@ -177,9 +185,10 @@ is none until something plays.
 
 Measured with a WAV file (40 s, 48 kHz, 16 bit, stereo) on a USB stick, played by
 the unit's own media page: McASP1 sends 8 slots of 16 bit at 48 kHz, the left
-channel in slot 0, the right one in slot 2, the others are zero. The time from
-0.1 to 4.0 s and a piece of 3 s near the end were compared sample by sample: no difference. In
-between the player runs up to 0.6 % faster than the port, one sample at a time, as if
+channel in slot 0, the right one in slot 2, the others are zero. In two runs the
+time from 0.1 to 4.0 s was the same as the file, sample by sample, and in one of them
+a piece of 3 s near the end. In a third, on a busier host, the longest such piece had
+0.99 s. In between the player runs up to 0.6 % faster than the port, one sample at a time, as if
 to catch up, and then is exact again; nothing is missing. Most of that is ours: with
 `--audio` the port's clock stands still when the guest or the host is late. In one run
 with a counter it lost 3907 frames and the player made up 5055 (105 ms); the rest is
@@ -200,7 +209,7 @@ firmware loads its patches (43559 bytes) into the chip and sets it up.
 (`../vp4r/machine/bt_phone.c`). It is software only and reaches no radio. When the
 unit's "Add Device" makes the car visible, the telephone calls after 5 s.
 
-Seen on the unit's own pages, in two complete runs (the call in the second):
+Seen on the unit's own pages (pairing in four runs, the call in one):
 
 - "Please confirm below PIN matches on your device" with "Virtual Phone" and six
   digits, then "Connected"; the unit opens hands-free by itself.

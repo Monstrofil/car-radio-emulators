@@ -45,8 +45,9 @@ def sandbox(vm, logs, media, command):
         if name.startswith(("VP4R_GPU", "SGX_", "VK_", "LP_", "SDL_")) or \
                 name in ("DISPLAY", "LANG", "TERM", "TZ"):
             env += ["--setenv", name, os.environ[name]]
+    # bwrap itself is process 1 in there: its environment can be read too
     return limits() + [
-            os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
+            "/usr/bin/env", "-i", os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
             "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--uid", "1000", "--gid", "1000", "--hostname", "subaru", "--clearenv", *env,
             "--tmpfs", "/", "--ro-bind", "/usr", "/usr", *etc,
@@ -92,12 +93,13 @@ def main():
     disk = os.path.join(vm, "emmc.qcow2")
     if args.command == "reset":
         for path in (disk, os.path.join(vm, "emmc.nv")):
-            if os.path.exists(path):
+            if os.path.lexists(path):
                 os.remove(path)
         return
     for path in (vm, logs):
         os.makedirs(path, mode=0o700, exist_ok=True)
-    if not os.path.exists(disk):
+    # The sandbox can write to this folder: do not follow a link from it.
+    if not os.path.lexists(disk):
         subprocess.check_call(["qemu-img", "create", "-q", "-f", "qcow2", disk, EMMC_SIZE])
 
     command = ["/src/build/qemu-system-arm", "-M", "subaru-gen3,emmc-nv=/vm/emmc.nv",
@@ -136,7 +138,7 @@ def main():
         command += ["-snapshot"]
     command += sys.argv[end + 1:]
     for name in SOCKETS:       # left by a killed run
-        if os.path.exists(os.path.join(vm, name)):
+        if os.path.lexists(os.path.join(vm, name)):
             os.remove(os.path.join(vm, name))
     if args.seconds:
         command = ["/usr/bin/timeout", str(args.seconds)] + command

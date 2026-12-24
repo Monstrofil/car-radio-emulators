@@ -59,6 +59,11 @@ except OSError:
     pass
 if ctypes.CDLL(None).unshare(0x10000000) == 0:
     print("user namespace")
+try:
+    if b"MADE_UP_SECRET" in open("/proc/1/environ", "rb").read():
+        print("environment")
+except OSError:
+    pass
 print("end")
 """
 
@@ -71,7 +76,8 @@ def inside(program):
     folder = os.path.join(HOME, "vm", "sandbox")
     run = subprocess.run(launcher.sandbox(folder, folder, folder,
                                           ["/usr/bin/python3", "-I", "-c", INSIDE]),
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, timeout=30,
+                         env=dict(os.environ, MADE_UP_SECRET="1"))
     return run.stdout.split("\n")[:-1] or [run.stderr]
 
 
@@ -124,6 +130,8 @@ def main():
                ("/etc holds nothing else", not etc, "%d names" % len(etc)),
                ("the environment is not the caller's", "MADE_UP_SECRET" not in names and
                 {"LANG", "LD_LIBRARY_PATH"} <= names, "%d names" % len(names)),
+               ("nor can it be read from bwrap", "environment" not in can and
+                can[-1] == "end", str(can)),
                ("the host's kernel settings are closed", "core_pattern" not in can and
                 can[-1] == "end", str(can)),
                ("no user namespace in it", "user namespace" not in can and
