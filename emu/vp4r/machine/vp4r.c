@@ -229,7 +229,7 @@ static void vp4r_init(MachineState *machine)
         vp4r_load_ifs(s, NULL);
     }
     dra7_soc_create_display(soc, false);
-    vp4r_secure_create(s->secure_key);
+    vp4r_secure_create(s->secure_key, &soc->mpu_memory);
     edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_IRQ));
     for (int i = 0; i < DRA7_MCASPS; i++) {
         DeviceState *mcasp = dra7_mcasp_create(i, edma, soc->xbar,

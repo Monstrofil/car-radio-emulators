@@ -874,6 +874,50 @@ def test_a15_failed_access():
         equal("L2ECTLR, cleared", m.read(RAM + 0x14), 0)
 
 
+# Waits for a word at RAM + 0x10, then stores the pairs (address, value) from
+# RAM + 0x100 on, up to an address 0: accesses of the guest itself, which qtest
+# cannot make (it holds the big lock and has no CPU).
+STORES_PROGRAM = bytes.fromhex(
+    "0241a0e3100094e5000050e3fcffff0a015c84e20c00b5e8000052e300308215"
+    "fbffff1a4ff07ff50010a0e3101084e5f3ffffea")
+
+
+def guest_stores(m, *pairs):
+    m.store(RAM + 0x100, b"".join(struct.pack("<2I", *pair) for pair in pairs)
+            + bytes(8))
+    m.write(RAM + 0x10, 1)
+    wait_for("the guest's stores", lambda: m.read(RAM + 0x10) == 0)
+
+
+def test_masters_and_gic():
+    """DMA into the interrupt controller, from the main loop: an error"""
+    gic, dispc = 0x48212000, 0x58001000
+    with Machine("vp4r", program=STORES_PROGRAM) as m:
+        # 32 MiB before it, so that its turn comes in the main loop
+        param(m, 3, 1 << 2 | 3 << 12, RAM + 0x100000, 0x8000, 1000,
+              RAM + 0x4000000)
+        for channel, source, target in ((4, gic, RAM + 0x2000),
+                                        (5, 0x40000000, RAM + 0x2004),
+                                        (6, RAM + 0x2008, gic + 0x100)):
+            param(m, channel, 1 << 2 | 1 << 20 | channel << 12, source, 4, 1,
+                  target)
+            m.write(RAM + 0x2000 + 4 * (channel - 4), 0x55aa55aa)
+        guest_stores(m, (EDMA + 0x1010, 0xf << 3))
+        wait_for("the transfers", lambda: m.read(EDMA + 0x1068) & 0x70 == 0x70)
+        for word in range(2):
+            assert m.read(RAM + 0x2000 + 4 * word) in (0, 0x55aa55aa), "leaked"
+        # scan-out of the interrupt controller
+        guest_stores(m, (dispc + 0x834, 63 << 16 | 63), (dispc + 0x80, gic),
+                     (dispc + 0x8c, 63 << 16 | 63),
+                     (dispc + 0xa0, 2 << 30 | 8 << 1 | 1), (dispc + 0xac, 1),
+                     (dispc + 0xb0, 1), (dispc + 0x848, 1))
+        m.qmp("screendump", filename=m.directory.name + "/screen")
+        time.sleep(0.2)
+        m.qmp("query-status")
+        guest_stores(m, (RAM + 0x3000, 0x1234))
+        equal("the guest goes on", m.read(RAM + 0x3000), 0x1234)
+
+
 # Each core writes 0x100 + its number to 0x1000 + 4 * number. Core 0 writes
 # 0x77 to 0x9004 and answers messages in mailbox 6, queue 0 (exception 77) with
 # their complement in queue 1. Core 1 reads 0x70000000, which leads nowhere; its

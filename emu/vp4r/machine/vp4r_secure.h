@@ -9,6 +9,6 @@
 #define VP4R_SECURE_BASE    0x40001000
 
 /* key_file: 64 bytes, the VM's KEK and CEK; NULL: every cipher call fails */
-void vp4r_secure_create(const char *key_file);
+void vp4r_secure_create(const char *key_file, MemoryRegion *mpu_memory);
 
 #endif
