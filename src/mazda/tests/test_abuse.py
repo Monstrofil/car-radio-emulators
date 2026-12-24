@@ -8,7 +8,7 @@ writes registers and memory as a driver would. No firmware is needed, the boot
 image is made here. No network port is opened. After each abuse QEMU has to
 answer on its control socket quickly, and must not have died.
 """
-import argparse, json, os, random, shutil, socket, struct, subprocess, sys
+import argparse, json, os, random, shutil, signal, socket, struct, subprocess, sys
 import tempfile, time, zlib
 
 RAM, RAM_END = 0x10000000, 0x50000000
@@ -27,6 +27,7 @@ def f2u(x):
 
 class VM:
     def __init__(self, opts, *extra):
+        self.threads = opts.threads
         self.dir = tempfile.mkdtemp(prefix='abuse.', dir=opts.work)
         nor = self.dir + '/nor.img'
         start, offset = 0x907000, 0x400
@@ -48,6 +49,7 @@ class VM:
         self.p = subprocess.Popen(
             ['nice', opts.qemu, '-M', 'mazda-cmu', '-accel', 'qtest',
              '-display', 'none', '-nic', 'none', '-serial', 'null',
+             '-global', f'imx6-gc.threaded={"on" if opts.threads else "off"}',
              '-d', 'guest_errors,unimp', '-D', self.log,
              '-drive', f'if=mtd,index=0,format=raw,file={nor},snapshot=on',
              '-qtest', f'unix:{self.dir}/qtest',
@@ -115,6 +117,10 @@ class VM:
         """Let guest time pass in small pieces."""
         for _ in range(turns):
             self.cmd(f'clock_step {int(ms * 1e6)}')
+            for _ in range(10 if self.threads else 0):
+                time.sleep(.005)
+                if all(self.r(g + 4) & 0xfff for g in (GC3D, GC2D, VG)):
+                    break
 
     def rss(self):
         with open(f'/proc/{self.p.pid}/status') as f:
@@ -370,6 +376,20 @@ def t_gc2d_filter_huge(vm):
     assert g.busy()
     g.reset()
     assert vm.rss() - before < 400, f'{vm.rss() - before} MiB'
+
+
+def t_gc_write_to_rom(vm):
+    """A fill of the boot ROM, and a reset while it goes on."""
+    g = GC(vm, GC2D)
+    before = vm.get(0, 4096)
+    for _ in range(300):
+        g.state(0x1228, 0, 0, 0, 6)
+        g.state(0x1260, 0, 0x7fff7fff)
+        g.v += [4 << 27, 0] + [0, 0x7fff7fff] * 256
+        g.go()
+        vm.cmd('clock_step 1000')
+        g.reset()
+    assert vm.get(0, 4096) == before
 
 
 def t_gc_stop_and_start(vm):
@@ -858,10 +878,13 @@ def main():
     p.add_argument('--qemu', default=build + '/base/build/qemu-system-arm')
     p.add_argument('--work', default=build + '/tmp')
     p.add_argument('--fuzz', type=int, default=0, metavar='ROUNDS')
+    p.add_argument('--threads', action='store_true', help='GPU cores with '
+                   'threads of their own, as in run.sh --realtime')
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('tests', nargs='*')
     opts = p.parse_args()
     tests = {n[2:]: f for n, f in globals().items() if n[:2] == 't_'}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # stops the VM too
     failed = 0
 
     if opts.fuzz:

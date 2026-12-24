@@ -3,6 +3,7 @@
 #define HW_ARM_MAZDA_IMX6_GC_H
 
 #include "hw/sysbus.h"
+#include "qemu/thread.h"
 #include "qom/object.h"
 
 #define TYPE_IMX6_GC "imx6-gc"
@@ -19,6 +20,14 @@ struct Imx6GcState {
     struct Coroutine *co;       /* the front end, while it has work to do */
     int64_t budget;             /* work left in this turn, see gc_spend() */
     bool abort;                 /* the work is to be given up */
+
+    bool threaded;              /* the front end has a thread of its own */
+    QemuThread thread;
+    QemuMutex lock;             /* for "turns" */
+    QemuCond cond;
+    unsigned turns;             /* to be run by the thread, or running */
+    bool at_work;               /* it found more than an idle queue */
+    QEMUBH *irq_bh;
 
     uint32_t hi[0x800 / 4];     /* host interface registers */
     uint32_t state[0x10000];    /* states, by word number */
@@ -48,8 +57,9 @@ uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write);
 /*
  * To be called before a piece of work, with its rough size: about 2 to 4 ns of
  * the host each. When the budget of a turn is used up, QEMU's main loop runs
- * before this returns, so the guest may have changed memory and states. False:
- * the core was reset or stopped, return at once.
+ * before this returns, so the guest may have changed memory. (With a thread of
+ * its own for the core, it may do so at any time.) False: the core was reset or
+ * stopped, return at once.
  */
 bool gc_spend(Imx6GcState *s, unsigned work);
 

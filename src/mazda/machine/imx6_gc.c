@@ -10,6 +10,12 @@
  * Not modelled, and logged as such: the vector graphics engine of the GC355.
  * Its front end runs, so that the events of the kernel driver work.
  *
+ * The front end and the engines run in the main loop, in turns, or, with the
+ * property "threaded", in a thread per core. That thread never takes the main
+ * lock: it reaches RAM, "state", which nobody else writes, and a few words that
+ * are accessed atomically. The main loop raises interrupts for it. Whoever
+ * holds the main lock may therefore wait for the thread.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -24,6 +30,9 @@
 #include "exec/memory.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "system/cpu-timers.h"
 #include "imx6_gc.h"
 
 struct GcIdentity {
@@ -101,16 +110,32 @@ enum {
 /* The cores reach memory only, no registers: neither others' nor their own */
 static const MemTxAttrs ram_only = { .memory = 1 };
 
+/*
+ * Is this memory that can be accessed without the main lock? "ram_only" alone
+ * lets a write to a ROM through, and QEMU takes the main lock to ignore that.
+ */
+static bool gc_is_memory(hwaddr phys, hwaddr len, bool write)
+{
+    hwaddr xlat, size = len;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, phys, &xlat, &size,
+                                 write, ram_only);
+    return memory_access_is_direct(mr, write, ram_only) && size >= len;
+}
+
 /* MMU version 1: below 2 GiB base + address, above it one flat page table */
 static bool gc_translate(Imx6GcState *s, uint32_t addr, hwaddr *phys)
 {
     uint32_t entry;
 
     if (!(addr & 0x80000000)) {
-        *phys = (hwaddr)s->hi[MC_BASE_FE] + addr;
+        *phys = (hwaddr)qatomic_read(&s->hi[MC_BASE_FE]) + addr;
         return true;
     }
-    if (address_space_read(&address_space_memory, s->hi[MC_FE_PAGE_TABLE] +
+    if (address_space_read(&address_space_memory,
+                           qatomic_read(&s->hi[MC_FE_PAGE_TABLE]) +
                            ((addr & 0x7fffffff) >> 12) * 4ull, ram_only,
                            &entry, 4) != MEMTX_OK) {
         return false;
@@ -127,7 +152,7 @@ static bool gc_access(Imx6GcState *s, uint32_t addr, uint8_t *buf,
         uint32_t n = MIN(len, 0x1000 - (addr & 0xfff));
         hwaddr phys;
 
-        if (!gc_translate(s, addr, &phys) ||
+        if (!gc_translate(s, addr, &phys) || !gc_is_memory(phys, n, write) ||
             address_space_rw(&address_space_memory, phys, ram_only, buf, n,
                              write) != MEMTX_OK) {
             qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of 0x%08x: no memory\n",
@@ -181,8 +206,7 @@ uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write)
         return NULL;
     }
     if (!c->host || c->page != page) {
-        hwaddr phys, xlat, size = 4096;
-        MemoryRegion *mr;
+        hwaddr phys, size = 4096;
 
         gc_page_release(c, write);
         if (!gc_translate(s, page << 12, &phys)) {
@@ -190,10 +214,7 @@ uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write)
                           s->model, write ? "write" : "read", addr);
             return NULL;
         }
-        RCU_READ_LOCK_GUARD();
-        mr = address_space_translate(&address_space_memory, phys, &xlat, &size,
-                                     write, ram_only);
-        if (!memory_access_is_direct(mr, write, ram_only) || size < 4096) {
+        if (!gc_is_memory(phys, size, write)) {
             qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of 0x%08x, which is not "
                           "memory\n", s->model, write ? "write" : "read", addr);
             return NULL;
@@ -210,15 +231,24 @@ uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write)
 
 /* ---- events ---- */
 
-static void gc_update_irq(Imx6GcState *s)
+static void gc_update_irq(void *opaque)
 {
-    qemu_set_irq(s->irq, (s->pending & s->hi[HI_INTR_ENBL]) != 0);
+    Imx6GcState *s = opaque;
+
+    qemu_set_irq(s->irq, (qatomic_read(&s->pending) &
+                          s->hi[HI_INTR_ENBL]) != 0);
 }
 
 static void gc_event(Imx6GcState *s, unsigned id)
 {
-    s->pending |= 1u << (id & 31);
-    gc_update_irq(s);
+    /* the driver takes this as leave to use the memory for something else */
+    gc_release(s);
+    qatomic_or(&s->pending, 1u << (id & 31));
+    if (s->threaded) {
+        qemu_bh_schedule(s->irq_bh);
+    } else {
+        gc_update_irq(s);
+    }
 }
 
 /* ---- front end ---- */
@@ -252,7 +282,7 @@ static void gc_fe_stop(Imx6GcState *s, const char *why)
         qemu_log_mask(LOG_GUEST_ERROR, "gc%x: front end stops at 0x%08x: %s\n",
                       s->model, s->fe_addr, why);
     }
-    s->running = false;
+    qatomic_set(&s->running, false);
 }
 
 /*
@@ -262,12 +292,16 @@ static void gc_fe_stop(Imx6GcState *s, const char *why)
  */
 bool gc_spend(Imx6GcState *s, unsigned work)
 {
-    if (s->abort) {
+    if (qatomic_read(&s->abort)) {
         return false;
     }
     s->budget -= work;
     if (s->budget < 0) {
         gc_release(s);
+        if (s->threaded) {
+            s->budget = TURN_WORK;
+            return true;
+        }
         timer_mod(s->fe_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TURN_NS);
         qemu_coroutine_yield();
@@ -290,8 +324,11 @@ static void gc_fe_run(Imx6GcState *s)
             cmd[i] = le32_to_cpu(cmd[i]);
         }
         h = cmd[0];
-        s->hi[FE_DMA_LOW] = cmd[0];
-        s->hi[FE_DMA_HIGH] = cmd[1];
+        qatomic_set(&s->hi[FE_DMA_LOW], cmd[0]);
+        qatomic_set(&s->hi[FE_DMA_HIGH], cmd[1]);
+        if (h >> 27 != 7 && h >> 27 != 8) {
+            qatomic_set(&s->at_work, true);
+        }
 
         switch (h >> 27) {
         case 1: { /* LOAD_STATE */
@@ -398,6 +435,7 @@ static void gc_fe_run(Imx6GcState *s)
  */
 static void vg_fe_run(Imx6GcState *s)
 {
+    qatomic_set(&s->at_work, true);
     while (s->running && gc_spend(s, COMMAND_WORK)) {
         uint32_t at = s->fe_addr, cmd[2];
 
@@ -451,17 +489,43 @@ static void vg_fe_run(Imx6GcState *s)
     }
 }
 
-static void coroutine_fn gc_fe_entry(void *opaque)
+static void gc_fe_work(Imx6GcState *s)
 {
-    Imx6GcState *s = opaque;
-
     if (s->vg) {
         vg_fe_run(s);
     } else {
         gc_fe_run(s);
     }
     gc_release(s);
+}
+
+static void coroutine_fn gc_fe_entry(void *opaque)
+{
+    Imx6GcState *s = opaque;
+
+    gc_fe_work(s);
     s->co = NULL;
+}
+
+static void *gc_thread(void *opaque)
+{
+    Imx6GcState *s = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&s->lock);
+    for (;;) {
+        while (!s->turns) {
+            qemu_cond_wait(&s->cond, &s->lock);
+        }
+        qemu_mutex_unlock(&s->lock);
+        s->budget = TURN_WORK;
+        gc_fe_work(s);
+        qatomic_set(&s->at_work, false);
+        qemu_mutex_lock(&s->lock);
+        s->turns--;
+        qemu_cond_broadcast(&s->cond);
+    }
+    return NULL;
 }
 
 /* One turn */
@@ -469,6 +533,13 @@ static void gc_fe_turn(void *opaque)
 {
     Imx6GcState *s = opaque;
 
+    if (s->threaded) {
+        /* the turn that set the timer may not have ended yet */
+        QEMU_LOCK_GUARD(&s->lock);
+        s->turns++;
+        qemu_cond_broadcast(&s->cond);
+        return;
+    }
     if (!s->co) {
         s->co = qemu_coroutine_create(gc_fe_entry, s);
     }
@@ -479,7 +550,16 @@ static void gc_fe_turn(void *opaque)
 /* Stop from outside: work that is under way is given up */
 static void gc_fe_halt(Imx6GcState *s)
 {
-    if (s->co) {
+    if (s->threaded) {
+        /* not for longer than the work of one gc_spend() */
+        qatomic_set(&s->abort, true);
+        WITH_QEMU_LOCK_GUARD(&s->lock) {
+            while (s->turns) {
+                qemu_cond_wait(&s->cond, &s->lock);
+            }
+        }
+        qatomic_set(&s->abort, false);
+    } else if (s->co) {
         s->abort = true;
         qemu_coroutine_enter(s->co);
         assert(!s->co);
@@ -512,6 +592,11 @@ static void gc_core_reset(Imx6GcState *s)
     gc_update_irq(s);
 }
 
+static bool gc_at_work(Imx6GcState *s)
+{
+    return s->co || (s->threaded && qatomic_read(&s->at_work));
+}
+
 static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
 {
     Imx6GcState *s = opaque;
@@ -521,14 +606,14 @@ static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (r) {
     case HI_CLOCK_CONTROL:
-        return s->hi[r] | (s->co ? 0 : CLOCK_IDLE_3D | CLOCK_IDLE_2D |
+        return s->hi[r] | (gc_at_work(s) ? 0 : CLOCK_IDLE_3D | CLOCK_IDLE_2D |
                                        CLOCK_IDLE_VG);
     case HI_IDLE_STATE:
         /* a front end that polls the idle queue is not idle, the rest is */
-        return s->co ? 0x7ffff000 : s->running ? 0x7ffffffe : 0x7fffffff;
+        return gc_at_work(s) ? 0x7ffff000 :
+               qatomic_read(&s->running) ? 0x7ffffffe : 0x7fffffff;
     case HI_INTR_ACKNOWLEDGE:
-        v = s->pending;
-        s->pending = 0;
+        v = qatomic_xchg(&s->pending, 0);
         gc_update_irq(s);
         return v;
     case HI_CHIP_IDENTITY:
@@ -555,7 +640,7 @@ static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
     case HI_MINOR_4:
         return 0;
     case FE_DMA_ADDRESS:
-        return s->fe_addr;
+        return qatomic_read(&s->fe_addr);
     case HI_AXI_CONFIG:
     case HI_INTR_ENBL:
     case PM_POWER_CONTROLS:
@@ -568,7 +653,7 @@ static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
     case FE_COMMAND_ADDRESS:
     case FE_DMA_LOW:
     case FE_DMA_HIGH:
-        return s->hi[r];
+        return qatomic_read(&s->hi[r]);
     default:
         qemu_log_mask(LOG_UNIMP, "gc%x: read 0x%04" HWADDR_PRIx "\n",
                       s->model, offset);
@@ -621,10 +706,9 @@ static void gc_io_write(void *opaque, hwaddr offset, uint64_t value,
     default:
         qemu_log_mask(LOG_UNIMP, "gc%x: write 0x%04" HWADDR_PRIx " = 0x%08x\n",
                       s->model, offset, (uint32_t)value);
+        /* not into "state": an engine may have checked a value just now */
         if (r < ARRAY_SIZE(s->hi)) {
             s->hi[r] = value;
-        } else {
-            s->state[r] = value;
         }
     }
 }
@@ -654,15 +738,29 @@ static void gc_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "no GPU core 0x%x", s->model);
         return;
     }
+    if (s->threaded && icount_enabled()) {
+        error_setg(errp, "a GPU core with a thread cannot count instructions");
+        return;
+    }
     memory_region_init_io(&s->io, OBJECT(s), &gc_io_ops, s, "vivante-gc",
                           0x4000);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     s->fe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gc_fe_turn, s);
+    if (s->threaded) {
+        g_autofree char *name = g_strdup_printf("gc%x", s->model);
+
+        s->irq_bh = qemu_bh_new(gc_update_irq, s);
+        qemu_mutex_init(&s->lock);
+        qemu_cond_init(&s->cond);
+        qemu_thread_create(&s->thread, name, gc_thread, s,
+                           QEMU_THREAD_DETACHED);
+    }
 }
 
 static const Property gc_props[] = {
     DEFINE_PROP_UINT32("model", Imx6GcState, model, 0),
+    DEFINE_PROP_BOOL("threaded", Imx6GcState, threaded, false),
 };
 
 static void gc_class_init(ObjectClass *oc, void *data)

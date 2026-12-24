@@ -9,8 +9,9 @@
 #
 # --persist   write to the images; without it all changes are dropped at exit
 # --headless  no window (the QEMU monitor, Ctrl-A C, can take a screendump)
-# --realtime  guest time is wall time, not counted in instructions: faster, but
-#             services miss their start limits (see README.md)
+# --realtime  guest time is wall time, not counted in instructions, and each GPU
+#             core draws in a thread of its own: the menu comes sooner, but how
+#             the start goes depends on the load of the host (see README.md)
 # --unit FILE the car around the CMU: vehicle bus, tuner and amplifier unit; see
 #             unit-us.ini. Without it there is no vehicle bus
 # --air FILE  what the tuner receives, see air-us.ini; needs --unit
@@ -38,7 +39,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --persist)  snapshot=off ;;
     --headless) display=none ;;
-    --realtime) icount= ;;
+    --realtime) icount='-global imx6-gc.threaded=on' ;;
     --unit|--air)
         [ -f "${2:-}" ] || { echo "$1: no file ${2:-}" >&2; exit 2; }
         vip="$vip -global cmu-vip.${1#--}=$(realpath "$2")"
