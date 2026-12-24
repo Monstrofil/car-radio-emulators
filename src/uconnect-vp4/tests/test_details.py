@@ -18,6 +18,7 @@ class Details(Test):
         self.assertEqual(m.read(INTC + SIR_IRQ), 4)
         self.assertEqual(m.read(INTC + SIR_FIQ), 3)
         self.assertEqual((m.read(INTC + IRQ_PRIORITY), m.read(INTC + FIQ_PRIORITY)), (6, 5))
+        m.write(INTC + 0x94, 1 << 3 | 1 << 4)                   # no more requests: a priority would be that of a new one
         m.write(INTC + AGREE, 1)
         self.assertEqual((m.read(INTC + IRQ_PRIORITY), m.read(INTC + FIQ_PRIORITY)), (0xFFFFFFC0, 5))
         m.write(INTC + AGREE, 2)
