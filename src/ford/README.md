@@ -12,10 +12,15 @@ No firmware is in this repository. You need an update package of your own with
 ## Use
 
 ```bash
-./build_qemu.sh                          # builds /srv/ford-build/build/qemu-system-arm
+./build_qemu.sh                          # builds ~/.cache/sync3-qemu/qemu/build/qemu-system-arm
 python3 -I mkemmc.py PACKAGE_DIR images/emmc.img
 ./run.sh                                 # SDL window when DISPLAY is set
 ```
+
+`build_qemu.sh` downloads QEMU's release (its checksum is in the script) and
+packages of the distribution, needs no root and installs nothing; `WORK` is where
+all of it goes, for `run.sh` too. A change of `patches/` starts again from the
+release.
 
 The left mouse button is the finger. The home screen takes about 75 s to appear
 on the build host, then the firmware asks its first-start question. `run.sh`
@@ -31,6 +36,11 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
 | `GDB=1` | wait for a debugger on 127.0.0.1 |
+| `LOG_MAX` | bytes for each log, default 256 MiB; what comes after is dropped |
+
+The machine cannot be saved: `savevm` is refused, because the WLAN chip and the
+virtual telephones have state that no snapshot would hold. `STATE` keeps what is
+on the eMMC.
 
 Everything that listens does so on 127.0.0.1 or a UNIX socket. The guest has no
 way to the host's network.
@@ -136,6 +146,52 @@ since the device has no such application.
 
 `patches/` holds changes to QEMU itself.
 
+## Tests
+
+```bash
+python3 -I tests/test_machine.py                    # no firmware needed
+python3 -I tests/test_scripts.py
+SANITIZE=1 ./build_qemu.sh                          # a second build in build-asan
+QEMU=~/.cache/sync3-qemu/qemu/build-asan/qemu-system-arm \
+    python3 -I tests/test_machine.py                # finds more
+```
+
+They write to the registers as a hostile or broken guest might, and check what
+memory, disk and time it can take from the host, and what a reset leaves behind.
+
+## Accommodations
+
+Where the model answers something other than what a chip would work out. The
+firmware does not notice, but nobody should learn the hardware from these:
+
+| What | Where |
+|---|---|
+| The GPU's microkernel is not executed. Its work is done by the model, which knows the five entry points of this build's program by number, as the driver puts them into its commands, and finds the control blocks by a search of the driver's heap. | `omap5_sgx.c` |
+| The driver compares structure sizes, version and build options with the microkernel's: the model answers with those of this build of the driver. | `omap5_sgx.c`, `sgx_misc_info()` |
+| The counter by which the driver sees that the microkernel lives goes up with each read, whatever it does. | `omap5_sgx.c`, `CR_EDM_TASKS0` |
+| Registers without a model of their own return what was written to them, or 0. The first access to each is logged. | `omap5_regs.c` |
+| PLLs lock at once, power domains and voltages change at once, and some "reset done" and "locked" bits are constant. | `omap5_regs.c`, `ready[]` |
+| The clock state of the GPU's domain is the one value for which its driver waits, 0x702; other domains report all clocks as running. | `omap5_regs.c`, `CM_GPU_CLKSTCTRL` |
+| The chip's temperature is always 45 degrees. | `omap5_regs.c` |
+| After the end of a block, the DMA controller's frame counter stays 0 until the event is cleared; in the chip it is loaded again soon after. The sound driver has to see the 0, and the emulated processor can be too slow for that. | `omap5_sdma.c`, `CCFN` |
+| Timer overflows that the guest is too slow for are not lost, as they are in the chip, but delivered later, one for each that is cleared. Otherwise the guest's clock runs slow. | `omap5_periph.c`, `owed` |
+| The sound link sends a little faster after the host was late, up to 100 ms, instead of dropping. | `omap5_mcbsp.c` |
+| The picture always comes 60 times a second, whatever the pixel clock says. | `omap5_dispc.c` |
+| The microcontroller reports the number of the firmware's own CAN signal database (0x031b). A different one would be logged as an error. | `sync3_vmcu.c`, `CAN_DATABASE` |
+| When the link is set up, it returns the signature that the SoC has sent, and so has the board type that the SoC expects. | `sync3_vmcu.c`, `vmcu_link()` |
+| It says yes to configuration values that the SoC stores in it, and to CAN signals for ECUs that are not there, and does nothing with them (logged as "not kept", "CAN signals", "not done"). | `sync3_vmcu.c` |
+| The Bluetooth controller reports the ROM version 10.28, so that the firmware loads a script that it has. Which one a real unit has is not known. The script's vendor commands are all answered with "done" and only logged. | `sync3_bluetooth.c` |
+| The WLAN chip's firmware is loaded, not executed. It would tell its versions; the model finds the two texts that begin with "Rev " in the image that the driver loads. | `sync3_wlan.c`, `wlan_find_version()` |
+| Apple's authentication chip has a version and nothing else. | `sync3_appleic.c` |
+
+Limits that a real unit does not have, and that a guest meets only if it runs
+wild; each is logged: 4 MiB of memory in the WLAN chip and 32 packets that wait,
+65536 registers without a model, 1024 links in a chain of DMM refills, 50
+microseconds between two interrupts of a timer or two steps of a sound link, 100
+files and 2 GiB of captured sound for each link, 64 bytes from one pixel to the
+next, 4096 groups of CAN signals. Long DMA and eMMC transfers are done in parts,
+so that the emulator stays usable meanwhile.
+
 ## Chosen, not measured
 
 - eMMC: start of the first partition, partition order, sizes of 180 and 181.
@@ -144,7 +200,11 @@ since the device has no such application.
   unknown and read as 0xff.
 - Touch controller: how many report IDs each object has. The table is one that
   gives the checksum named in the firmware's configuration files.
-- The microcontroller's vehicle state: ignition on, nothing else.
+- The microcontroller's vehicle state: ignition on, nothing else. After a reboot
+  that the firmware asked for it says so, with "reboot" as the reason of the
+  start; which number a real one gives for the source of that reboot is not known
+  (0 here: the firmware only asks whether it was "power").
+- What the ACM does (`docs/acm.md`).
 - Radio chip: addresses, names and signal strength of the virtual peers, the
   chip's own addresses, place of the event mailbox, number of transmit blocks,
   features of the Bluetooth controller.
