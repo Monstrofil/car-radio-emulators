@@ -126,8 +126,10 @@ files that they change.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
   `quickci_app` wait less than a second, in guest time, which runs with the
   host's clock. In some boots `quickci_app` starts its door update and never
-  completes it, with no error on the console; the cause is not known (9 of 10
-  consecutive `test` boots completed it).
+  completes it, with no error on the console. One cause was the page table engine's
+  shared budget (fixed). In 1 of 130 starts since then `quickci_app` was not started
+  at all, after an unusually slow mount of the eMMC; the cause is not known. Holding
+  QEMU for 12 s during the mount did not bring it back.
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
 - No Wi-Fi, sound of the radio stations ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter
