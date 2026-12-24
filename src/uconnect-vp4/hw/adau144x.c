@@ -258,6 +258,27 @@ static void dsp_reset_pin(void *opaque, int n, int level)
     }
 }
 
+/* Power on. The level of the reset line is up to who drives it, before or after this */
+static void dsp_reset(DeviceState *dev)
+{
+    Adau144x *s = ADAU144X(dev);
+
+    s->read = false;
+    s->pos = s->addr = s->word = 0;
+    WITH_QEMU_LOCK_GUARD(&s->core_lock) {
+        memset(s->core.coef, 0, 0x1000 * sizeof(s->core.coef[0]));
+        memset(s->core.prog, 0, 0x1000 * sizeof(s->core.prog[0]));
+        memset(s->core.data, 0, 0x2000 * sizeof(s->core.data[0]));
+        defaults(s);
+        s->bad_pc = 0;
+    }
+    QEMU_LOCK_GUARD(&s->q_lock);
+    s->in_tail = s->in_head;
+    s->play_tail = s->play_head;
+    s->mp_tail = s->mp_head;
+    s->primed = false;
+}
+
 /* -------------------------------------------------------------- MP pins */
 
 /* Pulses are shorter than a turn of the main loop: every edge is handed over */
@@ -545,6 +566,7 @@ static void dsp_class_init(ObjectClass *oc, void *data)
     k->transfer = dsp_transfer;
     k->set_cs = dsp_cs;
     k->cs_polarity = SSI_CS_LOW;
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), dsp_reset);
     device_class_set_props(DEVICE_CLASS(oc), dsp_props);
 }
 

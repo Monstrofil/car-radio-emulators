@@ -825,10 +825,16 @@ static void si_realize(DeviceState *dev, Error **errp)
     }
 }
 
+/* Power on. The level of the reset line is up to who drives it, before or after this */
 static void si_reset(DeviceState *dev)
 {
-    si_reset_pin(SI476X(dev), 0, 0);
-    si_reset_pin(SI476X(dev), 0, 1);
+    Si476x *s = SI476X(dev);
+    bool held = s->func == F_RESET;
+
+    si_reset_pin(s, 0, 0);
+    if (!held) {
+        si_reset_pin(s, 0, 1);
+    }
 }
 
 static void si_init(Object *obj)

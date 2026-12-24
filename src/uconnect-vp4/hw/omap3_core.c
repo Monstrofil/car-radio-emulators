@@ -900,6 +900,8 @@ static void gpio_in(void *opaque, int n, int level)
     gpio_change(s, before);
 }
 
+static void gpio_reset(DeviceState *dev);
+
 static uint64_t gpio_read(void *opaque, hwaddr a, unsigned size)
 {
     Omap3Gpio *s = opaque;
@@ -932,8 +934,11 @@ static void gpio_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     uint32_t before = gpio_pins(s);
     switch (a) {
     case 0x10:
+        if (v & 2) {
+            gpio_reset(DEVICE(s));
+        }
         s->sysconfig = v & ~2;
-        break;
+        return;
     case 0x18: s->isr[0] &= ~v; break;
     case 0x28: s->isr[1] &= ~v; break;
     case 0x1c: s->ier[0] = v; break;
@@ -972,8 +977,16 @@ static void gpio_reset(DeviceState *dev)
     Omap3Gpio *s = OMAP3_GPIO(dev);
     s->oe = 0xffffffff;
     s->dataout = s->lvl0 = s->lvl1 = s->rise = s->fall = 0;
+    s->ctrl = s->sysconfig = s->wken = s->deben = s->debt = 0;
     memset(s->isr, 0, sizeof(s->isr));
     memset(s->ier, 0, sizeof(s->ier));
+    /*
+     * Every line is an input now, with the level that the board gives it: low where nothing drives it. That holds
+     * the chips with a reset line on a GPIO in reset until the radio's software lets them go.
+     */
+    for (int i = 0; i < 32; i++) {
+        qemu_set_irq(s->out[i], (gpio_pins(s) >> i) & 1);
+    }
     gpio_update(s);
 }
 
@@ -1032,6 +1045,12 @@ static Omap3RegKind stub_kind(hwaddr a)
 
 OMAP3_REG_OPS(stub);
 
+static void stub_reset(DeviceState *dev)
+{
+    Omap3Stub *s = OMAP3_STUB(dev);
+    memset(s->regs, 0, s->size);
+}
+
 static void stub_realize(DeviceState *dev, Error **errp)
 {
     Omap3Stub *s = OMAP3_STUB(dev);
@@ -1050,6 +1069,7 @@ static const Property stub_props[] = {
 static void stub_class_init(ObjectClass *oc, void *data)
 {
     DEVICE_CLASS(oc)->realize = stub_realize;
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), stub_reset);
     device_class_set_props(DEVICE_CLASS(oc), stub_props);
 }
 

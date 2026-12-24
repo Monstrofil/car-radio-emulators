@@ -78,10 +78,11 @@ static void poke(hwaddr a, uint32_t v)
     address_space_stl(&address_space_memory, a, v, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
-static void cmc_reset(void *opaque)
+static void cmc_reset(MachineState *m, ResetType type)
 {
-    cpu_reset(CPU(opaque));
-    cpu_set_pc(CPU(opaque), ROM_BASE + 0x40);
+    qemu_devices_reset(type);
+    cpu_reset(first_cpu);
+    cpu_set_pc(first_cpu, ROM_BASE + 0x40);
     /* System control: general purpose OMAP3730, 1 GHz, SDRC as the IPL would leave it */
     poke(0x480022f0, 0x0000030f);
     poke(0x4800244c, 0x00000e00);
@@ -396,7 +397,6 @@ static void cmc_init(MachineState *m)
         exit(1);
     }
     rom_add_blob_fixed("bootrom", rom, sizeof(rom), ROM_BASE);
-    qemu_register_reset(cmc_reset, ARM_CPU(cpu));
 }
 
 static char *get_tuners(Object *obj, Error **errp)
@@ -418,6 +418,7 @@ static void cmc_machine_init(MachineClass *mc)
     static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
     mc->desc = "Harman CMC, Uconnect VP4 (OMAP3730)";
     mc->init = cmc_init;
+    mc->reset = cmc_reset;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a8");
     mc->valid_cpu_types = cpus;
     mc->default_ram_size = 512 * MiB;
