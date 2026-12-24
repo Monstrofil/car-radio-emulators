@@ -6,20 +6,28 @@ with the hard-coded 1 no command ever completes.
 The stages of a control transfer may be queued one at a time: the driver rings
 the doorbell after the Setup Stage TD and waits for its event.
 
---- a/hw/usb/hcd-xhci.c	2026-12-23 15:44:06.115538600 +0200
-+++ b/hw/usb/hcd-xhci.c	2026-12-23 15:44:06.190100400 +0200
-@@ -283,6 +283,10 @@
-     uint32_t state;
-     uint32_t kick_active;
+A Status Stage is not acknowledged before an asynchronous Data Stage has ended,
+and what was seen of a transfer is part of the slot's migration state.
+
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -128,13 +128,8 @@
+ #define ERDP_EHB        (1<<3)
  
-+    /* a control transfer whose stages arrive one doorbell at a time */
-+    XHCITRB setup;
-+    enum { CTL_WHOLE, CTL_SETUP_SEEN, CTL_DATA_DONE } ctl_stage;
-+
-     /* streams */
-     unsigned int max_pstreams;
-     bool         lsa;
-@@ -308,6 +312,7 @@
+ #define TRB_SIZE 16
+-typedef struct XHCITRB {
+-    uint64_t parameter;
+-    uint32_t status;
+-    uint32_t control;
+-    dma_addr_t addr;
+-    bool ccs;
+-} XHCITRB;
++/* XHCISlot.ctl_stage: which stages of a split control transfer were seen */
++enum { CTL_WHOLE, CTL_SETUP_SEEN, CTL_DATA_SEEN };
+ 
+ enum {
+     PLS_U0              =  0,
+@@ -308,6 +303,7 @@
  static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
                                  unsigned int epid);
  static void xhci_xfer_report(XHCITransfer *xfer);
@@ -27,7 +35,7 @@ the doorbell after the Setup Stage TD and waits for its event.
  static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v);
  static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v);
  static USBEndpoint *xhci_epid_to_usbep(XHCIEPContext *epctx);
-@@ -782,7 +787,8 @@
+@@ -782,7 +778,8 @@
          le32_to_cpus(&trb.control);
  
          if ((trb.control & TRB_C) != ccs) {
@@ -37,15 +45,27 @@ the doorbell after the Setup Stage TD and waits for its event.
          }
  
          type = TRB_TYPE(trb);
-@@ -1463,6 +1469,7 @@
+@@ -1180,6 +1177,9 @@
+     epctx = xhci_alloc_epctx(xhci, slotid, epid);
+     slot->eps[epid-1] = epctx;
+     xhci_init_epctx(epctx, pctx, ctx);
++    if (epid == 1) {
++        slot->ctl_stage = CTL_WHOLE;
++    }
+ 
+     DPRINTF("xhci: endpoint %d.%d type is %d, max transaction (burst) "
+             "size is %d\n", epid/2, epid%2, epctx->type, epctx->max_psize);
+@@ -1463,6 +1463,9 @@
          sctx = NULL;
          xhci_ring_init(xhci, &epctx->ring, dequeue & ~0xF);
          epctx->ring.ccs = dequeue & 1;
-+        epctx->ctl_stage = CTL_WHOLE;
++        if (epid == 1) {
++            slot->ctl_stage = CTL_WHOLE;
++        }
      }
  
      xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
-@@ -1605,6 +1612,57 @@
+@@ -1605,6 +1608,79 @@
      }
  }
  
@@ -55,33 +75,36 @@ the doorbell after the Setup Stage TD and waits for its event.
 + * device model needs request and data in one packet: acknowledge the Setup
 + * Stage, run the request when the next stage arrives, and acknowledge a Status
 + * Stage that follows a Data Stage. Returns false for a transfer that came whole.
++ * While the device is still busy with one stage, the next is left on the ring:
++ * see xhci_ctl_busy().
 + */
 +static bool xhci_split_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
 +{
-+    XHCIEPContext *epctx = xfer->epctx;
++    XHCISlot *slot = &xhci->slots[xfer->epctx->slotid - 1];
 +    TRBType first = TRB_TYPE(xfer->trbs[0]);
 +    unsigned int n = xfer->trb_count;
 +
 +    if (first == TR_SETUP) {
 +        if (n > 1) {
-+            epctx->ctl_stage = CTL_WHOLE;
++            slot->ctl_stage = CTL_WHOLE;
 +            return false;
 +        }
-+        epctx->setup = xfer->trbs[0];
-+        epctx->ctl_stage = CTL_SETUP_SEEN;
-+    } else if (epctx->ctl_stage == CTL_WHOLE) {
++        slot->setup = xfer->trbs[0];
++        slot->ctl_stage = CTL_SETUP_SEEN;
++    } else if (slot->ctl_stage == CTL_WHOLE) {
 +        return false;
-+    } else if (first == TR_STATUS && epctx->ctl_stage == CTL_DATA_DONE) {
-+        epctx->ctl_stage = CTL_WHOLE;
++    } else if (first == TR_STATUS && slot->ctl_stage == CTL_DATA_SEEN) {
++        slot->ctl_stage = CTL_WHOLE;
 +    } else {
 +        bool data = first == TR_DATA;
 +
 +        /* put the Setup Stage in front and, after data, a Status Stage */
 +        xfer->trbs = g_renew(XHCITRB, xfer->trbs, n + 2);
 +        memmove(xfer->trbs + 1, xfer->trbs, n * sizeof(XHCITRB));
-+        xfer->trbs[0] = epctx->setup;
++        xfer->trbs[0] = slot->setup;
 +        xfer->trbs[0].control &= ~TRB_TR_IOC;   /* reported already */
 +        xfer->trbs[0].addr = xfer->trbs[1].addr;
++        xfer->trbs[0].ccs = xfer->trbs[1].ccs;
 +        xfer->trb_count = n + 1;
 +        if (data) {
 +            xfer->trbs[n + 1] = (XHCITRB) {
@@ -90,7 +113,10 @@ the doorbell after the Setup Stage TD and waits for its event.
 +            };
 +            xfer->trb_count++;
 +        }
-+        epctx->ctl_stage = data ? CTL_DATA_DONE : CTL_WHOLE;
++        /* a Status Stage may come back after a snapshot: the setup stays */
++        if (data) {
++            slot->ctl_stage = CTL_DATA_SEEN;
++        }
 +        xhci_fire_ctl_transfer(xhci, xfer);
 +        return true;
 +    }
@@ -100,10 +126,36 @@ the doorbell after the Setup Stage TD and waits for its event.
 +    return true;
 +}
 +
++/* A stage of a split control transfer that the device has not answered yet */
++static bool xhci_ctl_busy(XHCIState *xhci, XHCIEPContext *epctx)
++{
++    XHCITransfer *xfer;
++
++    if (epctx->epid == 1 &&
++        xhci->slots[epctx->slotid - 1].ctl_stage != CTL_WHOLE) {
++        QTAILQ_FOREACH(xfer, &epctx->transfers, next) {
++            if (xfer->running_async) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
  static void xhci_stall_ep(XHCITransfer *xfer)
  {
      XHCIEPContext *epctx = xfer->epctx;
-@@ -2020,7 +2078,9 @@
+@@ -1988,6 +2064,9 @@
+ 
+     epctx->kick_active++;
+     while (1) {
++        if (xhci_ctl_busy(xhci, epctx)) {
++            break;                      /* xhci_complete() comes back here */
++        }
+         length = xhci_ring_chain_length(xhci, ring);
+         if (length <= 0) {
+             if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
+@@ -2020,7 +2099,9 @@
          xfer->streamid = streamid;
  
          if (epctx->epid == 1) {
@@ -114,7 +166,7 @@ the doorbell after the Setup Stage TD and waits for its event.
          } else {
              xhci_fire_transfer(xhci, xfer, epctx);
          }
-@@ -3034,6 +3094,8 @@
+@@ -3034,6 +3115,8 @@
          } else {
              dma_addr_t base = xhci_addr64(xhci->crcr_low & ~0x3f, val);
              xhci_ring_init(xhci, &xhci->cmd_ring, base);
@@ -123,3 +175,69 @@ the doorbell after the Setup Stage TD and waits for its event.
          }
          xhci->crcr_low &= ~(CRCR_CA | CRCR_CS);
          break;
+@@ -3602,6 +3685,27 @@
+     }
+ };
+ 
++static bool xhci_ctl_stage_needed(void *opaque)
++{
++    XHCISlot *slot = opaque;
++
++    return slot->ctl_stage != CTL_WHOLE;
++}
++
++static const VMStateDescription vmstate_xhci_ctl_stage = {
++    .name = "xhci-slot/ctl-stage",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = xhci_ctl_stage_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(ctl_stage, XHCISlot),
++        VMSTATE_UINT64(setup.parameter, XHCISlot),
++        VMSTATE_UINT32(setup.status, XHCISlot),
++        VMSTATE_UINT32(setup.control, XHCISlot),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_xhci_slot = {
+     .name = "xhci-slot",
+     .version_id = 1,
+@@ -3609,6 +3713,10 @@
+         VMSTATE_BOOL(enabled,   XHCISlot),
+         VMSTATE_BOOL(addressed, XHCISlot),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_xhci_ctl_stage,
++        NULL
+     }
+ };
+ 
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -130,6 +130,14 @@
+     MemoryRegion mem;
+ } XHCIPort;
+ 
++typedef struct XHCITRB {
++    uint64_t parameter;
++    uint32_t status;
++    uint32_t control;
++    dma_addr_t addr;
++    bool ccs;
++} XHCITRB;
++
+ typedef struct XHCISlot {
+     bool enabled;
+     bool addressed;
+@@ -137,6 +145,9 @@
+     dma_addr_t ctx;
+     USBPort *uport;
+     XHCIEPContext *eps[31];
++    /* a control transfer whose stages arrive one doorbell at a time */
++    XHCITRB setup;
++    uint32_t ctl_stage;
+ } XHCISlot;
+ 
+ typedef struct XHCIEvent {
