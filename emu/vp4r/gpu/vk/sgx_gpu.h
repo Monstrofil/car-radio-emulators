@@ -140,6 +140,7 @@ typedef struct {
     unsigned losses;            /* of the device, since it last went well */
     uint64_t bytes_uploaded, bytes_written;
     double seconds_front, seconds_gpu, seconds_write;
+    double longest_submission;  /* to the device, seconds */
 } SgxStats;
 void sgx_gpu_stats(const SgxGpu *gpu, SgxStats *stats);
 

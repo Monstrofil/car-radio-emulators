@@ -350,7 +350,9 @@ static void test_unmapped(void)
 
 static void test_endless(void)
 {
-    static const unsigned sides[] = { 64, 1024, 2048 };
+    static const unsigned sides[] = { 64, 256, 1024, 2048 };
+    const char *most = getenv("SGX_TEST_SIDE");
+    SgxStats stats;
     uint64_t c[20];
     int n = 0;
 
@@ -360,7 +362,7 @@ static void test_endless(void)
     }
     c[n] = branch(-n);
     code(PROGRAM(SOLID), c, n + 1);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         Surface t = { REPEATED, 0x00010000, sides[i], sides[i], sides[i] };
         double start, took;
 
@@ -376,6 +378,19 @@ static void test_endless(void)
         printf("  endless program, %u x %u, 4 times: %.2f s\n", sides[i],
                sides[i], took);
         CHECK(took < 15, "%.1f s", took);
+        sgx_gpu_stats(gpu, &stats);
+        printf("  the longest submission until now: %.1f ms\n",
+               stats.longest_submission * 1e3);
+        /* a GPU has others to serve; "endless" with SGX_TEST_SIDE stops at
+         * this size, for a first try */
+        CHECK(device == SGX_DEVICE_CPU || stats.longest_submission < 0.05,
+              "too long for a GPU");
+        if (device != SGX_DEVICE_CPU && stats.longest_submission >= 0.05) {
+            break;
+        }
+        if (most && sides[i] >= strtoul(most, NULL, 10)) {
+            break;
+        }
     }
     recovers(1);
 }

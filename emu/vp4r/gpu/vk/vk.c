@@ -64,12 +64,14 @@ static const uint32_t quad_vert[] = {
  * Limits on what a guest's programs can cost. A submission that has not ended
  * after TIMEOUT_NS is not waited for any longer, and the device is given up. To
  * stay far below that, a scene is cut into submissions of at most
- * MOST_WORK instructions, counted as if every triangle filled its rectangle and
+ * so many instructions, counted as if every triangle filled its rectangle and
  * every program took its longest way. A scene that has taken SCENE_SECONDS gets
- * no more draws.
+ * no more draws. A GPU is shared, and mostly not interrupted within a draw, so
+ * its submissions are shorter.
  */
 #define TIMEOUT_NS          5000000000u
-#define MOST_WORK           4e9f
+#define CPU_MOST_WORK       4e9f
+#define GPU_MOST_WORK       2.5e8f
 #define SCENE_SECONDS       4.0
 
 /* memory in big pieces, given back as a whole when nothing in them is used */
@@ -168,6 +170,7 @@ struct Vk {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     bool lost, wide_lines, thin_lines;  /* the last: it was said */
     float max_line;
+    float most_work;            /* instructions in a submission */
     unsigned max_size;
     VkDeviceSize storage_align;
     VkFormat depth_format;
@@ -731,6 +734,7 @@ static bool choose_device(Vk *vk, SgxDevice wanted, Features *have)
             vk->storage_align = p.limits.minStorageBufferOffsetAlignment;
             vk->max_line = p.limits.lineWidthRange[1];
             vk->max_size = p.limits.maxImageDimension2D;
+            vk->most_work = cpu ? CPU_MOST_WORK : GPU_MOST_WORK;
             memcpy(vk->name, p.deviceName, sizeof(vk->name));
         }
     }
@@ -1338,6 +1342,7 @@ static bool submit(Vk *vk, VkCommandBuffer commands)
     VkSubmitInfo info = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pCommandBuffers = list,
     };
+    double start = now(), took;
     bool ok;
 
     if (vk->uploading) {
@@ -1365,6 +1370,10 @@ static bool submit(Vk *vk, VkCommandBuffer commands)
     if (!ok) {
         vk->lost = true;        /* what is still being used is not known */
         return false;
+    }
+    took = now() - start;
+    if (took > vk->result.longest) {
+        vk->result.longest = took;
     }
     arena_reset(vk, &vk->staging, false);
     if (*(volatile uint32_t *)vk->status.map) {
@@ -1905,7 +1914,7 @@ static bool flush(Vk *vk, Canvas *c)
 static bool draw_part(Vk *vk, Canvas *c, const DrawCall *d, const Bound *b,
                       float work, unsigned first, unsigned count, VkRect2D area)
 {
-    if (c->work > 0 && c->work + work > MOST_WORK) {
+    if (c->work > 0 && c->work + work > vk->most_work) {
         if (!flush(vk, c)) {
             return false;
         }
@@ -1988,13 +1997,13 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
         }
         row = d->pixel_work * (d->lines ? d->line_width + 1 : width);
         one = row * (d->lines ? width + height : height) + vertices;
-        if (one * count <= MOST_WORK) {
+        if (one * count <= vk->most_work) {
             if (!draw_part(vk, c, d, &b, one * count, 0, count * corners,
                            area)) {
                 return false;
             }
-        } else if (one <= MOST_WORK || d->lines) {
-            unsigned step = one < MOST_WORK ? MOST_WORK / one : 1;
+        } else if (one <= vk->most_work || d->lines) {
+            unsigned step = one < vk->most_work ? vk->most_work / one : 1;
 
             for (unsigned k = 0; k < count; k += step) {
                 unsigned n = count - k < step ? count - k : step;
@@ -2005,7 +2014,7 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
                 }
             }
         } else {
-            unsigned step = row < MOST_WORK ? MOST_WORK / row : 1;
+            unsigned step = row < vk->most_work ? vk->most_work / row : 1;
 
             for (unsigned k = 0; k < count; k++) {
                 for (unsigned y = 0; y < height; y += step) {

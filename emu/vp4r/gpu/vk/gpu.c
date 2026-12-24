@@ -1484,6 +1484,9 @@ static Outcome scene_finish(SgxGpu *g, Scene *s, Rectangle area, bool again)
     drawn = now();
     g->stats.seconds_gpu += drawn - start;
     g->stats.skipped += result.left_out;
+    if (result.longest > g->stats.longest_submission) {
+        g->stats.longest_submission = result.longest;
+    }
     if (result.turns) {
         front_say(&g->front, SGX_GUEST, "a program of scene 0x%x was stopped "
                   "after %u turns of a loop", s->id, USSE_TURNS);

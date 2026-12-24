@@ -50,6 +50,7 @@ static struct {
     uint32_t drawing[2];        /* modules of the draw being worked on */
     unsigned left_out;
     bool no_memory, turns, blank;
+    float longest;
     char name[256];
     /* tests: what goes wrong at which operation, see fault() */
     const char *fault;
@@ -193,6 +194,9 @@ static bool do_finish(const WireFinish *o)
     canvas_done(c);
     server.no_memory |= result.no_memory;
     server.turns |= result.turns;
+    if (result.longest > server.longest) {
+        server.longest = result.longest;
+    }
     if (!data || size > WIRE_DATA_SIZE) {
         return false;
     }
@@ -381,6 +385,8 @@ int main(int argc, char **argv)
             answer.no_memory = server.no_memory;
             answer.turns = server.turns;
             answer.blank = server.blank;
+            answer.longest = server.longest;
+            server.longest = 0;
             server.left_out = 0;
             server.no_memory = server.turns = server.blank = false;
             break;

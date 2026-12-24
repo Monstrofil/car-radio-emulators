@@ -136,6 +136,7 @@ typedef struct {
     bool no_memory;             /* some of them for lack of it */
     bool turns;                 /* a program was stopped in a loop */
     bool blank;                 /* the canvas's first draw is one of them */
+    float longest;              /* seconds, of a single submission */
 } CanvasResult;
 
 /*

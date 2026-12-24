@@ -329,11 +329,13 @@ int main(int argc, char **argv)
            "%u renders, %u transfers, %u draws, %u left out\n"
            "%u programs, %u pipelines, %u textures made\n"
            "%.1f MiB of textures, %.1f MiB written; %.1f ms preparing, "
-           "%.1f ms drawing, %.1f ms writing\n", right, done,
+           "%.1f ms drawing, %.1f ms writing\n"
+           "%.1f ms for the longest submission\n", right, done,
            sgx_gpu_name(gpu), s.renders, s.transfers, s.draws, s.skipped,
            s.programs, s.pipelines, s.textures, s.bytes_uploaded / 1048576.0,
            s.bytes_written / 1048576.0, s.seconds_front * 1000,
-           s.seconds_gpu * 1000, s.seconds_write * 1000);
+           s.seconds_gpu * 1000, s.seconds_write * 1000,
+           s.longest_submission * 1000);
     sgx_gpu_free(gpu);
     return right == done ? 0 : 1;
 }

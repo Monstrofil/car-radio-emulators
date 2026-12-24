@@ -56,6 +56,7 @@ typedef struct {
     uint32_t left_out;          /* draws */
     uint32_t blank;             /* the first draw of the canvas is one */
     uint32_t pipelines;
+    float longest;              /* seconds of a single submission */
     uint32_t bytes;             /* SAVE_CACHE: in the data */
     char name[256];             /* START: the device */
 } WireAnswer;

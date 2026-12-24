@@ -401,6 +401,9 @@ static bool run(Vk *vk)
     vk->result.no_memory |= answer.no_memory != 0;
     vk->result.turns |= answer.turns != 0;
     vk->result.blank |= answer.blank != 0;
+    if (answer.longest > vk->result.longest) {
+        vk->result.longest = answer.longest;
+    }
     return answer.ok;
 }
 
