@@ -42,6 +42,14 @@ car was recorded. The variant is sent after the unit's first message on that
 channel, the frame after each later one (its clock, every second); how often a
 car repeats it is not known.
 
+Channel 10, the front panel, read from hmiHardControlAdaptor: 0 and six bytes with
+one bit per button (PANEL). Which bit is home, up, down, apps, radio, media and map
+was found by pressing them; power, knob and eject are read from the code. Byte 3 is the volume knob and byte 4 the
+tuning knob: steps in bits 5-0, direction 1 or 2 in bits 7-6. The datagram socket
+SOCKET.panel takes "BUTTON 1" for pressed, "BUTTON 0" for released and "volume
+STEPS", "tune STEPS", negative for direction 2. Direction 1 of the tuning knob goes
+up, one step for a message whatever its count; for the volume it is a guess.
+
 Guesses: the block size (the longest message the link carries), the boot loader
 version of a unit from the factory (the one in this package), and that the IOC
 runs a downloaded application at once.
@@ -51,13 +59,14 @@ stored next to it.
 """
 import json
 import os
+import select
 import socket
 import sys
 import time
 
 
 BOOT_LOADER, APPLICATION = 1, 2
-IDENTITY, KWP, CAN = 2, 4, 6    # channels
+IDENTITY, KWP, CAN, KEYS = 2, 4, 6, 10     # channels
 VARIANT_BC7 = bytes([0x3f, 0xff, 2])
 SERIES_B = 4            # Legacy, Outback
 MARKETS = {     # from vehicleConfiguration.lua
@@ -66,6 +75,12 @@ MARKETS = {     # from vehicleConfiguration.lua
     9: "Australia", 10: "China", 11: "South Korea", 12: "South Africa",
     13: "Indonesia", 14: "Egypt", 15: "Hong Kong",
 }
+PANEL = {       # button: byte, bit
+    "power": (5, 0x80), "knob": (5, 0x40), "home": (5, 0x20), "up": (5, 0x10),
+    "down": (5, 0x08), "apps": (5, 0x04), "radio": (5, 0x02), "media": (5, 0x01),
+    "map": (6, 0x80), "eject": (6, 0x40),
+}
+KNOBS = {"volume": 3, "tune": 4}
 CAR = bytes([0x02, 2, 0, 3, 0, 0, 0])
 # number of a field: name, length. Lengths that the service does not tell are 1.
 FIELDS = {
@@ -97,6 +112,7 @@ class Ioc:
         self.size, self.data = 0, b""
         self.told = False       # the state of the car
         self.market, self.on_bus = market, False
+        self.panel = bytearray(7)
         if os.path.exists(state_file):
             with open(state_file) as f:
                 self.state.update(json.load(f))
@@ -133,6 +149,24 @@ class Ioc:
         elif channel == CAN:
             car = self.market << 4 | SERIES_B << 1
             self.send(CAN, bytes([0x02, 0x82, 0, 0, 0, 0, 0, 0, car, 0]))
+
+    def press(self, text):
+        name, _, value = text.partition(" ")
+        try:
+            value = int(value)
+        except ValueError:
+            return self.note("panel: not understood: %r" % text)
+        message = self.panel
+        if name in PANEL:
+            at, bit = PANEL[name]
+            message[at] = message[at] | bit if value else message[at] & ~bit
+        elif name in KNOBS and 0 < abs(value) < 64:
+            message = bytearray(self.panel)
+            message[KNOBS[name]] = (2 if value < 0 else 1) << 6 | abs(value)
+        else:
+            return self.note("panel: not understood: %r" % text)
+        self.note("panel: " + text)
+        self.send(KEYS, bytes(message))
 
     def identity(self, number):
         if number not in FIELDS:
@@ -195,10 +229,17 @@ def main():
             time.sleep(0.1)
     else:
         sys.exit("no VM at " + sys.argv[1])
+    panel = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    if os.path.exists(sys.argv[1] + ".panel"):
+        os.unlink(sys.argv[1] + ".panel")
+    panel.bind(sys.argv[1] + ".panel")
     with open(sys.argv[2], "w") as log:
         ioc = Ioc(link, log, sys.argv[3], int((sys.argv + ["2"])[4]))
         try:
             while True:
+                if panel in select.select([link, panel], [], [])[0]:
+                    ioc.press(panel.recv(64).decode("latin1").strip())
+                    continue
                 message = exact(link, exact(link, 1)[0])
                 ioc.receive(message[0], message[1:])
         except (EOFError, ConnectionError):
