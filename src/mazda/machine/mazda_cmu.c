@@ -15,6 +15,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/arm/fsl-imx6.h"
@@ -36,7 +37,10 @@
 #include "cmu_panel.h"
 #include "cmu_display.h"
 #include "cmu_vip.h"
+#include "cmu_bt.h"
+#include "imx6_ssi.h"
 #include "nand_onfi.h"
+#include "tlv320aic310x.h"
 
 #define TYPE_MAZDA_CMU MACHINE_TYPE_NAME("mazda-cmu")
 OBJECT_DECLARE_SIMPLE_TYPE(MazdaCmuState, MAZDA_CMU)
@@ -65,9 +69,6 @@ static const struct {
     { "sata", FSL_IMX6_SATA_ADDR, FSL_IMX6_SATA_SIZE },
     { "spdif", FSL_IMX6_SPDIF_ADDR, FSL_IMX6_SPDIF_SIZE },
     { "esai", FSL_IMX6_ESAI_ADDR, FSL_IMX6_ESAI_SIZE },
-    { "ssi1", FSL_IMX6_SSI1_ADDR, FSL_IMX6_SSI1_SIZE },
-    { "ssi2", FSL_IMX6_SSI2_ADDR, FSL_IMX6_SSI2_SIZE },
-    { "ssi3", FSL_IMX6_SSI3_ADDR, FSL_IMX6_SSI3_SIZE },
     { "asrc", FSL_IMX6_ASRC_ADDR, FSL_IMX6_ASRC_SIZE },
     { "spba", FSL_IMX6_AIPS1_SPBA_ADDR, FSL_IMX6_AIPS1_SPBA_SIZE },
     { "pwm1", FSL_IMX6_PWM1_ADDR, FSL_IMX6_PWM1_SIZE },
@@ -104,7 +105,6 @@ static const struct {
     { "aipstz2", FSL_IMX6_AIPS2_CFG_ADDR, FSL_IMX6_AIPS2_CFG_SIZE },
     { "mmdc0", FSL_IMX6_MMDC0_ADDR, FSL_IMX6_MMDC0_SIZE },
     { "mmdc1", FSL_IMX6_MMDC1_ADDR, FSL_IMX6_MMDC1_SIZE },
-    { "audmux", FSL_IMX6_AUDMUX_ADDR, FSL_IMX6_AUDMUX_SIZE },
     { "usb-non-core", FSL_IMX6_USBOH3_USB_ADDR + 0x800, 0x200 },
 };
 
@@ -175,6 +175,54 @@ static void create_nand(MazdaCmuState *m)
                        qdev_get_gpio_in(gic, FSL_IMX6_APBH_BRIDGE_DMA_IRQ));
     sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, FSL_IMX6_GPMI_IRQ));
     sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, FSL_IMX6_BCH_IRQ));
+}
+
+/* The codec's MCLK is CLKO2 (board code of the stock kernel) */
+static uint32_t clko2_hz(void *opaque)
+{
+    uint32_t v = FSL_IMX6(opaque)->ccm.ccm[CCM_CCOSR];
+
+    if (!(v >> 24 & 1)) {
+        return 0;
+    }
+    if (extract32(v, 16, 5) != 14) {
+        qemu_log_mask(LOG_UNIMP, "ccm: source %u of CLKO2 is not modelled\n",
+                      extract32(v, 16, 5));
+        return 0;
+    }
+    return 24000000 / (extract32(v, 21, 3) + 1);
+}
+
+/* SDMA, the SSIs and the codec at port 4 of the AUDMUX */
+static void create_sound(MazdaCmuState *m)
+{
+    static const int irq[3] = {
+        FSL_IMX6_SSI1_IRQ, FSL_IMX6_SSI2_IRQ, FSL_IMX6_SSI3_IRQ
+    };
+    static const hwaddr base[4] = {
+        FSL_IMX6_SSI1_ADDR, FSL_IMX6_SSI2_ADDR, FSL_IMX6_SSI3_ADDR,
+        FSL_IMX6_AUDMUX_ADDR
+    };
+    DeviceState *gic = DEVICE(&m->soc->a9mpcore);
+    DeviceState *sdma = sysbus_create_simple("imx6-sdma", FSL_IMX6_SDMA_ADDR,
+                                  qdev_get_gpio_in(gic, FSL_IMX6_SDMA_IRQ));
+    DeviceState *audio = qdev_new(TYPE_IMX6_AUDIO);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(audio);
+
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    for (int i = 0; i < 4; i++) {
+        sysbus_mmio_map(sbd, i, base[i]);
+    }
+    for (int i = 0; i < 3; i++) {
+        g_autofree char *name = g_strdup_printf("tx-dma%d", i + 1);
+
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(gic, irq[i]));
+        qdev_connect_gpio_out_named(audio, name, 0,
+                                    qdev_get_gpio_in(sdma, 38 + 4 * i));
+    }
+    aic310x_connect(i2c_slave_create_simple(m->soc->i2c[0].bus,
+                                            TYPE_TLV320AIC310X, 0x18),
+                    IMX6_AUDIO(audio), 4, clko2_hz, m->soc);
 }
 
 static void create_sd(MazdaCmuState *m, int unit, int controller)
@@ -255,7 +303,7 @@ static void mazda_cmu_init(MachineState *machine)
 {
     MazdaCmuState *m = MAZDA_CMU(machine);
     MemoryRegion *sys = get_system_memory();
-    DeviceState *unit;
+    DeviceState *unit, *bt;
 
     if (machine->ram_size != 1 * GiB) {
         error_report("the CMU has 1 GiB of RAM");
@@ -268,6 +316,10 @@ static void mazda_cmu_init(MachineState *machine)
     qdev_prop_set_chr(DEVICE(&m->soc->uart[0]), "chardev",
                       cmu_display_chardev(unit));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(unit), &error_fatal);
+    /* the Bluetooth controller is on UART4 */
+    bt = qdev_new(TYPE_CMU_BT);
+    qdev_prop_set_chr(DEVICE(&m->soc->uart[3]), "chardev", cmu_bt_chardev(bt));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(bt), &error_fatal);
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     memory_region_add_subregion(sys, FSL_IMX6_MMDC_ADDR, machine->ram);
 
@@ -280,9 +332,6 @@ static void mazda_cmu_init(MachineState *machine)
     }
     sysbus_create_simple("imx6-gpc", FSL_IMX6_GPC_ADDR, NULL);
     sysbus_create_simple("imx6-ocotp", FSL_IMX6_OCOTPCTRL_ADDR, NULL);
-    sysbus_create_simple("imx6-sdma", FSL_IMX6_SDMA_ADDR,
-                         qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
-                                          FSL_IMX6_SDMA_IRQ));
     sysbus_create_simple("imx6-vpu", FSL_IMX6_VPU_ADDR,
                          qdev_get_gpio_in(DEVICE(&m->soc->a9mpcore),
                                           FSL_IMX6_VPU_IRQ));
@@ -296,7 +345,8 @@ static void mazda_cmu_init(MachineState *machine)
                           qdev_get_gpio_in(unit, 0));
     qdev_connect_gpio_out(unit, 0,
                           qdev_get_gpio_in(DEVICE(&m->soc->gpio[5]), 5));
-    i2c_slave_create_simple(m->soc->i2c[0].bus, "tlv320aic310x", 0x18);
+    create_sound(m);
+    i2c_slave_create_simple(m->soc->i2c[2].bus, "mfi-auth", 0x10);
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
 }

@@ -1,0 +1,100 @@
+usb-hub: USB 2.0, and the vendor and product number as properties
+
+--- a/hw/usb/dev-hub.c
++++ b/hw/usb/dev-hub.c
+@@ -47,6 +47,9 @@
+     USBEndpoint *intr;
+     uint32_t num_ports;
+     bool port_power;
++    bool high_speed;
++    uint16_t vendor, product;
++    USBDesc desc;
+     QEMUTimer *port_timer;
+     USBHubPort ports[MAX_PORTS];
+ };
+@@ -140,6 +143,38 @@
+     },
+ };
+ 
++static const USBDescIface desc_iface_hub_high = {
++    .bInterfaceNumber              = 0,
++    .bNumEndpoints                 = 1,
++    .bInterfaceClass               = USB_CLASS_HUB,
++    .eps = (USBDescEndpoint[]) {
++        {
++            .bEndpointAddress      = USB_DIR_IN | 0x01,
++            .bmAttributes          = USB_ENDPOINT_XFER_INT,
++            .wMaxPacketSize        = 1 + DIV_ROUND_UP(MAX_PORTS, 8),
++            .bInterval             = 12,
++        },
++    }
++};
++
++static const USBDescDevice desc_device_hub_high = {
++    .bcdUSB                        = 0x0200,
++    .bDeviceClass                  = USB_CLASS_HUB,
++    .bDeviceProtocol               = 1,     /* one transaction translator */
++    .bMaxPacketSize0               = 64,
++    .bNumConfigurations            = 1,
++    .confs = (USBDescConfig[]) {
++        {
++            .bNumInterfaces        = 1,
++            .bConfigurationValue   = 1,
++            .bmAttributes          = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER |
++                                     USB_CFG_ATT_WAKEUP,
++            .nif = 1,
++            .ifs = &desc_iface_hub_high,
++        },
++    },
++};
++
+ static const USBDesc desc_hub = {
+     .id = {
+         .idVendor          = 0x0409,
+@@ -206,6 +241,11 @@
+         } else {
+             usb_hub_port_clear(port, PORT_STAT_LOW_SPEED);
+         }
++        if (port->port.dev->speed == USB_SPEED_HIGH) {
++            usb_hub_port_set(port, PORT_STAT_HIGH_SPEED);
++        } else {
++            usb_hub_port_clear(port, PORT_STAT_HIGH_SPEED);
++        }
+     }
+     return notify;
+ }
+@@ -605,6 +645,13 @@
+         return;
+     }
+ 
++    s->desc = desc_hub;
++    s->desc.id.idVendor = s->vendor;
++    s->desc.id.idProduct = s->product;
++    if (s->high_speed) {
++        s->desc.high = &desc_device_hub_high;
++    }
++    dev->usb_desc = &s->desc;
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
+     s->port_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+@@ -614,7 +661,8 @@
+         port = &s->ports[i];
+         usb_register_port(usb_bus_from_device(dev),
+                           &port->port, s, i, &usb_hub_port_ops,
+-                          USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL);
++                          USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL |
++                          (s->high_speed ? USB_SPEED_MASK_HIGH : 0));
+         usb_port_location(&port->port, dev->port, i+1);
+     }
+     usb_hub_handle_reset(dev);
+@@ -668,6 +716,10 @@
+ static const Property usb_hub_properties[] = {
+     DEFINE_PROP_UINT32("ports", USBHubState, num_ports, 8),
+     DEFINE_PROP_BOOL("port-power", USBHubState, port_power, false),
++    /* a USB 2.0 hub; devices below full speed need the host's support */
++    DEFINE_PROP_BOOL("high-speed", USBHubState, high_speed, false),
++    DEFINE_PROP_UINT16("vendor", USBHubState, vendor, 0x0409),
++    DEFINE_PROP_UINT16("product", USBHubState, product, 0x55aa),
+ };
+ 
+ static void usb_hub_class_initfn(ObjectClass *klass, void *data)

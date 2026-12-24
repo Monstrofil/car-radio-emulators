@@ -14,6 +14,12 @@
 # --unit FILE the car around the CMU: vehicle bus, tuner and amplifier unit; see
 #             unit-us.ini. Without it there is no vehicle bus
 # --air FILE  what the tuner receives, see air-us.ini; needs --unit
+# --sound DRV play what the codec puts out: sdl, alsa, pa, ... The guest runs
+#             slower than real time, so this has gaps on most hosts
+# --wav FILE  write what the codec puts out to FILE, without gaps; the file
+#             ends at 128 MiB
+# --usb FILE  a USB stick with this image (raw), read only, in socket "USB 1" of
+#             a hub as in the 2014 model year
 # --log FILE  write accesses to hardware that is not modelled to FILE; it
 #             ends at 64 MiB
 #
@@ -25,6 +31,9 @@ icount='-icount shift=0'
 display=sdl
 log=
 vip=
+sound=
+wav=
+usb=
 while [ $# -gt 0 ]; do
     case $1 in
     --persist)  snapshot=off ;;
@@ -34,6 +43,9 @@ while [ $# -gt 0 ]; do
         [ -f "${2:-}" ] || { echo "$1: no file ${2:-}" >&2; exit 2; }
         vip="$vip -global cmu-vip.${1#--}=$(realpath "$2")"
         shift ;;
+    --sound)    sound="-audiodev $2,id=cmu -global tlv320aic310x.audiodev=cmu"; shift ;;
+    --wav)      wav=$(realpath "$2"); shift ;;
+    --usb)      usb=$(realpath "$2"); shift ;;
     --log)      log=$2; shift ;;
     -h|--help)  sed -n '2,/^set/s/^# \{0,1\}//p' "$0"; exit ;;
     -*)         echo "unknown option $1" >&2; exit 2 ;;
@@ -48,6 +60,11 @@ for f in nor nand emmc; do
     [ -f "$dir/$f.img" ] || { echo "$dir/$f.img is missing" >&2; exit 1; }
 done
 case $vip in *[!A-Za-z0-9./,=_\ -]*) echo "--unit, --air: unusual characters in the path" >&2; exit 2 ;; esac
+case $wav,$usb in *,*,*) echo "--wav, --usb: no commas in the path" >&2; exit 2 ;; esac
+[ -z "$wav" ] || set -- -global "tlv320aic310x.capture=$wav" "$@"
+[ -z "$usb" ] || set -- -drive "if=none,id=stick,format=raw,readonly=on,file=$usb" \
+    -device usb-hub,bus=usb-bus.1,port=1,ports=3,high-speed=on,vendor=0x0424,product=0x2640 \
+    -device "usb-storage,drive=stick,bus=usb-bus.1,port=1.2" "$@"
 if [ -n "$log" ]; then
     # the guest decides how much there is to log, so it goes through a limit
     pipe=$log.pipe
@@ -60,7 +77,7 @@ if [ -n "$log" ]; then
 fi
 # UART1 is wired to the display unit inside the machine, so the first -serial
 # is not used.
-exec nice "$QEMU" -M mazda-cmu $icount -display "$display" $vip \
+exec nice "$QEMU" -M mazda-cmu $icount -display "$display" $vip $sound \
     -drive "if=mtd,index=0,format=raw,file=$dir/nor.img,snapshot=$snapshot" \
     -drive "if=mtd,index=1,format=raw,file=$dir/nand.img,snapshot=$snapshot" \
     -drive "if=sd,index=0,format=raw,file=$dir/emmc.img,snapshot=$snapshot" \
