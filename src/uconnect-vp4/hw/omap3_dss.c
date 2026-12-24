@@ -6,7 +6,9 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qapi/error.h"
 #include "exec/address-spaces.h"
+#include "hw/qdev-properties.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "omap3.h"
@@ -17,6 +19,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap3Dss, OMAP3_DSS)
 struct Omap3Dss {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
+    MemoryRegion *memory;               /* property: what the display controller reaches */
+    AddressSpace as;
     QemuConsole *con;
     QEMUTimer *vsync;
     qemu_irq irq;
@@ -151,7 +155,7 @@ static void draw_layer(Omap3Dss *s, uint32_t *fb, int w, int h, uint32_t base, u
         qemu_log_mask(LOG_UNIMP, "omap3-dss: pixel increment %d\n", pixinc);
     }
     for (int y = 0; y < dh && y0 + y < h; y++) {
-        cpu_physical_memory_read(base + pitch * (y * sh / dh), line, sw * bpp);
+        address_space_read(&s->as, base + pitch * (y * sh / dh), MEMTXATTRS_UNSPECIFIED, line, sw * bpp);
         for (int x = 0; x < dw && x0 + x < w; x++) {
             uint32_t v = fetch(line, x * sw / dw, fmt);
             uint32_t *d = &fb[(y0 + y) * w + x0 + x];
@@ -225,6 +229,11 @@ static void dss_reset(DeviceState *dev)
 static void dss_realize(DeviceState *dev, Error **errp)
 {
     Omap3Dss *s = OMAP3_DSS(dev);
+    if (!s->memory) {
+        error_setg(errp, "omap3-dss: the memory property is not set");
+        return;
+    }
+    address_space_init(&s->as, s->memory, "omap3-dss");
     s->con = graphic_console_init(dev, 0, &dss_gfx, s);
     /* the radio draws no pointer: show one, or viewers that hide their own leave nothing to aim with */
     dpy_cursor_define(s->con, cursor_builtin_left_ptr());
@@ -240,8 +249,13 @@ static void dss_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
+static const Property dss_props[] = {
+    DEFINE_PROP_LINK("memory", Omap3Dss, memory, TYPE_MEMORY_REGION, MemoryRegion *),
+};
+
 static void dss_class_init(ObjectClass *oc, void *data)
 {
+    device_class_set_props(DEVICE_CLASS(oc), dss_props);
     DEVICE_CLASS(oc)->realize = dss_realize;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), dss_reset);
 }

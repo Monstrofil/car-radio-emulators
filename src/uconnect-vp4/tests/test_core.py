@@ -46,7 +46,7 @@ class Timer(Test):
 
     def late(self, m):
         """Acknowledges until the overflow bit stays clear"""
-        for n in range(1000):
+        for n in range(9000):
             if not m.read(TIMER2 + TISR) & 2:
                 return n
             m.write(TIMER2 + TISR, 2)
@@ -80,8 +80,10 @@ class Timer(Test):
         m = self.start()
         m.step(3500 * US)
         self.assertEqual(self.late(m), 3)
-        m.step(200 * MS)
-        self.assertLessEqual(self.late(m), 51)      # ... but not a long stall of the host
+        m.step(300 * MS)
+        self.assertEqual(self.late(m), 300)
+        m.step(8000 * MS)
+        self.assertEqual(self.late(m), 5001)        # ... but not hours of them
 
     def test_late_overflows_dropped(self):
         """... and only while the guest still waits for them"""

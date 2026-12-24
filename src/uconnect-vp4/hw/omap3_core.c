@@ -317,7 +317,7 @@ struct Omap3Timer {
     uint32_t owed;              /* overflows not yet delivered */
 };
 
-#define TIMER_MAX_OWED 50       /* a longer stall of the host: the guest stood still too, do not replay it */
+#define TIMER_MAX_OWED 5000     /* 5 s of the 1 ms tick; with 50 a busy host still cost the radio a quarter of its time */
 
 static void timer_irq(Omap3Timer *s)
 {

@@ -6,7 +6,7 @@
 #include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
-#include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
@@ -20,20 +20,21 @@
 
 #define SDMA_CHANNELS 32
 /*
- * Elements one channel moves before the guest runs again. An endless ring on a request line that
- * stays high would otherwise hang the machine. Far above any storage or audio transfer, which
- * therefore still finish inside the register access that starts them.
+ * Work that all channels together do before the guest runs again. An endless ring on a request line that stays
+ * high would otherwise hang the machine. One element that is moved alone costs 1, as does each 16 of a plain copy;
+ * the whole is some ten milliseconds. Far above any storage or audio transfer, which therefore still finish
+ * inside the register access that starts them.
  */
-#define SDMA_BUDGET   (256 * KiB)
+#define SDMA_BUDGET   (64 * KiB)
+#define SDMA_PAUSE_MS 1         /* for the guest and the monitor, before the rest */
 
 typedef struct SdmaChan {
     uint32_t ccr, clnk, cicr, csr, csdp, cen, cfn, cssa, cdsa;
     int32_t csei, csfi, cdei, cdfi;
-    uint32_t color, cdp, cndp;
+    uint32_t color, cdp, cndp, ccdn;
     /* running transfer */
     uint32_t src, dst, elem, frame;
     uint32_t todo;              /* elements left of the accepted request */
-    uint32_t budget;            /* elements it may still move in this pass */
 } SdmaChan;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sdma, OMAP3_SDMA)
@@ -41,11 +42,14 @@ struct Omap3Sdma {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
     qemu_irq irq[4];
-    QEMUBH *bh;
+    MemoryRegion *memory;       /* property: what the DMA reaches */
+    AddressSpace as;
+    QEMUTimer *resume;          /* of the host's clock: the rest of a pass that ran out of budget */
     uint32_t irqstatus[4], irqenable[4], sysconfig, gcr;
     SdmaChan ch[SDMA_CHANNELS];
     bool drq[OMAP3_NUM_DREQ];
     bool running, rescan;
+    uint32_t budget, first;     /* first: the channel to begin with, after the one that used the budget up */
     uint64_t continued;         /* passes that ran out of budget */
 };
 
@@ -75,16 +79,6 @@ static int sdma_sync(const SdmaChan *c)
     return (c->ccr & 0x1f) | ((c->ccr >> 14) & 0x60);
 }
 
-static void sdma_enable(Omap3Sdma *s, int n)
-{
-    SdmaChan *c = &s->ch[n];
-    c->src = c->cssa;
-    c->dst = c->cdsa;
-    c->elem = c->frame = 0;
-    c->todo = 0;
-    c->ccr |= 1 << 7;
-}
-
 /* Step an address after one element; mode: 0 const, 1 post-inc, 2 single, 3 double index */
 static uint32_t sdma_step(uint32_t a, int mode, int es, int32_t ei, int32_t fi, bool eof)
 {
@@ -96,57 +90,116 @@ static uint32_t sdma_step(uint32_t a, int mode, int es, int32_t ei, int32_t fi, 
     return a;
 }
 
-/*
- * Linked list mode (OMAP36xx): load the next type 1 descriptor. Words: next, CEN, source,
- * destination, CICR:CFN, CSEI:CDEI, CDFI, CSFI, -, CSDP, CLNK, CCR.
- */
-static bool sdma_next_descriptor(Omap3Sdma *s, SdmaChan *c)
+/* False: a transaction error, which ends the transfer */
+static bool sdma_rw(Omap3Sdma *s, int n, hwaddr a, void *buf, uint32_t len, bool write)
 {
-    uint32_t d[8];
+    if (address_space_rw(&s->as, a, MEMTXATTRS_UNSPECIFIED, buf, len, write) == MEMTX_OK) {
+        return true;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "omap3-sdma: channel %d: no access to %08x\n", n, (unsigned)a);
+    s->ch[n].ccr &= ~((1 << 7) | (1 << 9) | (1 << 10));
+    sdma_event(s, n, 1 << 8);
+    return false;
+}
 
-    if (((c->cdp >> 8) & 3) != 1 || c->cndp >= 0xfffffffc || !c->cndp) {
-        return false;
+/*
+ * Linked list mode (TRM 11.4.19). The words of a descriptor of type 1: next, element count with the type and the
+ * address modes of the one after it, source, destination, CICR:CFN, CSEI:CDEI, CDFI, CSFI, COLOR, CSDP, CLNK_CTRL,
+ * CCR. Type 2 ends with CSFI, type 3 with the addresses, and both leave out an address that is not loaded.
+ */
+static void sdma_descriptor(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+    int type = extract32(c->cdp, 4, 3), sv = extract32(c->cdp, 2, 2), dv = extract32(c->cdp, 0, 2);
+    bool src = type == 1 || sv == 1, dst = type == 1 || dv == 1;
+    int words = 2 + src + dst + (type == 3 ? 0 : type == 2 ? 4 : 8);
+    uint32_t d[12], *w = d + 2;
+
+    if (type < 1 || type > 3) {
+        qemu_log_mask(LOG_GUEST_ERROR, "omap3-sdma: channel %d: descriptor of type %d\n", n, type);
+        c->ccr &= ~(1 << 7);
+        return;
     }
-    if (((c->cdp >> 4) & 7) != 1) {
-        qemu_log_mask(LOG_UNIMP, "omap3-sdma: descriptor type %d\n", (c->cdp >> 4) & 7);
-        return false;
+    if (!sdma_rw(s, n, c->cndp & ~3u, d, words * 4, false)) {
+        return;
     }
-    cpu_physical_memory_read(c->cndp, d, sizeof(d));
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < words; i++) {
         d[i] = le32_to_cpu(d[i]);
     }
-    c->cndp = d[0];
+    c->cndp = d[0] & ~3u;
     c->cen = d[1] & 0xffffff;
-    c->cssa = c->src = d[2];
-    c->cdsa = c->dst = d[3];
-    c->cfn = d[4] & 0xffff;
-    c->cicr = d[4] >> 16;
-    c->csei = (int16_t)(d[5] >> 16);
-    c->cdei = (int16_t)d[5];
-    c->cdfi = d[6];
-    c->csfi = d[7];
+    /* this register describes the next one; bit 0 of the pointer suspends the list here */
+    c->cdp = (c->cdp & 0x700) | (d[0] & 1) << 7 | extract32(d[1], 29, 3) << 4 | extract32(d[1], 24, 2) << 2 |
+             extract32(d[1], 26, 2);
+    c->ccdn = (c->ccdn + 1) & 0xffff;
+    if (src) {
+        c->cssa = *w++;
+    }
+    if (dst) {
+        c->cdsa = *w++;
+    }
+    if (type == 3) {
+        c->cicr = deposit32(c->cicr, 5, 1, d[1] >> 28);
+    } else {
+        c->cicr = w[0] >> 16;
+        c->cfn = w[0] & 0xffff;
+        c->csei = (int16_t)(w[1] >> 16);
+        c->cdei = (int16_t)w[1];
+        c->cdfi = w[2];
+        c->csfi = w[3];
+    }
+    if (type == 1) {
+        c->color = w[4] & 0xffffff;
+        c->csdp = w[5];
+        c->clnk = w[6];
+        c->ccr = (w[7] & ~((1 << 9) | (1 << 10))) | 1 << 7;
+    }
+    if (src || sv == 2) {
+        c->src = c->cssa;               /* else on from where the last block ended */
+    }
+    if (dst || dv == 2) {
+        c->dst = c->cdsa;
+    }
     c->elem = c->frame = 0;
     if (sdma_sync(c)) {
-        c->todo = 0;            /* the next block waits for its own request */
+        c->todo = 0;                    /* the next block waits for its own request */
     }
-    return true;
+}
+
+static bool sdma_listed(const SdmaChan *c)
+{
+    return ((c->cdp >> 8) & 3) == 1;
+}
+
+static void sdma_enable(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+    c->src = c->cssa;
+    c->dst = c->cdsa;
+    c->elem = c->frame = 0;
+    c->todo = 0;
+    c->ccr |= 1 << 7;
+    if (sdma_listed(c) && (c->cdp & (1 << 10))) {       /* fast start: nothing but a pointer was set up */
+        sdma_descriptor(s, n);
+    }
 }
 
 static void sdma_finish(Omap3Sdma *s, int n)
 {
     SdmaChan *c = &s->ch[n];
-    if (((c->cdp >> 8) & 3) == 1) {
-        if (sdma_next_descriptor(s, c)) {
-            sdma_event(s, n, 1 << 5);
+
+    sdma_event(s, n, 1 << 5);           /* end of block */
+    if (sdma_listed(c)) {
+        if ((c->cndp & ~3u) != 0xfffffffc) {
+            sdma_descriptor(s, n);
             return;
         }
         sdma_event(s, n, 1 << 14);      /* end of super block */
     }
     c->ccr &= ~((1 << 7) | (1 << 9) | (1 << 10));
-    sdma_event(s, n, 1 << 5);           /* end of block */
     if (c->clnk & (1 << 15)) {
         sdma_enable(s, c->clnk & 0x1f);
-        qemu_bh_schedule(s->bh);        /* a chain may be endless: let the guest run */
+        s->rescan = true;
     }
 }
 
@@ -157,45 +210,64 @@ static uint32_t sdma_move(Omap3Sdma *s, int n, uint32_t count)
     uint32_t left = count;
     int es = 1 << MIN(c->csdp & 3, 2);
     int sm = (c->ccr >> 12) & 3, dm = (c->ccr >> 14) & 3;
+    bool fill = c->ccr & (1 << 16), key = c->ccr & (1 << 17);
     uint8_t buf[4096];
 
-    while (left) {
-        uint32_t run = 1;
+    if (!c->cen || !c->cfn) {
+        sdma_finish(s, n);
+        return 0;
+    }
+    while (left && s->budget) {
+        uint32_t run = MIN(left, c->cen - c->elem), cost;
 
-        if (!c->cen || !c->cfn) {
-            sdma_finish(s, n);
-            break;
-        }
-        run = MIN(left, c->cen - c->elem);
-        if (sm == 1 && dm == 1) {               /* plain memory copy */
+        if (sm == 1 && dm == 1 && !fill && !key) {              /* plain memory copy */
             run = MIN(run, sizeof(buf) / es);
-            cpu_physical_memory_read(c->src, buf, run * es);
-            cpu_physical_memory_write(c->dst, buf, run * es);
+            if (!sdma_rw(s, n, c->src, buf, run * es, false) || !sdma_rw(s, n, c->dst, buf, run * es, true)) {
+                break;
+            }
             c->src += run * es;
             c->dst += run * es;
             c->elem += run;
-        } else if (sm == 0 && dm == 1 && !(c->ccr & (1 << 16))) {   /* FIFO to memory */
-            run = MIN(run, sizeof(buf) / es);
-            for (uint32_t i = 0; i < run; i++) {
-                cpu_physical_memory_read(c->src, buf + i * es, es);
+            cost = DIV_ROUND_UP(run, 16);
+        } else if (sm == 0 && dm == 1 && !fill && !key) {       /* FIFO to memory */
+            bool ok = true;
+            run = MIN(MIN(run, s->budget), sizeof(buf) / es);
+            for (uint32_t i = 0; i < run && ok; i++) {
+                ok = sdma_rw(s, n, c->src, buf + i * es, es, false);
             }
-            cpu_physical_memory_write(c->dst, buf, run * es);
+            if (!ok || !sdma_rw(s, n, c->dst, buf, run * es, true)) {
+                break;
+            }
             c->dst += run * es;
             c->elem += run;
+            cost = run;
         } else {
-            for (uint32_t i = 0; i < run; i++) {
+            uint32_t i;
+            run = MIN(run, s->budget);
+            for (i = 0; i < run; i++) {
                 bool eof = c->elem + 1 == c->cen;
-                if (c->ccr & (1 << 16)) {
-                    memcpy(buf, &c->color, 4);
-                } else {
-                    cpu_physical_memory_read(c->src, buf, es);
+                uint32_t v = cpu_to_le32(c->color), mask = es == 4 ? 0xffffff : (1u << 8 * es) - 1;
+                if (!fill) {
+                    v = 0;
+                    if (!sdma_rw(s, n, c->src, &v, es, false)) {
+                        break;
+                    }
                 }
-                cpu_physical_memory_write(c->dst, buf, es);
+                /* transparent copy: elements of the key colour are left out */
+                if ((fill || !key || (le32_to_cpu(v) & mask) != (c->color & mask)) &&
+                    !sdma_rw(s, n, c->dst, &v, es, true)) {
+                    break;
+                }
                 c->src = sdma_step(c->src, sm, es, c->csei, c->csfi, eof);
                 c->dst = sdma_step(c->dst, dm, es, c->cdei, c->cdfi, eof);
                 c->elem++;
             }
+            if (i < run) {
+                break;
+            }
+            cost = run;
         }
+        s->budget -= MIN(s->budget, cost);
         left -= run;
         if (c->elem == c->cen) {
             c->elem = 0;
@@ -216,14 +288,13 @@ static bool sdma_requested(const Omap3Sdma *s, const SdmaChan *c)
     return c->todo || !sync || (sync < OMAP3_NUM_DREQ && s->drq[sync]);
 }
 
-static void sdma_channel(Omap3Sdma *s, int n)
+/* Elements that one request moves */
+static uint32_t sdma_unit(const SdmaChan *c)
 {
-    SdmaChan *c = &s->ch[n];
-    int sync = sdma_sync(c);
     int fs = extract32(c->ccr, 5, 1), bs = extract32(c->ccr, 18, 1);
     uint32_t unit = 1;
 
-    if (!sync) {
+    if (!sdma_sync(c)) {
         unit = UINT32_MAX;
     } else if (fs && bs) {      /* packet: size held by the frame index of the peripheral side */
         unit = (extract32(c->ccr, 24, 1) ? c->csfi : c->cdfi) & 0xffff;
@@ -232,24 +303,26 @@ static void sdma_channel(Omap3Sdma *s, int n)
     } else if (bs) {
         unit = c->cen * c->cfn;
     }
+    return MAX(unit, 1);
+}
+
+static void sdma_channel(Omap3Sdma *s, int n)
+{
+    SdmaChan *c = &s->ch[n];
+
     /* The peripheral drops its request once it has no data (or room) left. */
-    while ((c->ccr & (1 << 7)) && sdma_requested(s, c)) {
+    while ((c->ccr & (1 << 7)) && !(c->cdp & (1 << 7)) && sdma_requested(s, c)) {
         uint32_t moved;
 
-        if (!c->budget) {
-            s->continued++;
-            qemu_bh_schedule(s->bh);
+        if (!s->budget) {
             return;
         }
         if (!c->todo) {
-            c->todo = MAX(unit, 1);
+            c->todo = sdma_unit(c);     /* which a descriptor may have changed */
         }
-        moved = sdma_move(s, n, MIN(c->todo, c->budget));
+        moved = sdma_move(s, n, c->todo);
         c->todo -= MIN(c->todo, moved);
-        c->budget -= MIN(c->budget, MAX(moved, 1));
-        if (!sync && !c->todo) {
-            return;                     /* done, or restarted by a link: sdma_finish() asked for the rest */
-        }
+        s->budget -= MIN(s->budget, 1);         /* blocks without elements are work too */
     }
 }
 
@@ -264,19 +337,27 @@ static void sdma_kick(Omap3Sdma *s)
         return;
     }
     s->running = true;
-    for (int n = 0; n < SDMA_CHANNELS; n++) {
-        s->ch[n].budget = SDMA_BUDGET;
-    }
-    while (s->rescan) {
+    s->budget = SDMA_BUDGET;
+    while (s->rescan && s->budget) {
+        uint32_t first = s->first;
         s->rescan = false;
-        for (int n = 0; n < SDMA_CHANNELS; n++) {
+        for (int i = 0; i < SDMA_CHANNELS; i++) {
+            int n = (first + i) % SDMA_CHANNELS;
             sdma_channel(s, n);
+            if (!s->budget) {
+                s->first = (n + 1) % SDMA_CHANNELS;
+                break;
+            }
         }
+    }
+    if (!s->budget) {
+        s->continued++;
+        timer_mod(s->resume, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + SDMA_PAUSE_MS);
     }
     s->running = false;
 }
 
-static void sdma_bh(void *opaque)
+static void sdma_resume(void *opaque)
 {
     sdma_kick(opaque);
 }
@@ -319,6 +400,7 @@ static uint64_t sdma_read(void *opaque, hwaddr a, unsigned size)
         case 0x44: return c->color;
         case 0x50: return c->cdp;
         case 0x54: return c->cndp;
+        case 0x58: return c->ccdn;
         }
         return 0;
     }
@@ -345,6 +427,8 @@ static void sdma_reset(DeviceState *dev)
     memset(s->irqenable, 0, sizeof(s->irqenable));
     s->sysconfig = 0;
     s->gcr = 0x10010;
+    s->first = 0;
+    timer_del(s->resume);
     sdma_irq(s);
 }
 
@@ -380,8 +464,12 @@ static void sdma_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         case 0x2c: c->cdei = (int16_t)v; break;
         case 0x30: c->cdfi = v; break;
         case 0x44: c->color = v & 0xffffff; break;
-        case 0x50: c->cdp = v; break;
-        case 0x54: c->cndp = v; break;
+        case 0x50:
+            c->cdp = v & 0x7ff;
+            sdma_kick(s);                       /* goes on if it was suspended */
+            break;
+        case 0x54: c->cndp = v & ~3u; break;
+        case 0x58: c->ccdn = v & 0xffff; break;
         }
         return;
     }
@@ -419,11 +507,28 @@ static void sdma_init(Object *obj)
     }
     qdev_init_gpio_in(DEVICE(obj), sdma_request, OMAP3_NUM_DREQ);
     object_property_add_uint64_ptr(obj, "continued", &s->continued, OBJ_PROP_FLAG_READ);
-    s->bh = qemu_bh_new(sdma_bh, s);
+    s->resume = timer_new_ms(QEMU_CLOCK_REALTIME, sdma_resume, s);
 }
+
+static void sdma_realize(DeviceState *dev, Error **errp)
+{
+    Omap3Sdma *s = OMAP3_SDMA(dev);
+
+    if (!s->memory) {
+        error_setg(errp, "omap3-sdma: the memory property is not set");
+        return;
+    }
+    address_space_init(&s->as, s->memory, "omap3-sdma");
+}
+
+static const Property sdma_props[] = {
+    DEFINE_PROP_LINK("memory", Omap3Sdma, memory, TYPE_MEMORY_REGION, MemoryRegion *),
+};
 
 static void sdma_class_init(ObjectClass *oc, void *data)
 {
+    DEVICE_CLASS(oc)->realize = sdma_realize;
+    device_class_set_props(DEVICE_CLASS(oc), sdma_props);
     device_class_set_legacy_reset(DEVICE_CLASS(oc), sdma_reset);
 }
 

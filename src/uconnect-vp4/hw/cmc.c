@@ -95,18 +95,35 @@ static void cmc_reset(MachineState *m, ResetType type)
     poke(0x6d0000b0, 0x02000000 | (128 << 8) | 0x99);
 }
 
-/* What a bus master with an interconnect port of its own reaches: these regions and nothing else */
-static MemoryRegion *master_bus(const char *name, MemoryRegion *const *part, const hwaddr *at, int parts)
+/*
+ * What a bus master reaches through the interconnect, TRM table 9-14: these parts of the address space of the CPU
+ * and nothing else. The CPU's interrupt controller, 0x48200000, is on no list.
+ */
+typedef struct { uint32_t base, size; } Window;
+#define MEMORIES   { RAM_BASE, 0x40000000 }, { SRAM_BASE, 64 * KiB }
+#define GPMC_SPACE { 0, 0x40000000 }
+
+static MemoryRegion *master_bus(const char *name, const Window *w, int n)
 {
     MemoryRegion *bus = g_new(MemoryRegion, 1);
 
     memory_region_init(bus, NULL, name, 4 * GiB);
-    for (int i = 0; i < parts; i++) {
+    for (int i = 0; i < n; i++) {
         MemoryRegion *alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(alias, NULL, name, part[i], 0, memory_region_size(part[i]));
-        memory_region_add_subregion(bus, at[i], alias);
+        memory_region_init_alias(alias, NULL, name, get_system_memory(), w[i].base, w[i].size);
+        memory_region_add_subregion(bus, w[i].base, alias);
     }
     return bus;
+}
+
+static DeviceState *add_master(const char *type, MemoryRegion *bus, hwaddr base, int irq)
+{
+    DeviceState *d = qdev_new(type);
+    object_property_set_link(OBJECT(d), "memory", OBJECT(bus), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(irq));
+    return d;
 }
 
 static qemu_irq tuner_reset[3];
@@ -149,6 +166,14 @@ static void cmc_init(MachineState *m)
         { 0x48098000, 65, 4, { 35, 37, 39, 41 } }, { 0x4809a000, 66, 2, { 43, 45 } },
         { 0x480b8000, 91, 2, { 15, 23 } }, { 0x480ba000, 48, 1, { 70 } },
     };
+    static const Window ram_windows[] = { MEMORIES };
+    static const Window usb_windows[] = { MEMORIES, GPMC_SPACE };
+    static const Window dma_windows[] = {
+        MEMORIES, GPMC_SPACE,
+        { 0x48000000, 0x200000 }, { 0x48300000, 0x100000 }, { 0x49000000, 0x100000 },   /* L4 core, wake-up, peripheral */
+        { 0x54000000, 0x800000 }, { 0x5c000000, 0x3000000 },                            /* L4 emulation, IVA2.2 */
+        { 0x6c000000, 0x3000000 },                              /* registers of the SMS, SDRC and GPMC */
+    };
     uint32_t rom[] = {
         [0x00 / 4] = 0xe1b0f00e,        /* movs pc, lr */
         [0x04 / 4] = 0xe1b0f00e,
@@ -168,10 +193,12 @@ static void cmc_init(MachineState *m)
         [0x70 / 4] = SRAM_BASE + 0xfcb0,
     };
     MemoryRegion *sys = get_system_memory();
-    MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1), *ram_bus;
+    MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1);
+    MemoryRegion *ram_bus, *usb_bus, *dma_bus;
     DeviceState *prcm, *sdma, *gpmc, *d, *dsp, *mcbsp2 = NULL, *mmc[3], *i2c[3], *spi[4], *gpio[6];
     BlockBackend *blk;
     DriveInfo *di;
+    AddressSpace *usb_as;
     Object *cpu;
     int i, k;
 
@@ -183,8 +210,10 @@ static void cmc_init(MachineState *m)
     memory_region_add_subregion(sys, SRAM_BASE, sram);
     memory_region_init_rom(romr, NULL, "omap3.rom", 128 * KiB, &error_fatal);
     memory_region_add_subregion(sys, ROM_BASE, romr);
-    /* TRM table 9-14: the display and the GPU reach the SDRAM and the on-chip RAM */
-    ram_bus = master_bus("omap3.ram-bus", (MemoryRegion *[]){ m->ram, sram }, (hwaddr[]){ RAM_BASE, SRAM_BASE }, 2);
+    /* the display; the GPU, which also has the GPMC in the table: left out, its thread takes only RAM */
+    ram_bus = master_bus("omap3.ram-bus", ram_windows, ARRAY_SIZE(ram_windows));
+    usb_bus = master_bus("omap3.usb-bus", usb_windows, ARRAY_SIZE(usb_windows));
+    dma_bus = master_bus("omap3.dma-bus", dma_windows, ARRAY_SIZE(dma_windows));
 
     /* Anything not modelled below: registers that keep what is written. */
     stub("l4-core", 0x48000000, 0x300000, ~0u, false);
@@ -226,7 +255,7 @@ static void cmc_init(MachineState *m)
         gpio[i] = add(TYPE_OMAP3_GPIO, gpios[i].base, gpios[i].irq);
     }
 
-    sdma = add(TYPE_OMAP3_SDMA, 0x48056000, 12);
+    sdma = add_master(TYPE_OMAP3_SDMA, dma_bus, 0x48056000, 12);
     for (i = 1; i < 4; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(sdma), i, irqn(12 + i));
     }
@@ -355,13 +384,12 @@ static void cmc_init(MachineState *m)
     /* power management chip: the IPL writes and reads back core voltage settings */
     i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
 
-    d = qdev_new(TYPE_OMAP3_SGX);
-    object_property_set_link(OBJECT(d), "memory", OBJECT(ram_bus), &error_fatal);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x50000000);
-    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(21));
-    add(TYPE_OMAP3_DSS, 0x48050000, 25);
+    add_master(TYPE_OMAP3_SGX, ram_bus, 0x50000000, 21);
+    add_master(TYPE_OMAP3_DSS, ram_bus, 0x48050000, 25);
     d = qdev_new(TYPE_EXYNOS4210_EHCI);         /* same register layout as OMAP3 */
+    usb_as = g_new(AddressSpace, 1);
+    address_space_init(usb_as, usb_bus, "omap3-ehci");
+    SYS_BUS_EHCI(d)->ehci.as = usb_as;
     sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48064800);
     sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(77));
