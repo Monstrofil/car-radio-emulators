@@ -415,6 +415,14 @@ static void wlan_transmit(Sync3WlanState *s, const uint8_t *data, uint32_t len)
     }
 }
 
+/* The chip keeps its address with the last byte first. */
+static void wlan_own_address(uint8_t *mac)
+{
+    for (int i = 0; i < 6; i++) {
+        mac[i] = own_address[5 - i];
+    }
+}
+
 static void wlan_start(Sync3WlanState *s)
 {
     uint8_t info[0x54] = { 0 };
@@ -428,7 +436,7 @@ static void wlan_start(Sync3WlanState *s)
         *wlan_byte(s, MEM_STATUS + STATUS_THRESHOLDS + i) = 8;
     }
     /* the driver reads this from the command box */
-    memcpy(info, own_address, 6);
+    wlan_own_address(info);
     memcpy(info + 8, s->version[0], 20);
     stl_le_p(info + 0x1c, CHIP_ID_185X_PG20);
     memcpy(info + 0x40, s->version[1], 20);
@@ -704,6 +712,8 @@ void sync3_wlan_attach(DeviceState *dev, DeviceState *mmchs)
 
 static void wlan_clear(Sync3WlanState *s)
 {
+    uint8_t mac[6];
+
     g_hash_table_remove_all(s->memory);
     g_queue_clear_full(s->rx, (GDestroyNotify)g_byte_array_unref);
     timer_del(s->scan);
@@ -721,7 +731,8 @@ static void wlan_clear(Sync3WlanState *s)
     wlan_put32(s, REG_CHIP_ID, CHIP_ID_185X_PG20);
     wlan_put32(s, REG_PLATFORM, PLATFORM_185X);
     wlan_put32(s, REG_CLOCK_DETECT, CLOCK_26_MHZ << 16);
-    wlan_put(s, REG_MAC, own_address, 6);
+    wlan_own_address(mac);
+    wlan_put(s, REG_MAC, mac, 6);
 }
 
 /* The CPLD switches the WLAN half on and off. */
