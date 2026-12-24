@@ -345,6 +345,7 @@ static void ioc_class_init(ObjectClass *oc, void *data)
     k->transfer = ioc_transfer;
     k->cs_polarity = SSI_CS_LOW;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), ioc_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
     device_class_set_props(DEVICE_CLASS(oc), ioc_props);
 }
 

@@ -530,6 +530,7 @@ static void sdma_class_init(ObjectClass *oc, void *data)
     DEVICE_CLASS(oc)->realize = sdma_realize;
     device_class_set_props(DEVICE_CLASS(oc), sdma_props);
     device_class_set_legacy_reset(DEVICE_CLASS(oc), sdma_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ----------------------------------------------------------------- HSMMC */
@@ -793,6 +794,7 @@ static void mmc_init(Object *obj)
 static void mmc_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), mmc_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ------------------------------------------------------------------- I2C */
@@ -995,6 +997,7 @@ static void i2c_init(Object *obj)
 static void i2c_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), i2c_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ------------------------------------------- I2C chip with plain registers */
@@ -1039,6 +1042,7 @@ static void regs_class_init(ObjectClass *oc, void *data)
     k->event = regs_event;
     k->send = regs_send;
     k->recv = regs_recv;
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ----------------------------------------------------------------- McSPI */
@@ -1260,6 +1264,7 @@ static const Property spi_props[] = {
 static void spi_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), spi_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
     device_class_set_props(DEVICE_CLASS(oc), spi_props);
 }
 

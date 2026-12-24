@@ -187,6 +187,7 @@ static void usb_init(Object *obj)
 static void usb_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), usb_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 static const TypeInfo omap3_usb_types[] = {

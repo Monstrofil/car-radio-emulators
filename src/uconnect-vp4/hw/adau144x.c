@@ -567,6 +567,7 @@ static void dsp_class_init(ObjectClass *oc, void *data)
     k->set_cs = dsp_cs;
     k->cs_polarity = SSI_CS_LOW;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), dsp_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
     device_class_set_props(DEVICE_CLASS(oc), dsp_props);
 }
 

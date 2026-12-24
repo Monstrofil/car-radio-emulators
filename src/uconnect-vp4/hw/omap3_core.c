@@ -15,6 +15,8 @@
 #include "system/runstate.h"
 #include "omap3.h"
 
+const VMStateDescription cmc_no_vmstate = { .name = "harman-cmc", .unmigratable = 1 };
+
 /* ------------------------------------------------------------------ INTC */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Intc, OMAP3_INTC)
@@ -175,6 +177,7 @@ static void intc_init(Object *obj)
 static void intc_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), intc_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ------------------------------------------------------------------ PRCM */
@@ -298,6 +301,7 @@ static void prcm_init(Object *obj)
 static void prcm_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), prcm_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* --------------------------------------------------------------- GP timer */
@@ -552,6 +556,7 @@ static const Property timer_props[] = {
 static void timer_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), timer_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
     device_class_set_props(DEVICE_CLASS(oc), timer_props);
 }
 
@@ -850,6 +855,7 @@ static void uart_class_init(ObjectClass *oc, void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = uart_realize;
     device_class_set_legacy_reset(dc, uart_reset);
+    dc->vmsd = &cmc_no_vmstate;
     device_class_set_props(dc, uart_props);
 }
 
@@ -1004,6 +1010,7 @@ static void gpio_init(Object *obj)
 static void gpio_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), gpio_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 /* ------------------------------------------------------------------ stub */
@@ -1070,6 +1077,7 @@ static void stub_class_init(ObjectClass *oc, void *data)
 {
     DEVICE_CLASS(oc)->realize = stub_realize;
     device_class_set_legacy_reset(DEVICE_CLASS(oc), stub_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
     device_class_set_props(DEVICE_CLASS(oc), stub_props);
 }
 

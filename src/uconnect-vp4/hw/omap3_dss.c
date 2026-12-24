@@ -266,3 +266,4 @@ static const TypeInfo omap3_dss_types[] = {
       .class_init = dss_class_init },
 };
 DEFINE_TYPES(omap3_dss_types)
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;

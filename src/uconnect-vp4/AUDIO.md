@@ -41,7 +41,7 @@ Two or three instructions have no effect on what was seen, and are ignored. No p
 | 8, 9 | another mix, silent in all tests |
 
 The names of the four speakers come from balance and fader. The sound card of the PC gets outputs 0 and 1.
-`-global adau144x.tdm-dump=FILE.wav` writes the 16 slots of the first two serial outputs, `-global adau144x.trace=on` logs every access.
+`-global adau144x.tdm-dump=FILE.wav` writes the 16 slots of the first two serial outputs, `-global adau144x.trace=on` logs every access. The sandbox needs a folder to write to: `CMC_FILES=/path ./cmc-vm run -global …=/path/x.wav`.
 
 ## Measured
 

@@ -856,6 +856,7 @@ static void si_class_init(ObjectClass *oc, void *data)
 
     dc->realize = si_realize;
     device_class_set_legacy_reset(dc, si_reset);
+    dc->vmsd = &cmc_no_vmstate;
     device_class_set_props(dc, si_props);
     k->event = si_event;
     k->send = si_send;

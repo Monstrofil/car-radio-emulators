@@ -407,6 +407,7 @@ static void mcbsp_class_init(ObjectClass *oc, void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = mcbsp_realize;
     device_class_set_legacy_reset(dc, mcbsp_reset);
+    dc->vmsd = &cmc_no_vmstate;
     device_class_set_props(dc, mcbsp_props);
 }
 

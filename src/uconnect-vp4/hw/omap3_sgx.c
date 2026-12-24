@@ -805,6 +805,7 @@ static void sgx_class_init(ObjectClass *oc, void *data)
     DEVICE_CLASS(oc)->realize = sgx_realize;
     device_class_set_props(DEVICE_CLASS(oc), sgx_props);
     device_class_set_legacy_reset(DEVICE_CLASS(oc), sgx_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
 static const TypeInfo sgx_types[] = {

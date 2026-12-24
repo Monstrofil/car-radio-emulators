@@ -8,6 +8,7 @@
 #include "qemu/bitops.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "qom/object.h"
 
 #define OMAP3_SYS_CLK   26000000
@@ -49,6 +50,12 @@ void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *o
 
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"
+
+/*
+ * For every device here. Their state is not described, and a snapshot without it would be restored as a machine
+ * whose devices have forgotten everything: QEMU refuses savevm and migration instead.
+ */
+extern const VMStateDescription cmc_no_vmstate;
 
 /*
  * Accesses of 8 and 16 bits. The register functions of the models take whole words; QEMU would hand them the

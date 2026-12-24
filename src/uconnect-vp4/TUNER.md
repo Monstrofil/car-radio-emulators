@@ -19,7 +19,7 @@ CMC_VM=eu CMC_TUNERS=eu ./cmc-vm run -n           # with the European set of chi
 ```
 
 `-global si476x.trace=on` logs every power-up, property and tune in `qemu.log`.
-`-global si476x.i2s-dump=PREFIX` writes what the chip's digital audio pins carry to `PREFIX-62.wav`.
+`-global si476x.i2s-dump=PREFIX` writes what the chip's digital audio pins carry to `PREFIX-62.wav`; name its folder in `CMC_FILES`.
 
 ## Hardware
 

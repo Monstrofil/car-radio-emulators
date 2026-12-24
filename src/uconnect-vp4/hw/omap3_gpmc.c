@@ -574,6 +574,7 @@ static void gpmc_class_init(ObjectClass *oc, void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->realize = gpmc_realize;
     device_class_set_legacy_reset(dc, gpmc_reset);
+    dc->vmsd = &cmc_no_vmstate;
     device_class_set_props(dc, gpmc_props);
 }
 
