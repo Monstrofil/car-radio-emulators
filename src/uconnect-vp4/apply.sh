@@ -3,9 +3,13 @@
 # Add the harman-cmc machine to a QEMU source tree. usage: apply.sh QEMU_SRC (safe to repeat)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "$1/hw/arm/cmc"
+mkdir -p "$1/hw/arm/cmc/usse"
 for f in "$here"/hw/*; do
     cmp -s "$f" "$1/hw/arm/cmc/$(basename "$f")" || cp "$f" "$1/hw/arm/cmc/"
+done
+# the interpreter of the GPU's shader programs
+for f in "$here"/gpu/usse/*.[ch]; do
+    cmp -s "$f" "$1/hw/arm/cmc/usse/$(basename "$f")" || cp "$f" "$1/hw/arm/cmc/usse/"
 done
 grep -q HARMAN_CMC "$1/hw/arm/Kconfig" || cat >> "$1/hw/arm/Kconfig" <<'EOF'
 

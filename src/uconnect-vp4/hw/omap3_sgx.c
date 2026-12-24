@@ -1,13 +1,14 @@
 /*
  * SGX530 (OMAP3730) as the QNX driver of the CMC firmware uses it: a functional replacement of the
- * GPU microkernel, not a model of the shader core.
+ * GPU microkernel and of the rasterizer, around an interpreter of the shader core's programs.
  *
  * The driver starts the microkernel, posts commands to a ring in GPU memory and rings a doorbell
  * (EVENT_KICK). The model answers the handshake, walks the rings through the GPU page tables and
  * executes the 2D "transfer" commands of the PVR2D library, which is all that the compositor
- * (screen) needs. The operation of a transfer is identified by its small pixel program, compared
- * with those contained in libsrv_um.so. 3D (OpenGL ES) kicks are reported and not drawn. What it does
- * not know is in the log once, without any -d item for it.
+ * (screen) needs. What a transfer does with its textures is in a small program for the shader core
+ * (USSE); usse/ decodes and runs it for each pixel that is not like one before. 3D (OpenGL ES) kicks are
+ * reported and not drawn. What is not known here is never drawn as something else: the target stays as
+ * it was, and the log has it once, without any -d item for it.
  *
  * Answers that are constants of this model and not results: the revision, the version and the structure sizes
  * that the microkernel reports (sgx_version, those of the driver of firmware 18.45.01), and the entry points.
@@ -36,6 +37,9 @@
 #include "hw/irq.h"
 #include "system/runstate.h"
 #include "omap3.h"
+#define Type UsseType            /* the name is taken by QOM */
+#include "usse/isa.h"
+#undef Type
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sgx, OMAP3_SGX)
 
@@ -79,8 +83,8 @@ struct Omap3Sgx {
     unsigned n_seen;
 };
 
-/* Something that is not drawn, or perhaps not as the hardware would: in the log once, whatever -d says */
-static void sgx_unknown(Omap3Sgx *s, const char *what, const uint32_t *w, int n)
+/* Something that is not drawn: in the log once, whatever -d says */
+static void sgx_unknown_why(Omap3Sgx *s, const char *what, const uint32_t *w, int n, const char *why)
 {
     uint32_t v[4] = { 0 };
 
@@ -93,8 +97,13 @@ static void sgx_unknown(Omap3Sgx *s, const char *what, const uint32_t *w, int n)
     if (s->n_seen < ARRAY_SIZE(s->seen)) {
         s->seen[s->n_seen].what = what;
         memcpy(s->seen[s->n_seen++].w, v, sizeof(v));
-        qemu_log("sgx: %s: %08x %08x %08x %08x\n", what, v[0], v[1], v[2], v[3]);
+        qemu_log("sgx: %s: %08x %08x %08x %08x%s%s\n", what, v[0], v[1], v[2], v[3], *why ? ", " : "", why);
     }
+}
+
+static void sgx_unknown(Omap3Sgx *s, const char *what, const uint32_t *w, int n)
+{
+    sgx_unknown_why(s, what, w, n, "");
 }
 
 /*
@@ -187,7 +196,7 @@ static bool gpu_words(Omap3Sgx *s, uint32_t pd, uint32_t va, uint32_t *w, int n)
 /* --- pixels: everything is converted to and from 8888 with alpha on top --- */
 
 enum { TEX_A8 = 0, TEX_L8 = 1, TEX_4444 = 2, TEX_1555 = 4, TEX_565 = 5, TEX_A8L8 = 7,
-       TEX_8888 = 0xc, TEX_RAW32 = 0xe, TEX_YUV = 0x1c, TEX_YUV2 = 0x1d };
+       TEX_8888 = 0xc, TEX_RAW32 = 0xe, TEX_YUYV = 0x1c, TEX_UYVY = 0x1d };
 enum { PBE_8888 = 0, PBE_565 = 3, PBE_1555 = 4, PBE_4444 = 5, PBE_A8L8 = 7, PBE_8 = 8,
        PBE_RAW32 = 0xb };
 
@@ -200,19 +209,23 @@ static int tex_bytes(int fmt)
 {
     switch (fmt) {
     case TEX_A8: case TEX_L8: return 1;
-    case TEX_4444: case TEX_1555: case TEX_565: case TEX_A8L8: case TEX_YUV: case TEX_YUV2:
+    case TEX_4444: case TEX_1555: case TEX_565: case TEX_A8L8: case TEX_YUYV: case TEX_UYVY:
         return 2;
     case TEX_8888: case TEX_RAW32: return 4;
     default: return 0;
     }
 }
 
-static uint32_t tex_decode(int fmt, const uint8_t *row, int x)
+/*
+ * One byte for each pixel comes in two kinds. The driver sets bit 30 of the state for alpha pictures, which it copies
+ * as they are, and not for the indices of a palette, which its program takes from the lowest byte.
+ */
+static uint32_t tex_decode(int fmt, bool alpha, const uint8_t *row, int x)
 {
     uint32_t v;
     switch (fmt) {
     case TEX_A8:
-        return ARGB(row[x], 0, 0, 0);
+        return alpha ? ARGB(row[x], 0, 0, 0) : row[x];
     case TEX_L8:
         return ARGB(255, row[x], row[x], row[x]);
     case TEX_4444:
@@ -227,11 +240,11 @@ static uint32_t tex_decode(int fmt, const uint8_t *row, int x)
     case TEX_A8L8:
         v = lduw_le_p(row + x * 2);
         return ARGB(v >> 8, v & 255, v & 255, v & 255);
-    case TEX_YUV:
-    case TEX_YUV2: {
-        /* UYVY in memory for the first, YUYV for the second; video range BT.601 */
+    case TEX_YUYV:
+    case TEX_UYVY: {
+        /* YUYV in memory for the first, UYVY for the second [driver]; video range BT.601 */
         const uint8_t *p = row + (x & ~1) * 2;
-        int o = fmt == TEX_YUV;
+        int o = fmt == TEX_UYVY;
         int y = (p[(x & 1) * 2 + o] - 16) * 298, u = p[1 - o] - 128, w = p[3 - o] - 128;
         int r = (y + 409 * w + 128) >> 8, g = (y - 100 * u - 208 * w + 128) >> 8;
         int b = (y + 516 * u + 128) >> 8;
@@ -252,18 +265,6 @@ static int pbe_bytes(int fmt)
     }
 }
 
-static uint32_t pbe_get(int fmt, const uint8_t *row, int x)
-{
-    switch (fmt) {
-    case PBE_8: return tex_decode(TEX_A8, row, x);
-    case PBE_565: return tex_decode(TEX_565, row, x);
-    case PBE_1555: return tex_decode(TEX_1555, row, x);
-    case PBE_4444: return tex_decode(TEX_4444, row, x);
-    case PBE_A8L8: return tex_decode(TEX_A8L8, row, x);
-    default: return ldl_le_p(row + x * 4);
-    }
-}
-
 static void pbe_put(int fmt, uint8_t *row, int x, uint32_t c)
 {
     uint32_t a = c >> 24, r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
@@ -279,60 +280,10 @@ static void pbe_put(int fmt, uint8_t *row, int x, uint32_t c)
     }
 }
 
-static uint32_t scale(uint32_t c, uint32_t f)          /* all four channels by f / 255 */
-{
-    uint32_t r = 0;
-    for (int i = 0; i < 32; i += 8) {
-        r |= (((c >> i & 255) * f + 127) / 255) << i;
-    }
-    return r;
-}
-
-static uint32_t add_sat(uint32_t a, uint32_t b)
-{
-    uint32_t r = 0;
-    for (int i = 0; i < 32; i += 8) {
-        r |= MIN((a >> i & 255) + (b >> i & 255), 255) << i;
-    }
-    return r;
-}
-
 /* --- transfer commands --- */
 
-typedef enum {
-    OP_UNKNOWN, OP_COPY, OP_FILL, OP_ROP, OP_ALPHA, OP_PREMULT, OP_GLOBAL, OP_GLOBAL_PREMULT,
-    OP_KEY_SRC, OP_KEY_DST,
-} Op;
-
-static const struct { uint32_t code[4]; uint8_t words, op, rop; } programs[] = {
-    { { 0xa0000000, 0x28851001 }, 2, OP_COPY },
-    { { 0x00200081, 0x58801000 }, 2, OP_COPY },         /* YUV to RGB, done when reading */
-    { { 0xa0000001, 0x80848add }, 2, OP_ALPHA },
-    { { 0xa0000001, 0x9184f819 }, 2, OP_PREMULT },
-    { { 0xb0000080, 0x898471a5 }, 2, OP_GLOBAL },
-    { { 0xb0000080, 0x88801426 }, 2, OP_GLOBAL_PREMULT },
-    { { 0xb0000000, 0x58801000 }, 2, OP_KEY_SRC },
-    { { 0xb0000080, 0x58801000 }, 2, OP_KEY_DST },
-    { { 0xa0000000, 0x58811802, 0xa0000001, 0x50841801 }, 4, OP_ROP, 0x11 },
-    { { 0xa0000080, 0x50841801 }, 2, OP_ROP, 0x22 },
-    { { 0xa0000000, 0x58851801 }, 2, OP_ROP, 0x33 },
-    { { 0xa0000001, 0x50841801 }, 2, OP_ROP, 0x44 },
-    { { 0xa0000080, 0x58851801 }, 2, OP_ROP, 0x55 },
-    { { 0xa0000001, 0x58841001 }, 2, OP_ROP, 0x66 },
-    { { 0xa0000000, 0x58811802, 0xa0000001, 0x50841809 }, 4, OP_ROP, 0x77 },
-    { { 0xa0000001, 0x50841001 }, 2, OP_ROP, 0x88 },
-    { { 0xa0000080, 0x58841801 }, 2, OP_ROP, 0x99 },
-    { { 0xa0000080, 0x28851001 }, 2, OP_ROP, 0xaa },
-    { { 0xa0000080, 0x50841809 }, 2, OP_ROP, 0xbb },
-    { { 0xa0000001, 0x50841809 }, 2, OP_ROP, 0xdd },
-    { { 0xa0000080, 0x50841009 }, 2, OP_ROP, 0xee },
-};
-
 #define MAX_LAYERS 3            /* the two bits of the command can hold no more */
-
-/* load-immediate instruction of the pixel programs */
-#define IS_LIMM(hi) (((hi) & 0xfff80e0e) == 0xfca00000)
-#define LIMM(lo, hi) (((lo) & 0x1fffff) | ((hi) & 0x1f0) << 17 | ((hi) >> 12 & 0x3f) << 26)
+#define MAX_CONSTANTS 16        /* secondary attributes that a transfer sets */
 
 typedef struct {
     int fmt, w, h, x0, y0, x1, y1;                      /* the part that was read */
@@ -373,17 +324,25 @@ static bool image_read(Omap3Sgx *s, uint32_t pd, const uint32_t *t, const float 
     for (int y = im->y0; y < im->y1 && !sgx_ended(s); y++) {
         gpu_rw(s, pd, (t[2] & ~3u) + y * stride + im->x0 * bpp, row, ((n + 1) & ~1) * bpp, false);
         for (int x = 0; x < n; x++) {
-            im->px[(size_t)(y - im->y0) * n + x] = tex_decode(im->fmt, row, x);
+            im->px[(size_t)(y - im->y0) * n + x] = tex_decode(im->fmt, t[0] >> 30 & 1, row, x);
         }
     }
     return true;
 }
 
+static int image_x(const Image *im, int x)
+{
+    return MAX(im->x0, MIN(x, im->x1 - 1));
+}
+
+static int image_y(const Image *im, int y)
+{
+    return MAX(im->y0, MIN(y, im->y1 - 1));
+}
+
 static uint32_t image_at(const Image *im, int x, int y)
 {
-    x = MAX(im->x0, MIN(x, im->x1 - 1));
-    y = MAX(im->y0, MIN(y, im->y1 - 1));
-    return im->px[(size_t)(y - im->y0) * (im->x1 - im->x0) + x - im->x0];
+    return im->px[(size_t)(image_y(im, y) - im->y0) * (im->x1 - im->x0) + image_x(im, x) - im->x0];
 }
 
 static uint32_t image_sample(const Image *im, float u, float v, bool linear)
@@ -406,50 +365,279 @@ static uint32_t image_sample(const Image *im, float u, float v, bool linear)
     return r;
 }
 
-static uint32_t rop_pixel(uint8_t rop, uint32_t s, uint32_t d)
+/* --- the programs of the data sequencer (PDS) --- */
+
+/*
+ * They hand constants on: a transfer has one that sets the secondary attributes and one for each pixel. The
+ * driver puts constants before the code (in the order of the memory: 8 words of the first bank, 8 of the
+ * second, 8 of the first and so on). An instruction gives a unit a pair of words of the first bank and one
+ * of the second. What the fields mean is seen by comparing the instructions of the driver's programs for one
+ * to three textures and one to seven constants with the places where it puts those.
+ */
+#define PDS_HALT    0xaf000000
+#define PDS_PAIR(w) ((w) >> 18 & 0x1f)                      /* which pair of the first bank */
+#define PDS_WORD(w) (((w) >> 13 & 1) * 2 + ((w) >> 7 & 1))  /* which word of the second one */
+#define PDS_OP(w, varies) ((w) & ~(0x1fu << 18 | (varies)))
+
+typedef struct {
+    bool task;                                          /* a shader program follows */
+    uint32_t use;                                       /* where */
+    uint32_t constant[MAX_CONSTANTS];
+    int iterators, textures;
+    uint32_t iterator[MAX_LAYERS], texture[MAX_LAYERS][3];
+} Pds;
+
+static bool pds_run(Omap3Sgx *s, uint32_t pd, uint32_t where, Pds *p)
 {
-    return (rop & 1 ? ~s & ~d : 0) | (rop & 2 ? ~s & d : 0) |
-           (rop & 4 ? s & ~d : 0) | (rop & 8 ? s & d : 0);
+    uint32_t data[32], base = s->job.pds + ((where & 0xffffff) << 4), size = (where >> 26) * 4, w = 0;
+
+    memset(p, 0, sizeof(*p));
+    if (size > ARRAY_SIZE(data)) {
+        sgx_unknown(s, "PDS program not known, nothing drawn", &where, 1);
+        return false;
+    }
+    if (!gpu_words(s, pd, base, data, size)) {
+        return false;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!gpu_words(s, pd, base + (size + i) * 4, &w, 1)) {
+            return false;
+        }
+        if (w == PDS_HALT) {
+            return true;
+        }
+        uint32_t pair = (PDS_PAIR(w) & 3) * 2 + (PDS_PAIR(w) >> 2) * 16, word = 8 + PDS_WORD(w);
+        if (pair + 1 >= size) {
+            break;
+        }
+        if (PDS_OP(w, 0) == 0x07000206 && !(data[pair + 1] & ~0xff00u) &&
+            data[pair + 1] >> 8 < MAX_CONSTANTS) {      /* a secondary attribute: value, number */
+            p->constant[data[pair + 1] >> 8] = data[pair];
+        } else if (PDS_OP(w, 0x800) == 0x07000002 && p->iterators < MAX_LAYERS) {   /* iterate */
+            p->iterator[p->iterators++] = data[pair + (w >> 11 & 1)];
+        } else if (PDS_OP(w, 0x2080) == 0x07000304 && word < size && p->textures < MAX_LAYERS) {
+            uint32_t *t = p->texture[p->textures++];    /* the texture for it */
+            t[0] = data[pair], t[1] = data[pair + 1], t[2] = data[word];
+        } else if (PDS_OP(w, 0) == 0x07000305 && word < size && !p->task) {     /* the shader program */
+            p->task = true;
+            p->use = data[pair];
+        } else {
+            break;
+        }
+    }
+    sgx_unknown(s, "PDS instruction not known, nothing drawn", &w, 1);
+    return false;
 }
 
-static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
-{
-    uint32_t pds = s->job.pds;
-    uint32_t vtx[3 + 3 * 2 * MAX_LAYERS + 8], sec[24], prim[24], ev[4], code[14], pbe[5], use[4];
-    uint32_t va = (cmd[6] & 0xfff00000) + ((cmd[0] & 0x1ffffff) << 4);
-    int layers = cmd[0] >> 25 & 3;
-    uint32_t colour = 0, ga;
-    Op op = OP_UNKNOWN;
-    uint8_t rop = 0;
-    Image im = { 0 };
-    float uv[3][2] = { 0 };
+/* --- pixel programs --- */
 
-    /* where it goes: an end-of-tile program with five immediates for the pixel back end */
-    if (!gpu_words(s, pd, cmd[0xf] + cmd[9], ev, 4) ||
-        !gpu_words(s, pd, use_address(s, ev[0]), code, 14)) {
+/*
+ * What a program puts out depends on what goes in, and pictures have few different pixels beside each other:
+ * the results are kept, and the program runs once for each input.
+ */
+#define KEPT 1024               /* a power of two */
+#define LINE_STEPS (1 << 20)    /* instructions that a line of a picture may take */
+
+typedef struct {
+    Omap3Sgx *s;
+    uint32_t pd;
+    Program program;
+    int inputs;
+    uint32_t constant[MAX_CONSTANTS];
+    Image palette;              /* the texture whose state is in the constants, once the program asks for it */
+    unsigned steps;
+    struct { uint32_t in[MAX_LAYERS], out; bool valid; } kept[KEPT];
+} Shader;
+
+typedef struct {
+    Omap3Sgx *s;
+    uint32_t pd;
+} CodeSource;
+
+static bool shader_read(void *opaque, uint32_t address, uint32_t *word)
+{
+    CodeSource *from = opaque;
+
+    return gpu_words(from->s, from->pd, address, word, 1);
+}
+
+static bool shader_load(Omap3Sgx *s, uint32_t pd, uint32_t address, Program *program)
+{
+    CodeSource from = { s, pd };
+    UsseError e;
+    char why[160];
+    bool ok = usse_load_core(USSE_SGX530, address, 0, shader_read, &from, program, &e);
+
+    if (!ok && e.unmapped) {
+        return false;                                   /* the log has the page fault */
+    }
+    for (int i = 0; ok && i < program->count; i++) {
+        const Insn *in = &program->insn[i];
+
+        if (!usse_supported(in, why)) {
+            g_strlcpy(e.reason, why, sizeof(e.reason));
+            ok = false;
+        } else if (in->parts && in->part[0].dst.bank == USSE_SECONDARY_ATTR) {
+            g_strlcpy(e.reason, "writes to the constants", sizeof(e.reason));
+            ok = false;
+        }
+        e.code = in->code;
+    }
+    if (!ok) {
+        sgx_unknown_why(s, "pixel program not known, nothing drawn", (uint32_t[]){ e.code, e.code >> 32 }, 2,
+                        e.reason);
+        usse_unload(program);
+    }
+    return ok;
+}
+
+static bool shader_sample(Cpu *cpu, int state, const float at[2], int lod, const float level[4], float texel[4])
+{
+    static const float whole[3][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 } };
+    Shader *shader = cpu->opaque;
+    uint32_t c;
+
+    if (state != 0 || lod || !(at[0] >= -16 && at[0] <= 16 && at[1] >= -16 && at[1] <= 16)) {
+        return false;
+    }
+    if (!shader->palette.px && !image_read(shader->s, shader->pd, shader->constant, whole, &shader->palette)) {
+        return false;
+    }
+    c = image_sample(&shader->palette, at[0], at[1], false);
+    for (int i = 0; i < 4; i++) {
+        texel[i] = (c >> i * 8 & 255) / 255.0f;
+    }
+    return true;
+}
+
+static bool shader_run(Shader *shader, const uint32_t *in, uint32_t *out)
+{
+    uint32_t hash = (in[0] * 0x9e3779b1u ^ in[1] * 0x85ebca77u ^ in[2] * 0xc2b2ae3du) >> 22;
+    typeof(shader->kept[0]) *kept = &shader->kept[hash % KEPT];
+
+    if (!kept->valid || memcmp(kept->in, in, sizeof(kept->in))) {
+        uint32_t pa[MAX_LAYERS];
+        UsseError e;
+        Cpu cpu = { .pa = pa, .pa_words = shader->inputs, .sa = shader->constant, .sa_words = MAX_CONSTANTS,
+                    .sample = shader_sample, .opaque = shader, .steps = &shader->steps };
+
+        memcpy(pa, in, sizeof(pa));
+        if (!usse_run(&shader->program, &cpu, &e)) {
+            sgx_unknown_why(shader->s, "pixel program stopped, drawing not finished",
+                            (uint32_t[]){ e.code, e.code >> 32 }, 2, e.reason);
+            return false;
+        }
+        memcpy(kept->in, in, sizeof(kept->in));
+        kept->out = cpu.o[0];
+        kept->valid = true;
+    }
+    *out = kept->out;
+    return true;
+}
+
+/* --- a transfer --- */
+
+typedef struct {
+    Image im;
+    float uv[3][2];             /* at three corners of the rectangle */
+    bool linear;
+    int *column;                /* if u depends on x alone and v on y alone: the column of the picture for each x */
+    uint32_t *texel;            /* of the present line */
+} Layer;
+
+/* The texels of n pixels from x on, in line y. x, y: from the corner of the rectangle, whose size is w * h */
+static void layer_line(Layer *l, int x, int n, int y, float w, float h)
+{
+    float (*uv)[2] = l->uv, fy = (y + 0.5f) / h;
+
+    if (!l->linear && uv[1][1] == uv[0][1] && uv[2][0] == uv[0][0]) {
+        const uint32_t *line = &l->im.px[(size_t)(image_y(&l->im, floorf((uv[0][1] + fy * (uv[2][1] - uv[0][1])) *
+                                                                         l->im.h)) - l->im.y0) *
+                                         (l->im.x1 - l->im.x0)];
+        if (!l->column) {
+            l->column = g_new(int, n);
+            for (int i = 0; i < n; i++) {
+                float fx = (x + i + 0.5f) / w;
+                l->column[i] = image_x(&l->im, floorf((uv[0][0] + fx * (uv[1][0] - uv[0][0])) * l->im.w)) - l->im.x0;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            l->texel[i] = line[l->column[i]];
+        }
         return;
     }
+    for (int i = 0; i < n; i++) {
+        float fx = (x + i + 0.5f) / w;
+        l->texel[i] = image_sample(&l->im, uv[0][0] + fx * (uv[1][0] - uv[0][0]) + fy * (uv[2][0] - uv[0][0]),
+                                   uv[0][1] + fx * (uv[1][1] - uv[0][1]) + fy * (uv[2][1] - uv[0][1]), l->linear);
+    }
+}
+
+/* The registers that an end of tile program loads for the pixel back end: five immediates */
+static bool pbe_state(Omap3Sgx *s, uint32_t pd, uint32_t address, uint32_t *pbe)
+{
+    uint32_t code[10];
+    char why[160];
+    Insn in;
+
+    if (!gpu_words(s, pd, address, code, 10)) {
+        return false;
+    }
     for (int i = 0; i < 5; i++) {
-        if (!IS_LIMM(code[i * 2 + 1])) {
+        if (!usse_decode_core(USSE_SGX530, address + i * 8, (uint64_t)code[i * 2 + 1] << 32 | code[i * 2], &in,
+                              why) || in.kind != K_LIMM || in.pred != P_ALWAYS) {
             sgx_unknown(s, "end of tile program not known, nothing drawn", &code[i * 2], 2);
-            return;
+            return false;
         }
-        pbe[i] = LIMM(code[i * 2], code[i * 2 + 1]);
+        pbe[i] = in.imm;
+    }
+    return true;
+}
+
+/*
+ * A row to the target. The back end can turn the picture by 90, 180 or 270 degrees, within the clip rectangle's size
+ * rounded up to whole tiles of 16 pixels (found with the driver's rotations: their results are right with that).
+ */
+static void target_write(Omap3Sgx *s, uint32_t pd, uint32_t dst, int stride, int bpp, int turn, int w, int h,
+                         int x, int y, int n, uint8_t *row)
+{
+    if (!turn) {
+        gpu_rw(s, pd, dst + y * stride + x * bpp, row, n * bpp, true);
+        return;
+    }
+    w = ROUND_UP(w, 16);
+    h = ROUND_UP(h, 16);
+    for (int i = 0; i < n; i++, x++) {
+        int tx = turn == 1 ? h - 1 - y : turn == 2 ? w - 1 - x : y;
+        int ty = turn == 1 ? x : turn == 2 ? h - 1 - y : w - 1 - x;
+        gpu_rw(s, pd, dst + ty * stride + tx * bpp, row + i * bpp, bpp, true);
+    }
+}
+
+static void sgx_draw(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd, Shader *shader, Layer *layer)
+{
+    uint32_t vtx[3 + 3 * 2 * MAX_LAYERS + 8], ev, pbe[5];
+    uint32_t va = (cmd[6] & 0xfff00000) + ((cmd[0] & 0x1ffffff) << 4);
+    int layers = cmd[0] >> 25 & 3;
+    Pds first, each;
+
+    /* where it goes */
+    if (!gpu_words(s, pd, cmd[0xf] + cmd[9], &ev, 1) || !pbe_state(s, pd, use_address(s, ev), pbe)) {
+        return;
     }
     int fmt = pbe[2] >> 28, bpp = pbe_bytes(fmt), stride = ((pbe[4] & 0x3fff) + 1) * 2 * bpp;
     int cx0 = pbe[0] & 0xfff, cy0 = pbe[0] >> 12 & 0xfff;
     int cx1 = (pbe[1] & 0xfff) + 1, cy1 = (pbe[1] >> 12 & 0xfff) + 1;
     uint32_t dst = pbe[3] & ~3u;
-    if (!bpp || (pbe[2] >> 26 & 3) || (pbe[3] & 3)) {
-        sgx_unknown(s, "target not supported, nothing drawn", (uint32_t[]){ pbe[2], pbe[3] & 3, pbe[4] }, 3);
+    int turn = pbe[3] & 3;
+    if (!bpp || (pbe[2] >> 26 & 3)) {
+        sgx_unknown(s, "target not supported, nothing drawn", (uint32_t[]){ pbe[2], pbe[4] }, 2);
         return;
     }
 
     /* what is drawn: a rectangle given by three corners, with its programs */
     if (!gpu_words(s, pd, va, vtx, 3 + layers * 6 + 8) ||
-        !gpu_words(s, pd, pds + ((vtx[0] & 0xffffff) << 4), sec, 24) ||
-        !gpu_words(s, pd, pds + ((vtx[2] & 0xffffff) << 4), prim, 24) ||
-        !gpu_words(s, pd, use_address(s, prim[0]), use, 4)) {
+        !pds_run(s, pd, vtx[0], &first) || !pds_run(s, pd, vtx[2], &each)) {
         return;
     }
     const uint32_t *pos = vtx + 3 + layers * 6 + 2;
@@ -458,92 +646,108 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     if (x1 <= x0 || y1 <= y0) {
         return;
     }
-    if (IS_LIMM(use[1])) {
-        op = OP_FILL;
-        colour = LIMM(use[0], use[1]);
+    float w = x1 - x0, h = y1 - y0;
+    bool ok = each.task && each.iterators == layers && each.textures == layers && !first.iterators &&
+        !first.textures;
+    for (int i = 0; ok && i < layers; i++) {
+        /* texture i at coordinate set i, the texel to primary attribute i; 0x800 marks the last one */
+        ok = each.iterator[i] == (0xf000 | (i == layers - 1) << 11 | i);
     }
-    for (int i = 0; op == OP_UNKNOWN && i < ARRAY_SIZE(programs); i++) {
-        if (!memcmp(use, programs[i].code, programs[i].words * 4)) {
-            op = programs[i].op;
-            rop = programs[i].rop;
+    if (!ok) {
+        sgx_unknown(s, "inputs of the pixel program not known, nothing drawn", each.iterator, 3);
+        return;
+    }
+
+    memcpy(shader->constant, first.constant, sizeof(first.constant));
+    if (first.task) {                                   /* it can change the constants, before all pixels */
+        Cpu cpu = { .pa = shader->constant, .pa_words = MAX_CONSTANTS, .steps = &shader->steps };
+        Program program;
+        UsseError e;
+
+        if (!shader_load(s, pd, use_address(s, first.use), &program)) {
+            return;
         }
-    }
-    if (op == OP_UNKNOWN) {
-        op = layers > 1 ? OP_PREMULT : OP_COPY;
-        sgx_unknown(s, op == OP_COPY ? "pixel program not known, drawn as a copy" :
-                    "pixel program not known, drawn as blending", use, 4);
-    }
-    ga = sec[0] & 0xff;
-    if (op != OP_FILL) {
-        for (int i = 0; i < 3; i++) {
-            memcpy(&uv[i][0], &vtx[3 + i * layers * 2], 4);
-            memcpy(&uv[i][1], &vtx[4 + i * layers * 2], 4);
-        }
-        if (!layers || !image_read(s, pd, (uint32_t[]){ prim[4], prim[5], prim[9] }, uv, &im)) {
+        shader->steps = LINE_STEPS;
+        ok = usse_run(&program, &cpu, &e);
+        usse_unload(&program);
+        if (!ok) {
+            sgx_unknown_why(s, "program for the constants stopped, nothing drawn",
+                            (uint32_t[]){ e.code, e.code >> 32 }, 2, e.reason);
             return;
         }
     }
+    if (!shader_load(s, pd, use_address(s, each.use), &shader->program)) {
+        return;
+    }
+    for (int k = 0; k < layers; k++) {
+        Layer *l = &layer[k];
 
-    float w = x1 - x0, h = y1 - y0;
-    bool linear = (prim[4] & 0x1400) &&
-        (fabsf(fabsf(uv[1][0] - uv[0][0]) * im.w - w) > 0.01f ||
-         fabsf(fabsf(uv[2][1] - uv[0][1]) * im.h - h) > 0.01f) && uv[1][1] == uv[0][1];
+        for (int i = 0; i < 3; i++) {
+            memcpy(l->uv[i], &vtx[3 + (i * layers + k) * 2], 8);
+            if (!(fabsf(l->uv[i][0]) <= 16 && fabsf(l->uv[i][1]) <= 16)) {
+                sgx_unknown(s, "texture coordinates not supported, nothing drawn", (uint32_t *)l->uv[i], 2);
+                return;
+            }
+        }
+        if (!image_read(s, pd, each.texture[k], l->uv, &l->im)) {
+            return;
+        }
+        l->linear = (each.texture[k][0] & 0x1400) &&
+            (fabsf(fabsf(l->uv[1][0] - l->uv[0][0]) * l->im.w - w) > 0.01f ||
+             fabsf(fabsf(l->uv[2][1] - l->uv[0][1]) * l->im.h - h) > 0.01f) && l->uv[1][1] == l->uv[0][1];
+    }
+
     int bx0 = MAX(x0, cx0), bx1 = MIN(x1, cx1), by0 = MAX(y0, cy0), by1 = MIN(y1, cy1);
-    qemu_log_mask(LOG_UNIMP, "sgx: op %d rop %02x src %08x %dx%d fmt %x -> %08x fmt %x "
-                  "stride %d (%d,%d)-(%d,%d) alpha %02x\n", op, rop, prim[9] & ~3, im.w, im.h,
-                  im.fmt, dst, fmt, stride, bx0, by0, bx1, by1, ga);
+    qemu_log_mask(LOG_UNIMP, "sgx: %d textures, %d instructions, %08x %dx%d fmt %x -> %08x fmt %x stride %d "
+                  "(%d,%d)-(%d,%d) constants %08x %08x\n", layers, shader->program.count,
+                  each.texture[0][2] & ~3, layer[0].im.w, layer[0].im.h, layer[0].im.fmt, dst, fmt, stride,
+                  bx0, by0, bx1, by1, shader->constant[0], shader->constant[1]);
     if (bx1 <= bx0) {
         by1 = by0;
     }
-    g_autofree uint8_t *row = g_malloc(MAX(stride, 16) + 16);
-    bool reads = op != OP_COPY && op != OP_FILL;
-    for (int y = by0; y < by1 && bx1 * bpp <= stride && !sgx_ended(s); y++) {
-        uint32_t line = dst + y * stride + bx0 * bpp;
-        if (reads) {
-            gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, false);
+    g_autofree uint8_t *row = g_malloc(MAX(stride, MAX(bx1 - bx0, 0) * bpp) + 16);
+    uint32_t in[MAX_LAYERS] = { 0 }, c = 0;
+    bool known = false;                         /* c is the result for in */
+    shader->inputs = layers;
+    for (int k = 0; k < layers; k++) {
+        layer[k].texel = g_new(uint32_t, MAX(bx1 - bx0, 1));
+    }
+    for (int y = by0; y < by1 && (turn || bx1 * bpp <= stride) && !sgx_ended(s); y++) {
+        shader->steps = LINE_STEPS;
+        for (int k = 0; k < layers; k++) {
+            layer_line(&layer[k], bx0 - x0, bx1 - bx0, y - y0, w, h);
         }
-        for (int x = bx0; x < bx1; x++) {
-            uint32_t c = colour, d = 0;
-            if (op != OP_FILL) {
-                float fx = (x + 0.5f - x0) / w, fy = (y + 0.5f - y0) / h;
-                c = image_sample(&im, uv[0][0] + fx * (uv[1][0] - uv[0][0]) +
-                                 fy * (uv[2][0] - uv[0][0]), uv[0][1] +
-                                 fx * (uv[1][1] - uv[0][1]) + fy * (uv[2][1] - uv[0][1]), linear);
+        for (int x = 0; x < bx1 - bx0; x++) {
+            for (int k = 0; k < layers; k++) {
+                known &= in[k] == layer[k].texel[x];
+                in[k] = layer[k].texel[x];
             }
-            if (reads) {
-                d = pbe_get(fmt, row, x - bx0);
+            if (!known && !shader_run(shader, in, &c)) {
+                return;
             }
-            switch (op) {
-            case OP_ROP:
-                c = rop_pixel(rop, c, d);
-                break;
-            case OP_ALPHA:
-                c = add_sat(scale(c, c >> 24), scale(d, 255 - (c >> 24)));
-                break;
-            case OP_GLOBAL_PREMULT:
-                c = scale(c, ga);
-                /* fall through */
-            case OP_PREMULT:
-                c = add_sat(c, scale(d, 255 - (c >> 24)));
-                break;
-            case OP_GLOBAL:
-                c = add_sat(scale(c, ga), scale(d, 255 - ga));
-                break;
-            case OP_KEY_SRC:
-                c = (c & sec[2]) == sec[0] ? d : c;
-                break;
-            case OP_KEY_DST:
-                c = (d & sec[2]) == sec[0] ? c : d;
-                break;
-            default:
-                break;
-            }
-            pbe_put(fmt, row, x - bx0, c);
+            known = true;
+            pbe_put(fmt, row, x, c);
         }
-        gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, true);
+        target_write(s, pd, dst, stride, bpp, turn, cx1, cy1, bx0, y, bx1 - bx0, row);
         qatomic_inc(&s->tasks);
     }
-    g_free(im.px);
+}
+
+static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
+{
+    g_autofree Shader *shader = g_new0(Shader, 1);
+    Layer layer[MAX_LAYERS] = { 0 };
+
+    shader->s = s;
+    shader->pd = pd;
+    sgx_draw(s, pd, cmd, shader, layer);
+    usse_unload(&shader->program);
+    g_free(shader->palette.px);
+    for (int k = 0; k < MAX_LAYERS; k++) {
+        g_free(layer[k].im.px);
+        g_free(layer[k].column);
+        g_free(layer[k].texel);
+    }
 }
 
 static void sync_done(Omap3Sgx *s, uint32_t pd, uint32_t addr, uint32_t pending)
@@ -555,9 +759,17 @@ static void sync_done(Omap3Sgx *s, uint32_t pd, uint32_t addr, uint32_t pending)
 
 #define TRANSFER_RING 0x10000
 
+/*
+ * Flags of a transfer command, named as in the public kernel driver. A copy onto itself takes two commands by way of
+ * a buffer. The driver counts them as one: the first says NO_SYNC_UPDATE and names what waits, the second
+ * KEEP_PENDING and names nothing (SGXSubmitTransferKM leaves its addresses out). So the first is only begun when the
+ * second is there, and both together are complete.
+ */
+enum { TQ_NO_SYNC_UPDATE = 1, TQ_KEEP_PENDING = 2, TQ_DUMMY = 0x20 };
+
 static void sgx_transfer(Omap3Sgx *s, uint32_t ctx)
 {
-    uint32_t c[5], ptr[2], cmd[0x4a], done = 0;
+    uint32_t c[5], ptr[2], cmd[0x4a], first[0x4a] = { 0 }, done = 0;
 
     if (!gpu_words(s, s->job.pd, ctx, c, 5) || !gpu_words(s, c[1], c[4], ptr, 2)) {
         return;
@@ -576,7 +788,10 @@ static void sgx_transfer(Omap3Sgx *s, uint32_t ctx)
             gpu_stl(s, pd, c[4] + 4, ptr[0]);
             return;
         }
-        if (!(cmd[0x1b] & 0x20)) {
+        if ((cmd[0x1b] & TQ_NO_SYNC_UPDATE) && ((ptr[1] + size) & (TRANSFER_RING - 1)) == ptr[0]) {
+            return;
+        }
+        if (!(cmd[0x1b] & TQ_DUMMY)) {
             sgx_blit(s, pd, cmd);
         }
         if (sgx_ended(s)) {
@@ -584,11 +799,16 @@ static void sgx_transfer(Omap3Sgx *s, uint32_t ctx)
         }
         smp_wmb();                              /* the picture before the word that says it is complete */
         /* let the waiting parties go on: sources, targets, the two queues, status words */
-        for (int i = 0; i < MIN(cmd[0x1c], 4); i++) {
-            sync_done(s, pd, cmd[0x1e + i * 4], cmd[0x1d + i * 4]);
-        }
-        for (int i = 0; i < MIN(cmd[0x2d], 2); i++) {
-            sync_done(s, pd, cmd[0x31 + i * 4], cmd[0x30 + i * 4]);
+        const uint32_t *sync = cmd[0x1b] & TQ_KEEP_PENDING ? first : cmd;
+        if (cmd[0x1b] & TQ_NO_SYNC_UPDATE) {
+            memcpy(first, cmd, sizeof(first));
+        } else {
+            for (int i = 0; i < MIN(sync[0x1c], 4); i++) {
+                sync_done(s, pd, sync[0x1e + i * 4], sync[0x1d + i * 4]);
+            }
+            for (int i = 0; i < MIN(sync[0x2d], 2); i++) {
+                sync_done(s, pd, sync[0x31 + i * 4], sync[0x30 + i * 4]);
+            }
         }
         sync_done(s, pd, cmd[0x37], cmd[0x36]);
         sync_done(s, pd, cmd[0x3b], cmd[0x3a]);

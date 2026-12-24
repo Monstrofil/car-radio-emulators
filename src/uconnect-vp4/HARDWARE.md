@@ -31,7 +31,7 @@ driver command lines), not from a board inspection.
 | FRAM, 8 KiB | Tested | filled with an invented identity by `mkfram.py` |
 | Core voltage chip | Used | stores its registers only |
 | LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. The picture comes at the rate that the firmware sets with clocks and blanking. No brightness or backlight |
-| SGX530 graphics, 2D | in part | **A replacement at a high level, not a model of the GPU**: no shader runs. The model recognises the driver's 2D programs and does in C what they do; it reports fixed version numbers and structure sizes, those that this firmware's driver expects. Programs it does not know are drawn as a copy or blending, or not at all, and are in `qemu.log` once each. Copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
+| SGX530 graphics, 2D | in part | the driver's own programs run, for the data sequencer (PDS) and for the shader core (USSE), in the interpreter of `gpu/`. The microkernel, the rasterizer and the pixel back end are replaced in C; the version numbers and structure sizes are those that this firmware's driver expects. Fill, copy, all formats of colour, raster operations, colour keys, blending, scaling up, overlapping copies: compared in the radio with a second implementation. Rotation without blending, palettes of 256 colours, YUY2 and UYVY: only in `tests/`. What is not known is not drawn and is in `qemu.log`, once each: palettes of 2 and 16 colours, YUV with a matrix (`PVR2DBlt3DExt`), YUV in planes (`TODO.md`) |
 | Sound from the CPU (McBSP2, DMA) | Tested | eight slots at 48 kHz, to the audio DSP |
 | Audio DSP (ADAU1442, 1445 or 1446) | Tested | `hw/adau144x.c`: runs the program that the radio loads into it. Volume, balance, fader, tone, loudness and the choice of the source work and were measured, see [AUDIO.md](AUDIO.md). The instruction set is not public; it was derived. The PC plays the front pair; only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
 | AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
@@ -90,4 +90,4 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 - **Needs the real radio:** real reception and the tuner's sound, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
   timing or speed, and installing an update. Sound output works (`CMC_AUDIO`, see `cmc-vm`).
 
-Open work, with unfinished drafts for 2D modes, Wi-Fi and Bluetooth: `TODO.md`.
+Open work, with unfinished drafts for Wi-Fi and Bluetooth: `TODO.md`.

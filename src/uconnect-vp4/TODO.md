@@ -51,16 +51,21 @@ middle and **not reviewed**. They were copied while the speed changes were being
 ### Tuner: works (`hw/si476x.c`, `TUNER.md`)
 - Left: the HD Radio processor; commands 0x1E and 0xF1; markets other than NA and EU were not run.
 
-### 2D graphics modes: mostly done (`sgx2d/`, `hw/omap3_sgx.c`, `hw/omap3_dss.c`)
+### 2D graphics modes: done but for palettes and video (`sgx2d/test/`, `hw/omap3_sgx.c`, `gpu/`)
 - A test program (`test/blt.c`, run in the radio with the stock PVR2D library) compares each mode with its own
-  reference. Last full run of the draft: 343 passed, 26 failed. Work went on after it, with partial runs only.
-- Wrong in the version in git, by the same tests: YUV sources, 1555 and 4444 with raster operations and
-  colour keys, raster operation 0x55, palettes, scaling down, a clip rectangle with rotation. The normal screens do not use
-  them visibly.
-- Still failing in the draft's last runs: palettes, point-sampled scaling to a smaller size, small YUV differences (up
-  to 3 of 255; they match the matrix in the driver, so the test's reference may be at fault), some `libscreen` blits.
-  The YUV test also crashed once with a bus error, and `libscreen` tests reported "Not enough memory". Not explained.
-- Left: these failures, a full test run of the final draft, comparison of the normal screens, speed before and after.
+  reference. Fills, copies, raster operations, colour keys, blending, rotations, moves within a picture agree.
+- Straight alpha: the test expects `a * a + b * (1 - a)` for the alpha of the result. The driver's program computes
+  `a + b * (1 - a)`: the test is at fault.
+- Scaling to a smaller size without a filter: where the exact place is the border between two texels, this takes the one
+  before, the test the one behind. What the GPU does is not known.
+- Changed after the last run in the radio, and only covered by `tests/`: rotated copies without blending, palettes of 256
+  colours, the order of the bytes in YUY2 and UYVY.
+- Not drawn: palettes of 2 and 16 colours, and video through `PVR2DBlt3DExt` (NV12, I420, YV12, YUY2 and UYVY with a matrix).
+  Their programs need float instructions of the SGX530, which `gpu/` does not know. The draft in `sgx2d/` replaces them in C.
+- The `libscreen` blits of the test do not reach the GPU: the library draws them itself. "Not enough memory" for its NV12
+  pictures is not explained.
+- Speed on a busy server, 320x240, before -> now: copy 16 -> 4-16 ms, fill 4-17 -> 3-6 ms, blending 32-41 -> 55-80 ms, raster
+  operation 14-43 -> 78-159 ms. The screens of the radio were as before. The rate of the menu's pictures was not measured.
 
 ### Wi-Fi: the driver talks to the chip, no network yet (`wifi/`, new `hw/mv8688.c`, SDIO in `hw/omap3_io.c`)
 - Seen: the stock driver accepts the emulated 88W8688 far enough to send commands (0x00b0, 0x00ae, 0x00e0), and
@@ -103,8 +108,8 @@ side by side on a busy PC).
 - The window in the sandbox was tried on an X server (picture, mouse), not on WSLg or Wayland. PulseAudio in the sandbox: not tried.
 - Vehicle data: CAN on V850 channel 6, buttons, climate, the rest of the vehicle configuration in FRAM.
 - HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
-- 3D graphics (OpenGL ES), needed for maps. The 2D part is a replacement too: a model of the SGX530 would execute the
-  driver's shaders instead of recognising them.
+- 3D graphics (OpenGL ES), needed for maps: the vertex and pixel programs of the SGX530 need its float instructions, which
+  `gpu/` does not know.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.
 - The boot loader of the V850 (`reset` into it, version), which an update uses.
 - Snapshots: no device describes its state (`cmc_no_vmstate`).
