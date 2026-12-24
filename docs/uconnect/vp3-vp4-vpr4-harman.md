@@ -99,12 +99,62 @@ Archive.org gives "2017-2022 Chrysler, Dodge, Jeep, Ram". The list that this pag
 
 ### VP3 / VP4
 
-What the firmware shows (18.45.01, North America package): the tuner configuration has band tables for several areas, among them ECE (87.5–108.0 MHz, 100 kHz and 50 kHz steps) and US (87.7–107.9 MHz, 200 kHz). The start script says that the tuner service uses the destination code of the car. **What the radio really does after a region change is being measured**; until then nothing here says that a change works or fails.
+This section is about the VP4 with firmware 18.45.01 (North America package). The VP3 was not examined.
+
+**How this was measured:** the unmodified firmware ran in an emulator, with emulated tuner chips and invented stations. It was started once as a US unit and once as a European unit; only the unit's identity data and the tuner chips fitted were different. **Nobody has tested any of this on a car or on a real radio.**
+
+#### Two values choose the region
+
+- The **market** is part of the unit's product id, which is written at the factory (`NA` for North America, `EU` for Europe).
+- The **destination code** comes from the car (Country of Destination). 2 is the USA, 7 is Germany.
+
+The radio's tuner software needs both, and they have to agree. Measured in the emulator:
+
+| Market of the unit | Destination of the car | Result |
+|---|---|---|
+| North America | USA | US radio |
+| Europe | Germany | European radio |
+| North America | Germany | The tuner software does not start; FM and AM do not work |
+| Europe | USA | European radio, but "Invalid Destination Code" on the screen in place of the station's name |
+
+So **changing only the car's destination code does not turn a US unit into a European one**. It turns the tuner off.
+
+#### US unit and European unit
+
+| | US unit | European unit |
+|---|---|---|
+| FM band | 87.7–107.9 MHz | 87.5–108.0 MHz |
+| FM seek step | 200 kHz | 100 kHz |
+| FM direct entry | odd tenths only | every tenth, and 50 kHz steps |
+| 98.4 MHz | cannot be tuned | tunes, station name shown |
+| De-emphasis | 75 µs | 50 µs |
+| AM | 530–1710 kHz, step 10 | 531–1611 kHz, step 9 |
+| Programme type names | US table (RBDS) | European table (RDS) |
+| Second antenna (phase diversity) | not used | used |
+| HD Radio and SiriusXM buttons | yes | no |
+
+#### A US unit with European stations
+
+With invented stations on 87.5, 94.3, 98.4, 102.2 and 108.0 MHz:
+
+- Seek found only 94.3. Stations on even tenths are stepped over and cannot be typed in; 87.5 and 108.0 are outside the band.
+- Station name and radio text were right. The programme type was named from the wrong table: "Information" appeared as "Sports".
+- The sound is duller, because of the 75 µs de-emphasis. At the emulated sound output, for a station with the European 50 µs: −0.5 dB at 1 kHz, −2.8 dB at 5 kHz, −3.35 dB at 10 kHz and −3.5 dB at 15 kHz. A European unit gives 0 dB at all of these.
+
+#### What is fixed and what follows the configuration
+
+The North America firmware holds the complete European tables too. With a European product id **and** a European destination it ran as a European radio, also with the US set of tuner chips. The step, band, de-emphasis and station tables belong together; there is no setting for "US radio with European steps", and no menu for the region.
+
+This is a finding about the software in an emulator, **not a method for a car**. Not covered by the test: the tuner circuit and HD Radio path of a real US unit, the antenna, the real chips, and how the rest of the car reacts.
+
+> **Warning.** The product id is the unit's factory identity. The destination code is part of the car's own configuration, and what else depends on it was not examined. Changing vehicle or immobiliser configuration can stop the car from starting, change safety functions, end the warranty or approval, and be illegal in some countries. This page describes no way to do it and does not recommend it.
+
+#### User reports
 
 AlfaOBD region change, as reported by users:
 - Path: BodyComputer (BCM) → ECUConfig 3 → Country of Destination → Germany (path unverified)
 - Effect: EU frequencies can be tuned and station names appear, but FM is **silent**; setting the country back to USA restores the sound
-- Source: search extract of the [RamForum AlfaOBD thread](https://www.ramforum.com/threads/alfaobd.123982/page-705). The page could not be opened to check it, and the radio model is not clear, so this is not evidence about the VP4 in particular.
+- Source: search extract of the [RamForum AlfaOBD thread](https://www.ramforum.com/threads/alfaobd.123982/page-705). The page could not be opened to check it, and the radio model is not clear, so this is not evidence about the VP4 in particular. It is also not what the emulator shows for a US VP4, where the tuner does not start at all and no EU frequency can be tuned; the report may be about another radio.
 - On the [Dodge Journey forum](https://dodgejourneyforum.com/topic/7999-radio-frequency-from-us-eu) a region change by a dealer did not change the frequencies; nobody there reports silent FM.
 
 "Flash full EU firmware" as a remedy is unverified.

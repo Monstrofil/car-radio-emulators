@@ -46,6 +46,6 @@ Only the VP4 and VP4R rows were checked against firmware, and UC5 in part. All o
 
 1. **No AA/CarPlay at all** on RE2, RB5, VP2, VP3, VP4 (unverified)
 2. **Wired-only AA/CarPlay** on UAG, UAS, UAQ (UC4, 2018-2023)
-3. **US FM 200kHz step** — silent FM after an AlfaOBD region change is reported by a user, radio model unclear; the VP4 behaviour is being measured
+3. **US FM 200kHz step** — silent FM after an AlfaOBD region change is reported by a user, radio model unclear. On a US VP4 a changed destination code alone stops the tuner software ([measured in an emulator](../uconnect/vp3-vp4-vpr4-harman.md#fm-region-issue), not on a car)
 4. **VP4R is not an EU variant of the VP4** — it is a Panasonic unit on another platform; the former claim that it alone has correct EU FM had no source
 5. **VP2 has no WiFi at all** — no connected services, no OTA
