@@ -70,7 +70,8 @@ class Machine:
             environment['LD_LIBRARY_PATH'] = LIBS
         self.errors = open(os.path.join(directory, 'stderr'), 'w+')
         command = [
-            QEMU, '-accel', 'qtest', '-display', 'none', '-nic', 'none',
+            QEMU, '-accel', 'qtest', '-qtest-log', 'none',
+            '-display', 'none', '-nic', 'none',
             '-M', 'sync3,vehicle=%s%s' % (
                 os.path.join(HERE, '../vehicles/us.conf').replace(',', ',,'),
                 options),
@@ -744,7 +745,8 @@ class Phone(Case):
         self.assertIn('return', m.qmp('query-status'))
 
     def test_answers_that_wait(self):
-        """fill the buffer to each of its last bytes; ASan sees one too many"""
+        """fill the buffer to each of its last bytes (one byte too many goes to
+        the next field of the structure, which no sanitizer reports)"""
         # lengths with line ends: OK 6, ERROR 9, +COPS: 0 and OK 12 + 6
         for errors in range(3):
             m = self.machine()
