@@ -46,6 +46,8 @@
 
 #define FRAME_NS              (NANOSECONDS_PER_SECOND / 60)
 #define MAX_WIDTH             2048
+#define MAX_PIXEL_STEP        64
+#define SLOW_DRAW_NS          (50 * SCALE_MS)
 #define MAX_HEIGHT            2048
 
 /* Output managers in the order the console prefers them */
@@ -107,6 +109,7 @@ struct Vp4rDispcState {
     QemuConsole *console;
     uint32_t regs[DISPC_SIZE / 4];
     uint32_t logged[8];                 /* last logged pipeline setup */
+    int64_t next_draw;                  /* host time, after a slow picture */
 };
 
 #define REG(s, off) ((s)->regs[(off) / 4])
@@ -292,6 +295,9 @@ static void blend(uint32_t *dst, uint32_t src, unsigned global, bool premult)
     *dst = out;
 }
 
+/* Scan-out reads memory; registers of devices are nobody's picture */
+static const MemTxAttrs ram_only = { .memory = 1 };
+
 static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
                             unsigned width, unsigned height)
 {
@@ -300,6 +306,7 @@ static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
     uint32_t pos, out, in;
     unsigned x0, y0, w, h, src_w, src_h, bpp, global;
     int64_t pixel_step, line_step;
+    bool spread;
     g_autofree uint8_t *line = NULL, *chroma = NULL;
 
     if (!(attr & ATTR_ENABLE) ||
@@ -324,7 +331,9 @@ static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
     bpp = format_bytes(f);
     pixel_step = bpp + (int32_t)REG(s, pipes[n].pixel_inc) - 1;
     line_step = src_w * pixel_step + (int32_t)REG(s, pipes[n].row_inc) - 1;
-    line = g_malloc0(MAX_WIDTH * 4);
+    /* pixels with a gap between them, near enough to be read together */
+    spread = pixel_step > bpp && pixel_step <= MAX_PIXEL_STEP;
+    line = g_malloc0(MAX_WIDTH * (spread ? MAX_PIXEL_STEP : 4));
     chroma = g_malloc0(MAX_WIDTH * 2);
 
     for (unsigned y = 0; y < h && y0 + y < height; y++) {
@@ -332,19 +341,25 @@ static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
         hwaddr addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
 
         if (pixel_step == bpp) {
-            address_space_read(&address_space_memory, addr,
-                               MEMTXATTRS_UNSPECIFIED, line, src_w * bpp);
+            address_space_read(&address_space_memory, addr, ram_only, line,
+                               src_w * bpp);
+        } else if (spread) {
+            address_space_read(&address_space_memory, addr, ram_only, line,
+                               (src_w - 1) * pixel_step + bpp);
+            for (unsigned x = 1; x < src_w; x++) {
+                memmove(line + x * bpp, line + x * pixel_step, bpp);
+            }
         } else {
             for (unsigned x = 0; x < src_w; x++) {
                 address_space_read(&address_space_memory,
-                                   addr + x * pixel_step,
-                                   MEMTXATTRS_UNSPECIFIED, line + x * bpp, bpp);
+                                   addr + x * pixel_step, ram_only,
+                                   line + x * bpp, bpp);
             }
         }
         if (f == FMT_NV12) {
             address_space_read(&address_space_memory,
                                REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step,
-                               MEMTXATTRS_UNSPECIFIED, chroma, src_w);
+                               ram_only, chroma, src_w);
         }
         for (unsigned x = 0; x < w && x0 + x < width; x++) {
             blend(&frame[(y0 + y) * width + x0 + x],
@@ -376,9 +391,14 @@ static void dispc_update_display(void *opaque)
 {
     Vp4rDispcState *s = opaque;
     DisplaySurface *surface = qemu_console_surface(s->console);
+    int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     unsigned width, height;
     uint32_t *frame;
     int m;
+
+    if (start < s->next_draw) {
+        return;
+    }
 
     for (m = 0; m < ARRAY_SIZE(managers) && !dispc_enabled(s, m); m++) {
     }
@@ -409,6 +429,10 @@ static void dispc_update_display(void *opaque)
         }
     }
     dpy_gfx_update_full(s->console);
+    /* A picture that takes long must not keep the emulator from everything else */
+    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
+    s->next_draw = start < SLOW_DRAW_NS ? 0 :
+                   qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 4 * start;
 }
 
 static const GraphicHwOps dispc_gfx_ops = {
@@ -435,6 +459,7 @@ static void dispc_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     REG(s, DISPC_SYSSTATUS) = 1;        /* reset done */
     REG(s, DISPC_GLOBAL_ALPHA) = 0xffffffff;
+    dispc_update_irq(s);
 }
 
 static void dispc_realize(DeviceState *dev, Error **errp)

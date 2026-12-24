@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The virtual RH850: the companion controller's side of its two links to the J6.
 
 It imitates the protocol, not the V850 CPU. Both links are unix sockets that QEMU

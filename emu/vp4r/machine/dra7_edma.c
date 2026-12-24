@@ -3,7 +3,9 @@
  * with linking and completion interrupts, and CTRL_CORE_DMA_EDMA_DREQ_x_y in the
  * control module, which choose the source of each event. Not modelled: chaining,
  * QDMA, missed events, error interrupts, the event map (channel n takes event n),
- * regions of their own (DRAE; there is one interrupt for all channels).
+ * regions of their own (DRAE; there is one interrupt for all channels). A guest
+ * that uses one of the first three, constant addresses or intermediate completion
+ * is told on in the log (-d unimp), once for each.
  *
  * Transfers are done at once, one after the other. One that is large goes on
  * from the main loop, and events that come in the meantime wait for it.
@@ -15,9 +17,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "qemu/units.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
 #include "hw/irq.h"
@@ -32,11 +36,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
 #define EDMA_OPT_SYNCDIM (1u << 2)
 #define EDMA_OPT_TCINTEN (1u << 20)
 #define EDMA_LINK_NULL  0xffff
+#define EDMA_QEESR      0x8c
 #define EDMA_XBAR_BASE  0x4a002c78
 #define EDMA_CHANNELS   64
 /* work in one go: bytes, and what each access costs in addition */
 #define EDMA_TURN       (4 * MiB)
 #define EDMA_ACCESS     256
+/*
+ * ... and host time, as an access can start work in the device it goes to. This
+ * decides only when the next array comes, never what a transfer does.
+ */
+#define EDMA_TURN_NS    (2 * SCALE_MS)
 
 struct PaRam {
     uint32_t opt, src, a_b_cnt, dst, src_dst_bidx, link_bcntrld,
@@ -50,10 +60,12 @@ struct Dra7EdmaState {
     uint8_t source[EDMA_CHANNELS];      /* crossbar input of each event */
     uint64_t event, enabled, int_enabled, int_pending;
     uint64_t waiting;                   /* channels whose transfer is due */
+    uint32_t told;                      /* what the log has already */
     bool running;                       /* a transfer, on this channel: */
     uint32_t channel, arrays, frame_src, frame_dst;
     bool in_run;
     uint32_t work;                      /* done in this turn of the main loop */
+    int64_t spent;                      /* host time for it */
     QEMUBH *more;
     uint8_t buf[0x10000];               /* one array on its way */
     uint32_t regs[EDMA_SIZE / 4];       /* PaRAM and everything else */
@@ -104,6 +116,34 @@ static void edma_frame_done(Dra7EdmaState *s, struct PaRam *p)
     edma_update(s);
 }
 
+static void not_modelled(Dra7EdmaState *s, int number, unsigned channel,
+                         const char *what)
+{
+    if (!(s->told & 1u << number)) {
+        s->told |= 1u << number;
+        qemu_log_mask(LOG_UNIMP, "dra7.edma: not modelled: %s (channel %u)\n",
+                      what, channel);
+    }
+}
+
+static void check_options(Dra7EdmaState *s, unsigned channel, uint32_t opt)
+{
+    static const struct {
+        uint32_t bits;
+        const char *what;
+    } option[] = {
+        { 3u, "constant address mode" },
+        { 1u << 21, "interrupt after each part of a transfer" },
+        { 3u << 22, "chaining" },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(option); i++) {
+        if (opt & option[i].bits) {
+            not_modelled(s, i, channel, option[i].what);
+        }
+    }
+}
+
 /*
  * Do what is due, up to EDMA_TURN in a turn of the main loop, however many
  * events come. One event moves ACNT bytes, or BCNT times that if the set is
@@ -111,10 +151,13 @@ static void edma_frame_done(Dra7EdmaState *s, struct PaRam *p)
  */
 static void edma_run(Dra7EdmaState *s)
 {
+    int64_t start;
+
     if (s->in_run || !(s->running || s->waiting)) {
         return;                 /* a transfer raised an event: it waits */
     }
     s->in_run = true;
+    start = get_clock();
     qemu_bh_schedule(s->more);
     while (s->running || s->waiting) {
         struct PaRam *p;
@@ -127,6 +170,7 @@ static void edma_run(Dra7EdmaState *s)
             if (!(p->a_b_cnt & 0xffff) || !(p->a_b_cnt >> 16) || !p->ccnt) {
                 continue;                       /* null or exhausted set */
             }
+            check_options(s, s->channel, p->opt);
             s->running = true;
             s->arrays = p->opt & EDMA_OPT_SYNCDIM ? p->a_b_cnt >> 16 : 1;
             s->frame_src = p->src;
@@ -134,7 +178,8 @@ static void edma_run(Dra7EdmaState *s)
         }
         p = edma_param(s, s->channel);
         acnt = p->a_b_cnt & 0xffff;
-        while (s->arrays && s->work < EDMA_TURN) {
+        while (s->arrays && s->work < EDMA_TURN &&
+               s->spent + get_clock() - start < EDMA_TURN_NS) {
             address_space_read(&address_space_memory, p->src,
                                MEMTXATTRS_UNSPECIFIED, s->buf, acnt);
             address_space_write(&address_space_memory, p->dst,
@@ -150,6 +195,7 @@ static void edma_run(Dra7EdmaState *s)
         s->running = false;
         edma_frame_done(s, p);
     }
+    s->spent += get_clock() - start;
     s->in_run = false;
 }
 
@@ -158,7 +204,7 @@ static void edma_more(void *opaque)
 {
     Dra7EdmaState *s = opaque;
 
-    s->work = 0;
+    s->work = s->spent = 0;
     edma_run(s);
 }
 
@@ -172,6 +218,9 @@ void dra7_edma_event(DeviceState *dev, unsigned ch)
 {
     Dra7EdmaState *s = DRA7_EDMA(dev);
 
+    if ((s->event | s->waiting) & (1ull << ch)) {
+        not_modelled(s, 3, ch, "an event missed, as the one before still waits");
+    }
     if (s->enabled & (1ull << ch)) {
         edma_start(s, 1ull << ch);
     } else {
@@ -269,6 +318,10 @@ static void edma_write(void *opaque, hwaddr offset, uint64_t value,
     int reg = edma_region_reg(offset & ~3), shift = (offset & 3) * 8;
     uint64_t bits;
 
+    if (offset >= 0x1000 && offset < 0x3000 && value &&
+        (offset & 0x1ff) == EDMA_QEESR) {
+        not_modelled(s, 4, ctz64(value), "QDMA");
+    }
     if (reg < 0) {              /* drivers write the PaRAM by halfwords, too */
         s->regs[offset / 4] = deposit32(s->regs[offset / 4], shift, size * 8,
                                         value);
@@ -337,7 +390,7 @@ static void edma_reset(DeviceState *dev)
     s->event = s->enabled = s->int_enabled = s->int_pending = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->waiting = 0;
-    s->work = 0;
+    s->work = s->spent = 0;
     s->running = false;
     for (int ch = 0; ch < EDMA_CHANNELS; ch++) {
         s->source[ch] = ch + 1;         /* inferred from McSPI1's channels */

@@ -119,14 +119,9 @@ country 7:
   (`c00732201d200102`) FM, AM. On the American build the button has no use:
   `rs_radio` is told that there is no DAB, and an American unit probably lacks the
   receiver.
-- **A change of the screen's language did not come from the frame.** With country 7
-  the HMI came up in another language than English, with either frame. After its
-  stored state was deleted in the VM, the same country and frame gave English. So
-  neither country 7 nor our bytes choose that language. Country 7 selects another
-  list of languages (`eLanguageSet` 2 instead of 1), and a unit normally hears the
-  language from the car, which nothing sends here ("language Info read from CAN
-  Failed"). That the stored choice means another entry of the other list is
-  inferred.
+- **The country selects the list of languages** (`eLanguageSet` 2 instead of 1 with
+  country 7), not the language. That normally comes from the car, which nothing
+  sends here ("language Info read from CAN Failed"), or else from the stored state.
 
 In the European region, seek steps through the stored station list. A list from
 another place makes it stop on empty channels.

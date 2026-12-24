@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The radio's virtual Bluetooth: chip, air and phone, on the host side.
 
 QEMU exposes the HCI UART of the radio (UART8) as a unix socket; this process is
@@ -45,6 +46,19 @@ def h4_packets(buffer):
 
 # A radio that talks without end must not fill the disk
 LOG_MAX = 256 << 20
+
+
+class CappedFile:
+    def __init__(self, file):
+        self.file, self.room = file, LOG_MAX
+
+    def write(self, text):
+        if self.room > 0:
+            self.room -= len(text)
+            self.file.write(text)
+
+    def flush(self):
+        self.file.flush()
 
 
 class Log:
@@ -107,7 +121,7 @@ class Radio:
     def on_packet(self, data):                  # controller -> host
         self.log.packet(data, False)
         if self.writer:
-            self.writer.write(data)
+            self.writer.write(data)             # serve() waits for a slow guest
 
     def from_host(self, data):
         self.log.packet(data, True)
@@ -120,6 +134,17 @@ class Radio:
                     self.on_packet(command_complete(opcode, b"\x01"))
                 return
         self.controller.on_packet(data)
+
+    def try_from_host(self, data):
+        """A packet that makes no sense is the guest's mistake, not the end."""
+        try:
+            self.from_host(data)
+        except Exception as error:
+            self.log.note("bad packet: %r" % error)
+            if data[0] == 1:
+                from bt_controller import command_complete
+                self.on_packet(command_complete(        # invalid parameters
+                    int.from_bytes(data[1:3], "little"), b"\x12"))
 
     async def serve(self, path):
         while True:
@@ -134,9 +159,13 @@ class Radio:
                 buffer += data
                 for valid, packet in h4_packets(buffer):
                     if valid:
-                        self.from_host(packet)
+                        self.try_from_host(packet)
                     else:
                         self.log.note("not H4, dropped: %s" % packet.hex(" "))
+                    try:
+                        await self.writer.drain()
+                    except OSError:
+                        break
             self.log.note("UART closed")
             self.writer = None
             await asyncio.sleep(0.2)
@@ -188,8 +217,8 @@ def main():
     if args.command == "phone":
         ask_phone(args.words)
         return
-    logging.basicConfig(filename=args.log_dir + "/bt-stack.log", filemode="w",
-                        level=logging.WARNING,
+    stack_log = open(args.log_dir + "/bt-stack.log", "w", buffering=1)
+    logging.basicConfig(stream=CappedFile(stack_log), level=logging.WARNING,
                         format="%(relativeCreated)d %(name)s %(message)s")
     asyncio.run(serve(args))
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """BR/EDR controller: Bumble's virtual controller plus what it lacks.
 
 Bumble (Apache-2.0) implements paging, Secure Simple Pairing, link keys, ACL,

@@ -98,6 +98,7 @@ typedef struct Dra7IpuCore {
     MemoryRegion id, pid;
     uint32_t number, pid_value;
     qemu_irq intercore;
+    Dra7IpuState *ipu;
 } Dra7IpuCore;
 
 struct Dra7IpuState {
@@ -113,6 +114,7 @@ struct Dra7IpuState {
     uint32_t cam[TLB_ENTRIES], ram[TLB_ENTRIES];
     int64_t counters_since;
     bool held[DRA7_IPU_RESETS];
+    bool line[DRA7_IPU_IRQS];           /* interrupt inputs, as they are now */
 };
 
 /* A core has translated nothing before it starts: its reset empties the TLB */
@@ -255,13 +257,6 @@ static IOMMUTLBEntry ipu_translate(IOMMUMemoryRegion *view, hwaddr address,
 
     if (pa < DRA7_IPU2_BASE || pa >= DRA7_IPU2_BASE + IPU_SIZE) {
         valid = mmu_translate(s, pa, &pa);
-        /* The host CPU's boot ROM, interrupt controller and own registers */
-        if (valid && ((pa >= 0x40000000 && pa < 0x40300000) ||
-                      (pa >= 0x48210000 && pa < 0x48220000))) {
-            qemu_log_mask(LOG_GUEST_ERROR, "dra7.ipu: 0x%08x is private to "
-                          "the MPU\n", pa);
-            valid = false;
-        }
     }
     return (IOMMUTLBEntry) {
         .target_as = &address_space_memory,
@@ -289,9 +284,10 @@ static uint64_t local_read(void *opaque, hwaddr offset, unsigned size)
                               s->counters_since, CORE_HZ,
                               NANOSECONDS_PER_SECOND);
         }
-        return offset & 4 ? cycles >> 32 : (uint32_t)cycles;
+        return (offset & 4 ? cycles >> 32 : (uint32_t)cycles) >>
+               (offset & 3) * 8;
     }
-    return s->local_regs[offset / 4];
+    return s->local_regs[offset / 4] >> (offset & 3) * 8;
 }
 
 static void local_write(void *opaque, hwaddr offset, uint64_t value,
@@ -300,6 +296,9 @@ static void local_write(void *opaque, hwaddr offset, uint64_t value,
     Dra7IpuState *s = opaque;
     uint32_t old = s->local_regs[offset / 4];
 
+    /* The cores write the interrupt register by halfwords, one for each core */
+    value = deposit32(old, (offset & 3) * 8, size * 8, value);
+    offset &= ~3;
     switch (offset) {
     case R_CACHE_MAINT:                         /* done at once */
         value &= ~CACHE_MAINT_BUSY;
@@ -330,7 +329,7 @@ static const MemoryRegionOps local_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
-    .impl.min_access_size = 4,
+    .impl.min_access_size = 1,
     .impl.max_access_size = 4,
 };
 
@@ -478,6 +477,74 @@ static void subsystem_clear(Dra7IpuState *s)
     mmu_clear(s);
 }
 
+static bool core_released(Dra7IpuCore *core)
+{
+    return !core->ipu->held[core->number] && !core->ipu->held[2];
+}
+
+/*
+ * These run in the core's own thread, in the order in which they were asked for:
+ * so a core whose reset is on and off again at once still starts.
+ */
+static void core_stop_work(CPUState *cs, run_on_cpu_data data)
+{
+    Dra7IpuCore *core = data.host_ptr;
+
+    core->armv7m.cpu->power_state = PSCI_OFF;
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+}
+
+static void core_start_work(CPUState *cs, run_on_cpu_data data)
+{
+    Dra7IpuCore *core = data.host_ptr;
+
+    if (core_released(core)) {          /* no machine reset in between */
+        /*
+         * What came while the reset was held is not remembered, but a line that
+         * is active now counts.
+         */
+        device_cold_reset(DEVICE(&core->armv7m.nvic));
+        device_cold_reset(DEVICE(&core->armv7m.systick[M_REG_NS]));
+        cpu_reset(cs);
+        for (int i = 16; i < DRA7_IPU_IRQS; i++) {
+            if (core->ipu->line[i]) {
+                qemu_set_irq(qdev_get_gpio_in(DEVICE(&core->armv7m), i - 16), 1);
+            }
+        }
+        cs->halted = 0;
+        core->armv7m.cpu->power_state = PSCI_ON;
+    }
+}
+
+static void core_stop(Dra7IpuCore *core)
+{
+    async_run_on_cpu(CPU(core->armv7m.cpu), core_stop_work,
+                     RUN_ON_CPU_HOST_PTR(core));
+}
+
+static void core_start(Dra7IpuCore *core)
+{
+    async_run_on_cpu(CPU(core->armv7m.cpu), core_start_work,
+                     RUN_ON_CPU_HOST_PTR(core));
+}
+
+/*
+ * SYSRESETREQ of a core. How far it reaches in the chip is not known; here that
+ * core begins again, and not, as QEMU would have it, the whole machine.
+ */
+static void core_system_reset(void *opaque, int n, int level)
+{
+    Dra7IpuCore *core = opaque;
+
+    if (level && core_released(core)) {
+        qemu_log_mask(LOG_UNIMP, "dra7.ipu: core %u resets itself\n",
+                      core->number);
+        core_stop(core);
+        core_start(core);
+    }
+}
+
 static void ipu_set_reset(void *opaque, int n, int level)
 {
     Dra7IpuState *s = opaque;
@@ -487,25 +554,21 @@ static void ipu_set_reset(void *opaque, int n, int level)
         return;
     }
     for (int i = 0; i < DRA7_IPU_CORES; i++) {
-        ran[i] = !s->held[i] && !s->held[2];
+        ran[i] = core_released(&s->core[i]);
     }
     s->held[n] = held;
     if (n == 2 && held) {
         subsystem_clear(s);
     }
     for (int i = 0; i < DRA7_IPU_CORES; i++) {
-        ARMv7MState *armv7m = &s->core[i].armv7m;
-        bool runs = !s->held[i] && !s->held[2];
-        uint64_t id = armv7m->cpu->mp_affinity;
+        bool runs = core_released(&s->core[i]);
 
         if (runs && !ran[i]) {
             qemu_log_mask(LOG_UNIMP, "dra7.ipu: core %d starts\n", i);
-            device_cold_reset(DEVICE(&armv7m->nvic));
-            device_cold_reset(DEVICE(&armv7m->systick[M_REG_NS]));
-            arm_set_cpu_on_and_reset(id);
+            core_start(&s->core[i]);
         } else if (ran[i] && !runs) {
             qemu_log_mask(LOG_UNIMP, "dra7.ipu: core %d stops\n", i);
-            arm_set_cpu_off(id);
+            core_stop(&s->core[i]);
         }
     }
 }
@@ -515,6 +578,7 @@ static void ipu_set_irq(void *opaque, int exception, int level)
 {
     Dra7IpuState *s = opaque;
 
+    s->line[exception] = level;
     for (int i = 0; i < DRA7_IPU_CORES && exception >= 16; i++) {
         qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->core[i].armv7m),
                                       exception - 16), level);
@@ -529,8 +593,8 @@ static int ipu_post_load(void *opaque, int version_id)
 
 static const VMStateDescription ipu_vmstate = {
     .name = TYPE_DRA7_IPU,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(local_regs, Dra7IpuState, LOCAL_SIZE / 4),
@@ -539,6 +603,7 @@ static const VMStateDescription ipu_vmstate = {
         VMSTATE_UINT32_ARRAY(ram, Dra7IpuState, TLB_ENTRIES),
         VMSTATE_INT64(counters_since, Dra7IpuState),
         VMSTATE_BOOL_ARRAY(held, Dra7IpuState, DRA7_IPU_RESETS),
+        VMSTATE_BOOL_ARRAY(line, Dra7IpuState, DRA7_IPU_IRQS),
         VMSTATE_UINT32(core[0].pid_value, Dra7IpuState),
         VMSTATE_UINT32(core[1].pid_value, Dra7IpuState),
         VMSTATE_CLOCK(clock, Dra7IpuState),
@@ -566,6 +631,7 @@ static void core_realize(Dra7IpuState *s, int number)
     DeviceState *armv7m = DEVICE(&core->armv7m);
 
     core->number = number;
+    core->ipu = s;
     memory_region_init(&core->memory, OBJECT(s), "dra7.ipu-core", 4 * GiB);
     memory_region_init_alias(&core->translated, OBJECT(s), "dra7.ipu-view",
                              MEMORY_REGION(&s->view), 0,
@@ -582,6 +648,8 @@ static void core_realize(Dra7IpuState *s, int number)
                              &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(armv7m), &error_fatal);
     core->intercore = qdev_get_gpio_in(armv7m, INTERCORE_IRQ);
+    qdev_connect_gpio_out_named(armv7m, "SYSRESETREQ", 0,
+                                qemu_allocate_irq(core_system_reset, core, 0));
 
     /* In the private peripheral space: which core is this, and a free word */
     memory_region_init_io(&core->id, OBJECT(s), &id_ops, core,

@@ -11,6 +11,7 @@
 #include "qapi/error.h"
 #include "cpu.h"
 #include "exec/address-spaces.h"
+#include "qemu/log.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
 #include "hw/qdev-properties.h"
@@ -31,6 +32,7 @@
 
 #define NUM_IRQ       192               /* 160 shared + 32 private */
 #define PERIPHBASE    0x48210000
+#define PERIPH_SIZE   0x8000
 #define BOOTROM_SIZE  0x1000
 /* entry, argument, bridge: the words at 0xe0 of bootrom.S */
 #define BOOTROM_PARAMS (0xe0 / 4)
@@ -116,7 +118,53 @@ void dra7_soc_create_display(Dra7Soc *soc, bool gpu_power_management)
                        qdev_get_gpio_in(soc->gic, VP4R_SGX_SPI));
 }
 
-static void create_cpus(MachineState *machine)
+static MemTxResult private_read(void *opaque, hwaddr offset, uint64_t *value,
+                                unsigned size, MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "dra7: a DMA master or IPU2 reads %s, which "
+                  "only the MPU has\n", (const char *)opaque);
+    *value = 0;
+    return MEMTX_DECODE_ERROR;
+}
+
+static MemTxResult private_write(void *opaque, hwaddr offset, uint64_t value,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "dra7: a DMA master or IPU2 writes %s, which "
+                  "only the MPU has\n", (const char *)opaque);
+    return MEMTX_DECODE_ERROR;
+}
+
+static const MemoryRegionOps private_ops = {
+    .read_with_attrs = private_read,
+    .write_with_attrs = private_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
+/* @region is for the Cortex-A15 only; at its place others get an error */
+static void map_private(Dra7Soc *soc, hwaddr base, MemoryRegion *region,
+                        uint64_t size, const char *name)
+{
+    MemoryRegion *refused = g_new(MemoryRegion, 1);
+
+    memory_region_init_io(refused, NULL, &private_ops, (void *)name,
+                          "dra7.mpu-only", size);
+    memory_region_add_subregion(get_system_memory(), base, refused);
+    memory_region_add_subregion_overlap(&soc->mpu_memory, base, region, 1);
+}
+
+static void create_mpu_space(Dra7Soc *soc, MachineState *machine)
+{
+    memory_region_init(&soc->mpu_memory, OBJECT(machine), "dra7.mpu", 4 * GiB);
+    memory_region_init_alias(&soc->interconnect, OBJECT(machine),
+                             "dra7.interconnect", get_system_memory(), 0, 4 * GiB);
+    memory_region_add_subregion(&soc->mpu_memory, 0, &soc->interconnect);
+    address_space_init(&soc->mpu_space, &soc->mpu_memory, "dra7.mpu");
+}
+
+static void create_cpus(Dra7Soc *soc, MachineState *machine)
 {
     for (int i = 0; i < machine->smp.cpus; i++) {
         Object *cpu = object_new(machine->cpu_type);
@@ -125,12 +173,15 @@ static void create_cpus(MachineState *machine)
         object_property_set_int(cpu, "reset-cbar", PERIPHBASE, &error_fatal);
         object_property_set_int(cpu, "midr", 0x412fc0f2, &error_fatal);
         object_property_set_int(cpu, "cntfrq", 6144000, &error_fatal);
+        object_property_set_link(cpu, "memory", OBJECT(&soc->mpu_memory),
+                                 &error_fatal);
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
         qemu_register_reset(cpu_reset_to_bootrom, ARM_CPU(cpu));
     }
 }
 
-static void create_memories(MachineState *machine, const Dra7SocConfig *config)
+static void create_memories(Dra7Soc *soc, MachineState *machine,
+                            const Dra7SocConfig *config)
 {
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *rom = g_new(MemoryRegion, 1), *ocmc = g_new(MemoryRegion, 1);
@@ -145,8 +196,9 @@ static void create_memories(MachineState *machine, const Dra7SocConfig *config)
     memory_region_add_subregion(sysmem, DRA7_RAM_BASE, machine->ram);
     memory_region_init_rom(rom, NULL, "dra7.bootrom", BOOTROM_SIZE,
                            &error_fatal);
-    memory_region_add_subregion(sysmem, DRA7_BOOTROM_BASE, rom);
-    rom_add_blob_fixed("dra7.bootrom", code, sizeof(code), DRA7_BOOTROM_BASE);
+    map_private(soc, DRA7_BOOTROM_BASE, rom, BOOTROM_SIZE, "the boot ROM");
+    rom_add_blob_fixed_as("dra7.bootrom", code, sizeof(code), DRA7_BOOTROM_BASE,
+                          &soc->mpu_space);
     memory_region_init_ram(ocmc, NULL, "dra7.ocmc", DRA7_OCMC_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, DRA7_OCMC_BASE, ocmc);
@@ -156,13 +208,13 @@ static void create_memories(MachineState *machine, const Dra7SocConfig *config)
     memory_region_add_subregion(sysmem, TILER_BASE, tiler);
 }
 
-void dra7_soc_set_boot(uint32_t entry, uint32_t argument)
+void dra7_soc_set_boot(Dra7Soc *soc, uint32_t entry, uint32_t argument)
 {
     uint32_t words[] = {
         cpu_to_le32(entry ?: BOOTROM_PARK), cpu_to_le32(argument),
     };
 
-    address_space_write_rom(&address_space_memory,
+    address_space_write_rom(&soc->mpu_space,
                             DRA7_BOOTROM_BASE + BOOTROM_PARAMS * 4,
                             MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
 }
@@ -201,7 +253,8 @@ static DeviceState *create_gic(Dra7Soc *soc, MachineState *machine)
     qdev_prop_set_uint32(mp, "num-cpu", machine->smp.cpus);
     qdev_prop_set_uint32(mp, "num-irq", NUM_IRQ);
     sysbus_realize(SYS_BUS_DEVICE(mp), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(mp), 0, PERIPHBASE);
+    map_private(soc, PERIPHBASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(mp), 0),
+                PERIPH_SIZE, "the interrupt controller");
     for (int i = 0; i < machine->smp.cpus; i++) {
         DeviceState *cpu = DEVICE(qemu_get_cpu(i));
 
@@ -263,8 +316,9 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
                    const Dra7SocConfig *config)
 {
     log_limit_start();
-    create_cpus(machine);
-    create_memories(machine, config);
+    create_mpu_space(soc, machine);
+    create_cpus(soc, machine);
+    create_memories(soc, machine, config);
     soc->regs = qdev_new(TYPE_DRA7_REGFILE);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(soc->regs), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(soc->regs), 0, 0x40000000, -10);

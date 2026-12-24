@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The virtual phone: a Bumble host stack on its own virtual controller.
 
 It is discoverable and connectable, accepts pairing, and is driven with text

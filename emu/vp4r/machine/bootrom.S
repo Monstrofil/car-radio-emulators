@@ -5,6 +5,9 @@
  * names in the words at DRA7_BOOTROM_PARAMS (dra7_soc.h) and parks CPU1 the way
  * the real ROM does (AUX_CORE_BOOT_0/1 + SEV).
  * Regenerate the array in dra7_bootrom.h with ./gen-bootrom.sh
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
     .arch armv7-a
     .arch_extension sec

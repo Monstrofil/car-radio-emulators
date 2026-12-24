@@ -262,7 +262,7 @@ static void rom_boot(SubaruGen3MachineState *s)
     } else {
         warn_report("boot ROM: no boot image found");
     }
-    dra7_soc_set_boot(entry, ROM_PARAMS);
+    dra7_soc_set_boot(&s->soc, entry, ROM_PARAMS);
 }
 
 static void subaru_reset(MachineState *machine, ResetType type)

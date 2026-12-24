@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Assemble bootrom.S into dra7_bootrom.h with GNU binutils.
 set -e
 cd "$(dirname "$0")"

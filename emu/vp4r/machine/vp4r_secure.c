@@ -8,6 +8,9 @@
  * so data that a radio encrypted stays unreadable.
  *
  * Interface: docs/secure-storage-interface.md.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -316,7 +319,7 @@ static void vp4r_secure_register(void)
 
 type_init(vp4r_secure_register)
 
-void vp4r_secure_create(const char *key_file)
+void vp4r_secure_create(const char *key_file, MemoryRegion *mpu_memory)
 {
     DeviceState *dev = qdev_new(TYPE_VP4R_SECURE);
     Vp4rSecureState *s = VP4R_SECURE(dev);
@@ -335,5 +338,7 @@ void vp4r_secure_create(const char *key_file)
         s->has_keys = true;
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, VP4R_SECURE_BASE);
+    memory_region_add_subregion_overlap(mpu_memory, VP4R_SECURE_BASE,
+                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                               0), 1);
 }

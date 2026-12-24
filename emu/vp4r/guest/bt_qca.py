@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The Qualcomm (ROME) vendor part of the virtual Bluetooth controller.
 
 This is what devc-seromap_hci-qcabt speaks on the HCI UART before it hands the

@@ -41,8 +41,15 @@ sees the same `/tmp` (sockets), `/work` (logs) and `/src` (QEMU source and build
 
 Everything runs directly in WSL or Linux (built on Ubuntu 22.04), without Docker and
 without root: the build tools are unpacked into `~/.cache/vp4r-vm`, and `bubblewrap`
-gives QEMU a file system that holds only what it needs, the dump read-only. The
-network is the host's, so every port a device opens must be bound to `127.0.0.1`.
+gives QEMU a file system that holds only what it needs, the dump read-only.
+Building runs in a sandbox that keeps the host's files as they are. Everything
+that a guest talks to (`run`, `test`, `check` and the rest) runs in a stricter
+one: no network, no capabilities, another user id, of `/etc` only what the
+libraries read, and QEMU itself read-only. `--net`, `--vnc`, `--gdb`, and `--sdl`
+with a display that is not local, need the host's network for a port on
+`127.0.0.1`, and then get all of it. Where systemd runs and root starts the VM, all
+its programs together get at most 10 GB of memory (`VP4R_VM_MEMORY`); there is
+no limit for the disk and no filter for system calls.
 
 ## What works
 
@@ -66,6 +73,26 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   Media, Phone, Settings and Nav, and the navigation map;
 - the HMI (`GtfStatic`) on the unmodified image: the disclaimer about a minute
   after the start, then the home screen; it reacts to touches.
+
+## Answers that do not come from the hardware
+
+The machine is made for one firmware build and one unit's strapping. These answers
+are there because a program wants them, and tell nothing about a real radio:
+
+| Where | What the guest sees |
+|---|---|
+| Clock domains | always "functional"; the one of the GPU reads `0x702`, the value its driver compares with |
+| PLLs | locked, as the replaced IPL would leave them |
+| Reset cause (`RSTST`) | always a cold reset, also after the guest's own restart |
+| Touch sensor | the configuration checksum that the unit's `mtouch.conf` names, so its driver never writes a configuration |
+| General purpose timers | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
+| GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
+| Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
+| Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
+| Reset request of an IPU2 core | starts that core again; how far it reaches in the chip is not known |
+
+The files here are GPL-2.0-or-later, the patches under the licence of the QEMU
+files that they change.
 
 ## What does not
 
@@ -210,9 +237,10 @@ ssh -p 2222 -i <unit key> -oHostKeyAlgorithms=+ssh-dss \
 `--net` cannot be combined with `--resume`: `usb-asix` saves no device state.
 
 **What this needs from the dump.** The image is unmodified, but the interface is
-brought up by the vp4r layer that the dump already holds (`/datastore/vp4r401`):
+brought up by programs that were added to the unit of this dump; a plain stock
+image has none of them:
 
-| Stock firmware | vp4r layer in this dump |
+| Stock firmware | Added in this dump |
 |---|---|
 | `io-usb-otg` and its xHCI driver enumerate the adapter | `devnp-asix.so` |
 | `usblauncher` has a rule for `0b95:7720` | a second `io-pkt` (`-i1 prefix=/alt`) with `ax0` at `192.168.2.8/24` |
@@ -421,7 +449,24 @@ Measured two to four minutes into a boot, while apps were installed.
   walks and refilling the TLB.
 
 So it is no fault of a device model, but many process switches, which are cheap on
-the real CPU (its TLB keeps the entries of several processes) and dear in QEMU.
+the real CPU and dear in QEMU. Looked at more closely (2026-12-24, on a host with more
+load, 5300 to 9000 switches a second on both CPUs):
+
+- **QEMU empties the TLB 3.9 times for each switch.** Two are the context number,
+  which QNX sets to 0 and then to the new process. One is QNX's `TLBIASID` for number 0
+  after that: on the real CPU it finds nothing, QEMU empties everything. The rest are the
+  domain register, which the kernel switches between two values, and a `TLBIALL` (about
+  one in four switches), the only one that empties the real TLB as well.
+- Share of the CPU threads' time: emptying 5 to 6 %, refilling 15 %, finding blocks 26 %
+  (10 % the slow search after a miss in the jump cache, which is emptied as well), guest
+  code 30 %.
+- In a trace of 2008 switches and 240,000 refills, 43 % of the refills would not have
+  been needed if QEMU kept the entries of 8 or more processes, and up to 63 % if the
+  kernel's pages were kept across processes.
+
+A correct change would keep a TLB and a jump cache for each pair of context number and
+domain value, and obey the guest's invalidations in all of them. The estimate from these
+numbers, not a measurement: 15 to 20 % less CPU time. It is not built.
 
 ## IPU2 and DSP1
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """boot.py's hook for the virtual Bluetooth (bt_vm.py)."""
 import os
 import subprocess

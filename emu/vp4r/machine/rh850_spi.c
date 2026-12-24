@@ -21,6 +21,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
@@ -28,6 +29,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "chardev/char-fe.h"
+#include "chr_queue.h"
 #include "dra7_edma.h"
 #include "rh850_spi.h"
 
@@ -49,11 +51,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7McspiState, DRA7_MCSPI_SLAVE)
 #define EDMA_CH_TX      34
 #define EDMA_CH_RX      35
 #define FRAME_MAX       512
+/* What waits for a master that does not read; it answers each message */
+#define QUEUE_MAX       (64 * KiB)
 
 struct Dra7McspiState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     CharBackend chr;
+    ChrQueue queue;             /* a snapshot has a new master: not in it */
     DeviceState *edma;
     QEMUTimer *rest;            /* finishes a transfer after its first word */
     bool armed;
@@ -69,10 +74,7 @@ static void mcspi_send(Dra7McspiState *s, const uint8_t *data, unsigned length)
 {
     uint8_t header[2] = { length, length >> 8 };
 
-    qemu_chr_fe_write_all(&s->chr, header, sizeof(header));
-    if (length) {
-        qemu_chr_fe_write_all(&s->chr, data, length);
-    }
+    chr_queue_send(&s->queue, header, sizeof(header), data, length);
 }
 
 static bool mcspi_is_armed(Dra7McspiState *s)
@@ -209,6 +211,7 @@ static const MemoryRegionOps mcspi_ops = {
 static void mcspi_reset(DeviceState *dev)
 {
     mcspi_clear(DRA7_MCSPI_SLAVE(dev));
+    chr_queue_reset(&DRA7_MCSPI_SLAVE(dev)->queue);
 }
 
 static int mcspi_post_load(void *opaque, int version_id)
@@ -250,13 +253,21 @@ static const VMStateDescription mcspi_vmstate = {
     }
 };
 
+static void mcspi_event(void *opaque, QEMUChrEvent event)
+{
+    if (event == CHR_EVENT_CLOSED) {
+        chr_queue_closed(&DRA7_MCSPI_SLAVE(opaque)->queue);
+    }
+}
+
 static void mcspi_realize(DeviceState *dev, Error **errp)
 {
     Dra7McspiState *s = DRA7_MCSPI_SLAVE(dev);
 
     s->rest = timer_new_us(QEMU_CLOCK_VIRTUAL, mcspi_finish, s);
-    qemu_chr_fe_set_handlers(&s->chr, mcspi_can_receive, mcspi_receive, NULL,
-                             NULL, s, NULL, true);
+    chr_queue_init(&s->queue, &s->chr, "mcspi", QUEUE_MAX);
+    qemu_chr_fe_set_handlers(&s->chr, mcspi_can_receive, mcspi_receive,
+                             mcspi_event, NULL, s, NULL, true);
     qemu_add_vm_change_state_handler(mcspi_vm_state, s);
 }
 

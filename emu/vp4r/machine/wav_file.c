@@ -9,6 +9,9 @@
 #include "qemu/error-report.h"
 #include "wav_file.h"
 
+static uint64_t total;
+static int files;
+
 static void write_header(WavFile *w)
 {
     uint8_t h[44] = "RIFF....WAVEfmt ";
@@ -36,6 +39,13 @@ void wav_file_open(WavFile *w, const char *name, int bits, int channels,
     if (w->full) {
         return;
     }
+    if (files >= WAV_FILES_LIMIT || total >= WAV_TOTAL_LIMIT) {
+        warn_report("no more WAV files: %d with %" PRIu64 " MiB", files,
+                    total / MiB);
+        w->full = true;
+        return;
+    }
+    files++;
     w->f = fopen(name, "wb");
     if (!w->f) {
         warn_report("cannot write %s: %s", name, strerror(errno));
@@ -63,10 +73,11 @@ void wav_file_write(WavFile *w, uint32_t sample)
     }
     fwrite(bytes, w->bits / 8, 1, w->f);
     w->size += w->bits / 8;
+    total += w->bits / 8;
     if (w->size % (w->rate * w->channels * w->bits / 8) == 0) {
         write_header(w);
-        if (w->size >= WAV_FILE_LIMIT) {
-            warn_report("a WAV file of the sound is full");
+        if (w->size >= WAV_FILE_LIMIT || total >= WAV_TOTAL_LIMIT) {
+            warn_report("the WAV files of the sound are full");
             w->full = true;
             wav_file_close(w);
         }

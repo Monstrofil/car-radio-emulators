@@ -35,8 +35,8 @@ views (0x60000000-0x77ffffff stay plain RAM), PAT rows 128-255, rotation.
 planes and checks pixels of a screendump. It uses no firmware.
 
 Interrupts: `screen` attaches 57 for the display and 53 for the GPU
-(`pidin irqs`), that is SPI 25 and SPI 21, the crossbar defaults. The crossbar is
-not modelled. With other lines `wfd` logs `omap_wait_vsync timedout` and the
+(`pidin irqs`), that is SPI 25 and SPI 21, the crossbar defaults
+(`machine/dra7_xbar.c`). With other lines `wfd` logs `omap_wait_vsync timedout` and the
 clients stop drawing after the first frames.
 
 ## GPU: how it is emulated

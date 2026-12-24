@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Runs in the sandbox that vp4r-vm sets up: prepare the disks and start QEMU.
 
 Disk stack: dump (read-only) <- cache.qcow2 (copy-on-read, only a speed-up)
@@ -11,6 +12,7 @@ use, and again when QEMU, the machine, the options or the dump change.
 import argparse
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -32,6 +34,7 @@ DUMP_ID = "/disks/dump.id"
 SNAPSHOTS = "/disks/snapshot"       # plus "-shell": one of each kind
 SHELL_IFS = "/tmp/shell.ifs"
 UNIT_IDENTITY = "/unit/die-id"
+FUSES = "/tmp/fuses"
 SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
@@ -141,13 +144,19 @@ def qemu_command(args, disk=STATE, discard=False):
         machine += ",boot-mode=%d" % args.boot_mode
     machine += ",secure-key=" + secure_key()
     fuses = unit_fuses()
-    if fuses:
-        machine += ",fuses=" + fuses
+    if fuses:                       # a file: others see the command line in ps
+        with open(os.open(FUSES, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                  "w") as f:
+            f.write(fuses)
+        machine += ",fuses=" + FUSES
     if args.audio:
         os.makedirs("/work/audio", exist_ok=True)
         machine += ",audio=/work/audio"
     command = [
         "qemu-system-arm", "-M", machine, "-display", "none",
+        # else QEMU makes a user network that reaches the outside. Nothing is
+        # connected to it, but only as long as no network card is added
+        "-nic", "none",
         "-blockdev", "driver=qcow2,node-name=cache,file.driver=file,"
                      "file.filename=" + CACHE,
         "-blockdev", "driver=copy-on-read,node-name=dump,file=cache",
@@ -265,17 +274,19 @@ class Qmp:
                 sys.exit("vp4r-vm: %s: %s" % (command, reply["error"]["desc"]))
 
 
-def snapshot_key(command):
+def snapshot_key(command, *options):
     """Changes with everything a saved machine state depends on."""
     digest = hashlib.sha256()
     files = [shutil.which(command[0]), __file__]
+    files += sorted(glob.glob(os.path.dirname(__file__) + "/*.py"))
+    files += [path for path in (FUSES, UNIT_IDENTITY) if os.path.exists(path)]
     if "-kernel" in command:
         files.append(SHELL_IFS)
     for path in files:
         with open(path, "rb") as f:
             while chunk := f.read(1 << 20):
                 digest.update(chunk)
-    digest.update(repr((command, dump_identity())).encode())
+    digest.update(repr((command, options, dump_identity())).encode())
     return digest.hexdigest()
 
 
@@ -333,7 +344,7 @@ def resume_command(args):
     directory = snapshot_directory(args)
     disk = directory + "/disk.qcow2"
     command = qemu_command(args, disk=disk)
-    key = snapshot_key(command)
+    key = snapshot_key(command, args.rh850, args.settle)
     try:
         with open(directory + "/key") as f:
             current = f.read() == key
@@ -434,6 +445,14 @@ def running(process):
         return "CoreDumping:\t1" not in status.read()
 
 
+def network_closed(net):
+    """No network but the one of --net, and that without a way out."""
+    text = Qmp(INPUT_QMP)("human-monitor-command", **{"command-line": "info network"})
+    networks = [line for line in text.splitlines() if "type=user" in line]
+    return (len(networks) == bool(net) and
+            all("restrict=on" in line for line in networks))
+
+
 def run_test(command, shell, net, rh850_options):
     start = time.monotonic()
     error = scanout_test.run(command)
@@ -444,7 +463,8 @@ def run_test(command, shell, net, rh850_options):
         return 1
     command = command + ["-monitor", "none", "-chardev",
                 "socket,id=con,path=%s,server=on,wait=on,"
-                "logfile=/work/console.log" % CONSOLE, "-serial", "chardev:con"]
+                "logfile=/work/console.log" % CONSOLE, "-serial", "chardev:con",
+                "-qmp", "unix:%s,server=on,wait=off" % INPUT_QMP]
     command += start_companions(rh850_options)
     qemu = subprocess.Popen(command)
     console = connect(CONSOLE)
@@ -458,9 +478,12 @@ def run_test(command, shell, net, rh850_options):
             time.sleep(0.2)
         return True
 
-    failed = False
+    failed = not network_closed(net)
+    print("%s %-26s" % ("FAIL" if failed else "ok  ", "no open network"), flush=True)
     try:
         for name, pattern in MILESTONES:
+            if failed:
+                break
             failed = not wait_for(pattern)
             print("%s %-26s %4.0f s" % ("FAIL" if failed else "ok  ", name,
                                         time.monotonic() - start), flush=True)

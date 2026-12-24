@@ -20,6 +20,8 @@
 #include "hw/qdev-properties-system.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "dra7_devices.h"
 #include "dra7_edma.h"
@@ -64,6 +66,8 @@ struct Vp4rMachineState {
     char *audio;           /* directory for what the McASPs send */
     uint8_t *ifs;
     size_t ifs_size;
+    BlockBackend *emmc;         /* where it came from, or NULL */
+    bool started;
 };
 
 /*
@@ -91,10 +95,45 @@ static const struct {
     [DIRANA3_QUALITY] = { 5, 8 }, [DIRANA3_READY] = { 2, 14 },
 };
 
+/* The boot image as the eMMC has it now, or what is wrong with it */
+static const char *vp4r_read_ifs(Vp4rMachineState *s, BlockBackend *emmc)
+{
+    uint32_t area;
+
+    if (blk_pread(emmc, EMMC_NVM_OFFSET + NVM_WORD_BOOT_AREA * 4, 4, &area,
+                  0) < 0) {
+        return "cannot read the NVM area of the eMMC image";
+    }
+    area = le32_to_cpu(area);
+    info_report("vp4r: NVM word 0x2b = %u, booting eMMC area %c", area,
+                area == 2 ? 'B' : 'A');
+    if (blk_pread(emmc, area == 2 ? EMMC_BOOT_AREA_B : EMMC_BOOT_AREA_A,
+                  s->ifs_size, s->ifs, 0) < 0) {
+        return "cannot read the boot IFS from the eMMC image";
+    }
+    return NULL;
+}
+
+/* What the IPL tells the startup program */
+static bool vp4r_fill_ifs(Vp4rMachineState *s)
+{
+    uint32_t *info;
+
+    if (s->ifs_size < 0x108 ||
+        ldl_le_p(s->ifs + STARTUP_HDR_OFFSET) != STARTUP_HDR_MAGIC) {
+        return false;
+    }
+    info = (uint32_t *)(s->ifs + STARTUP_HDR_OFFSET + STARTUP_INFO);
+    info[0] = cpu_to_le32(STARTUP_INFO_BOARD | 12 << 16);  /* type, size */
+    info[1] = cpu_to_le32(s->board_info);
+    info[2] = cpu_to_le32(s->boot_option);
+    info[3] = 0;                                           /* end of list */
+    return true;
+}
+
 static void vp4r_load_ifs(Vp4rMachineState *s, BlockBackend *emmc)
 {
-    const char *file = MACHINE(s)->kernel_filename;
-    uint32_t *info;
+    const char *file = MACHINE(s)->kernel_filename, *problem;
 
     if (file) {
         g_autoptr(GError) err = NULL;
@@ -104,53 +143,44 @@ static void vp4r_load_ifs(Vp4rMachineState *s, BlockBackend *emmc)
             exit(1);
         }
     } else {
-        uint32_t area;
-
         if (!emmc) {
             error_report("no boot IFS: attach an eMMC image "
                          "(-drive if=sd,...) or pass -kernel FILE");
             exit(1);
         }
-        if (blk_pread(emmc, EMMC_NVM_OFFSET + NVM_WORD_BOOT_AREA * 4, 4, &area,
-                      0) < 0) {
-            error_report("cannot read the NVM area of the eMMC image");
-            exit(1);
-        }
-        area = le32_to_cpu(area);
-        info_report("vp4r: NVM word 0x2b = %u, booting eMMC area %c", area,
-                    area == 2 ? 'B' : 'A');
         s->ifs_size = BOOT_IFS_MAX;
         s->ifs = g_malloc(s->ifs_size);
-        if (blk_pread(emmc, area == 2 ? EMMC_BOOT_AREA_B : EMMC_BOOT_AREA_A,
-                      s->ifs_size, s->ifs, 0) < 0) {
-            error_report("cannot read the boot IFS from the eMMC image");
+        problem = vp4r_read_ifs(s, emmc);
+        if (problem) {
+            error_report("%s", problem);
             exit(1);
         }
+        s->emmc = emmc;
     }
-    if (s->ifs_size < 0x108 ||
-        ldl_le_p(s->ifs + STARTUP_HDR_OFFSET) != STARTUP_HDR_MAGIC) {
+    if (!vp4r_fill_ifs(s)) {
         error_report("boot IFS has no QNX startup header at offset 8");
         exit(1);
     }
-    info = (uint32_t *)(s->ifs + STARTUP_HDR_OFFSET + STARTUP_INFO);
-    info[0] = cpu_to_le32(STARTUP_INFO_BOARD | 12 << 16);  /* type, size */
-    info[1] = cpu_to_le32(s->board_info);
-    info[2] = cpu_to_le32(s->boot_option);
-    info[3] = 0;                                           /* end of list */
     rom_add_blob_fixed("vp4r.boot-ifs", s->ifs, s->ifs_size, BOOT_IFS_ADDR);
 }
 
 /* What tells this unit's chip from others; the values stay out of the source. */
-static void vp4r_preset_fuses(DeviceState *regs, const char *fuses)
+static void vp4r_preset_fuses(DeviceState *regs, const char *file)
 {
     static const hwaddr address[] = {
         0x4ae0c200, 0x4ae0c204, 0x4ae0c208, 0x4ae0c20c, 0x4ae0c210, /* DIE_ID */
         0x4a002514, 0x4a002518,                                     /* MAC */
     };
     g_auto(GStrv) words = NULL;
+    g_autofree char *fuses = NULL;
+    g_autoptr(GError) err = NULL;
 
-    if (!fuses) {
+    if (!file) {
         return;
+    }
+    if (!g_file_get_contents(file, &fuses, NULL, &err)) {
+        error_report("fuses: %s", err->message);
+        exit(1);
     }
     words = g_strsplit(fuses, ":", -1);
     if (g_strv_length(words) != ARRAY_SIZE(address)) {
@@ -229,7 +259,7 @@ static void vp4r_init(MachineState *machine)
         vp4r_load_ifs(s, NULL);
     }
     dra7_soc_create_display(soc, false);
-    vp4r_secure_create(s->secure_key);
+    vp4r_secure_create(s->secure_key, &soc->mpu_memory);
     edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_IRQ));
     for (int i = 0; i < DRA7_MCASPS; i++) {
         DeviceState *mcasp = dra7_mcasp_create(i, edma, soc->xbar,
@@ -312,12 +342,37 @@ static void vp4r_instance_init(Object *obj)
     dra7_soc_machine_init_ipu2(MACHINE(obj));
 }
 
+/* The IPL reads the image at every start: the guest may have installed another */
+static void vp4r_reset(MachineState *machine, ResetType type)
+{
+    Vp4rMachineState *s = VP4R_MACHINE(machine);
+    const char *problem;
+
+    qemu_devices_reset(type);
+    if (!s->emmc || !s->started) {              /* the first one is loaded */
+        s->started = true;
+        return;
+    }
+    problem = vp4r_read_ifs(s, s->emmc);
+    if (!problem && !vp4r_fill_ifs(s)) {
+        problem = "boot IFS has no QNX startup header at offset 8";
+    }
+    if (problem) {
+        error_report("%s: the machine stops", problem);
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return;
+    }
+    address_space_write(&address_space_memory, BOOT_IFS_ADDR,
+                        MEMTXATTRS_UNSPECIFIED, s->ifs, s->ifs_size);
+}
+
 static void vp4r_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
     mc->desc = "Panasonic/Uconnect VP4R head unit (TI DRA74x)";
     mc->init = vp4r_init;
+    mc->reset = vp4r_reset;
     dra7_soc_machine_class_init(mc);
     mc->default_ram_size = 2 * GiB;
     mc->default_ram_id = "vp4r.ram";
@@ -340,7 +395,8 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
     object_class_property_add_str(oc, "fuses", vp4r_get_fuses,
                                   vp4r_set_fuses);
     object_class_property_set_description(oc, "fuses",
-        "chip identity: 5 DIE_ID words, MAC high and low, hex, ':' between");
+        "file with the chip identity: 5 DIE_ID words, MAC high and low, hex, ':' "
+        "between");
     object_class_property_add_str(oc, "audio", vp4r_get_audio, vp4r_set_audio);
     object_class_property_set_description(oc, "audio",
         "directory for WAV files of what each serial audio port sends");

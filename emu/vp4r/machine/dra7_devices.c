@@ -318,8 +318,9 @@ static void regfile_class_init(ObjectClass *klass, void *data)
 }
 
 /* ------------------------------------------------------------------------
- * UART: 16550 register set with the OMAP banked registers. Transmission is
- * instantaneous.
+ * UART: 16550 register set with the OMAP banked registers. There is no bit
+ * rate: a byte leaves as soon as the program at the other end takes it. If that
+ * does not read, the FIFO fills, as with a peer that holds CTS back.
  */
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7UartState, DRA7_UART)
 
@@ -327,13 +328,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7UartState, DRA7_UART)
 #define UART_LCR_CONFIG_MODE_B 0xbf
 #define UART_IER_RX  0x01
 #define UART_IER_THR 0x02
+#define UART_FCR_RX_CLEAR 0x02
+#define UART_FCR_TX_CLEAR 0x04
+#define UART_LSR_RX       0x01
+#define UART_LSR_TX_EMPTY 0x60  /* the FIFO and the shift register */
 
 struct Dra7UartState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     CharBackend chr;
     qemu_irq irq;
-    Fifo8 rx;
+    Fifo8 rx, tx;
+    guint watch;                /* for room at the other end */
     bool thr_pending;
     uint8_t ier, lcr, mcr, efr, spr, tcr, tlr, dll, dlh;
     uint32_t regs[0x100 / 4];
@@ -343,6 +349,50 @@ static void uart_update(Dra7UartState *s)
 {
     qemu_set_irq(s->irq, ((s->ier & UART_IER_RX) && !fifo8_is_empty(&s->rx)) ||
                          ((s->ier & UART_IER_THR) && s->thr_pending));
+}
+
+static gboolean uart_room(void *do_not_use, GIOCondition condition,
+                          void *opaque);
+
+/* Never waits: this runs under the main lock, which the reader may need. */
+static void uart_transmit(Dra7UartState *s)
+{
+    while (!fifo8_is_empty(&s->tx)) {
+        uint32_t length;
+        const uint8_t *data = fifo8_peek_bufptr(&s->tx, fifo8_num_used(&s->tx),
+                                                &length);
+        int written = qemu_chr_fe_write(&s->chr, data, length);
+
+        if (written > 0) {
+            fifo8_drop(&s->tx, written);
+            continue;
+        }
+        if (!s->watch) {
+            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
+                                             uart_room, s);
+        }
+        if (s->watch) {
+            return;
+        }
+        fifo8_reset(&s->tx);                    /* nothing is connected */
+    }
+    s->thr_pending = true;
+}
+
+static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque)
+{
+    Dra7UartState *s = opaque;
+
+    s->watch = 0;
+    uart_transmit(s);
+    uart_update(s);
+    return G_SOURCE_REMOVE;
+}
+
+static void uart_clear_tx(Dra7UartState *s)
+{
+    fifo8_reset(&s->tx);
+    g_clear_handle_id(&s->watch, g_source_remove);
 }
 
 static bool uart_tcr_tlr(Dra7UartState *s)
@@ -387,13 +437,14 @@ static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
         return s->lcr == UART_LCR_CONFIG_MODE_B ? 0 : s->mcr;
     case 0x14:
         return s->lcr == UART_LCR_CONFIG_MODE_B ? 0
-               : 0x60 | !fifo8_is_empty(&s->rx);
+               : (fifo8_is_empty(&s->tx) ? UART_LSR_TX_EMPTY : 0) |
+                 (fifo8_is_empty(&s->rx) ? 0 : UART_LSR_RX);
     case 0x18:
         return uart_tcr_tlr(s) ? s->tcr : 0xb0; /* MSR: DCD, DSR, CTS */
     case 0x1c:
         return uart_tcr_tlr(s) ? s->tlr : s->spr;
-    case 0x44:                                  /* SSR: TX FIFO never full */
-        return 0;
+    case 0x44:                                  /* SSR: TX FIFO full */
+        return fifo8_is_full(&s->tx);
     case 0x50:
         return 0x50410602;                      /* MVR */
     case 0x58:
@@ -401,7 +452,7 @@ static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
     case 0x64:
         return fifo8_num_used(&s->rx);
     case 0x68:
-        return 0;
+        return fifo8_num_used(&s->tx);
     default:
         return s->regs[(offset & 0xff) / 4];
     }
@@ -412,6 +463,7 @@ static void uart_reset(DeviceState *dev)
     Dra7UartState *s = DRA7_UART(dev);
 
     fifo8_reset(&s->rx);
+    uart_clear_tx(s);
     s->thr_pending = false;
     s->ier = s->lcr = s->mcr = s->efr = s->spr = s->tcr = s->tlr = 0;
     s->dll = s->dlh = 0;
@@ -431,15 +483,23 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
             s->dll = ch;
             return;
         }
-        qemu_chr_fe_write_all(&s->chr, &ch, 1);
-        s->thr_pending = true;
+        if (fifo8_is_full(&s->tx)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: byte written to a full FIFO\n",
+                          object_get_canonical_path_component(OBJECT(s)));
+            break;
+        }
+        s->thr_pending = false;
+        fifo8_push(&s->tx, ch);
+        if (!s->watch) {
+            uart_transmit(s);
+        }
         break;
     case 0x04:
         if (s->lcr & 0x80) {
             s->dlh = ch;
             return;
         }
-        if (ch & ~s->ier & UART_IER_THR) {
+        if (ch & ~s->ier & UART_IER_THR && fifo8_is_empty(&s->tx)) {
             s->thr_pending = true;
         }
         s->ier = ch;
@@ -447,7 +507,13 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
     case 0x08:
         if (s->lcr == UART_LCR_CONFIG_MODE_B) {
             s->efr = ch;
-        } else if (ch & 0x02) {
+            break;
+        }
+        if (ch & UART_FCR_TX_CLEAR && !fifo8_is_empty(&s->tx)) {
+            uart_clear_tx(s);
+            s->thr_pending = true;
+        }
+        if (ch & UART_FCR_RX_CLEAR) {
             fifo8_reset(&s->rx);
             qemu_chr_fe_accept_input(&s->chr);
         }
@@ -506,12 +572,20 @@ static void uart_receive(void *opaque, const uint8_t *buf, int size)
     uart_update(s);
 }
 
+static int uart_post_load(void *opaque, int version_id)
+{
+    uart_transmit(opaque);
+    return 0;
+}
+
 static const VMStateDescription uart_vmstate = {
     .name = TYPE_DRA7_UART,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = uart_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_FIFO8(rx, Dra7UartState),
+        VMSTATE_FIFO8(tx, Dra7UartState),
         VMSTATE_BOOL(thr_pending, Dra7UartState),
         VMSTATE_UINT8(ier, Dra7UartState),
         VMSTATE_UINT8(lcr, Dra7UartState),
@@ -532,6 +606,7 @@ static void uart_realize(DeviceState *dev, Error **errp)
     Dra7UartState *s = DRA7_UART(dev);
 
     fifo8_create(&s->rx, UART_FIFO_SIZE);
+    fifo8_create(&s->tx, UART_FIFO_SIZE);
     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive, NULL,
                              NULL, s, NULL, true);
 }

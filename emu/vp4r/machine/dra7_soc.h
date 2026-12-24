@@ -44,6 +44,13 @@ typedef struct Dra7SocConfig {
 } Dra7SocConfig;
 
 typedef struct Dra7Soc {
+    /*
+     * What the Cortex-A15 see: the chip's interconnect, which is QEMU's system
+     * memory, and over it what belongs to them alone (interrupt controller, boot
+     * ROM). Every DMA master and IPU2 see the interconnect only.
+     */
+    MemoryRegion mpu_memory, interconnect;
+    AddressSpace mpu_space;
     A15MPPrivState mpcore;
     DeviceState *gic;           /* shared interrupts are its GPIO inputs */
     DeviceState *regs;          /* TYPE_DRA7_REGFILE */
@@ -58,7 +65,7 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
  * For machines that choose the program at reset, after the devices were reset:
  * new values of boot_entry and boot_argument. Entry 0 leaves CPU0 in the ROM.
  */
-void dra7_soc_set_boot(uint32_t entry, uint32_t argument);
+void dra7_soc_set_boot(Dra7Soc *soc, uint32_t entry, uint32_t argument);
 /*
  * TILER, display controller and GPU. gpu_power_management: the firmware's PVR
  * driver was built with SUPPORT_ACTIVE_POWER_MANAGEMENT and wants to see the

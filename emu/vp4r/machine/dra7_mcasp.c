@@ -94,9 +94,11 @@ struct Dra7McaspState {
 
     WavFile file;
     int files;
+    uint64_t holds;             /* how often the clock waited for the CPU */
     McaspListener *listener;
     void *listener_opaque;
     uint32_t sent;              /* words of this frame */
+    bool advancing, disturbed;  /* ... and a register was written meanwhile */
     Notifier exit;
 };
 
@@ -117,7 +119,13 @@ static const uint32_t mcasp_data[DRA7_MCASPS] = {
 
 static void file_exit(Notifier *notifier, void *data)
 {
-    wav_file_close(&container_of(notifier, Dra7McaspState, exit)->file);
+    Dra7McaspState *s = container_of(notifier, Dra7McaspState, exit);
+
+    wav_file_close(&s->file);
+    if (s->holds) {
+        info_report("mcasp%u: its clock waited %" PRIu64 " times for the guest",
+                    s->number + 1, s->holds);
+    }
 }
 
 /*
@@ -208,11 +216,12 @@ static bool held(Dra7McaspState *s, Stream *t)
     if (!dra7_edma_unserved(s->edma, mcasp_event[s->number][t->sends], &ends)) {
         t->held = 0;
     }
-    if (!ends) {
+    if (!ends || !s->directory) {       /* without a recording: a real clock */
         return false;
     }
     if (!t->held) {
         t->held = now;
+        s->holds++;
     }
     return now - t->held < HOLD_NS;     /* only once if nobody handles them */
 }
@@ -253,13 +262,19 @@ static void push(Stream *t, uint32_t word)
     t->fifo[(t->first + t->level++) % FIFO_WORDS] = word;
 }
 
-/* One slot of one serializer. False: the EDMA has to catch up first */
+/*
+ * One slot of one serializer. False: the EDMA has to catch up first, or what it
+ * has moved went into the port's registers instead of the FIFO.
+ */
 static bool clock_word(Dra7McaspState *s, Stream *t)
 {
     uint32_t word = 0, limit = t->sends ? 0 : FIFO_WORDS;
 
     if (t->level == limit) {
         request(s, t);
+        if (s->disturbed) {
+            return false;
+        }
     }
     if (t->level == limit) {
         if (dra7_edma_busy(s->edma) || (!t->requested && held(s, t))) {
@@ -280,7 +295,7 @@ static bool clock_word(Dra7McaspState *s, Stream *t)
         s->sent = (s->sent + 1) % frame_words(s, t);
     }
     request(s, t);
-    return true;
+    return !s->disturbed;
 }
 
 static void start_clock(Stream *t)
@@ -325,8 +340,18 @@ static int64_t advance(Dra7McaspState *s, Stream *t)
 static void advance_both(void *opaque)
 {
     Dra7McaspState *s = opaque;
-    int64_t next = MIN(advance(s, &s->tx), advance(s, &s->rx));
+    int64_t next;
 
+    if (s->advancing) {                 /* its own event led to this access */
+        return;
+    }
+    s->advancing = true;
+    s->disturbed = false;
+    next = MIN(advance(s, &s->tx), advance(s, &s->rx));
+    s->advancing = false;
+    if (s->disturbed) {
+        next = 0;                       /* look again, soon */
+    }
     if (next == INT64_MAX) {
         timer_del(s->timer);
     } else {
@@ -393,6 +418,7 @@ static void mcasp_write(void *opaque, hwaddr offset, uint64_t value,
     bool sent, received;
     uint32_t bits = 0;
 
+    s->disturbed = true;
     advance_both(s);
     sent = running(s, &s->tx);
     received = running(s, &s->rx);
