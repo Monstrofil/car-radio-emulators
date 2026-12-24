@@ -410,6 +410,7 @@ static void sync3_init(MachineState *machine)
         }
     }
     sync3_create_sound(s, mp, sdma, i2c, gpio[7]);
+    sync3_usb_create(get_system_memory(), 0x4a030000, qdev_get_gpio_in(mp, 92));
     cpld = sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
     qdev_connect_gpio_out_named(cpld, "wlan-power", 0,
                                 qdev_get_gpio_in_named(wlan, "power", 0));

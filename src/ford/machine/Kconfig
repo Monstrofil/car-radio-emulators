@@ -6,3 +6,5 @@ config SYNC3
     select A15MPCORE
     select I2C
     select SD
+    select USB
+    select USB_DWC3

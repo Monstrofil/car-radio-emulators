@@ -55,6 +55,9 @@ void omap5_mmchs_set_sdio(DeviceState *mmchs, const Omap5SdioOps *ops,
                           void *opaque);
 void sync3_wlan_attach(DeviceState *dev, DeviceState *mmchs);
 
+/* The USB host port */
+void sync3_usb_create(MemoryRegion *memory, hwaddr base, qemu_irq irq);
+
 /* A serial port whose clock pins are driven by another one. */
 void omap5_mcbsp_set_clock(DeviceState *mcbsp, DeviceState *clock);
 
