@@ -4,6 +4,9 @@ Three 8.4-inch units with similar names and two different platforms. VP3 and VP4
 
 **Sources.** "Firmware" below means driver names, driver command lines, configuration files and start scripts of VP4 software 18.45.01 (North America) and VP4R software QR40.1 (USA; for the FM section also QR39.2, Europe). No board was opened. *Not verified* means that nothing reliable was found; *unverified* marks a value from early web research without a source.
 
+> A VP4 firmware (18.45.01 NA) runs in QEMU: [src/uconnect-vp4](../../src/uconnect-vp4/README.md). It is built for a
+> TI OMAP3730 board with a 640x480 screen and a Marvell 88W8688, which differs from the tables below.
+
 ## VP3 (RA3) — 8.4-inch, No Navigation
 
 No VP3 was examined. The VP4 package is built for both models: its package list has a VP3 navigation database next to the VP4 one, and its single-tuner configuration says it is used by the VP3 for North America. So the same CMC board family is likely, but the values below are only what the shared software shows.

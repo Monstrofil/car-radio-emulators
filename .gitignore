@@ -23,3 +23,6 @@ src/**/*.dtb
 # Stray downloads
 SYNC3_*.zip
 src/ford/work/
+
+# Uconnect VP4 in QEMU: images, firmware, drafts, QEMU build
+emu/uconnect-vp4/

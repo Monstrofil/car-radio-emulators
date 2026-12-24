@@ -1,0 +1,93 @@
+# Emulated hardware
+
+What the QEMU machine `harman-cmc` implements of the Harman CMC board (Uconnect VP4), as of 2026-12-24
+with firmware 18.45.01 NA. Part names of the real board come from the firmware (`gpio.conf`, `boot.sh`,
+driver command lines), not from a board inspection.
+
+- **Tested**: seen working in the running radio.
+- **Used**: the firmware boots and runs on it, but it was not tested by itself.
+- **Written, not tested**: code exists; nothing exercised it.
+- **Stub**: registers can be read and written, nothing happens.
+- **Missing**: no answer, as if the chip was not fitted.
+
+## Implemented
+
+| Hardware | State | Notes |
+|---|---|---|
+| CPU: OMAP3730, Cortex-A8 | Tested | QEMU's own core. Not cycle accurate |
+| RAM | Tested | 512 MiB set in the model; the size on the real board is not recovered |
+| Boot ROM | Tested | small stand-in that starts the IPL in SRAM; no boot device search |
+| Interrupt controller, 11 timers, 32 kHz counter | Tested | |
+| Clocks and power (PRCM) | Used | enough for the drivers; no real power saving |
+| System DMA | Tested | the firmware uses it for the card, the NAND and the sound. Descriptor lists of all types, transparent copy and fill are only covered by `tests/`. No bursts, no channel priorities; it reaches what the manual gives it, not the interrupt controller |
+| UART3, console | Tested | both directions |
+| UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
+| GPIO, 6 banks | Used | the V850 lines and the tuner and audio DSP resets are wired; the other resets and LEDs go nowhere |
+| I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
+| SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
+| NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
+| eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. The model is QEMU's `emmc`, which shares most of its code with the SD card. It knows no 1.8 V supply, so the host controller adds that bit to the card's answer to CMD1 |
+| SD card slot | Written, not tested | `-drive if=sd,index=1` |
+| FRAM, 8 KiB | Tested | filled with an invented identity by `mkfram.py` |
+| Core voltage chip | Used | stores its registers only |
+| LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. The picture comes at the rate that the firmware sets with clocks and blanking. No brightness or backlight |
+| SGX530 graphics, 2D | in part | the driver's own programs run, for the data sequencer (PDS) and for the shader core (USSE), in the interpreter of `gpu/`. The microkernel, the rasterizer and the pixel back end are replaced in C; the version numbers and structure sizes are those that this firmware's driver expects. Fill, copy, all formats of colour, raster operations, colour keys, blending, scaling up, overlapping copies: compared in the radio with a second implementation. Rotation without blending, palettes of 256 colours, YUY2 and UYVY: only in `tests/`. What is not known is not drawn and is in `qemu.log`, once each: palettes of 2 and 16 colours, YUV with a matrix (`PVR2DBlt3DExt`), YUV in planes (`TODO.md`) |
+| Sound from the CPU (McBSP2, DMA) | Tested | eight slots at 48 kHz, to the audio DSP |
+| Audio DSP (ADAU1442, 1445 or 1446) | Tested | `hw/adau144x.c`: runs the program that the radio loads into it. Volume, balance, fader, tone, loudness and the choice of the source work and were measured, see [AUDIO.md](AUDIO.md). The instruction set is not public; it was derived. The PC plays the front pair; only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
+| AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
+| Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
+| USB host (EHCI, OHCI) | Tested | a USB stick, hot plugged. Slow devices go to the OHCI companion, which the firmware was not seen to use |
+| V850 controller ("IOC") | in part | see below |
+
+### V850 messages
+
+The V850 connects the radio to the car. The link itself works on all channels; the content is implemented
+only for these:
+
+| Channel | Use | State |
+|---|---|---|
+| 0, 1 | flow control, watchdog | Tested |
+| 2 | ignition, power mode, anti-theft state, shutdown request | Tested (`key-on`, `key-off`, `shutdown`) |
+| 3 | touch | Tested |
+| 4 | reset, which software the V850 runs, power off | Tested; its boot loader, which an update uses, has no model |
+| 9 | the clock, which the V850 keeps while the radio is off | Tested. It starts with the PC's local time; what is set on the radio is lost when QEMU ends |
+| 5 GPS and dead reckoning, 6 CAN (only the volume knob can be sent, `cmc-vm volume`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+
+Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
+
+### Not state that can be saved
+
+No device describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
+
+## Not implemented
+
+| Hardware | State | What you see |
+|---|---|---|
+| CAN and vehicle data: speed, temperatures, climate, steering wheel and faceplate buttons, camera trigger | Missing | temperatures `--`, climate off; buttons do nothing |
+| Vehicle configuration in FRAM | in part | `mkfram.py` stores the sockets (USB, SD, AUX) and the default car line; the rest is the firmware's defaults |
+| Microphone, Bluetooth voice (McBSP) | Stub | the ports exist; they record silence |
+| Amplifier, and the DSP's analogue side | Missing | what the DSP sends out is what you hear |
+| C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
+| HD Radio processor (I2C1, 0x17) / second DAB receiver | Missing | `dev-tuner` asks for it now and then; HD stays off |
+| SiriusXM / DAB receiver | Missing | the menus open, no channels |
+| Bluetooth and Wi-Fi (Marvell 8688) | Missing | phone page stays at "Hands-Free System Loading" |
+| Cellular modem | Missing | no online services |
+| GPS receiver, gyro | Missing | no position |
+| Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
+| Apple authentication chip | Missing | iPhone and iPod functions cannot work |
+| SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
+| USB OTG port, device mode | Stub | always shows an empty port |
+| Network | Missing | no interface but loopback. USB network adapters were not tried |
+| OMAP watchdog | Stub | a hung system is not reset |
+| Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead, which works |
+| Deep sleep | Missing | |
+
+## What this means for modifications
+
+- **Good to test here:** HMI screens and themes, Lua and native services, boot scripts, settings and
+  databases, files on USB.
+- **Good to test here:** how the radio tunes, seeks and shows stations as a US or a European unit.
+- **Needs the real radio:** real reception and the tuner's sound, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
+  timing or speed, and installing an update. Sound output works (`CMC_AUDIO`, see `cmc-vm`).
+
+Open work, with unfinished drafts for Wi-Fi and Bluetooth: `TODO.md`.

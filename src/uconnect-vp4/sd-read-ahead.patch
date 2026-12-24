@@ -1,0 +1,78 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -172,6 +172,9 @@
+     uint32_t data_offset;
+     size_t data_size;
+     uint8_t data[512];
++    uint8_t *ahead;                     /* data read ahead from the drive */
++    uint64_t ahead_addr;
++    uint32_t ahead_len;
+     QEMUTimer *ocr_power_timer;
+     uint8_t dat_lines;
+     bool cmd_line;
+@@ -903,6 +906,7 @@
+     SDBus *sdbus;
+     bool inserted = sd_get_inserted(sd);
+     bool readonly = sd_get_readonly(sd);
++    sd->ahead_len = 0;
+ 
+     if (inserted) {
+         trace_sdcard_inserted(readonly);
+@@ -1025,11 +1029,22 @@
+     },
+ };
+ 
++#define SD_READ_AHEAD (64 * 1024)       /* one host request per sector is slow */
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_bootpart_offset(sd);
+-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
++    if (sd->blk && (addr < sd->ahead_addr || addr + len > sd->ahead_addr + sd->ahead_len)) {
++        int64_t size = blk_getlength(sd->blk);
++        uint32_t n = size > (int64_t)addr ? MIN(SD_READ_AHEAD, size - addr) : 0;
++        sd->ahead = sd->ahead ?: g_malloc(SD_READ_AHEAD);
++        sd->ahead_addr = addr;
++        sd->ahead_len = n && blk_pread(sd->blk, addr, n, sd->ahead, 0) >= 0 ? n : 0;
++    }
++    if (sd->ahead_len && addr >= sd->ahead_addr && addr + len <= sd->ahead_addr + sd->ahead_len) {
++        memcpy(sd->data, sd->ahead + (addr - sd->ahead_addr), len);
++    } else if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+ }
+@@ -1038,6 +1053,7 @@
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_bootpart_offset(sd);
++    sd->ahead_len = 0;
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+@@ -1045,6 +1061,7 @@
+ 
+ static void sd_erase(SDState *sd)
+ {
++    sd->ahead_len = 0;
+     uint64_t erase_start = sd->erase_start;
+     uint64_t erase_end = sd->erase_end;
+     bool sdsc = true;
+@@ -2333,7 +2350,7 @@
+ {
+     int i;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->blk) {
+         return;
+     }
+ 
+@@ -2468,7 +2485,7 @@
+     uint8_t ret;
+     uint32_t io_len;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->blk) {
+         return dummy_byte;
+     }
+ 
