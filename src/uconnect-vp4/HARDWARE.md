@@ -22,7 +22,7 @@ driver command lines), not from a board inspection.
 | System DMA | Tested | the firmware uses it for the card, the NAND and the sound. Descriptor lists of all types, transparent copy and fill are only covered by `tests/`. No bursts, no channel priorities; it reaches what the manual gives it, not the interrupt controller |
 | UART3, console | Tested | both directions |
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
-| GPIO, 6 banks | Used | the V850 lines and the tuner reset are wired; the other resets and LEDs go nowhere |
+| GPIO, 6 banks | Used | the V850 lines and the tuner and audio DSP resets are wired; the other resets and LEDs go nowhere |
 | I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
 | SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |

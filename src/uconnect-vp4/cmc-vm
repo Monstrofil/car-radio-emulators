@@ -38,6 +38,7 @@ qemu=${CMC_QEMU:-$qemu}
 
 # The sockets of one VM, for its owner only. Whoever reaches the monitor can read and write that person's files.
 # Not in the folder of the images: sockets do not work on a Windows drive.
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
 if [ -d "$XDG_RUNTIME_DIR" ]; then base=$XDG_RUNTIME_DIR; else base=/tmp/cmc-vm-$(id -u); fi
 run=$base/cmc-$(realpath -m "$vm" | sha256sum | cut -c1-12)
 private() {
