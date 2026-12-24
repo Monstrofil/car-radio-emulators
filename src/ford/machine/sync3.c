@@ -227,7 +227,7 @@ static void sync3_init(MachineState *machine)
     Sync3MachineState *s = SYNC3_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
-    Chardev *vmcu;
+    Chardev *vmcu, *bluetooth;
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
     DeviceState *gpio[ARRAY_SIZE(sync3_gpio)];
 
@@ -299,6 +299,8 @@ static void sync3_init(MachineState *machine)
     }
 
     vmcu = qemu_chardev_new("vmcu", TYPE_SYNC3_VMCU, NULL, NULL, &error_fatal);
+    bluetooth = qemu_chardev_new("bluetooth", TYPE_SYNC3_BLUETOOTH, NULL, NULL,
+                                 &error_fatal);
     if (s->vehicle) {
         object_property_set_str(OBJECT(vmcu), "vehicle", s->vehicle,
                                 &error_fatal);
@@ -306,9 +308,11 @@ static void sync3_init(MachineState *machine)
     for (int i = 0; i < ARRAY_SIZE(sync3_uart); i++) {
         DeviceState *dev = qdev_new(TYPE_OMAP5_UART);
 
-        /* UART1 leads to the vehicle microcontroller */
-        qdev_prop_set_chr(dev, "chardev", sync3_uart[i].base == 0x4806a000 ?
-                          vmcu : serial_hd(i));
+        /* UART1 leads to the vehicle microcontroller, UART5 to the radio chip */
+        qdev_prop_set_chr(dev, "chardev",
+                          sync3_uart[i].base == 0x4806a000 ? vmcu :
+                          sync3_uart[i].base == 0x48066000 ? bluetooth :
+                          serial_hd(i));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sync3_uart[i].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,

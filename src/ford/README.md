@@ -61,15 +61,27 @@ The eMMC layout and where it comes from is described in `mkemmc.py`.
 | Power CPLD | `sync3_cpld.c` | `dev-cpld` |
 | FPD-Link and display module | `sync3_display.c` | `disp_rsrmgr`, TI data sheets |
 | Touch controller mXT641T | `sync3_touch.c` | its driver, `mxt-app`, Linux |
-| Vehicle microcontroller | `sync3_vmcu.c` | the services that talk to it |
+| Vehicle microcontroller and its clock | `sync3_vmcu.c` | the services that talk to it |
+| The car: configuration, CAN frames | `sync3_vehicle.c`, `vehicles/` | `VS_DiagService`, `VS_CANShadow`, `HMI_AL` |
+| Radio: audio control module on the CAN bus | `sync3_acm.c` | `docs/acm.md` |
+| Bluetooth chip WL18xx, with a virtual telephone | `sync3_bluetooth.c` | its driver and script files, Bluetooth specification |
 
 The GPU model takes the place of the microkernel, not of the driver: it runs the
 command queues of Imagination's own driver, reads its control streams and
 executes the guest's shader programs instruction by instruction in a software
 rasteriser. The instruction decoder, interpreter and front end come from the
 vp4r project. Not done, and logged when used: stencil, depth bias, lines and
-points, clipping at the near plane, colour masks. It draws in QEMU's main loop
-and takes 0.2 to 0.5 s for a full screen, so animations are not smooth.
+points, clipping at the near plane, colour masks. It draws in a thread and takes
+0.1 to 0.5 s for a full screen, so animations are not smooth and a tap should
+wait for the picture before it. `machine/sgx/README.md` has the origin of each
+file.
+
+The time comes from the microcontroller, which sends its clock once a second
+(`-rtc` sets it). The HMI shows it as UTC until an offset is set in it.
+
+No radio, no host adapter and no network is behind the Bluetooth chip. The
+telephone can be found and has a name; pairing ends with "did not receive
+response", since it accepts no connection.
 
 `patches/` holds changes to QEMU itself.
 
@@ -94,12 +106,15 @@ A dump of a real unit would be needed for:
   software variant;
 - SoC fuses: per-chip voltages (they read 0, the firmware takes its defaults);
 - Bluetooth address, module serial numbers, Apple authentication chip;
-- the microcontroller's vehicle configuration and CAN signals.
+- the microcontroller's vehicle configuration and CAN signals: those in
+  `vehicles/` are chosen;
+- the ACM: its region, tuning step, de-emphasis and presets.
 
 ## Not emulated yet
 
-Bluetooth/WLAN (WL18xx), audio (McBSP, amplifier, DSP), tuners, GNSS, USB
-devices, the video codec processor (IPU), CAN signals. The services for these
-run and report errors, and the HMI greys out what depends on them.
+WLAN (WL18xx on SDIO), sound (McBSP, amplifier, DSP), climate control and the
+other ECUs, GNSS, USB devices, the video codec processor (IPU). The services for
+these run and report errors. The climate page opens and sends its requests, but
+nobody answers them.
 
 `parse_ifs.py QNX-IFS` prints the headers of the boot image.
