@@ -6,6 +6,7 @@
 vp4r_gpu = declare_dependency(link_with: static_library('vp4r-gpu', files(
   'usse/decode.c', 'usse/program.c', 'usse/interp.c', 'usse/reflect.c',
   'usse/spirv.c', 'vk/client.c', 'vk/front.c', 'vk/gpu.c', 'vk/texture.c',
+  'vk/worker.c',
 ), c_args: ['-ffp-contract=off'], build_by_default: false))
 
 # Vulkan is in a process of its own, which loads it at run time: only its

@@ -2,13 +2,17 @@
  * PowerVR SGX544: registers, MMU and a stand-in for the microkernel.
  *
  * The microcode the driver loads is not executed. A kick runs the kernel
- * command queue here. A command completes when it is drawn, by the renderer in
- * gpu/vk, or as far as vp4r_sgx_draw.c can without one. See docs/graphics.md.
+ * command queue here, on the main loop. The renderer in gpu/vk draws in a
+ * thread, one command at a time, and only when that is over does the main loop
+ * tell the guest: status words, sync objects, the queue's read offset, and then
+ * the interrupt. So all that the command reads and writes is the guest's again
+ * at that point and not before, as with the hardware. See docs/graphics.md.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/cutils.h"
@@ -16,6 +20,7 @@
 #include "qemu/timer.h"
 #include "exec/address-spaces.h"
 #include "system/cpu-timers.h"
+#include "system/runstate.h"
 #include "hw/irq.h"
 #include "qom/object.h"
 #include "vp4r_sgx.h"
@@ -96,6 +101,8 @@
 #define REGS3D_BACKGROUND_DEPTH 0x68
 /* and of SGXMKIF_TRANSFERCMD */
 #define TRANSFER_WINDOW       0x18      /* its control stream is in there */
+#define TRANSFER_FIRST_TILE   0x30
+#define TRANSFER_LAST_TILE    0x34
 #define TRANSFER_PIXEL_EVENT  0x24
 
 /* SGXMKIF_TRANSFERCMD_SHARED */
@@ -106,8 +113,7 @@
 #define TRANSFER_STATUS         0x100
 
 #define SYNC_OBJECT_SIZE      24
-#define MAX_KICKED            16        /* contexts with kicks to answer */
-#define MAX_SCENES            8         /* renders under way */
+#define MAX_KICKED            32        /* contexts with kicks to answer */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rSgxState, VP4R_SGX)
 
@@ -118,37 +124,24 @@ struct Vp4rSgxState {
     QEMUBH *ukernel;
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
-    uint32_t client_pd;                 /* of the command being run */
     uint32_t commands;                  /* seen, for VP4R_SGX_CAPTURE_SKIP */
     /* client contexts, their kind of kick, and how many are not answered */
     uint32_t kicked[MAX_KICKED], kick_kind[MAX_KICKED], kicks[MAX_KICKED];
-    /* what the scenes under way hand on from kick to kick */
-    Vp4rSgxScene scenes[MAX_SCENES];
-    uint32_t next_scene;
-    SgxGpu *gpu;                        /* NULL: none, or not opened yet */
+    uint32_t next_slot;                 /* they take turns */
+    /* the command that is being drawn: its slot, or -1, and address */
+    int running;
+    uint32_t running_cmd;
+    Vp4rSgxGpu *gpu;                    /* NULL: none, or not opened yet */
     bool gpu_tried;
+    /* the renderer's scenes under way, only while a snapshot is made or read */
+    void *scenes;
+    uint32_t scenes_size;
 };
 
 static uint32_t ldl_phys_le(hwaddr a)
 {
     return address_space_ldl_le(&address_space_memory, a,
                                 MEMTXATTRS_UNSPECIFIED, NULL);
-}
-
-bool vp4r_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa)
-{
-    uint32_t pde = ldl_phys_le(pd + (va >> 22) * 4);
-    uint32_t pte;
-
-    if (!(pde & 1)) {
-        return false;
-    }
-    pte = ldl_phys_le((pde & ~0xfffu) + ((va >> 12) & 1023) * 4);
-    if (!(pte & 1)) {
-        return false;
-    }
-    *pa = (pte & ~0xfffu) | (va & 0xfff);
-    return true;
 }
 
 /*
@@ -423,121 +416,62 @@ static bool sgx_render_ready(Vp4rSgxState *s, uint32_t cmd)
     return true;
 }
 
-/*
- * The scene a kick belongs to, known by the block of 3D registers that the
- * client holds from the first kick of the scene to its last. One context can
- * have scenes for several targets under way, with their kicks interleaved.
- */
-static Vp4rSgxScene *sgx_scene(Vp4rSgxState *s, uint32_t regs, bool first)
-{
-    Vp4rSgxScene *scene = NULL;
-
-    for (int i = 0; i < MAX_SCENES && !scene; i++) {
-        if (s->scenes[i].regs == regs) {
-            scene = &s->scenes[i];
-        }
-    }
-    if (scene && scene->under_way && !first) {
-        return scene;
-    }
-    if (!first) {
-        qemu_log_mask(LOG_UNIMP, "sgx: scene 0x%08x goes on, but its start is "
-                      "not known: no scissor\n", regs);
-    }
-    for (int i = 0; i < MAX_SCENES && !scene; i++) {
-        if (!s->scenes[i].under_way) {
-            scene = &s->scenes[i];
-        }
-    }
-    if (!scene) {
-        scene = &s->scenes[s->next_scene++ % MAX_SCENES];
-        qemu_log_mask(LOG_UNIMP, "sgx: too many scenes: the scissor of "
-                      "0x%08x is lost\n", scene->regs);
-    }
-    *scene = (Vp4rSgxScene) {
-        .regs = regs, .under_way = true,
-        .right = INT32_MAX, .bottom = INT32_MAX,
-    };
-    return scene;
-}
-
 /* Opened by the first command: many runs never draw */
-static SgxGpu *sgx_gpu(Vp4rSgxState *s)
+static Vp4rSgxGpu *sgx_gpu(Vp4rSgxState *s)
 {
     if (!s->gpu_tried) {
+        bool ticking = runstate_is_running();
+
         s->gpu_tried = true;
         /* starting Vulkan takes long: the guest's clock must not see it */
-        cpu_disable_ticks();
-        s->gpu = vp4r_sgx_gpu_open(&s->client_pd);
-        cpu_enable_ticks();
+        if (ticking) {
+            cpu_disable_ticks();
+        }
+        s->gpu = vp4r_sgx_gpu_open(s->ukernel);
+        if (ticking) {
+            cpu_enable_ticks();
+        }
     }
     return s->gpu;
 }
 
-static void sgx_draw_render(Vp4rSgxState *s, uint32_t cmd, uint32_t regs3d,
-                            uint32_t flags)
+/* What the renderer needs of a render command, */
+static void sgx_render_work(Vp4rSgxState *s, uint32_t cmd, SgxRender *r)
 {
-    uint32_t vdm = sgx_ldl(s, cmd + CMDTA_VDM_BASE);
-    uint32_t event = sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT);
-    SgxGpu *gpu = sgx_gpu(s);
-    Vp4rSgxScene *scene;
+    uint32_t regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
+    uint32_t flags = sgx_ldl(s, cmd + CMDTA_FLAGS);
+    uint32_t depth = sgx_ldl(s, regs3d + REGS3D_BACKGROUND_DEPTH);
 
-    if (gpu) {
-        SgxRender r = {
-            .scene = regs3d, .first = flags & CMDTA_FIRST_KICK,
-            .last = flags & CMDTA_LAST_KICK, .vdm = vdm, .pixel_event = event,
-        };
-        uint32_t depth = sgx_ldl(s, regs3d + REGS3D_BACKGROUND_DEPTH);
-
-        for (int i = 0; i < ARRAY_SIZE(r.background); i++) {
-            r.background[i] = sgx_ldl(s, cmd + CMDTA_BACKGROUND + i * 4);
-        }
-        memcpy(&r.background_depth, &depth, 4);
-        memcpy(r.code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
-               sizeof(r.code_base));
-        {
-            SgxStats before, after;
-            int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-
-            sgx_gpu_stats(gpu, &before);
-            sgx_gpu_render(gpu, &r);
-            sgx_gpu_stats(gpu, &after);
-            qemu_log_mask(LOG_UNIMP, "sgx: scene 0x%08x%s: %u draws, %u left "
-                          "out, %" PRId64 " us, at %" PRId64 " ms, guest %"
-                          PRId64 " ms\n", regs3d, r.last ? " done" : "",
-                          after.draws - before.draws,
-                          after.skipped - before.skipped,
-                          qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start,
-                          start / 1000, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
-        }
-        return;
+    *r = (SgxRender) {
+        .scene = regs3d, .first = flags & CMDTA_FIRST_KICK,
+        .last = flags & CMDTA_LAST_KICK,
+        .vdm = sgx_ldl(s, cmd + CMDTA_VDM_BASE),
+        .pixel_event = sgx_ldl(s, regs3d + REGS3D_PIXEL_EVENT),
+    };
+    for (int i = 0; i < ARRAY_SIZE(r->background); i++) {
+        r->background[i] = sgx_ldl(s, cmd + CMDTA_BACKGROUND + i * 4);
     }
-    scene = sgx_scene(s, regs3d, flags & CMDTA_FIRST_KICK);
-    vp4r_sgx_render(s->client_pd, vdm, event, scene);
-    scene->under_way = !(flags & CMDTA_LAST_KICK);
+    memcpy(&r->background_depth, &depth, 4);
+    memcpy(r->code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
+           sizeof(r->code_base));
 }
 
-static void sgx_draw_transfer(Vp4rSgxState *s, uint32_t cmd)
+/* and of a transfer command */
+static void sgx_transfer_work(Vp4rSgxState *s, uint32_t cmd, SgxTransfer *t)
 {
-    uint32_t event = sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT);
-    SgxGpu *gpu = sgx_gpu(s);
-
-    if (gpu) {
-        SgxTransfer t = {
-            .flags = sgx_ldl(s, cmd), .pixel_event = event,
-            .stream_window = sgx_ldl(s, cmd + TRANSFER_WINDOW),
-        };
-
-        memcpy(t.code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
-               sizeof(t.code_base));
-        sgx_gpu_transfer(gpu, &t);
-    } else {
-        vp4r_sgx_blit(s->client_pd, sgx_ldl(s, cmd), event);
-    }
+    *t = (SgxTransfer) {
+        .flags = sgx_ldl(s, cmd),
+        .stream_window = sgx_ldl(s, cmd + TRANSFER_WINDOW),
+        .pixel_event = sgx_ldl(s, cmd + TRANSFER_PIXEL_EVENT),
+        .first_tile = sgx_ldl(s, cmd + TRANSFER_FIRST_TILE),
+        .last_tile = sgx_ldl(s, cmd + TRANSFER_LAST_TILE),
+    };
+    memcpy(t->code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
+           sizeof(t->code_base));
 }
 
-/* A render command (SGXMKIF_CMDTA). */
-static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
+/* A render command (SGXMKIF_CMDTA) is over; returns its size. */
+static uint32_t sgx_render_done(Vp4rSgxState *s, uint32_t cmd)
 {
     uint32_t shared = cmd + CMDTA_SHARED_OFFSET;
     uint32_t list = sgx_ldl(s, cmd + CMDTA_HW_SYNC_LIST);
@@ -545,10 +479,6 @@ static uint32_t sgx_render(Vp4rSgxState *s, uint32_t cmd)
     uint32_t regs3d = sgx_ldl(s, cmd + CMDTA_3D_REGS);
     uint32_t flags = sgx_ldl(s, cmd + CMDTA_FLAGS);
 
-    if (!sgx_render_ready(s, cmd)) {
-        return 0;
-    }
-    sgx_draw_render(s, cmd, regs3d, flags);
     sgx_write_status(s, shared + CMDTA_TA_STATUS, sgx_ldl(s, shared + 4), 32);
     sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8), 4);
     sgx_sync_queue_done(s, shared + CMDTA_TATQ_SYNCS);
@@ -593,17 +523,13 @@ static bool sgx_transfer_ready(Vp4rSgxState *s, uint32_t cmd)
            sgx_sync_queue_ready(s, shared + TRANSFER_3D_SYNCS);
 }
 
-/* A transfer queue command (SGXMKIF_TRANSFERCMD). */
-static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
+/* A transfer queue command (SGXMKIF_TRANSFERCMD) is over. */
+static uint32_t sgx_transfer_done(Vp4rSgxState *s, uint32_t cmd)
 {
     uint32_t shared = cmd + TRANSFER_SHARED_OFFSET;
     uint32_t sources = sgx_ldl(s, shared);
     uint32_t dests = sgx_ldl(s, shared + TRANSFER_NUM_DST_SYNCS);
 
-    if (!sgx_transfer_ready(s, cmd)) {
-        return 0;
-    }
-    sgx_draw_transfer(s, cmd);
     for (unsigned i = 0; i < MIN(sources, 8); i++) {
         sgx_sync_read_done(s, shared + 4 + i * SYNC_OBJECT_SIZE);
     }
@@ -618,48 +544,116 @@ static uint32_t sgx_transfer(Vp4rSgxState *s, uint32_t cmd)
 }
 
 /*
- * Answer the kicks of a hardware render or transfer context from the circular
- * buffer its client queues commands in, one command each. A command is in the
- * buffer before what it reads is: the client writes a texture's data to its
- * staging buffer after moving the write offset, and then kicks. So one without
- * a kick of its own is left alone.
+ * Tell the guest that the command being drawn is over. Mostly it is; if the VM
+ * is being stopped it is waited for. It is also told when nothing was drawn:
+ * the chip's own recovery from a hang, after which the driver goes on with the
+ * next command, looks the same from here.
  */
-static void sgx_client_queue(Vp4rSgxState *s, int slot, bool *worked)
+#define STOP_SECONDS    5       /* then it is given up */
+static void sgx_finish(Vp4rSgxState *s)
+{
+    int slot = s->running;
+    uint32_t cmd = s->running_cmd, context = s->kicked[slot];
+    uint32_t ctl = sgx_ldl(s, context + CONTEXT_CCB_CTL), size;
+
+    if (s->gpu) {
+        const SgxWork *w = sgx_worker_wait(vp4r_sgx_gpu_worker(s->gpu),
+                                           STOP_SECONDS);
+
+        if (!w->transfer) {
+            qemu_log_mask(LOG_UNIMP, "sgx: scene 0x%08x%s: %u draws, %u left "
+                          "out, %.0f us, at %.0f ms, guest %" PRId64 " ms\n",
+                          w->render.scene, w->render.last ? " done" : "",
+                          w->draws, w->left_out, w->seconds * 1e6,
+                          w->started * 1e3,
+                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        }
+        if (!w->complete) {
+            qemu_log_mask(LOG_UNIMP, "sgx: %s 0x%08x is not complete\n",
+                          w->transfer ? "transfer" : "scene",
+                          w->transfer ? w->copy.flags : w->render.scene);
+        }
+    }
+    s->running = -1;
+    s->kicks[slot]--;
+    size = s->kick_kind[slot] == KICK_TRANSFER ? sgx_transfer_done(s, cmd)
+                                               : sgx_render_done(s, cmd);
+    if (!size || size > 0x1000) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sgx: bad command size 0x%x\n", size);
+        sgx_stl(s, ctl + 4, sgx_ldl(s, ctl));
+    } else {
+        sgx_stl(s, ctl + 4,
+                (sgx_ldl(s, ctl + 4) + size) & (CLIENT_CCB_SIZE - 1));
+    }
+    sgx_signal_host(s);
+}
+
+/*
+ * Start the next command of a hardware render or transfer context, from the
+ * circular buffer its client queues them in, if there is a kick for it and what
+ * it waits for is over. A command is in the buffer before what it reads is: the
+ * client writes a texture's data to its staging buffer after moving the write
+ * offset, and then kicks. So one without a kick of its own is left alone.
+ */
+static bool sgx_start(Vp4rSgxState *s, int slot)
 {
     uint32_t context = s->kicked[slot];
-    bool transfer = s->kick_kind[slot] == KICK_TRANSFER;
     uint32_t base = sgx_ldl(s, context + CONTEXT_CCB);
     uint32_t ctl = sgx_ldl(s, context + CONTEXT_CCB_CTL);
-    uint32_t write = sgx_ldl(s, ctl), read = sgx_ldl(s, ctl + 4);
+    uint32_t read = sgx_ldl(s, ctl + 4), cmd = base + read;
+    SgxWork work = {
+        .transfer = s->kick_kind[slot] == KICK_TRANSFER,
+    };
 
-    s->client_pd = sgx_ldl(s, context + CONTEXT_PD) & ~0xfffu;
-    while (s->kicks[slot] && read != write) {
-        uint32_t size = transfer ? sgx_transfer(s, base + read)
-                                 : sgx_render(s, base + read);
-
-        if (!size) {
-            return;                     /* it has to wait for another */
-        }
-        if (size > 0x1000) {
-            qemu_log_mask(LOG_GUEST_ERROR, "sgx: bad command size 0x%x\n",
-                          size);
-            read = write;
-        } else {
-            read = (read + size) & (CLIENT_CCB_SIZE - 1);
-        }
-        sgx_stl(s, ctl + 4, read);
-        s->kicks[slot]--;
-        *worked = true;
-    }
-    if (s->kicks[slot]) {
+    if (read == sgx_ldl(s, ctl)) {
         qemu_log_mask(LOG_GUEST_ERROR, "sgx: context 0x%08x: %u kicks without "
                       "a command\n", context, s->kicks[slot]);
         s->kicks[slot] = 0;
+        return false;
     }
+    if (!(work.transfer ? sgx_transfer_ready(s, cmd)
+                        : sgx_render_ready(s, cmd))) {
+        return false;                   /* it has to wait for another */
+    }
+    s->running = slot;
+    s->running_cmd = cmd;
+    if (!sgx_gpu(s)) {
+        return true;
+    }
+    if (work.transfer) {
+        sgx_transfer_work(s, cmd, &work.copy);
+    } else {
+        sgx_render_work(s, cmd, &work.render);
+        work.render.context = context;
+    }
+    vp4r_sgx_gpu_start(s->gpu, sgx_ldl(s, context + CONTEXT_PD) & ~0xfffu,
+                       &work);
+    return true;
 }
 
-static void sgx_kick(Vp4rSgxState *s, uint32_t context, uint32_t kind,
-                     bool *worked)
+/*
+ * Start a command of any context, if none is being drawn. The driver kicks
+ * again (PROCESS_QUEUES) when the CPU has finished with something that one
+ * waits for.
+ */
+static bool sgx_schedule(Vp4rSgxState *s)
+{
+    for (int i = 0; i < MAX_KICKED && s->running < 0; i++) {
+        int slot = (s->next_slot + i) % MAX_KICKED;
+
+        if (s->kicks[slot] && sgx_start(s, slot)) {
+            s->next_slot = slot + 1;
+            if (!s->gpu) {              /* nobody draws */
+                sgx_finish(s);
+                i = -1;
+            }
+        }
+    }
+    return s->running >= 0;
+}
+
+/* One more command to run for this context. False: too many contexts. */
+static bool sgx_kick(Vp4rSgxState *s, uint32_t context, uint32_t kind)
 {
     int slot = -1;
 
@@ -673,31 +667,46 @@ static void sgx_kick(Vp4rSgxState *s, uint32_t context, uint32_t kind,
         }
     }
     if (slot < 0) {
-        qemu_log_mask(LOG_UNIMP, "sgx: too many waiting contexts\n");
-        return;
+        return false;
     }
     s->kicked[slot] = context;
     s->kick_kind[slot] = kind;
     s->kicks[slot]++;
-    sgx_client_queue(s, slot, worked);
-    if (s->kicks[slot]) {
-        qemu_log_mask(LOG_UNIMP, "sgx: context 0x%08x waits\n", context);
-    }
+    return true;
 }
 
-/* The driver kicks again (PROCESS_QUEUES) when the CPU has finished with one */
-static void sgx_retry_waiting(Vp4rSgxState *s, bool *worked)
+/*
+ * The driver is about to free a structure the microkernel may know, and polls
+ * until it is told that nothing uses it any more. All that can run has been
+ * run; what a context still waits for will not come.
+ */
+static void sgx_cleanup(Vp4rSgxState *s, uint32_t address)
 {
     for (int i = 0; i < MAX_KICKED; i++) {
-        if (s->kicks[i]) {
-            sgx_client_queue(s, i, worked);
+        if (s->kicks[i] && s->kicked[i] == address) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sgx: context 0x%08x ends with %u "
+                          "commands that wait\n", address, s->kicks[i]);
+            s->kicks[i] = 0;
         }
     }
+    if (s->gpu) {
+        sgx_worker_drop(vp4r_sgx_gpu_worker(s->gpu), address);
+    }
+    sgx_stl(s, s->host_ctl + HOST_CTL_CLEANUP,
+            sgx_ldl(s, s->host_ctl + HOST_CTL_CLEANUP) |
+            CLEANUP_COMPLETE | CLEANUP_DONE);
 }
 
-static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
+/* False: it has to wait until what is being drawn is over. */
+static bool sgx_command(Vp4rSgxState *s, const uint32_t cmd[8])
 {
     uint32_t client_pd = 0;
+
+    /* captures show memory with all commands before them done */
+    if ((cmd[0] == KICK_CLEANUP || getenv("VP4R_SGX_CAPTURE")) &&
+        sgx_schedule(s)) {
+        return false;
+    }
 
     qemu_log_mask(LOG_UNIMP, "sgx: command %08x cache %x data %08x %08x %08x "
                   "%08x %08x %08x\n", cmd[0], cmd[1], cmd[2], cmd[3], cmd[4],
@@ -712,13 +721,12 @@ static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
         break;
     case KICK_TRANSFER:
     case KICK_TA:
-        sgx_kick(s, cmd[3], cmd[0], worked);
+        if (!sgx_kick(s, cmd[3], cmd[0])) {
+            qemu_log_mask(LOG_UNIMP, "sgx: too many contexts\n");
+        }
         break;
     case KICK_CLEANUP:
-        /* nothing is ever in use here; the driver polls for this */
-        sgx_stl(s, s->host_ctl + HOST_CTL_CLEANUP,
-                sgx_ldl(s, s->host_ctl + HOST_CTL_CLEANUP) |
-                CLEANUP_COMPLETE | CLEANUP_DONE);
+        sgx_cleanup(s, cmd[3]);
         break;
     case KICK_PROCESS_QUEUES:
         break;
@@ -727,8 +735,10 @@ static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
                       cmd[0]);
         break;
     }
+    return true;
 }
 
+/* A kick, or the end of a drawing. Runs on the main loop. */
 static void sgx_ukernel(void *opaque)
 {
     Vp4rSgxState *s = opaque;
@@ -736,6 +746,9 @@ static void sgx_ukernel(void *opaque)
     uint32_t read, write;
     bool worked = false;
 
+    if (!pd || !runstate_is_running()) {
+        return;                         /* sgx_vm_state() comes back to it */
+    }
     if (pd != s->pd) {
         s->pd = pd;
         s->ccb = 0;
@@ -748,18 +761,23 @@ static void sgx_ukernel(void *opaque)
             sgx_ldl(s, s->host_ctl + HOST_CTL_INIT_STATUS) | INIT_COMPLETE);
     write = sgx_ldl(s, s->ccb_ctl) & CCB_MASK;
     read = sgx_ldl(s, s->ccb_ctl + 4) & CCB_MASK;
+    if (s->running >= 0 && !sgx_worker_working(vp4r_sgx_gpu_worker(s->gpu))) {
+        sgx_finish(s);
+    }
     while (read != write) {
         uint32_t cmd[8];
 
         for (int i = 0; i < 8; i++) {
             cmd[i] = sgx_ldl(s, s->ccb + read * sizeof(cmd) + i * 4);
         }
-        sgx_command(s, cmd, &worked);
+        if (!sgx_command(s, cmd)) {
+            break;
+        }
         read = (read + 1) & CCB_MASK;
         sgx_stl(s, s->ccb_ctl + 4, read);
         worked = true;
     }
-    sgx_retry_waiting(s, &worked);
+    sgx_schedule(s);
     if (worked) {
         sgx_signal_host(s);
     }
@@ -811,39 +829,69 @@ static const MemoryRegionOps sgx_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static const VMStateDescription sgx_scene_vmstate = {
-    .name = TYPE_VP4R_SGX "/scene",
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT32(regs, Vp4rSgxScene),
-        VMSTATE_BOOL(under_way, Vp4rSgxScene),
-        VMSTATE_INT32(left, Vp4rSgxScene),
-        VMSTATE_INT32(top, Vp4rSgxScene),
-        VMSTATE_INT32(right, Vp4rSgxScene),
-        VMSTATE_INT32(bottom, Vp4rSgxScene),
-        VMSTATE_END_OF_LIST()
-    }
-};
-
 /*
- * What the renderer holds of scenes under way is not in a snapshot: their next
- * kick starts from the target's contents.
+ * When the VM stops, a command that is being drawn is finished, and no other is
+ * started: a snapshot then has none, and shows its effects in full or not at
+ * all. What stopped halfway goes on when the VM does.
  */
-static int sgx_post_load(void *opaque, int version_id)
+static void sgx_vm_state(void *opaque, bool running, RunState state)
 {
     Vp4rSgxState *s = opaque;
 
-    if (s->gpu) {
-        sgx_gpu_reset(s->gpu);
+    if (running) {
+        qemu_bh_schedule(s->ukernel);
+    } else if (s->running >= 0) {
+        sgx_finish(s);
+    }
+}
+
+/* The scenes under way: their first kicks are answered, the last is to come. */
+static int sgx_pre_save(void *opaque)
+{
+    Vp4rSgxState *s = opaque;
+    size_t size = 0;
+
+    s->scenes = s->gpu ? sgx_worker_save(vp4r_sgx_gpu_worker(s->gpu),
+                                          &size) : NULL;
+    s->scenes_size = size;
+    if (s->gpu && !s->scenes) {
+        error_report("sgx: the scenes under way cannot be saved");
+        return -EIO;
     }
     return 0;
 }
 
+static int sgx_drop_scenes(void *opaque)
+{
+    Vp4rSgxState *s = opaque;
+
+    free(s->scenes);
+    s->scenes = NULL;
+    s->scenes_size = 0;
+    return 0;
+}
+
+static int sgx_post_load(void *opaque, int version_id)
+{
+    Vp4rSgxState *s = opaque;
+
+    if (s->scenes_size && sgx_gpu(s)) {
+        if (!sgx_worker_load(vp4r_sgx_gpu_worker(s->gpu), s->scenes,
+                             s->scenes_size)) {
+            warn_report("sgx: the scenes under way in the snapshot are lost");
+        }
+    } else if (s->gpu) {
+        sgx_worker_reset(vp4r_sgx_gpu_worker(s->gpu));
+    }
+    return sgx_drop_scenes(s);
+}
+
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_VP4R_SGX,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
+    .pre_save = sgx_pre_save,
+    .post_save = sgx_drop_scenes,
     .post_load = sgx_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rSgxState, SGX_SIZE / 4),
@@ -856,9 +904,10 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32_ARRAY(kicked, Vp4rSgxState, MAX_KICKED),
         VMSTATE_UINT32_ARRAY(kick_kind, Vp4rSgxState, MAX_KICKED),
         VMSTATE_UINT32_ARRAY(kicks, Vp4rSgxState, MAX_KICKED),
-        VMSTATE_STRUCT_ARRAY(scenes, Vp4rSgxState, MAX_SCENES, 1,
-                             sgx_scene_vmstate, Vp4rSgxScene),
-        VMSTATE_UINT32(next_scene, Vp4rSgxState),
+        VMSTATE_UINT32(next_slot, Vp4rSgxState),
+        VMSTATE_UINT32(scenes_size, Vp4rSgxState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(scenes, Vp4rSgxState, 4, NULL,
+                                     scenes_size),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -867,13 +916,14 @@ static void sgx_reset(DeviceState *dev)
 {
     Vp4rSgxState *s = VP4R_SGX(dev);
 
+    if (s->gpu) {
+        /* what is being drawn has a second to end */
+        sgx_worker_reset(vp4r_sgx_gpu_worker(s->gpu));
+    }
+    s->running = -1;
     memset(s->regs, 0, sizeof(s->regs));
     s->pd = s->ccb = 0;
     memset(s->kicks, 0, sizeof(s->kicks));
-    memset(s->scenes, 0, sizeof(s->scenes));
-    if (s->gpu) {
-        sgx_gpu_reset(s->gpu);
-    }
     qemu_set_irq(s->irq, 0);
 }
 
@@ -881,7 +931,9 @@ static void sgx_realize(DeviceState *dev, Error **errp)
 {
     Vp4rSgxState *s = VP4R_SGX(dev);
 
+    s->running = -1;
     s->ukernel = qemu_bh_new(sgx_ukernel, s);
+    qemu_add_vm_change_state_handler(sgx_vm_state, s);
 }
 
 static void sgx_init(Object *obj)

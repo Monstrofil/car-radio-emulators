@@ -39,8 +39,9 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                                       the same, and also forget the VM's keys and
                                       snapshots; refused while this VM runs
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
-VP4R_GPU=auto|gpu|cpu: draw the guest's graphics with Vulkan on the host's GPU,
-or on its CPU (slow; the default without a GPU). old: without Vulkan.
+VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
+(for now what auto is), or on a GPU. Only gpu gives the VM access to a device,
+to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
 Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
 USAGE
     exit "${1:-2}"
@@ -62,6 +63,9 @@ sandbox() {
         --setenv PYTHONPATH "$root/usr/lib/python3/dist-packages" \
         --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
 }
+
+# the process that draws, see docs/gpu-renderer.md
+gpu_server=hw/arm/vp4r/gpu/sgx-vulkan
 
 prepare_tools() {
     [ -f "$root/.complete" ] && return
@@ -136,7 +140,8 @@ build() {
         cmp -s "$source/${pair%:*}" "$source/hw/arm/${pair#*:}" \
             || cp "$source/${pair%:*}" "$source/hw/arm/${pair#*:}"
     done
-    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" qemu-system-arm
+    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" \
+        qemu-system-arm $gpu_server
 }
 
 command=${1:-}; [ $# -gt 0 ] && shift
@@ -174,14 +179,21 @@ enter() {
         set -- --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
             --ro-bind-try "$cookie" /xauthority --setenv XAUTHORITY /xauthority "$@"
     fi
-    # The GPU: its device nodes and nothing else of the host's /dev. The Vulkan
-    # drivers and the files that name them are in /usr and /etc.
-    if [ "${VP4R_GPU:-auto}" != cpu ] && [ "${VP4R_GPU:-auto}" != old ]; then
-        for node in /dev/nvidiactl /dev/nvidia[0-9]* /dev/dri/renderD*; do
-            [ ! -c "$node" ] || set -- --dev-bind-try "$node" "$node" "$@"
-        done
-    fi
+    # The GPU, only for a VM and if asked for: one device and nothing else of the
+    # host's /dev. The Vulkan drivers and what names them are in /usr and /etc.
+    case "$command:${VP4R_GPU:-auto}" in
+        run:gpu|test:gpu)
+            for node in ${VP4R_GPU_NODE:-/dev/nvidia0 /dev/dri/renderD*}; do
+                [ ! -c "$node" ] || break
+            done
+            [ -c "$node" ] || { echo "vp4r-vm: no GPU: $node" >&2; exit 1; }
+            set -- --dev-bind "$node" "$node" "$@"
+            case "$node" in         # its driver's second node, for all cards
+                /dev/nvidia*) set -- --dev-bind /dev/nvidiactl /dev/nvidiactl "$@" ;;
+            esac ;;
+    esac
     sandbox "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
+        --setenv VP4R_GPU_SERVER /src/build/$gpu_server \
         --setenv VP4R_GPU_CACHE "${VP4R_GPU_CACHE-/disks/gpu-pipelines}" \
         --ro-bind "$bt" /opt/bt \
         --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \

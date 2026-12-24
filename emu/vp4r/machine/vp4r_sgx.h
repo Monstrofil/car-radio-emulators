@@ -8,41 +8,28 @@
 #define HW_ARM_VP4R_SGX_H
 
 #include "hw/sysbus.h"
-#include "gpu/vk/sgx_gpu.h"
+#include "gpu/vk/worker.h"
 
 #define TYPE_VP4R_SGX     "vp4r-sgx"
 #define VP4R_SGX_BASE     0x56000000
 #define VP4R_SGX_SPI      21            /* MPU line screen attaches: 53 */
 
-/* bits of a transfer command's first word, as seen in captures */
-#define VP4R_SGX_BLIT_SOURCES 0x06000000    /* a copy or a composite */
-
-/* Physical address of a device virtual address in the page directory pd. */
+/*
+ * Physical address of a device virtual address in the page directory pd. Needs
+ * no lock of QEMU's.
+ */
 bool vp4r_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa);
 
 /*
- * The renderer that runs the guest's shaders with Vulkan; *client_pd is the
- * page directory of the client whose command it is given. NULL: there is none,
- * and the functions below stand in, which know a few programs by their hash.
+ * The renderer that runs the guest's shaders with Vulkan, see gpu/vk/worker.h.
+ * When a command is over, guest memory is as it leaves it, and "done" is
+ * scheduled. NULL: there is no Vulkan; it says so.
  */
-SgxGpu *vp4r_sgx_gpu_open(uint32_t *client_pd);
-
-/*
- * What a scene's kicks hand on to each other: the pixels that draws may change,
- * from left/top up to but not including right/bottom.
- */
-typedef struct {
-    uint32_t regs;                      /* its block of 3D registers */
-    bool under_way;                     /* its last kick is still to come */
-    int32_t left, top, right, bottom;
-} Vp4rSgxScene;
-
-/*
- * A transfer command and a render, in the client's directory. "event" is the
- * address of the pixel event's PDS data, "vdm" of the vertex data stream.
- */
-void vp4r_sgx_blit(uint32_t pd, uint32_t flags, uint32_t event);
-void vp4r_sgx_render(uint32_t pd, uint32_t vdm, uint32_t event,
-                     Vp4rSgxScene *scene);
+typedef struct Vp4rSgxGpu Vp4rSgxGpu;
+Vp4rSgxGpu *vp4r_sgx_gpu_open(QEMUBH *done);
+/* "pd": the client's page directory */
+void vp4r_sgx_gpu_start(Vp4rSgxGpu *g, uint32_t pd, const SgxWork *work);
+/* for everything else */
+SgxWorker *vp4r_sgx_gpu_worker(Vp4rSgxGpu *g);
 
 #endif

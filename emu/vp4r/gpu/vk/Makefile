@@ -8,7 +8,7 @@ CFLAGS += -std=c11 -Wall -Wextra -Wno-missing-field-initializers \
           -ffp-contract=off -MMD $(if $(VULKAN),-isystem $(VULKAN)/usr/include)
 BUILD ?= build
 USSE = decode program interp reflect spirv
-LIB = gpu front texture client $(addprefix usse-,$(USSE))
+LIB = gpu front texture client worker $(addprefix usse-,$(USSE))
 OBJ = $(addprefix $(BUILD)/,$(addsuffix .o,$(LIB)))
 
 # only for changes of our own shaders: what it makes is in git

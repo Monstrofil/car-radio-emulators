@@ -12,9 +12,11 @@
 #endif
 #include "guest.h"
 #include "../confine.h"
+#include "../worker.h"
 #include "../../usse/tests/assemble.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -779,6 +781,166 @@ static void test_confined(void)
           status);
 }
 
+/* ---- the thread ---- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    unsigned done;
+    bool begun, ended;
+} Bell;
+
+static void bell_begin(void *opaque)
+{
+    ((Bell *)opaque)->begun = true;
+}
+
+static void bell_done(void *opaque)
+{
+    Bell *b = opaque;
+
+    pthread_mutex_lock(&b->lock);
+    b->done++;
+    pthread_cond_broadcast(&b->changed);
+    pthread_mutex_unlock(&b->lock);
+}
+
+static void bell_end(void *opaque)
+{
+    ((Bell *)opaque)->ended = true;
+}
+
+static SgxWorker *open_worker(Bell *b)
+{
+    SgxHost host = { NULL, host_read, host_write, message };
+    SgxOptions options = { .device = device };
+    SgxWorkerHooks hooks = { b, bell_begin, bell_done, bell_end };
+
+    *b = (Bell) { .lock = PTHREAD_MUTEX_INITIALIZER,
+                  .changed = PTHREAD_COND_INITIALIZER };
+    return sgx_worker_new(&host, &options, &hooks);
+}
+
+static SgxWork work_of(const Surface *t, uint32_t scene, const float colour[4],
+                       bool first, bool last)
+{
+    look(&stream, &LOOK(.program = SOLID));
+    quad(&stream, 0, 0, t->width, t->height, 0.5, colour, false);
+    return (SgxWork) {
+        .render = render_of(t, scene, &stream, first, last)
+    };
+}
+
+/* As the machine does it: a command, what it did when it is over, and then the
+ * guest may change all that it used. */
+static void test_worker(void)
+{
+    static const float colours[2][4] = { RED, BLUE };
+    Surface t = surface(0, 0, 64, 64);
+    double longest = 0;
+    size_t size;
+    void *saved;
+    SgxWorker *w;
+    SgxWork k;
+    Bell b;
+
+    close_gpu();
+    programs();
+    w = open_worker(&b);
+    CHECK(w && b.begun, "no worker");
+    if (!w) {
+        return;
+    }
+    for (unsigned i = 0; i < 100; i++) {
+        double start;
+
+        begin();                /* the same memory each time */
+        k = work_of(&t, 1, colours[i & 1], true, true);
+        start = now();
+        sgx_worker_start(w, &k);
+        longest = now() - start > longest ? now() - start : longest;
+        pthread_mutex_lock(&b.lock);
+        while (b.done == i) {
+            pthread_cond_wait(&b.changed, &b.lock);
+        }
+        pthread_mutex_unlock(&b.lock);
+        CHECK(sgx_worker_wait(w, 0)->complete, "render %u", i);
+        CHECK(!sgx_worker_working(w), "it works still");
+        EXPECT(&t, 9, 9, i & 1 ? 0xffff0000u : 0xff0000ffu);
+        CHECK(sgx_worker_wait(w, 0)->draws == 1, "%u draws",
+              sgx_worker_wait(w, 0)->draws);
+    }
+    printf("  a command is handed over in %.3f ms at most\n", longest * 1e3);
+    CHECK(longest < 0.05, "%.3f s", longest);
+    /* a snapshot between two kicks */
+    begin();
+    k = work_of(&t, 2, colours[0], true, false);
+    sgx_worker_start(w, &k);
+    saved = sgx_worker_save(w, &size);
+    CHECK(saved, "not saved");
+    sgx_worker_reset(w);
+    CHECK(sgx_worker_load(w, saved, size), "not loaded");
+    free(saved);
+    look(&stream, &LOOK(.program = SOLID));
+    QUAD(&stream, 0, 0, 5, 5, 0.5, GREEN);
+    k.render = render_of(&t, 2, &stream, false, true);
+    sgx_worker_start(w, &k);
+    CHECK(sgx_worker_wait(w, 5)->complete, "last kick");
+    EXPECT(&t, 4, 4, 0xff00ff00);
+    EXPECT(&t, 5, 5, 0xff0000ff);
+    sgx_worker_drop(w, 2);
+    sgx_worker_free(w);
+    CHECK(b.ended, "the thread has not ended");
+    open_gpu(0, 0);
+}
+
+/* How long whoever holds the machine's lock can be kept waiting */
+static void test_worker_stuck(void)
+{
+    static const char *const names[] = { "waits", "resets", "ends" };
+    Surface t = surface(0, 0, 64, 64);
+
+    close_gpu();
+    programs();
+    for (int i = 0; i < 3; i++) {
+        SgxWorker *w;
+        SgxWork k;
+        double start;
+        Bell b;
+
+        fault("hang");
+        w = open_worker(&b);
+        fault(NULL);
+        begin();
+        k = work_of(&t, 1, (float[4])RED, true, true);
+        sgx_worker_start(w, &k);
+        usleep(100000);
+        start = now();
+        CHECK(sgx_worker_working(w), "not stuck");
+        CHECK(now() - start < 0.05, "asking takes %.3f s", now() - start);
+        start = now();
+        if (i == 0) {
+            CHECK(!sgx_worker_wait(w, 1)->complete, "drawn");
+        } else if (i == 1) {
+            sgx_worker_reset(w);
+        } else {
+            sgx_worker_free(w);
+        }
+        printf("  while the Vulkan process hangs the machine %s: %.2f s\n",
+               names[i], now() - start);
+        CHECK(now() - start < 1.5, "%.2f s", now() - start);
+        if (i < 2) {
+            begin();
+            k = work_of(&t, 1, (float[4])GREEN, true, true);
+            sgx_worker_start(w, &k);
+            CHECK(sgx_worker_wait(w, 0)->complete, "render after it");
+            EXPECT(&t, 3, 3, 0xff00ff00);
+            sgx_worker_free(w);
+        }
+    }
+    open_gpu(0, 0);
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -794,7 +956,8 @@ int main(int argc, char **argv)
         { "constants", test_endless_constants }, { "killed", test_killed },
         { "faults", test_faults }, { "cancel", test_cancel },
         { "memory", test_memory }, { "orphan", test_orphan },
-        { "confined", test_confined },
+        { "confined", test_confined }, { "worker", test_worker },
+        { "worker-stuck", test_worker_stuck },
     };
 
     setvbuf(stdout, NULL, _IOLBF, 0);
