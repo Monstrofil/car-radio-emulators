@@ -22,6 +22,14 @@ Reply: 10 n, length, data. No unit was read out, so all fields but one are not
 programmed (ff); the service then takes the firmware's own productID.json. The
 one is the vehicle type, a guess: the one that the factory bench has written.
 
+Channel 2, state of the car, read from OnOff. It reports its own state with
+02 a b c. The RH850 sends 02, wake-up reason (0 unknown, 1 CAN, 2 ignition, 3
+cellular, 4 reset after an update), battery (0 normal, 1 just connected),
+ignition (0 lock, 1 off, 2 accessory, 3 on, 4 start, 5 remote), shutdown,
+immediate shutdown, voltage out of range. The car here: the ignition was turned
+on and nothing is wrong. When the RH850 sends this is a guess: after the first
+report. Its message 03 n (welcome picture on or off) is not sent.
+
 Guesses: the block size (the longest message the link carries), the boot loader
 version of a unit from the factory (the one in this package), and that the IOC
 runs a downloaded application at once.
@@ -38,6 +46,7 @@ import time
 
 BOOT_LOADER, APPLICATION = 1, 2
 IDENTITY, KWP = 2, 4    # channels
+CAR = bytes([0x02, 2, 0, 3, 0, 0, 0])
 # number of a field: name, length. Lengths that the service does not tell are 1.
 FIELDS = {
     0x00: ("customer, program, variant", 24),
@@ -66,6 +75,7 @@ class Ioc:
         self.link, self.log, self.start = link, log, time.monotonic()
         self.state_file, self.state = state_file, dict(FACTORY)
         self.size, self.data = 0, b""
+        self.told = False       # the state of the car
         if os.path.exists(state_file):
             with open(state_file) as f:
                 self.state.update(json.load(f))
@@ -91,6 +101,10 @@ class Ioc:
             self.kwp(data)
         elif channel == IDENTITY and len(data) == 2 and data[0] == 0x10:
             self.identity(data[1])
+        elif channel == IDENTITY and len(data) == 4 and data[0] == 0x02:
+            if self.state["mode"] == APPLICATION and not self.told:
+                self.told = True
+                self.send(IDENTITY, CAR)
 
     def identity(self, number):
         if number not in FIELDS:
