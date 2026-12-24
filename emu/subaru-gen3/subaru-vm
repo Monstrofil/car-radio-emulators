@@ -43,6 +43,9 @@ def main():
                         help="boot loader (media folder) sent over the UART if the eMMC is blank")
     parser.add_argument("--usb", metavar="IMAGE", help="USB stick image of the media folder")
     parser.add_argument("--monitor", action="store_true", help="QMP and HMP sockets")
+    parser.add_argument("--host-time", action="store_true",
+                        help="guest time is host time: two threads, faster, but a busy "
+                             "host makes drivers of the guest time out")
     parser.add_argument("--snapshot", action="store_true", help="discard all writes")
     parser.add_argument("--seconds", type=float, help="stop after this time")
     parser.add_argument("qemu_args", nargs="*")
@@ -69,10 +72,11 @@ def main():
                            "logfile=/work/console.log",
                "-serial", "chardev:console",
                "-chardev", "socket,id=ioc,path=/vm/ioc,server=on,wait=off",
-               # The guest's time follows what its processor has done. Its drivers
-               # have limits of 1 ms, which a busy host would exceed.
-               "-icount", "shift=1",
                "-d", "unimp,guest_errors", "-D", "/work/devices.log"]
+    if not args.host_time:
+        # The guest's time follows what its processor has done. Its drivers
+        # have limits of 1 ms, which a busy host would exceed.
+        command += ["-icount", "shift=1"]
     if args.uart_boot:
         command[2] += ",uart-boot=/media/" + args.uart_boot
     if args.sd:

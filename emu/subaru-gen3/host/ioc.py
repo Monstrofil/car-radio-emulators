@@ -15,6 +15,13 @@ from changeIOC, which are the clients:
   34 size        start of a download, 4 bytes size: 74 and a block size
   36 n data      one block of the file: 76
   11 01          reset of the unit
+
+Channel 2, request 10 n: what the unit's non-volatile memory holds about it, read
+from platformSupportSvc. It reads one field after the other and waits for each.
+Reply: 10 n, length, data. No unit was read out, so all fields but one are not
+programmed (ff); the service then takes the firmware's own productID.json. The
+one is the vehicle type, a guess: the one that the factory bench has written.
+
 Guesses: the block size (the longest message the link carries), the boot loader
 version of a unit from the factory (the one in this package), and that the IOC
 runs a downloaded application at once.
@@ -30,9 +37,28 @@ import time
 
 
 BOOT_LOADER, APPLICATION = 1, 2
-KWP = 4                 # channel
+IDENTITY, KWP = 2, 4    # channels
+# number of a field: name, length. Lengths that the service does not tell are 1.
+FIELDS = {
+    0x00: ("customer, program, variant", 24),
+    0x01: ("market, model year, revision", 24),
+    0x02: ("hardware type", 4), 0x03: ("screen size", 2),
+    0x05: ("part number", 1), 0x06: ("Starlink id", 1),
+    0x07: ("Starlink password", 1), 0x08: ("vehicle type", 1),
+    0x09: ("type number", 1), 0x0a: ("speaker type", 1),
+    0x0b: ("screen width", 2), 0x0c: ("screen height", 2),
+    0x0d: ("locale, display", 1), 0x0e: ("locale, speech", 1),
+    0x0f: ("unit of distance", 1), 0x10: ("unit of speed", 1),
+    0x11: ("unit of pressure", 1), 0x12: ("unit of temperature", 1),
+    0x13: ("video lockout", 1), 0x14: ("Bluetooth frequency offset", 2),
+    0x15: ("SAP product type", 1), 0x16: ("SAP product revision", 1),
+    0x17: ("SAP number", 1), 0x18: ("SAP revision", 1),
+    0x19: ("SAP date", 1), 0x1a: ("SAP plant", 1),
+    0x1b: ("SAP serial number", 1), 0x1d: ("Bluetooth address", 6),
+}
 BLOCK = 254             # longest message without the channel byte
-FACTORY = {"mode": APPLICATION, "bolo": "00113415"}
+FACTORY = {"mode": APPLICATION, "bolo": "00113415",
+           "fields": {"8": "BC7"}}
 
 
 class Ioc:
@@ -63,6 +89,17 @@ class Ioc:
         self.note("j6 -> ioc  ch%-2d %s" % (channel, text))
         if channel == KWP and data:
             self.kwp(data)
+        elif channel == IDENTITY and len(data) == 2 and data[0] == 0x10:
+            self.identity(data[1])
+
+    def identity(self, number):
+        if number not in FIELDS:
+            return
+        name, length = FIELDS[number]
+        value = self.state["fields"].get(str(number))
+        value = value.encode() if value else b"\xff" * length
+        self.note("%s: %s" % (name, value))
+        self.send(IDENTITY, bytes([0x10, number, len(value)]) + value)
 
     def kwp(self, data):
         mode = self.state["mode"]

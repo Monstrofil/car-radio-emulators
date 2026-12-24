@@ -57,6 +57,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
 #define ROM_PARAMS      0x4037e000
 #define ROM_DEV_SD      5               /* MMC1 */
 #define ROM_DEV_EMMC_BT 6               /* MMC2, boot partition */
+#define ROM_DEV_EMMC    7               /* MMC2, user area; all as the MLO reads them */
 #define ROM_DEV_UART    0x43            /* UART3 */
 /* A boot image: configuration header, then size and load address, then code */
 #define CH_SIZE         0x200
@@ -104,10 +105,96 @@ static bool rom_load_block(BlockBackend *blk, int64_t offset, uint32_t *entry)
            rom_load(image, MLO_MAX, entry);
 }
 
+/* Raw mode of the ROM: one of four places on the card. */
+static bool rom_load_raw(BlockBackend *blk, int64_t base, uint32_t *entry)
+{
+    for (int i = 0; i < 4; i++) {
+        if (rom_load_block(blk, base + i * 128 * KiB, entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * File system mode of the ROM: the file MLO in the root directory of the active
+ * FAT partition. Enough of FAT12 and FAT16 for what the firmware formats.
+ */
+static bool rom_load_fat(BlockBackend *blk, int64_t base, uint32_t *entry)
+{
+    uint8_t sector[512], dirent[32];
+    g_autofree uint8_t *fat = NULL, *image = NULL;
+    uint32_t cluster_size, clusters, reserved, fat_size, root_entries, sectors;
+    uint32_t cluster, size, done = 0;
+    int64_t root, data;
+    int part;
+
+    if (blk_pread(blk, base, 512, sector, 0) < 0 ||
+        lduw_le_p(sector + 510) != 0xaa55) {
+        return false;
+    }
+    for (part = 446; part < 510 && sector[part] != 0x80; part += 16) {
+    }
+    if (part >= 510) {
+        return false;
+    }
+    base += ldl_le_p(sector + part + 8) * 512LL;
+    if (blk_pread(blk, base, 512, sector, 0) < 0 ||
+        lduw_le_p(sector + 510) != 0xaa55 || lduw_le_p(sector + 11) != 512) {
+        return false;
+    }
+    cluster_size = sector[13] * 512;
+    reserved = lduw_le_p(sector + 14);
+    root_entries = lduw_le_p(sector + 17);
+    sectors = lduw_le_p(sector + 19) ?: ldl_le_p(sector + 32);
+    fat_size = lduw_le_p(sector + 22) * 512;
+    root = base + reserved * 512LL + (int64_t)sector[16] * fat_size;
+    data = root + ROUND_UP(root_entries * 32, 512);
+    if (!cluster_size || !fat_size || !root_entries ||
+        data - base >= sectors * 512LL) {
+        return false;                   /* FAT32 has neither of the two */
+    }
+    clusters = (sectors * 512LL - (data - base)) / cluster_size;
+    fat = g_malloc0(fat_size + 2);
+    if (blk_pread(blk, base + reserved * 512LL, fat_size, fat, 0) < 0) {
+        return false;
+    }
+
+    for (uint32_t i = 0; ; i++) {
+        if (i == root_entries ||
+            blk_pread(blk, root + i * 32, 32, dirent, 0) < 0 || !dirent[0]) {
+            return false;
+        }
+        if (!memcmp(dirent, "MLO        ", 11) && !(dirent[11] & 0x18)) {
+            break;
+        }
+    }
+    cluster = lduw_le_p(dirent + 26);
+    size = ldl_le_p(dirent + 28);
+    if (size > MLO_MAX) {
+        return false;
+    }
+    image = g_malloc0(size + cluster_size);
+    while (done < size) {
+        uint32_t at = clusters < 4085 ? cluster * 3 / 2 : cluster * 2;
+
+        if (cluster < 2 || cluster >= clusters + 2 || at >= fat_size ||
+            blk_pread(blk, data + (cluster - 2) * (int64_t)cluster_size,
+                      cluster_size, image + done, 0) < 0) {
+            return false;
+        }
+        done += cluster_size;
+        at = lduw_le_p(fat + at);
+        cluster = clusters >= 4085 ? at : cluster & 1 ? at >> 4 : at & 0xfff;
+    }
+    return rom_load(image, size, entry);
+}
+
 /*
  * Guess: the order of devices. The real one is set by the SYSBOOT pins, which
- * are not known; "eMMC boot area first" is what the boot loader reports on
- * units of this family.
+ * are not known. The installer writes its boot loader to the eMMC's boot
+ * partitions and as a file into the active partition, but it does not enable
+ * the former in the eMMC. So a unit may start either way.
  */
 static void rom_boot(SubaruGen3MachineState *s)
 {
@@ -122,13 +209,13 @@ static void rom_boot(SubaruGen3MachineState *s)
         if ((enabled == 1 || enabled == 2) &&
             rom_load_block(s->emmc, (enabled - 1) * EMMC_BOOT_SIZE, &entry)) {
             device = ROM_DEV_EMMC_BT;
+        } else if (rom_load_raw(s->emmc, 2 * EMMC_BOOT_SIZE, &entry) ||
+                   rom_load_fat(s->emmc, 2 * EMMC_BOOT_SIZE, &entry)) {
+            device = ROM_DEV_EMMC;
         }
     }
-    /* raw mode of the ROM: one of four places on the card */
-    for (int i = 0; s->sd && !device && i < 4; i++) {
-        if (rom_load_block(s->sd, i * 128 * KiB, &entry)) {
-            device = ROM_DEV_SD;
-        }
+    if (s->sd && !device && rom_load_raw(s->sd, 0, &entry)) {
+        device = ROM_DEV_SD;
     }
     if (!device && s->uart_boot) {
         g_autofree char *image = NULL;
