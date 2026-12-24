@@ -205,8 +205,9 @@ In the guest, `ax0` belongs to the second stack: `SOCK=/alt ifconfig ax0`.
 **Limits.**
 
 - **The whole guest sometimes hung** after about a minute, in 1 of 8 `test --net` runs
-  on an idle host and more often on a loaded one; not seen again in the 24 boots of
-  2026-12-24 (17 with `--net`), but the cause is not known. Both CPUs stand at
+  on an idle host and more often on a loaded one (2026-12-23). It did not come back on
+  2026-12-24 in 31 boots with `--net` of the QEMU before the fixes below, nor in 24
+  boots after them, so neither the cause nor a cure is known. Both CPUs stand at
   `0xfc409984`: that is the instruction after `wfi` in the kernel's idle routine, so
   they are idle and wait for an interrupt that does not come. When it happens, look
   at the timer at 0x48032000 and the GIC with a debugger attached to QEMU; reading
@@ -442,8 +443,10 @@ Both looked like faults of the guest and came and went from boot to boot.
   The DMM is a QEMU IOMMU; when the guest refills it, QEMU flushes the TLBs of all
   CPUs, and did it directly. The running CPU lost an entry between filling and using
   it. Seen as an abort about 20 s into the boot, `S1_ptw_translate: Assertion
-  'fi->type != ARMFault_None'`, in 2 of 10 cold boots. No page table of the guest is
-  involved. Upstream master of 2026-12-23 still has it.
+  'fi->type != ARMFault_None'`, in 2 of the first 10 cold boots, but in none of 31
+  later ones with the same code, so its absence since proves little. That the wrong
+  thread did it was seen with a log line; no page table of the guest is involved.
+  Upstream master of 2026-12-23 still has it.
 - **Code of an unmapped library kept running** (`patches/0006`, a backport of
   upstream c885271538b4). When a large page is invalidated QEMU flushes the whole TLB,
   but cleared its jump cache for one of its own pages only. This machine did not
@@ -454,8 +457,12 @@ Both looked like faults of the guest and came and went from boot to boot.
   old instruction computes from the new library's data). `minimum_page_bits` is
   now set as well.
 
-After both: no abort and no crash of `usblauncher_otg` in 24 cold boots (2026-12-24:
-7 plain, 10 with `--net`, 7 with `--net` and QEMU held to two host cores).
+| cold boots, 2026-12-24 | before | after |
+|---|---|---|
+| on all host cores | 24 | 17 |
+| ... with a crash of `usblauncher_otg` | 12 | 0 |
+| ... with a crash of another program (`mm-renderer`; `ipc` always crashes, not counted) | 1 | 0 |
+| QEMU held to two host cores | 5, 1 crash | 7, no crash |
 
 ## Adding a device
 
