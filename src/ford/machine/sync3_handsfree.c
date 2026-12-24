@@ -14,6 +14,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "omap5.h"
 #include "sync3_phone.h"
 
 /* frames: address (with C/R), control, length, data, check */
@@ -111,7 +112,8 @@ static void say(Sync3Phone *p, const char *line)
     int room = sizeof(p->text) - p->text_len;
 
     if (strlen(line) + 5 > room) {          /* with the final zero */
-        qemu_log_mask(LOG_UNIMP, "phone: the car does not take the answers\n");
+        OMAP5_LIMIT("%d bytes of answers wait in the virtual telephone, others "
+                    "are lost", p->text_len);
         return;
     }
     p->text_len += snprintf(p->text + p->text_len, room, "\r\n%s\r\n", line);

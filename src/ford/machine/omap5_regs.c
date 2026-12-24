@@ -194,8 +194,8 @@ static void regs_set(Omap5RegsState *s, uint32_t addr, uint32_t value)
 {
     if (g_hash_table_size(s->values) >= REGS_MAX &&
         !g_hash_table_contains(s->values, GUINT_TO_POINTER(addr))) {
-        qemu_log_mask(LOG_GUEST_ERROR, "omap5: 0x%08x is not stored: too many "
-                      "registers\n", addr);
+        OMAP5_LIMIT("register 0x%08x is not stored, there are %d others", addr,
+                    REGS_MAX);
         return;
     }
     g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),

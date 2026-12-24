@@ -254,8 +254,7 @@ static void wlan_put(Sync3WlanState *s, uint32_t addr, const void *buf,
         if (page) {
             memcpy(page + addr % CHIP_PAGE, buf, n);
         } else {
-            qemu_log_mask(LOG_GUEST_ERROR, "wlan: no more memory for 0x%x\n",
-                          addr);
+            OMAP5_LIMIT("the WLAN chip has no more memory for 0x%x", addr);
         }
     }
 }
@@ -325,8 +324,8 @@ static void wlan_receive(Sync3WlanState *s, const uint8_t *frame, int len,
     GByteArray *packet;
 
     if (g_queue_get_length(s->rx) >= RX_SLOTS) {
-        qemu_log_mask(LOG_UNIMP, "wlan: the driver does not fetch its "
-                      "packets, one is lost\n");
+        OMAP5_LIMIT("%d packets wait in the WLAN chip, others are lost",
+                    RX_SLOTS);
         return;
     }
     packet = g_byte_array_new();

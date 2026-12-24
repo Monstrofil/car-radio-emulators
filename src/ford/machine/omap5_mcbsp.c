@@ -433,6 +433,10 @@ static void mcbsp_update(Omap5McbspState *s)
     }
     mcbsp_lines(s);
     if (s->tx.running || s->rx.running) {
+        if (rate > TICK_WORDS * (NANOSECONDS_PER_SECOND / OMAP5_TIMER_MIN_NS)) {
+            OMAP5_LIMIT("a sound link with %u frames in a second is too fast",
+                        rate);
+        }
         if (!timer_pending(s->timer)) {
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                 MAX(NANOSECONDS_PER_SECOND / rate,

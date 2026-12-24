@@ -1,7 +1,7 @@
 /*
  * TI OMAP5432 display controller (DISPC): four overlay pipelines composed into a
- * QEMU console, and the vsync interrupt. Scaling is nearest-neighbour; color
- * keys, gamma tables, writeback and interlacing are not modelled.
+ * QEMU console, and the vsync interrupt. See missing[] for what is left out;
+ * interlacing is too.
  * Register layout: Linux drivers/gpu/drm/omapdrm/dss/dispc.h and dispc.c.
  *
  * Copyright (c) 2026 vp4r project
@@ -11,7 +11,6 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "exec/address-spaces.h"
 #include "hw/irq.h"
 #include "qom/object.h"
 #include "ui/console.h"
@@ -116,9 +115,35 @@ struct Omap5DispcState {
     QemuConsole *console;
     uint32_t regs[DISPC_SIZE / 4];
     uint32_t logged[8];                 /* last logged pipeline setup */
+    uint32_t missed;                    /* logged entries of missing[] */
 };
 
 #define REG(s, off) ((s)->regs[(off) / 4])
+
+#define ATTR_FORMAT   (0xfu << 1)
+#define ATTR_ROTATION (3u << 12)
+
+/* What the controller can and this model leaves out: said when it is set. */
+static const struct {
+    uint32_t offset, bits;
+    const char *what;
+} missing[] = {
+    { 0x044, 1u << 10 | 1u << 12, "a colour key" },         /* CONFIG */
+    { 0x620, 1u << 10, "a colour key" },                    /* CONFIG2 */
+    { 0x84c, 1u << 10, "a colour key" },                    /* CONFIG3 */
+    { 0x044, 1u << 15, "a colour phase rotation" },
+    { 0x620, 1u << 15, "a colour phase rotation" },
+    { 0x84c, 1u << 15, "a colour phase rotation" },
+    { 0x630, ~0u, "a gamma table" }, { 0x634, ~0u, "a gamma table" },
+    { 0x638, ~0u, "a gamma table" }, { 0x850, ~0u, "a gamma table" },
+    { 0x570, ATTR_ENABLE, "writeback to memory" },          /* WB_ATTRIBUTES */
+    { 0x0cc, ATTR_ROTATION, "a rotated video picture" },
+    { 0x15c, ATTR_ROTATION, "a rotated video picture" },
+    { 0x370, ATTR_ROTATION, "a rotated video picture" },
+    { 0x0cc, 3u << 5, "smooth scaling (the nearest pixel is taken)" },
+    { 0x15c, 3u << 5, "smooth scaling (the nearest pixel is taken)" },
+    { 0x370, 3u << 5, "smooth scaling (the nearest pixel is taken)" },
+};
 
 static void dispc_update_irq(Omap5DispcState *s)
 {
@@ -201,6 +226,21 @@ static void dispc_write(void *opaque, hwaddr offset, uint64_t value,
         }
         REG(s, offset) = value & ~SYSCONFIG_SOFTRESET;
         return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(missing); i++) {
+        uint32_t set = value & missing[i].bits;
+
+        /* no rotation: erratum i631 wants a 1 there for NV12 (format 0) */
+        if (missing[i].bits == ATTR_ROTATION && set == 1u << 12 &&
+            !(value & ATTR_FORMAT)) {
+            continue;
+        }
+        if (offset == missing[i].offset && set && !(s->missed & 1u << i)) {
+            s->missed |= 1u << i;
+            qemu_log_mask(LOG_UNIMP, "dispc: 0x%03x <- 0x%08x asks for %s, "
+                          "which is not modelled\n", (unsigned)offset,
+                          (unsigned)value, missing[i].what);
+        }
     }
     REG(s, offset) = value;
     dispc_update_pclk(s);
@@ -369,8 +409,8 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
     pixel_step = (int64_t)bpp + (int16_t)REG(s, pipes[n].pixel_inc) - 1;
     line_step = src_w * pixel_step + (int32_t)REG(s, pipes[n].row_inc) - 1;
     if (ABS(pixel_step) > MAX_PIXEL_STEP) {
-        qemu_log_mask(LOG_UNIMP, "dispc: pipe %d is not drawn, %" PRId64
-                      " bytes between pixels\n", n, pixel_step);
+        OMAP5_LIMIT("a picture with %" PRId64 " bytes from one pixel to the "
+                    "next is not drawn", pixel_step);
         return;
     }
     line = g_malloc0(MAX_WIDTH * 4);
@@ -385,12 +425,12 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
         uint32_t addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
 
         if (pixel_step == bpp) {
-            address_space_read(&address_space_memory, addr,
+            address_space_read(&omap5_dma_space, addr,
                                MEMTXATTRS_UNSPECIFIED, line, src_w * bpp);
         } else {
             size_t first = pixel_step < 0 ? span - bpp : 0;
 
-            address_space_read(&address_space_memory, (uint32_t)(addr - first),
+            address_space_read(&omap5_dma_space, (uint32_t)(addr - first),
                                MEMTXATTRS_UNSPECIFIED, apart, span);
             for (unsigned x = 0; x < src_w; x++) {
                 memcpy(line + x * bpp, apart + first + x * pixel_step, bpp);
@@ -398,7 +438,7 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
         }
         if (f == FMT_NV12) {
             addr = REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step;
-            address_space_read(&address_space_memory, addr,
+            address_space_read(&omap5_dma_space, addr,
                                MEMTXATTRS_UNSPECIFIED, chroma, src_w);
         }
         for (unsigned x = 0; x < w && x0 + x < width; x++) {

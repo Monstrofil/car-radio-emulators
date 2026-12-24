@@ -226,7 +226,8 @@ static void vmcu_send_frame(Sync3VmcuState *s, const uint8_t *msg, int len)
     wire[n++] = 0;
 
     if (fifo8_num_free(&s->out) < n) {
-        qemu_log_mask(LOG_GUEST_ERROR, "vmcu: the SoC does not read UART1\n");
+        OMAP5_LIMIT("%u bytes wait in the microcontroller, others are lost",
+                    fifo8_num_used(&s->out));
         return;
     }
     fifo8_push_all(&s->out, wire, n);
@@ -462,7 +463,8 @@ static void vmcu_remember(GHashTable *groups, uint32_t group)
     if (g_hash_table_size(groups) < GROUPS_MAX) {
         g_hash_table_add(groups, GUINT_TO_POINTER(group));
     } else {
-        qemu_log_mask(LOG_GUEST_ERROR, "vmcu: too many signal groups\n");
+        OMAP5_LIMIT("the microcontroller knows %d signal groups, others are "
+                    "left out", GROUPS_MAX);
     }
 }
 

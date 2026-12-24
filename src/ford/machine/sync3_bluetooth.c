@@ -173,7 +173,8 @@ static void bt_event(Sync3BtState *s, uint8_t code, const uint8_t *data,
                      int len)
 {
     if (fifo8_num_free(&s->out) < 3 + len) {
-        qemu_log_mask(LOG_UNIMP, "bluetooth: nobody reads the events\n");
+        OMAP5_LIMIT("%u bytes wait in the Bluetooth controller, others are "
+                    "lost", fifo8_num_used(&s->out));
         return;
     }
     fifo8_push(&s->out, H4_EVENT);
@@ -275,7 +276,8 @@ static void bt_send_acl(void *opaque, const uint8_t *packet, int len)
     uint8_t head[5] = { H4_ACL };
 
     if (fifo8_num_free(&s->out) < 5 + len) {
-        qemu_log_mask(LOG_UNIMP, "bluetooth: nobody reads the packets\n");
+        OMAP5_LIMIT("%u bytes wait in the Bluetooth controller, packets are "
+                    "lost", fifo8_num_used(&s->out));
         return;
     }
     stw_le_p(head + 1, HANDLE | 2 << 12);   /* the first part */

@@ -872,6 +872,14 @@ static void timer_overflow(void *opaque)
         int64_t missed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - start) /
                          period;
 
+        if (period < OMAP5_TIMER_MIN_NS) {
+            OMAP5_LIMIT("a timer with a period of %" PRId64 " ns interrupts "
+                        "every %d ns", period, OMAP5_TIMER_MIN_NS);
+        }
+        if (s->owed + missed >= TIMER_MAX_OWED) {
+            OMAP5_LIMIT("more than %d interrupts of a timer wait for the "
+                        "guest, others are lost", TIMER_MAX_OWED);
+        }
         s->owed = MIN(s->owed + missed + !!(s->status & TIMER_ST_OVF),
                       TIMER_MAX_OWED);
         s->status |= TIMER_ST_OVF;

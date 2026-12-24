@@ -736,7 +736,8 @@ static bool sgx_command(Omap5SgxState *s, const uint32_t cmd[8])
     case KICK_TRANSFER:
     case KICK_TA:
         if (!sgx_kick(s, cmd[3], cmd[0])) {
-            qemu_log_mask(LOG_UNIMP, "sgx: too many contexts\n");
+            OMAP5_LIMIT("more than %d graphics contexts have commands, others "
+                        "are left out", MAX_KICKED);
         }
         break;
     case KICK_CLEANUP:
