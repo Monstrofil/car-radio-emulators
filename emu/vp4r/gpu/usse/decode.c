@@ -1296,11 +1296,12 @@ static void decode_special(Dec *d)
         in->phase.wait = F('w');
         in->phase.temps = F('p');
         in->phase.next = F('x') << 14 | F('o') << 7 | F('d');
-        if (!F('i') || F('r') || F('c') || F('m') || F('b') || F('n') ||
-            F('s')) {
+        if (!F('i') || F('r') || F('c') || F('b') || F('n') || F('s')) {
             fail(d, "PHAS: form not known");
         }
-        unused(d, "a");         /* rates above 1 are not in the captures */
+        /* rates above 1 are not in the captures; "mode" (its name is all that
+         * Vita3K has) is, in the only program there with branches */
+        unused(d, "am");
         break;
     case FMT_NOP:
         in->kind = K_NOP;

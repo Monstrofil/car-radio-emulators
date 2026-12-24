@@ -599,13 +599,13 @@ static void do_sample(Run *run)
 {
     const Insn *in = run->in;
     const Part *p = &in->part[0];
-    float at[2], level = 0, texel[4];
+    float at[2], level[4] = { 0 }, texel[4];
     Operand dst = p->dst;
 
     at[0] = get_float(run, &p->src[0], 0);
     at[1] = get_float(run, &p->src[0], 1);
-    if (in->smp.lod) {
-        level = get_float(run, &p->src[2], 0);
+    for (unsigned c = 0; c < (in->smp.lod == 3 ? 4 : in->smp.lod != 0); c++) {
+        level[c] = get_float(run, &p->src[2], c);
     }
     if (!run->cpu->sample ||
         !run->cpu->sample(run->cpu, p->src[1].num + usse_step(in, &p->src[1], 0),

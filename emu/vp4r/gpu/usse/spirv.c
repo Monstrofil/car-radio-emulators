@@ -102,6 +102,11 @@ typedef struct {
 
     const Insn *in;
     unsigned i;
+
+    Buf ahead;              /* derivatives taken at the beginning: 4 channels
+                             * of each part of each iteration */
+    uint32_t ahead_at[USSE_MAX_CODE];
+    bool taking;
 } Spv;
 
 /* ---- words ---- */
@@ -685,6 +690,15 @@ static void compute(Spv *s, const Part *p, unsigned wanted, Id out[4])
     Id v[3][4], sum = 0;
     unsigned read = p->read ? p->read : wanted;
 
+    if (s->in->ahead && !s->taking) {
+        size_t at = s->ahead_at[s->in - s->p->insn] +
+                    (s->i * s->in->parts + (p - s->in->part)) * 4;
+
+        for (unsigned c = 0; c < 4; c++) {
+            out[c] = at + c < s->ahead.n ? s->ahead.w[at + c] : 0;
+        }
+        return;
+    }
     for (unsigned n = 0; n < p->nsrc; n++) {
         for (unsigned c = 0; c < 4; c++) {
             v[n][c] = read >> c & 1 ? load_float(s, &p->src[n], c) : 0;
@@ -778,6 +792,31 @@ static void do_float(Spv *s)
     for (unsigned n = 0; n < s->in->parts; n++) {
         store_floats(s, &s->in->part[n], out[n]);
     }
+}
+
+/* The derivatives that cannot be taken where they are wanted */
+static void take_ahead(Spv *s)
+{
+    s->taking = true;
+    for (unsigned n = 0; n < s->p->count; n++) {
+        s->in = &s->p->insn[n];
+        s->ahead_at[n] = s->ahead.n;
+        for (s->i = 0; s->in->ahead && s->i < s->in->count; s->i++) {
+            if (s->cost + s->code.n > USSE_MAX_WORDS) {
+                s->too_long = s->in;
+                break;
+            }
+            for (unsigned k = 0; k < s->in->parts; k++) {
+                Id out[4] = { 0 };
+
+                compute(s, &s->in->part[k], s->in->part[k].mask, out);
+                for (unsigned c = 0; c < 4; c++) {
+                    put(s, &s->ahead, out[c]);
+                }
+            }
+        }
+    }
+    s->taking = false;
 }
 
 /* ---- moves and packing ---- */
@@ -1125,21 +1164,29 @@ static Id texture(Spv *s, unsigned unit, bool cube)
     return OP(OpLoad, type, s->texture[unit]);
 }
 
+/* "level" is what lod says: 1 a bias, 2 the level, 3 the derivatives of x and y
+ * in x direction, then in y direction */
 static void sample(Spv *s, unsigned unit, bool cube, const Id xyz[3], int lod,
-                   Id level, Id texel[4])
+                   const Id level[4], Id texel[4])
 {
-    enum { Bias = 1, Lod = 2 };
+    enum { Bias = 1, Lod = 2, Grad = 4 };
     Id v4 = vec(s, s->t_f32, 4), image = texture(s, unit, cube), v;
     Id at = cube ? OP(OpCompositeConstruct, vec(s, s->t_f32, 3), xyz[0], xyz[1],
                       xyz[2])
                  : OP(OpCompositeConstruct, vec(s, s->t_f32, 2), xyz[0],
                       xyz[1]);
 
-    if (lod == 2 || s->test || s->config->stage == USSE_VERTEX) {
+    if (lod == 3) {
+        Id v2 = vec(s, s->t_f32, 2);
+        Id dx = OP(OpCompositeConstruct, v2, level[0], level[1]);
+        Id dy = OP(OpCompositeConstruct, v2, level[2], level[3]);
+
+        v = OP(OpImageSampleExplicitLod, v4, image, at, Grad, dx, dy);
+    } else if (lod == 2 || s->test || s->config->stage == USSE_VERTEX) {
         v = OP(OpImageSampleExplicitLod, v4, image, at, Lod,
-               lod == 2 ? level : f32(s, 0));
+               lod == 2 ? level[0] : f32(s, 0));
     } else if (lod == 1) {
-        v = OP(OpImageSampleImplicitLod, v4, image, at, Bias, level);
+        v = OP(OpImageSampleImplicitLod, v4, image, at, Bias, level[0]);
     } else {
         v = OP(OpImageSampleImplicitLod, v4, image, at);
     }
@@ -1154,7 +1201,7 @@ static void do_sample(Spv *s)
     const Part *p = &in->part[0];
     unsigned state = p->src[1].num + usse_step(in, &p->src[1], 0), unit = 0;
     Operand dst = p->dst;
-    Id texel[4], at[3] = { 0 };
+    Id texel[4], at[3] = { 0 }, level[4] = { 0 };
 
     for (unsigned t = 0; t < s->r->textures; t++) {
         if (s->r->texture[t].reg == state) {
@@ -1163,8 +1210,10 @@ static void do_sample(Spv *s)
     }
     at[0] = load_float(s, &p->src[0], 0);
     at[1] = load_float(s, &p->src[0], 1);
-    sample(s, unit, false, at, in->smp.lod,
-           in->smp.lod ? load_float(s, &p->src[2], 0) : 0, texel);
+    for (unsigned c = 0; c < (in->smp.lod == 3 ? 4 : in->smp.lod != 0); c++) {
+        level[c] = load_float(s, &p->src[2], c);
+    }
+    sample(s, unit, false, at, in->smp.lod, level, texel);
     dst.type = in->smp.convert == 2 ? T_F16 : T_F32;
     for (unsigned c = 0; c < 4; c++) {
         store_float(s, &dst, c, texel[c]);
@@ -1772,6 +1821,7 @@ static void module(Spv *s, Buf *out)
         vertex_begin(s);
     }
     if (s->p->branches) {
+        take_ahead(s);
         blocks(s);
         finish(s);
         put(s, &s->code, 1 << 16 | OpReturn);
@@ -1960,6 +2010,7 @@ bool usse_emit(const UsseConfig *config, const Program *program, bool test,
     free(spv.functions.w);
     free(spv.locals.w);
     free(spv.code.w);
+    free(spv.ahead.w);
     why = failure(&spv, out.n, &in);
     if (why) {
         free(out.w);

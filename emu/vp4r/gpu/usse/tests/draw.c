@@ -25,7 +25,7 @@
 
 typedef struct {
     const char *name;
-    uint64_t code[5];
+    uint64_t code[7];
     unsigned inputs;
     UsseInput input[2];
     bool reads;
@@ -33,11 +33,15 @@ typedef struct {
     uint32_t first;         /* the first pixel, worked out by hand; 0: not */
     bool vertex_loops;      /* for ever, and the pixel program too if "stuck" */
     bool stuck;
+    bool uniform;           /* every pixel is as the first, and the interpreter,
+                             * which does no derivatives, is not asked */
+    bool minified;          /* a sampler that gives texels only if minified */
 } Case;
 
 static Gpu gpu;
 static uint64_t vertex_code[3];
 static Memory status;
+static VkSampler minifier;
 static const char *keep;
 
 static bool read_vertex(void *opaque, uint32_t address, uint32_t *word)
@@ -56,8 +60,8 @@ static bool read_fragment(void *opaque, uint32_t address, uint32_t *word)
     const Case *c = opaque;
     unsigned n = (address - FRAGMENT_CODE) / 4;
 
-    *word = n < 10 ? c->code[n / 2] >> (n % 2 * 32) : 0;
-    return n < 10;
+    *word = n < 14 ? c->code[n / 2] >> (n % 2 * 32) : 0;
+    return n < 14;
 }
 
 static uint32_t *translate(const UsseConfig *config, const char *name,
@@ -87,14 +91,14 @@ static uint32_t *translate(const UsseConfig *config, const char *name,
 
 /* ---- what is expected ---- */
 
-static bool sample(Cpu *cpu, int state, const float at[2], int lod, float level,
-                   float texel[4])
+static bool sample(Cpu *cpu, int state, const float at[2], int lod,
+                   const float level[4], float texel[4])
 {
     (void)level;
     if (!test_sample(false, at, texel)) {
         *(bool *)cpu->opaque = true;
     }
-    return state == 0 && lod == 0;
+    return state == 0 && (lod == 0 || lod == 3);
 }
 
 static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
@@ -103,9 +107,12 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
     /* slot 0, and slot 1: the position as a direction */
     float uv[3] = { (x + 0.5f) / SIZE, (y + 0.5f) / SIZE, 0 };
     float way[3] = { uv[0] * 2 - 1, uv[1] * 2 - 1, 0.5f };
-    uint32_t pixel = CLEARED, constants[4];
+    uint32_t pixel = CLEARED, constants[8];
     UsseError e;
 
+    if (c->uniform) {
+        return c->first;
+    }
     memcpy(constants, sa, sizeof(constants));
     for (int layer = 0; layer < 2; layer++) {
         uint32_t pa[USSE_MAX_REGS] = { 0 };
@@ -145,7 +152,7 @@ static uint32_t expected(const Case *c, const Program *p, const uint32_t *sa,
         cpu.pa = pa;
         cpu.pa_words = USSE_MAX_REGS;
         cpu.sa = constants;
-        cpu.sa_words = 4;
+        cpu.sa_words = 8;
         cpu.sample = sample;
         cpu.opaque = edge;
         if (!usse_run(p, &cpu, &e)) {
@@ -206,7 +213,7 @@ static unsigned draw(const Case *c, Memory *vertices, Memory *constants,
                                      { vertices->buffer, 0, VK_WHOLE_SIZE },
                                      { constants->buffer, 0, VK_WHOLE_SIZE },
                                      { status.buffer, 0, VK_WHOLE_SIZE } };
-    VkDescriptorImageInfo ti = { gpu.sampler, c->input[0].cube
+    VkDescriptorImageInfo ti = { c->minified ? minifier : gpu.sampler, c->input[0].cube
                                               ? gpu.cube.view : gpu.plane.view,
                                  VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo pi = { VK_NULL_HANDLE, target->view,
@@ -460,12 +467,42 @@ int main(int argc, char **argv)
           { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
               .format = USSE_U8 } }, true, { 0x44332211, 0x88776655 },
           CLEARED, .stuck = true },
+        /* derivatives by the program: large in x direction, then in y */
+        { "gradient-x", { assemble("SMP", "d1 f3 k1 i3 l3 j3 v0"),
+                          assemble("VPCK", "f6 t0 m15 h1 b1 w1 i1 j2 o3 e1") }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          false, { 0, 0 }, .minified = true },
+        { "gradient-y", { assemble("SMP", "d1 f3 k1 i3 l3 j3 v1"),
+                          assemble("VPCK", "f6 t0 m15 h1 b1 w1 i1 j2 o3 e1") }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          false, { 0, 0 }, .minified = true },
+        /*
+         * "u >= 25/64 ? dFdx(u) : 1/64", which is 1/64 too: the edge is in the
+         * middle of a square of pixels, and the other way loses u
+         */
+        { "ahead", { assemble("VTST", "u14 a1 d1 i2 z1 b1 k2 f3 q3"),
+                     assemble("BR", "r1 p1 o4"),
+                     assemble("VBW", "o2 b1 k2 g2 x1 f3 m2"),
+                     assemble("VBW", "o2 b1 f3 m7 g2 x1"),
+                     assemble("BR", "r1 o2"),
+                     assemble("V32NMAD", "g3 k2 l2 e1"),
+                     assemble("VPCK", "f6 t0 m15 h1 b1 w1 e1") }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          true, { 0, 0 }, 0x04040404, .uniform = true },
         { "stuck-vert", { copy }, 1,
           { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,
               .format = USSE_U8 } }, false, { 0x44332211, 0x88776655 },
           .vertex_loops = true },
     };
-    static const uint32_t constant[4] = { 0x0c0b0a09, 0xd4c3b2a1, 0, 0 };
+    static const uint32_t constant[8] = {
+        0x0c0b0a09, 0xd4c3b2a1, 0, 0,
+        0x3f800000, 0, 0x3ec80000, 0x3c800000   /* 1, 0, 25/64, 1/64 */
+    };
+    /* between texels, but for what has large derivatives */
+    VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .maxLod = VK_LOD_CLAMP_NONE,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE };
     Memory vertices, constants, readback;
     Image target;
     unsigned wrong = 0;
@@ -483,6 +520,7 @@ int main(int argc, char **argv)
         gpu_close(&gpu);
         return 0;
     }
+    VK(vkCreateSampler(gpu.device, &sci, NULL, &minifier));
     memory_open(&gpu, &vertices, 12 * VERTEX_WORDS * 4,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     memory_open(&gpu, &constants, sizeof(constant),
@@ -498,6 +536,7 @@ int main(int argc, char **argv)
     for (unsigned n = 0; n < sizeof(cases) / sizeof(*cases); n++) {
         wrong += draw(&cases[n], &vertices, &constants, &readback, &target);
     }
+    vkDestroySampler(gpu.device, minifier, NULL);
     image_close(&gpu, &target);
     memory_close(&gpu, &vertices);
     memory_close(&gpu, &constants);
