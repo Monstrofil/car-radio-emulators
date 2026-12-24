@@ -2,6 +2,7 @@
 """Install a stock CMU150 update package on empty emulated flash chips.
 
 usage: make_storage.py QEMU PACKAGE_DIR OUTPUT_DIR
+       make_storage.py --region N QEMU PACKAGE_DIR STORAGE_DIR
 
 PACKAGE_DIR is the unpacked update package (main_instructions.ini and its
 directories). Nothing in it is changed. The result:
@@ -29,6 +30,16 @@ in nor.img; the stock image is put back at the end. The instruction lists are
 read by this script, as the stock reflash_app takes this kind of package only
 from a running main system. The steps "gnss" and "vip" are left out: they
 program two other chips (GNSS receiver, vehicle interface processor).
+
+--region N makes a finished storage that was never started for writing into a
+unit of another market: 1 Europe, 2 North America, 3 "4A", 4 China
+and Taiwan, 5 Japan, as the setting com/jci/maz/cmu/Region of the firmware has
+it. A package has one default for it, and the settings service refuses to
+change it. But at the first start it copies the defaults to the data volume, and
+uses that copy from then on. So the stock service runs once in the fail-safe
+system, and there finds a defaults file with N in place of the package's value
+(a bind mount for that moment). The system volume is mounted read only. How a
+factory does it is not known.
 """
 import atexit
 import gzip
@@ -77,6 +88,10 @@ def instructions(package, name, section="Instructions"):
         m = re.match(r"\s*\d+\s*=\s*(.*)", line)
         if m:
             yield [a or b for a, b in re.findall(r'"([^"]*)"|([^\s,"]+)', m[1])]
+
+
+def usage(why=""):
+    sys.exit(f"{why}\n\n{__doc__}".strip())
 
 
 def write_nor(package, path, init):
@@ -193,8 +208,9 @@ class Console:
         for i, name in enumerate(("nor", "nand")):
             command += ["-drive", f"if=mtd,index={i},format=raw,file={out}/{name}.img"]
         command += ["-drive", f"if=sd,index=0,format=raw,file={out}/emmc.img"]
-        command += ["-drive", f"if=none,id=stick,format=raw,readonly=on,file={out}/stick.img",
-                    "-device", "usb-storage,bus=usb-bus.1,drive=stick"]
+        if os.path.exists(f"{out}/stick.img"):
+            command += ["-drive", f"if=none,id=stick,format=raw,readonly=on,file={out}/stick.img",
+                        "-device", "usb-storage,bus=usb-bus.1,drive=stick"]
         command += ["-serial", "null", "-serial", "chardev:con",
                     "-chardev", f"socket,id=con,fd={theirs.fileno()}"]
         self.vm = subprocess.Popen(command, pass_fds=[theirs.fileno()])
@@ -261,18 +277,7 @@ def partition(con):
     con.expect("/ # ")
 
 
-def main():
-    if len(sys.argv) != 4:
-        sys.exit(__doc__)
-    qemu, package, out = sys.argv[1], sys.argv[2], os.path.abspath(sys.argv[3])
-    os.makedirs(out, exist_ok=True)
-    nor = os.path.join(out, "nor.img")
-    write_nor(package, nor, SHELL_INIT)
-    write_nand(os.path.join(out, "nand.img"))
-    write_emmc(os.path.join(out, "emmc.img"))
-    steps = write_stick(package, os.path.join(out, "stick.img"))
-    print("images and archives written, starting the fail-safe system", flush=True)
-
+def start_shell(qemu, out):
     con = Console(qemu, out)
     con.expect("/ # ")
     con.run("/bin/busybox --install -s; mkdir -p /proc /sys /tmp /mnt")
@@ -281,6 +286,66 @@ def main():
     con.run("mknod /dev/null c 1 3; mknod /dev/console c 5 1; echo 1 > /proc/deferred_init")
     con.run("modprobe ffxblk; modprobe relfs; modprobe mmc_block; modprobe sd_mod; "
             "modprobe sdhci-platform; sleep 5; mdev -s")
+    return con
+
+
+def set_region(region, qemu, package, out):
+    system, data = "/mnt/system", "/mnt/system/tmp/mnt/data"
+    defaults = system + "/jci/settings/configurations/maz_cmu-root.xml"
+    key = 'key="Region" data="S16" value='
+    nor = os.path.join(out, "nor.img")
+    with open(nor, "rb") as f:
+        keep = f.read()
+
+    def restore():
+        with open(nor, "wb") as f:
+            f.write(keep)
+
+    atexit.register(restore)            # after the end of the emulator
+    write_nor(package, nor, SHELL_INIT)
+    con = start_shell(qemu, out)
+    con.run(f"mkdir {system}; mount -t relfs -o ro /dev/ffx01p1 {system}")
+    con.run(f"mount -t tmpfs none {system}/tmp; mount -t proc none {system}/proc; "
+            f"mount --bind /dev {system}/dev; mkdir -p {data} {data}_persist")
+    con.run(f"mount -t relfs /dev/ffx01p4 {data} && "
+            f"mount -t relfs /dev/mmcblk0p2 {data}_persist")
+    con.run(f"[ ! -e {data}/com/jci/cpp/settings ] || "
+            "{ echo this unit has settings already; false; }")
+    con.run(f"""sed 's/{key}"[0-9]*"/{key}"{region}"/' {defaults} > /tmp/r.xml; """
+            f"""[ $(grep -c '{key}"{region}"' /tmp/r.xml) = 1 ]""")
+    con.run(f"mount --bind /tmp/r.xml {defaults} && syslogd -O /dev/null")
+    con.run('(sleep 5; echo "-m=getNode -P=1 -p=com/jci/maz/cmu/Region"; sleep 2; '
+            'echo "-m=flush"; sleep 2; echo exit; sleep 1) | '
+            f"chroot {system} /usr/bin/env LD_LIBRARY_PATH=/jci/lib:/lib:/usr/lib "
+            "/jci/settings/settings --uri=server:// -c=true > /tmp/out 2>&1")
+    con.run(f"ls {data}/com/jci/cpp/settings/*.bin")
+    con.run(f"umount {defaults}; umount {data} && umount {data}_persist && sync")
+    con.close()
+    print("region", region)
+
+
+def main():
+    args = sys.argv[1:]
+    region = None
+    if args[:1] == ["--region"]:
+        region, args = "".join(args[1:2]), args[2:]
+        if region not in tuple("12345"):
+            usage("--region: 1 to 5")
+    if len(args) != 3:
+        usage()
+    qemu, package, out = args[0], args[1], os.path.abspath(args[2])
+    if region:
+        set_region(region, qemu, package, out)
+        return
+    os.makedirs(out, exist_ok=True)
+    nor = os.path.join(out, "nor.img")
+    write_nor(package, nor, SHELL_INIT)
+    write_nand(os.path.join(out, "nand.img"))
+    write_emmc(os.path.join(out, "emmc.img"))
+    steps = write_stick(package, os.path.join(out, "stick.img"))
+    print("images and archives written, starting the fail-safe system", flush=True)
+
+    con = start_shell(qemu, out)
     partition(con)
     con.run("mdev -s; cat /proc/partitions")
     for volume in ("ffx01p1", "ffx01p2", "ffx01p3", "ffx01p4", "mmcblk0p1", "mmcblk0p2"):
