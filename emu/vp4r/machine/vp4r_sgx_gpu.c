@@ -149,15 +149,13 @@ Vp4rSgxGpu *vp4r_sgx_gpu_open(QEMUBH *done)
         .end = thread_ends,
     };
     SgxOptions options = {
-        /* "auto": others may be working on a GPU, so it has to be asked for */
-        .device = SGX_DEVICE_CPU,
         .validation = getenv("VP4R_GPU_VALIDATION") != NULL,
         .server = getenv("VP4R_GPU_SERVER"),
         .cache_file = getenv("VP4R_GPU_CACHE"),
     };
 
     if (!wanted || !*wanted || !strcmp(wanted, "auto")) {
-        /* as above */
+        /* the CPU: others may be working on a GPU, so it has to be asked for */
     } else if (!strcmp(wanted, "gpu")) {
         options.device = SGX_DEVICE_GPU;
     } else if (!strcmp(wanted, "cpu")) {

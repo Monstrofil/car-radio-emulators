@@ -171,7 +171,7 @@ static double now(void)
 
 static int usage(void)
 {
-    fputs("usage: sgx-replay [-d auto|gpu|cpu] [-v] [-a] [-q] [-t] [-c FILE]\n"
+    fputs("usage: sgx-replay [-d cpu|gpu] [-v] [-a] [-q] [-t] [-c FILE]\n"
           "                  [-n TIMES] [-o DIRECTORY] CAPTURE-DIRECTORY...\n"
           "  -v  with Vulkan's validation layer\n"
           "  -a  keep alpha in the pictures\n"
@@ -205,9 +205,12 @@ int main(int argc, char **argv)
     while ((opt = getopt(argc, argv, "d:vaqtn:o:c:")) != -1) {
         switch (opt) {
         case 'd':
+            if (strcmp(optarg, "gpu") && strcmp(optarg, "cpu")) {
+                fprintf(stderr, "sgx-replay: -d is gpu or cpu\n");
+                return 1;
+            }
             options.device = !strcmp(optarg, "gpu") ? SGX_DEVICE_GPU :
-                             !strcmp(optarg, "cpu") ? SGX_DEVICE_CPU :
-                             SGX_DEVICE_AUTO;
+                                                      SGX_DEVICE_CPU;
             break;
         case 'v': options.validation = true; break;
         case 'a': alpha = true; break;

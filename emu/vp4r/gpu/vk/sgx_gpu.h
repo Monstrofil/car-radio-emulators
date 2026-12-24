@@ -56,10 +56,8 @@ typedef struct {
 } SgxCompiler;
 
 typedef enum {
-    SGX_DEVICE_AUTO,        /* a GPU if there is one, else the CPU, with a
-                             * notice */
-    SGX_DEVICE_GPU,
-    SGX_DEVICE_CPU,         /* lavapipe */
+    SGX_DEVICE_CPU,         /* lavapipe; what options without a device get */
+    SGX_DEVICE_GPU,         /* others may be working on it: only if asked for */
 } SgxDevice;
 
 typedef struct {

@@ -742,12 +742,7 @@ static bool choose_device(Vk *vk, SgxDevice wanted, Features *have)
         say(vk, SGX_HOST, "no usable Vulkan device (%u seen)", count);
         return false;
     }
-    if (best == 1 && wanted == SGX_DEVICE_AUTO) {
-        say(vk, SGX_INFO, "NOTICE: no usable GPU, drawing on the CPU with "
-            "\"%s\", which is slow", vk->name);
-    } else {
-        say(vk, SGX_INFO, "drawing with \"%s\"", vk->name);
-    }
+    say(vk, SGX_INFO, "drawing with \"%s\"", vk->name);
     return true;
 }
 

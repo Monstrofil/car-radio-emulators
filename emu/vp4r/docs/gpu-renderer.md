@@ -171,8 +171,9 @@ of the HMI: all complete on lavapipe but one, a scene that began before its capt
 no draw left out. CarLife icon and Uconnect logo equal their files in every opaque
 pixel.
 
-**The VM on lavapipe**, 25 minutes and 23 rounds through the pages of the menu bar with a new route
-each time: 55,433 commands, 8912 scenes, nothing left out, no loss of the process.
+**The VM on lavapipe**, 25 minutes and 23 rounds through the pages of the menu bar,
+with a new route each time: 55,433 commands, 8912 scenes, nothing left out, no loss
+of the process.
 
 | | |
 |---|---|
@@ -200,7 +201,9 @@ to bring:
 
 1. **The microkernel's part**: host control, the kernel queue, sync objects, status
    words, interrupts. `machine/vp4r_sgx.c` does it for the DRA74x; the register
-   block's address, interrupt and clocks are the machine's.
+   block's address, interrupt and clocks are the machine's. The 3D status words are
+   in every kick of a scene but written only for the last: the driver frees
+   textures by them.
 2. **Guest memory** as `SgxHost`: `read` and `write` at the client's device virtual
    addresses, through the page directory of the command's context, and `log`. They
    are called in the renderer's thread. They must not need a lock that whoever
@@ -214,9 +217,15 @@ to bring:
 5. **The ends**: `sgx_worker_reset()`, `_drop()` when the driver cleans up a context
    or a block of 3D registers, `_save()` and `_load()` for snapshots, `_free()` at
    exit.
-6. **The build**: `gpu/meson.build` in QEMU, or the Makefile without. `sgx-vulkan` has
-   to be beside the program, or `SgxOptions.server` says where. `.compiler` stays
-   NULL.
+6. **The build**: `gpu/meson.build` in QEMU, or the Makefile without: C11, the
+   Vulkan 1.3 headers, a kernel with memfd and seccomp, at run time `libvulkan.so.1`
+   and Mesa's lavapipe. `sgx-vulkan` has to be beside the program, or
+   `SgxOptions.server` says where. `.compiler` stays NULL.
+7. **The device**: options that are all zero mean the CPU. `SGX_DEVICE_GPU` is for a
+   user who asks for it, on a card with nothing else to do, and a sandbox then has to
+   let its nodes in, as `vp4r-vm` does.
+
+`machine/vp4r_sgx_gpu.c`, 300 lines, is an example of 2 to 5.
 
 One thread owns the renderer, so take `worker.h` and not `sgx_gpu.h`: the process
 ends with the thread that has started it.
