@@ -93,8 +93,7 @@ the lamp.
 ## The climate messages
 
 `vs_can` sends `0x43` without content when it starts, and gets `0x41`, the state of
-everything. It must have **exactly 36 bytes**: the handler copies what comes to a buffer
-of that size on its stack, and 38 bytes ended the program.
+everything. It must have **exactly 36 bytes**; with another length the program ended.
 
 | byte of `0x41` | |
 |---|---|

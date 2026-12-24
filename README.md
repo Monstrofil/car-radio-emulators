@@ -6,7 +6,7 @@ count FM stations in the US and in Europe, and whether they know wireless Androi
 
 | Radio | Folder | Hardware, system | How far the stock firmware gets | What you need |
 |---|---|---|---|---|
-| Uconnect VP4R (Panasonic) | [emu/vp4r](emu/vp4r/README.md) | TI DRA74x, QNX 6.6 | the menus, with touch, tuner, Bluetooth phone and sound as files | a dump of the eMMC |
+| Uconnect VP4R (Panasonic) | [emu/vp4r](emu/vp4r/README.md) | TI DRA74x, QNX 6.6 | the menus, with touch, the buttons and knobs under the screen, tuner, Bluetooth phone, an external screen, sound as files; Android Auto by cable up to the check of the phone's certificate | a dump of the eMMC |
 | Subaru Starlink Gen 3.0 "High" | [emu/subaru-gen3](emu/subaru-gen3/README.md) | the same machine | installed by its own updater; the menus, with radio and Bluetooth phone | the update package |
 | Ford SYNC 3 | [src/ford](src/ford/README.md) | TI OMAP5432, QNX 6.5 | the home screen, with touch, phones and sound as files | the update package |
 | Mazda Connect CMU, first generation | [src/mazda](src/mazda/README.md) | NXP i.MX6 Quad, Linux 3.0 | the menus, with touch, FM as a US or European unit, music from USB | the update package |

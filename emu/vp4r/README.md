@@ -16,6 +16,8 @@ starts its own services. No radio is needed.
 ./vp4r-vm tap 512 471                   # second terminal: touch the screen
 ./vp4r-vm key mute                      # second terminal: press a button of the front panel
 ./vp4r-vm knob volume 3                 # second terminal: turn a knob
+./vp4r-vm run --display external-10     # another screen, with its own touch driver
+./vp4r-vm run --android-auto stand-in   # an Android telephone in the car's USB socket
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
@@ -82,7 +84,12 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   after the start, then the home screen; it reacts to touches;
 - the front panel under the screen: volume, tuning, mute, screen off, climate. Click
   it in the window of `--sdl`, or use `key` and `knob`:
-  [docs/front-panel.md](docs/front-panel.md).
+  [docs/front-panel.md](docs/front-panel.md);
+- the other screens that the firmware can drive, each with the touch driver that goes with
+  it: 10 and 12 inch with USB touch; two of them behind a video cable, only in diagnostic
+  starts: [docs/displays.md](docs/displays.md);
+- Android Auto by cable up to the check of the telephone's certificate, which only a
+  genuine one passes: [docs/android-auto.md](docs/android-auto.md).
 
 ## Answers that do not come from the hardware
 
@@ -179,6 +186,7 @@ pictures, nothing else of them.
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound of the stations, HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
+| Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | the genuine app was not tried; a picture needs the video decoder (IVA-HD) |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
 | IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
@@ -217,6 +225,9 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_panel.c`, `panel_draw.c` | the front panel: picture, buttons, knobs, lamps |
 | `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
 | `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
+| `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
+| `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |
+| `guest/aa_phone.py`, `aa_relay.py` | a stand-in for its Android Auto app, and the way to a genuine one |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word

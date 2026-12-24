@@ -65,9 +65,9 @@ class Climate:
         self.repeat_at = 0
 
     def info(self):
-        """What the radio shows: message 0x41 to vs_can, exactly 36 bytes. A
-        longer one overwrites the stack of its handler. Bytes that are not set
-        here are of the rear zone, or only logged by the radio."""
+        """What the radio shows: message 0x41 to vs_can, exactly 36 bytes:
+        with another length the program ends. Bytes that are not set here are of the
+        rear zone, or only logged by the radio."""
         info = bytearray(INFO_SIZE)
         info[3], info[5] = self.driver, self.passenger
         info[7], info[8], info[9] = self.recirculation, self.ac, self.auto
