@@ -16,8 +16,9 @@
 #   AUDIO     path prefix of WAV files with what the sound links send; never
 #             overwrites one, and ends at 2 GiB for each link. In a directory
 #             of its own: only WAV files may be there
-#   ICOUNT=0  counted clock: the guest's time follows its instructions, not the
-#             host's clock. Slower than real time, but no gaps in the sound
+#   ICOUNT    counted clock, default 0 (1 ns for each instruction): the guest's
+#             time follows its instructions, not the host's clock. Slower than
+#             real time, but a busy host does no harm; empty = the host's clock
 #             (see README)
 #   TRACE=1   log each unmodelled register once to $LOGS/registers.log
 #   GDB=1     wait for a debugger on $LOGS/cage/gdb.sock
@@ -44,6 +45,7 @@ SYSROOT=${SYSROOT:-$WORK/sysroot}
 VEHICLE=${VEHICLE:-$here/vehicles/us.conf}
 AUDIO=${AUDIO:-}
 CAGE=${CAGE:-1}
+ICOUNT=${ICOUNT-0}
 if [ -d "$SYSROOT/usr/lib/x86_64-linux-gnu" ]; then
     export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-$SYSROOT/usr/lib/x86_64-linux-gnu}
 fi
@@ -104,7 +106,7 @@ args=(
     -monitor "unix:$(q "$LOGS/cage/monitor.sock"),server=on,wait=off"
     -nic none                               # no way to the host's network
 )
-if [ -n "${ICOUNT:-}" ]; then
+if [ -n "$ICOUNT" ]; then
     # the car's clock, too, goes with the guest's time, not with the host's
     args+=(-icount "shift=$ICOUNT" -rtc clock=vm)
 fi

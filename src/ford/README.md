@@ -6,10 +6,11 @@ OMAP5432 ES2.0 and the chips around it. It runs the stock firmware (3.4 build
 file is changed and no code is hooked. The only stand-in for code is the SoC's
 boot ROM, which is not part of an update package.
 
-**On a busy host, or for a first start, use the counted clock: `ICOUNT=0
-./run.sh`.** It is slower than real time, but the few starts tried with it all
-reached the home screen. It is not the default. In real time a start on a busy host can
-end with a black screen for good (see "Black screen in real time").
+By default the guest's time is counted in its own instructions, not taken from the
+host's clock. That is slower than real time, but a busy host does no harm: the few
+starts tried with it all reached the home screen. `ICOUNT= ./run.sh` gives the
+guest the host's clock. Then a start on a busy host can end with a black screen
+for good (see "Black screen in real time").
 
 No firmware is in this repository. You need an update package of your own with
 `MLO`, `QNX-IFS` and `apps.img`.
@@ -39,7 +40,7 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `DISPLAY_MODE` | `sdl` or `none` |
 | `VEHICLE` | the car, default `vehicles/us.conf` |
 | `AUDIO` | path prefix of WAV files with what the sound links send, in a directory of their own |
-| `ICOUNT=0` | counted clock: slower than real time, but the guest's own time limits hold and the sound has no gaps (see below) |
+| `ICOUNT` | default 0, the counted clock: slower than real time, but the guest's own time limits hold and the sound has no gaps (see below); empty: the host's clock |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
 | `GDB=1` | wait for a debugger on the socket `logs/cage/gdb.sock` |
@@ -211,8 +212,8 @@ page of the one before is still being made for the first time: on the busy host
 3 of 100, all of them at the first two pages; in shorter tours of 19 taps 1 to 3,
 the last one among them once.
 
-`ICOUNT=0` gives the guest a counted clock: its processors get the time they need
-however busy the host is. The drawing alone still takes the host's time, so two
+With the counted clock (`ICOUNT=0`, the default) the processors get the time they
+need however busy the host is. The drawing alone still takes the host's time, so two
 starts are not alike to the last instruction. Two captures (98 and 139 s, 4 and 6 repeats of the file) have no gap but
 the player's own pause of about 720 frames between two repeats, and each of 50
 taps had its effect. (With `ICOUNT=2`, processors of a quarter of the speed, 5 of
