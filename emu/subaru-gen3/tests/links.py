@@ -22,14 +22,14 @@ DMA_LINE = 34
 
 
 class Machine:
-    def __init__(self, program):
+    def __init__(self, program, *options):
         self.vm = os.path.join(HOME, "vm", "links")
         for name in ("qtest", "ioc"):       # those of the case before
             if os.path.exists(os.path.join(self.vm, name)):
                 os.remove(os.path.join(self.vm, name))
         self.process = subprocess.Popen(
             [program, "run", "--name", "links", "--host-time", "--", "-accel", "qtest",
-             "-qtest", "unix:/vm/qtest,server=on,wait=off"],
+             "-qtest", "unix:/vm/qtest,server=on,wait=off", *options],
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         self.test = self.connect("qtest")
         self.test.settimeout(10)
@@ -45,7 +45,8 @@ class Machine:
             except OSError:
                 link.close()
                 time.sleep(0.1)
-        sys.exit("no VM at " + path)
+        self.process.terminate()
+        raise OSError("no VM at " + path)
 
     def ask(self, *words):
         self.test.sendall((" ".join(map(str, words)) + "\n").encode())
@@ -172,13 +173,12 @@ def program_does_not_read(m):
     assert 0 < count < 1500 and got == whole * count, "%d messages" % count
 
 
-def main():
+def run(cases):
+    """Each case on a machine of its own; case.options are QEMU's."""
     program = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../subaru-vm")
     failed = 0
-    for case in (whole_message, part_of_a_message, program_goes, empty_message,
-                 endless_dma, reset_lets_go,
-                 program_does_not_read):
-        m = Machine(program)
+    for case in cases:
+        m = Machine(program, *getattr(case, "options", ()))
         try:
             case(m)
             result = "ok"
@@ -188,6 +188,8 @@ def main():
             result = "FAILED: no answer"
         except AssertionError as error:
             result = "FAILED: wrong data %s" % error
+        except Exception as error:          # also a finding
+            result = "FAILED: %r" % error
         failed += result != "ok"
         m.stop()
         print("%-20s %s" % (case.__name__, result), flush=True)
@@ -195,4 +197,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run((whole_message, part_of_a_message, program_goes, empty_message,
+         endless_dma, reset_lets_go, program_does_not_read))

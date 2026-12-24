@@ -92,6 +92,7 @@ struct SubaruGen3MachineState {
     char *uart_boot;
     bool uart_first;
     Chardev *bluetooth;
+    bool telephone;             /* one that can be paired is in the car */
     char *audio;                /* directory for what the McASPs send */
 };
 
@@ -364,7 +365,7 @@ static void subaru_create_bluetooth(SubaruGen3MachineState *s)
     DeviceState *uart = qdev_new(TYPE_DRA7_UART);
     qemu_irq pins[BCM4339_BT_PINS];
 
-    s->bluetooth = bcm4339_bt_create("bluetooth", pins);
+    s->bluetooth = bcm4339_bt_create("bluetooth", s->telephone, pins);
     for (int i = 0; i < BCM4339_BT_PINS; i++) {
         qdev_connect_gpio_out_named(soc->gpio[gpio[i] / 32], DRA7_GPIO_PINS,
                                     gpio[i] % 32, pins[i]);
@@ -456,6 +457,16 @@ static void subaru_set_uart_first(Object *obj, bool value, Error **errp)
     SUBARU_GEN3_MACHINE(obj)->uart_first = value;
 }
 
+static bool subaru_get_telephone(Object *obj, Error **errp)
+{
+    return SUBARU_GEN3_MACHINE(obj)->telephone;
+}
+
+static void subaru_set_telephone(Object *obj, bool value, Error **errp)
+{
+    SUBARU_GEN3_MACHINE(obj)->telephone = value;
+}
+
 static char *subaru_get_audio(Object *obj, Error **errp)
 {
     return g_strdup(SUBARU_GEN3_MACHINE(obj)->audio);
@@ -493,6 +504,10 @@ static void subaru_class_init(ObjectClass *oc, void *data)
                                    subaru_set_uart_first);
     object_class_property_set_description(oc, "uart-first",
         "look for the boot image on UART3 only");
+    object_class_property_add_bool(oc, "telephone", subaru_get_telephone,
+                                   subaru_set_telephone);
+    object_class_property_set_description(oc, "telephone",
+        "an invented telephone that the car can find and pair with");
     object_class_property_add_str(oc, "audio", subaru_get_audio,
                                   subaru_set_audio);
     object_class_property_set_description(oc, "audio",
