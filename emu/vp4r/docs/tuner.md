@@ -13,7 +13,7 @@ no public manual of the chip, and no radio was measured. "Inferred" and
 | NXP Dirana3 (SAF775x): two AM/FM tuners, RDS, audio DSP | I2C4, address 0x1c, the guest's `/dev/pasi2c3` | `machine/dirana3.c`; no sound |
 | NXP TEF7006, traffic messages, Europe | named by the driver | not modelled |
 | "Saturn" DAB receiver, Europe | SPI | not modelled, DAB opens nothing |
-| HD Radio, USA | in the Dirana3's DSP | not modelled, no station has it |
+| HD Radio, USA | program on the SoC's DSP1, see [sound.md](sound.md) | not modelled, no station has it |
 
 The VP4 has a Silicon Labs Si476x instead. Only the stations file and the RDS
 encoder (`machine/radio_air.c`) are shared with its emulator.
@@ -66,7 +66,8 @@ tuner configuration -> market region (rs_radio) -> band tables, RDS or RBDS
 - The board strap's area code does not decide the tuner's region: the American
   build below ran with the American strap in both rows.
 
-The RH850 model sends the message once per start, then "configuration complete",
+The RH850 model sends the message once per start, when `vs_vp4_diag` says that it is
+ready (IPC message 0xB3; earlier ones are lost), then "configuration complete",
 after which `vs_cal` saves by itself:
 
 ```sh
@@ -86,13 +87,13 @@ the screen.
 |---|---|---|---|---|
 | FM | 87.75, 87.9 to 107.9 | 87.5 to 108.0 | 87.5 to 108.0 | 87.75 to 107.9 |
 | FM step of the arrows | 0.2 | 0.1 | 0.05 | 0.05 on the screen, the tuner rounds to 0.1 |
-| 98.4 MHz | **cannot be typed**, seek passes it | **received** | received | tuned; reception not looked at |
-| AM | 530 to 1710, step 10 | 531 to 1611, step 9 | 531 to 1611, step 9 | step 10 |
+| 98.4 MHz | **cannot be typed**, seek passes it | **received** | received | received; it can be typed |
+| AM | 530 to 1710, step 10 | 531 to 1611, step 9 | 531 to 1611, step 9 | 530 to 1710, step 10 |
 | register 06 | 2 | 1 | 1 | 2 |
-| programme type 6 | Classic Rock (RBDS) | not looked at | Drama (RDS) | not looked at |
-| RDS name and text | yes | yes | yes | not looked at |
-| stereo, AF and TP signs | none | AF (off) | ST, AF (on), TP | none |
-| sources | AM, FM, SiriusXM, HD | FM, DAB; AM in the list | FM, DAB; AM in the list | AM, FM, SiriusXM, HD |
+| programme types | RBDS: 6 is Classic Rock | RDS: 6 is Drama, 10 is Pop | RDS: 6 is Drama | RBDS: 10 is Country |
+| RDS name and text | yes | yes | yes | yes |
+| stereo, AF and TP signs | none | AF (off) | ST, AF (on), TP | ST |
+| sources | AM, FM, SiriusXM, HD | FM, AM; DAB only with the DAB bit, see below | FM, DAB (bit set); AM in the list | AM, FM, SiriusXM, HD |
 | station list | not looked at | the stored one; "Refresh" did not end in 90 s | builds itself, "Refresh" ends | not looked at |
 
 So an American radio in a European car needs **no other firmware** to receive
@@ -108,9 +109,24 @@ in a read-only file of the firmware, `rs_tuner_service_config.cfg`:
 | `FEATURE_PI_IGNORE`, `FEATURE_SCAN`, `SUPPORT_HD` | 1 | 0 |
 
 `rs_mastertuner_config.cfg` has `SUPPORT_DAB` 0 and 1. Which of these explains the
-station list that does not refresh was not tried. The DAB button of the American
-build has no use: `rs_radio` is told that there is no DAB, and an American unit
-probably lacks the receiver.
+station list that does not refresh was not tried.
+
+**What our own frame did.** The other bytes were varied on the American build with
+country 7:
+
+- **The DAB button comes from the frame's DAB bit, not from the country.** With
+  `c00732401d200102` the Media page offers FM, DAB; with the bit clear
+  (`c00732201d200102`) FM, AM. On the American build the button has no use:
+  `rs_radio` is told that there is no DAB, and an American unit probably lacks the
+  receiver.
+- **A change of the screen's language did not come from the frame.** With country 7
+  the HMI came up in another language than English, with either frame. After its
+  stored state was deleted in the VM, the same country and frame gave English. So
+  neither country 7 nor our bytes choose that language. Country 7 selects another
+  list of languages (`eLanguageSet` 2 instead of 1), and a unit normally hears the
+  language from the car, which nothing sends here ("language Info read from CAN
+  Failed"). That the stored choice means another entry of the other list is
+  inferred.
 
 In the European region, seek steps through the stored station list. A list from
 another place makes it stop on empty channels.
