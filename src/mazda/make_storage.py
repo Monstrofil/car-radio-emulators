@@ -36,6 +36,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -198,6 +199,7 @@ class Console:
                     "-chardev", f"socket,id=con,fd={theirs.fileno()}"]
         self.vm = subprocess.Popen(command, pass_fds=[theirs.fileno()])
         atexit.register(self.vm.kill)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
         theirs.close()
 
     def pump(self, seconds):
