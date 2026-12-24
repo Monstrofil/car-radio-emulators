@@ -42,7 +42,7 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `ICOUNT=0` | counted clock: slower than real time, but the guest's own time limits hold and the sound has no gaps (see below) |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
-| `GDB=1` | wait for a debugger on the socket `logs/gdb.sock` |
+| `GDB=1` | wait for a debugger on the socket `logs/cage/gdb.sock` |
 | `FILES` | files that further arguments for QEMU name, separated by `:` |
 | `CAGE=0` | run QEMU without the cage (see below) |
 | `LOG_MAX` | bytes for each log, default 256 MiB; what comes after is dropped |
@@ -60,12 +60,14 @@ read-only `/proc` (root could write the kernel's settings there otherwise), and
 an environment of the few variables that the script names. Of the host's files it
 sees `/usr`, a few of `/etc` for the libraries, the emulator, the image, the
 vehicle and `FILES`, all read-only, and to write the overlay `STATE`, the
-directory `LOGS` and that of `AUDIO`. Open files of the caller are closed. Root on
+directory `LOGS/cage` and that of `AUDIO`. The logs beside it are written from
+outside, so that nothing in the cage can put a link in the place of one. Open
+files of the caller are closed. Root on
 a host with systemd also sets a limit for the memory (`MEMORY`, 6 GiB). A signal to
 `run.sh` goes on to QEMU, which writes what is left to `STATE` before it ends.
 
-What listens is a UNIX socket in `LOGS`; `-vnc` and `-qmp` can use one there, too
-(`-vnc unix:$PWD/logs/vnc.sock`). A window gets the socket of the X display, and
+What listens is a UNIX socket in `LOGS/cage`; `-vnc` and `-qmp` can use one there, too
+(`-vnc unix:$PWD/logs/cage/vnc.sock`). A window gets the socket of the X display, and
 an X client can watch and control the others on the same display: use
 `DISPLAY_MODE=none` or a display of its own if that matters. `build_qemu.sh` builds
 in a similar cage; `tests/test_machine.py` runs QEMU without one, with programs of

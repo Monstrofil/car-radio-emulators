@@ -72,6 +72,32 @@ class Run(Case):
                                      'LD_LIBRARY_PATH', 'SHLVL', '_', 'OLDPWD'})
         self.assertIn('HOME=/tmp\n', output)
 
+    def test_environment_of_the_others(self):
+        """/proc shows also that of process 1"""
+        output = self.run_with(b'''
+for f in /proc/[0-9]*/environ; do echo "$f"; tr '\\0' '\\n' < "$f"; done
+''', SECRET='canary')
+        self.assertIn('/proc/1/environ', output)
+        self.assertIn('HOME=/tmp\n', output)
+        self.assertNotIn('canary', output)
+
+    def test_environment_of_the_build(self):
+        """the same for the cage of build_qemu.sh, taken out of the script"""
+        with open(FORD + '/build_qemu.sh') as f:
+            cage = re.search(r'^sandbox\(\) \{.*?^\}', f.read(), re.M | re.S)
+        os.mkdir(self.path('tree'))
+        bwrap = SYSROOT if os.path.exists(SYSROOT + '/usr/bin/bwrap') else '/'
+        output = subprocess.run(
+            ['sh', '-c', cage.group() + '''
+sandbox sh -c 'for f in /proc/[0-9]*/environ; do echo "$f"; cat "$f"; done' '''],
+            env=dict(PATH=os.environ['PATH'], SECRET='canary', root=bwrap,
+                     tree=self.path('tree'), libs='/usr/lib', build='.'),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            check=False).stdout.decode()
+        self.assertIn('/proc/1/environ', output)
+        self.assertIn('HOME=/tmp', output)
+        self.assertNotIn('canary', output)
+
     def test_kernel_settings(self):
         """uid 0 of the host is uid 0 for /proc/sys; opened, never written"""
         output = self.run_with(b'''
@@ -108,7 +134,7 @@ except OSError: print("refused")'
         script = b'''
 ls "$OLDPWD" . | sort
 cat stick
-for f in emmc.img stick qemu state logs/new; do
+for f in emmc.img stick qemu state logs/new logs/console.log logs/cage/new; do
     (exec 3>>$f) 2>/dev/null && echo "writes $f"
 done
 ls /etc /home /root 2>/dev/null | grep -E "passwd|shadow" && echo open
@@ -120,7 +146,7 @@ ls /etc /home /root 2>/dev/null | grep -E "passwd|shadow" && echo open
         self.assertIn('usb', output)
         self.assertIn('alone', output)
         self.assertEqual(re.findall('writes (.*)', output),
-                         ['state', 'logs/new'])
+                         ['state', 'logs/cage/new'])
 
     def test_descriptors(self):
         """the logs, and none that the caller left open"""
@@ -141,13 +167,20 @@ ls /etc /home /root 2>/dev/null | grep -E "passwd|shadow" && echo open
         self.assertEqual(len(re.findall('pipe:', output)), 9, output)
 
     def test_link_in_the_logs(self):
-        """left by an emulator that was taken over"""
-        os.mkdir(self.path('logs'))
+        """put there by an emulator that was taken over, or before"""
         target = self.path('precious', b'mine')
+        script = b'''
+sleep 0.3; rm -f logs/console.log; ln -s "$PWD/precious" logs/console.log; :'''
+        self.run_with(script)
+        self.assertFalse(os.path.islink(self.path('logs/console.log')))
+        os.remove(self.path('logs/console.log'))
         os.symlink(target, self.path('logs/console.log'))
         self.run_with(b'sleep 0.5')
         with open(target, 'rb') as f:
             self.assertEqual(f.read(), b'mine')
+        os.rmdir(self.path('logs/cage'))
+        os.symlink(self.directory, self.path('logs/cage'))
+        self.assertIn('is a link', self.run_with(b'', code=1))
 
     def test_signal(self):
         """goes on to the emulator, which ends as it wants"""
@@ -192,7 +225,7 @@ while True: time.sleep(0.05)'
         for text in ('file=%s/emmc.img,snapshot=on' % twice,
                      'vehicle=%s/a.conf,audio-capture=%s/wav/sound' % (twice,
                                                                        twice),
-                     'unix:%s/logs/monitor.sock,server=on' % twice):
+                     'unix:%s/logs/cage/monitor.sock,server=on' % twice):
             self.assertIn(text, output)
 
     def test_logs_end(self):

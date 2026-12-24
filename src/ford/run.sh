@@ -4,7 +4,8 @@
 #
 #   EMMC      eMMC image made by mkemmc.py; never written to
 #   STATE     overlay that takes the guest's writes; empty = throw them away
-#   LOGS      directory for the serial and register logs and the sockets
+#   LOGS      directory for the serial and register logs; the sockets are in
+#             $LOGS/cage, the only part of it that the emulator can write to
 #   LOG_MAX   bytes that each log may get, default 256 MiB; the rest is dropped
 #   WORK      directory of build_qemu.sh, default ~/.cache/sync3-qemu
 #   QEMU      emulator binary, default the one in WORK
@@ -19,7 +20,7 @@
 #             host's clock. Slower than real time, but no gaps in the sound
 #             (see README)
 #   TRACE=1   log each unmodelled register once to $LOGS/registers.log
-#   GDB=1     wait for a debugger on $LOGS/gdb.sock
+#   GDB=1     wait for a debugger on $LOGS/cage/gdb.sock
 #   FILES     files that further arguments for QEMU name, separated by ":";
 #             the cage shows them, read-only
 #   MEMORY    what all of it may use, default 6G; only where systemd can set it
@@ -28,7 +29,8 @@
 # The guest is untrusted, and so is a QEMU that talks to it. The cage has no
 # network, no capabilities and no other process, the environment that is named
 # below, and of the host's files /usr, the emulator, the image, the overlay and
-# LOGS. Everything that listens is a UNIX socket in LOGS.
+# LOGS/cage. Everything that listens is a UNIX socket there. The logs are written
+# outside, by this script: nothing in the cage can put a link in their place.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -51,6 +53,8 @@ stop() { echo "run.sh: $1" >&2; exit 1; }
 [ -f "$EMMC" ] || stop "no eMMC image at $EMMC: run mkemmc.py"
 [ -f "$VEHICLE" ] || stop "no file $VEHICLE"
 mkdir -p "$LOGS"
+[ ! -L "$LOGS/cage" ] || stop "$LOGS/cage is a link"
+mkdir -p "$LOGS/cage"
 
 if [ -n "${DISPLAY:-}" ]; then
     display=${DISPLAY_MODE:-sdl}
@@ -78,8 +82,8 @@ fi
 q() { printf %s "${1//,/,,}"; }
 
 # Write standard input to a file, but not without end. What comes after the
-# limit is read and dropped, so that the guest does not stop. Always a new file:
-# an emulator that was taken over may have left a link in LOGS.
+# limit is read and dropped, so that the guest does not stop. Always a new file,
+# never through a link.
 limited() {
     trap '' INT TERM HUP
     set -o noclobber
@@ -97,7 +101,7 @@ args=(
     -M "sync3,variant=${VARIANT:-3},vehicle=$(q "$VEHICLE")${AUDIO:+,audio-capture=$(q "$AUDIO")}"
     -drive "$drive"
     -display "$display"
-    -monitor "unix:$(q "$LOGS/monitor.sock"),server=on,wait=off"
+    -monitor "unix:$(q "$LOGS/cage/monitor.sock"),server=on,wait=off"
     -nic none                               # no way to the host's network
 )
 if [ -n "${ICOUNT:-}" ]; then
@@ -118,8 +122,8 @@ if [ "${TRACE:-0}" = 1 ]; then
     args+=(-d unimp,guest_errors -D "/dev/fd/$fd")
 fi
 if [ "${GDB:-0}" = 1 ]; then
-    args+=(-gdb "unix:$(q "$LOGS/gdb.sock"),server=on,wait=off" -S)
-    echo "GDB: target remote $LOGS/gdb.sock"
+    args+=(-gdb "unix:$(q "$LOGS/cage/gdb.sock"),server=on,wait=off" -S)
+    echo "GDB: target remote $LOGS/cage/gdb.sock"
 fi
 echo "console: $LOGS/console.log, then $LOGS/console2.log"
 
@@ -143,7 +147,7 @@ for f in ld.so.cache alternatives vulkan glvnd drirc fonts localtime; do
     cage+=(--ro-bind-try "/etc/$f" "/etc/$f")
 done
 # first what may be written to, so that nothing below lies in it unprotected
-cage+=(--dir "$PWD" --chdir "$PWD" --bind "$LOGS" "$LOGS")
+cage+=(--dir "$PWD" --chdir "$PWD" --bind "$LOGS/cage" "$LOGS/cage")
 if [ -n "$AUDIO" ]; then
     f=$(dirname "$AUDIO")
     [ -z "$(find "$f" -mindepth 1 -maxdepth 1 ! -name '*.wav' -print -quit)" ] ||
@@ -173,14 +177,14 @@ if [ "$display" != none ]; then             # a window: that X display alone
            --setenv XAUTHORITY /xauthority)
 fi
 # TMPDIR: where QEMU puts what a guest without STATE writes, as nameless files
-cage+=(--setenv HOME /tmp --setenv PATH /usr/bin:/bin --setenv TMPDIR "$LOGS")
+cage+=(--setenv HOME /tmp --setenv PATH /usr/bin:/bin --setenv TMPDIR "$LOGS/cage")
 for v in LANG TZ LD_LIBRARY_PATH VK_ICD_FILENAMES VK_DRIVER_FILES \
          SDL_VIDEODRIVER SDL_RENDER_DRIVER SYNC3_SGX_CACHE SYNC3_SGX_CAPTURE \
          SYNC3_SGX_CAPTURE_MAX SYNC3_SGX_CAPTURE_SKIP ASAN_OPTIONS \
          UBSAN_OPTIONS; do
     [ -z "${!v:-}" ] || cage+=(--setenv "$v" "${!v}")
 done
-cage+=(-- "$QEMU" "${args[@]}" "$@")
+cage+=(--remount-ro / -- "$QEMU" "${args[@]}" "$@")
 at=1                                        # where bwrap's options begin
 
 # A limit for the memory of all of it together, where systemd can set one.

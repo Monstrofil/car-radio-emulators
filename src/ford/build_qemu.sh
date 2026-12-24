@@ -57,7 +57,8 @@ fi
 # Like the cage of run.sh: no network, no capabilities, nothing of the caller's
 # environment, and no way to the host's kernel settings, not even for root.
 sandbox() {
-    nice "$root/usr/bin/bwrap" \
+    # bwrap stays as process 1 and shows its own environment there: none
+    nice env -i "$root/usr/bin/bwrap" \
         --unshare-all --unshare-user --disable-userns \
         --die-with-parent --new-session --cap-drop ALL \
         --uid 1000 --gid 1000 --clearenv \
