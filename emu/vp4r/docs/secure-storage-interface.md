@@ -213,30 +213,26 @@ services; public id "VP4R"; MPK hash of zeros (key type "unknown"); SWKEK false.
 
 ## The navigation watchdog
 
-`nv_navigation` still aborts in every launch, from `OnNavRecoveryTimerExpiry`, the
-120 s watchdog of the navigation core. **Secure storage is not the cause**: it is
-finished ("Success to Load Secure Storage DATA", or "Failed ..." without an archive)
-and "NaviCore connected successfully" is logged before the core starts, and the
-stall is the same in both cases.
+Until the GPU stand-in could answer the HMI's third render (docs/graphics.md, "Where
+the HMI stopped"), `nv_navigation` aborted in every launch, from
+`OnNavRecoveryTimerExpiry`, the 120 s watchdog of the navigation core. **Secure
+storage was not the cause**: it was finished before the core started, and the stall
+was the same with and without an archive. The core reached its phase 5, "Startup",
+and logged nothing more; its thread `main` was partly waiting for a reply of
+`screen`.
 
-Measured:
+With the HMI fix merged this is gone (2026-12-24, one boot of 727 s with the page
+open from 76 s to 585 s): "OnNaviCoreReady ... StopNavRecovery: StartupWait Timer
+Successful." at 00:01:20 guest time, no abort and no relaunch. That the missing
+answers of the GPU were the cause is inferred from this; no single change was
+tested alone.
 
-- The core goes through its phases up to 5, "Startup", and then logs nothing until
-  the watchdog fires. It reached "Startup" 24 to 93 s after the timer started.
-- During the stall its thread `main` is not stuck in one call: in six samples over
-  a minute it was ready four times and waiting for a reply of `screen` twice, as
-  was `touch_screen`. The process used about 11 s of processor time in 2 minutes.
-- After three relaunches (guest log 00:02:52, 00:05:44, 00:08:36) the system manager
-  says "No relaunches remain. System will reset." (00:11:27), then "OnModuleExited()
-  failed with status: 41/'ContainerEmpty'". The virtual RH850 got no reset request
-  in the 2.5 minutes until the VM was stopped, and nothing was reset.
-
-Guess: the core waits for something from `screen` or the GPU stand-in, like the
-HMI. Why the reset does not follow is not recovered.
+After three relaunches the system manager said "No relaunches remain. System will
+reset.", then "OnModuleExited() failed with status: 41/'ContainerEmpty'", and no
+reset request reached the virtual RH850. Why is not recovered.
 
 ## Open
 
-- What the navigation core waits for (above).
 - The callers of the public id, MPK hash and SWKEK services were not seen in any
   boot, so these answers are untested; so is a run without `secure-key`.
 - `BtStack` after its first save, and `nv_navigation` after a clean shutdown, when

@@ -54,7 +54,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - `startup_4s_my18.sh` through `*** Launch System Manager ***`, then PAS services;
 - both USB 3 (xHCI) controllers with the stock `io-usb-otg`, and with `--net`
   a USB Ethernet adapter, see Network below;
-- a virtual RH850 (below): the clock is set from the host (UTC), the door status
+- a virtual RH850 (below): it keeps the clock (the host's local time), the door status
   is answered, `ss_power` gets its startup confirmation, power request, ignition,
   voltage and heartbeats, and answers the heartbeats;
 - Bluetooth: a virtual controller and phone, see below;
@@ -78,13 +78,12 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   `nw_phone_book` never do and log an error on every boot; that is how the
   firmware is written. See
   [docs/secure-storage.md](docs/secure-storage.md).
-- **Navigation does not start.** Its core stalls and its own 120 s watchdog aborts
-  it, four times; then the system manager logs "System will reset", but in a
-  14-minute boot no request reached the RH850. Not caused by secure storage. See
-  [the findings](docs/secure-storage-interface.md#the-navigation-watchdog).
-- **QEMU itself aborts in some cold boots** (2 of 11 so far), after about 20 s, with
-  an assertion in its own page table walk (`S1_ptw_translate`, `target/arm/ptw.c`).
-  The same disk boots the next time; the cause is not known.
+- **The navigation map stays black.** The navigation starts and draws, but with
+  shader programs that the GPU stand-in does not know, see
+  [the list](docs/graphics.md#programs-the-navigation-needs).
+- **An "App Update Failed" window appears** some minutes into the boot and can come
+  back; Cancel closes it. The app manager reports an internal error for two of
+  the apps it installs on every start; not looked into.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -110,18 +109,17 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; three images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | navigation map, camera and video layers not seen; `--sdl` not tried on an X display |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
-| Navigation | gets past secure storage; the HMI shows its loading page | its core stalls after the phase "Startup" and its 120 s watchdog aborts it; cause unknown |
+| Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open | the map: its shader programs. No GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Others | - | Wi-Fi, tuner, audio DSP (`ipc` crashes), NOR flash, flashloader mode, other dumps |
 
 Suggested order:
 
-1. Find out what the navigation core waits for.
+1. Run shader programs instead of recognising them, for the navigation map.
 2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
-3. Shader programs beyond the recognised ones, for the navigation map.
 
 How secure storage works: `docs/secure-storage.md`.
 
@@ -138,7 +136,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
@@ -155,7 +153,8 @@ IPL prefers, and it does not check the boot IFS signature.
 `--vnc` serves the display on `127.0.0.1` only (port 5900, or
 `VP4R_VM_VNC_PORT`). `--sdl` opens a window on the X display of the caller; it
 needs a QEMU that was configured with the SDL 2 development files installed
-(`libsdl2-dev`), which `build` does not fetch. It was run with SDL's dummy driver only,
+(`libsdl2-dev`), which `build` does not fetch; without them `--sdl` says so and
+stops. It was run with SDL's dummy driver only,
 so the window and the mouse in it are untested. `VP4R_SGX_CAPTURE=1` records every GPU command with the GPU's
 memory in the log folder; those files hold firmware content.
 
@@ -210,14 +209,13 @@ In the guest, `ax0` belongs to the second stack: `SOCK=/alt ifconfig ax0`.
 
 **Limits.**
 
-- `usblauncher_otg` crashes (SIGSEGV in `pp-dvd.so`) in about half of the boots
-  with the xHCI controllers, with and without `--net`; the stock USB hotplug rules
-  do not run then. The vp4r layer does not depend on it. The cause is not known.
-- **The whole guest sometimes hangs** after about a minute: both CPUs loop at
-  `0xfc409984` with interrupts off, console and RH850 traffic stop. Seen in
-  1 of 8 `test --net` runs on an idle host (more often on a loaded one); the cause
-  is not known, nor whether it needs the USB controllers (no hang in 12 runs of
-  110 s without them and 8 with them, too few to tell).
+- **The whole guest sometimes hung** after about a minute, in 1 of 8 `test --net` runs
+  on an idle host and more often on a loaded one; not seen again in the 24 boots of
+  2026-12-24 (17 with `--net`), but the cause is not known. Both CPUs stand at
+  `0xfc409984`: that is the instruction after `wfi` in the kernel's idle routine, so
+  they are idle and wait for an interrupt that does not come. When it happens, look
+  at the timer at 0x48032000 and the GIC with a debugger attached to QEMU; reading
+  GIC registers with the monitor's `xp` crashes QEMU.
 
 Measured on an idle host, 2026-12-23: `run --net` answered SSH in 12 of 12 boots,
 20 to 33 s after the start.
@@ -405,6 +403,23 @@ new request. `grep UNKNOWN rh850.log` shows what is still unanswered. The messag
 layouts come from the firmware's own parsers (addresses are in the comments);
 fields marked "not recovered" are guesses or zero.
 
+### Clock
+
+`UpdateRTC` sets the time in early boot, but `startup_4s_my18.sh` then writes a
+fake date (2015-07-23 23:59). The real one comes later from the RH850 to `vs_can`,
+in message 0x350, which sets the system clock (UTC) and what the HMI shows. The
+HMI does not count by itself: without the message it stands at 20:35, with a single
+one at that minute. The virtual RH850 sends it when `vs_can` reports ready and at
+every new minute; how often the real one does is not known.
+
+The other way, message 0x310, was read while operating Settings > Clock: kind 0
+sets the time, 2 the format (0 = 12, 1 = 24 hours), 3 the mode (0 = sync with GPS,
+1 = by hand), 5 the time zone from the navigation when sync is switched on. Kind 1
+(date) and 4 (GPS time, all zeros without a fix) come from the disassembly. The
+virtual RH850 starts with "by hand", because the VM has no GPS and the navigation
+would set the time zone of its default position. What the user sets lasts until the
+VM ends.
+
 ### CAN
 
 `--rh850=--can=FILE` follows a candump-style file, which `can-emu` writes without
@@ -423,6 +438,29 @@ door answer of early boot. `vs_can` takes its signals in IPC message 0x97 (signa
 number, length, value); `--rh850=--signal=3=01000000` sends number 3
 (`USMetricSts`, 1 = metric) every 10 s. The CAN frames behind the signal numbers
 are not mapped, so no CAN frame reaches `vs_can` yet.
+
+## Faults found in QEMU
+
+Both looked like faults of the guest and came and went from boot to boot.
+
+- **The TLB of the other CPU was flushed from the wrong thread** (`patches/0005`).
+  The DMM is a QEMU IOMMU; when the guest refills it, QEMU flushes the TLBs of all
+  CPUs, and did it directly. The running CPU lost an entry between filling and using
+  it. Seen as an abort about 20 s into the boot, `S1_ptw_translate: Assertion
+  'fi->type != ARMFault_None'`, in 2 of 10 cold boots. No page table of the guest is
+  involved. Upstream master of 2026-12-23 still has it.
+- **Code of an unmapped library kept running** (`patches/0006`, a backport of
+  upstream c885271538b4). When a large page is invalidated QEMU flushes the whole TLB,
+  but cleared its jump cache for one of its own pages only. This machine did not
+  declare its page size, so QEMU worked with 1 KiB pages and every guest page counted as
+  large. `usblauncher_otg` loads one plug-in after another at the same address; the
+  CPU ran a block of `pp-audiocd.so` inside `pp-dvd.so`, and the process crashed in
+  about half of the boots (SIGSEGV, `ip=78011a6e`, `ref=4809b11c`: exactly what the
+  old instruction computes from the new library's data). `minimum_page_bits` is
+  now set as well.
+
+After both: no abort and no crash of `usblauncher_otg` in 24 cold boots (2026-12-24:
+7 plain, 10 with `--net`, 7 with `--net` and QEMU held to two host cores).
 
 ## Adding a device
 
