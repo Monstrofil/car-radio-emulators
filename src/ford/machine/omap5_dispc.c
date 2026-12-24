@@ -19,6 +19,8 @@
 #include "migration/vmstate.h"
 
 #define DISPC_SIZE            0x1000
+#define DISPC_SYSCONFIG       0x010
+#define SYSCONFIG_SOFTRESET   (1u << 1)
 #define DISPC_SYSSTATUS       0x014
 #define DISPC_IRQSTATUS       0x018
 #define DISPC_IRQENABLE       0x01c
@@ -49,6 +51,11 @@
 #define FRAME_NS              (NANOSECONDS_PER_SECOND / 60)
 #define MAX_WIDTH             2048
 #define MAX_HEIGHT            2048
+/*
+ * Bytes from one pixel to the next: more is not drawn. The controller can do
+ * more, but to fetch each pixel alone stops the emulator for too long.
+ */
+#define MAX_PIXEL_STEP        64
 
 /* Output managers in the order the console prefers them */
 static const struct {
@@ -156,6 +163,18 @@ static void dispc_vsync(void *opaque)
     }
 }
 
+static void dispc_reset(DeviceState *dev)
+{
+    Omap5DispcState *s = OMAP5_DISPC(dev);
+
+    timer_del(s->vsync);
+    memset(s->regs, 0, sizeof(s->regs));
+    REG(s, DISPC_SYSSTATUS) = 1;        /* reset done */
+    REG(s, DISPC_GLOBAL_ALPHA) = 0xffffffff;
+    dispc_update_irq(s);
+    qemu_set_irq(s->pclk, 0);
+}
+
 static uint64_t dispc_read(void *opaque, hwaddr offset, unsigned size)
 {
     Omap5DispcState *s = opaque;
@@ -175,6 +194,12 @@ static void dispc_write(void *opaque, hwaddr offset, uint64_t value,
         dispc_update_irq(s);
         return;
     case DISPC_SYSSTATUS:
+        return;
+    case DISPC_SYSCONFIG:
+        if (value & SYSCONFIG_SOFTRESET) {
+            dispc_reset(DEVICE(s));
+        }
+        REG(s, offset) = value & ~SYSCONFIG_SOFTRESET;
         return;
     }
     REG(s, offset) = value;
@@ -204,8 +229,7 @@ static const MemoryRegionOps dispc_ops = {
     .read = dispc_read,
     .write = dispc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 static unsigned format_bytes(enum pixel_format f)
@@ -318,7 +342,8 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
     uint32_t pos, out, in;
     unsigned x0, y0, w, h, src_w, src_h, bpp, global;
     int64_t pixel_step, line_step;
-    g_autofree uint8_t *line = NULL, *chroma = NULL;
+    size_t span;
+    g_autofree uint8_t *line = NULL, *chroma = NULL, *apart = NULL;
 
     if (!(attr & ATTR_ENABLE) ||
         ((attr >> (n ? 16 : 8)) & 1) != managers[m].chout ||
@@ -340,28 +365,40 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
         return;
     }
     bpp = format_bytes(f);
-    pixel_step = bpp + (int32_t)REG(s, pipes[n].pixel_inc) - 1;
+    /* both increments are signed: a mirrored picture is read backwards */
+    pixel_step = (int64_t)bpp + (int16_t)REG(s, pipes[n].pixel_inc) - 1;
     line_step = src_w * pixel_step + (int32_t)REG(s, pipes[n].row_inc) - 1;
+    if (ABS(pixel_step) > MAX_PIXEL_STEP) {
+        qemu_log_mask(LOG_UNIMP, "dispc: pipe %d is not drawn, %" PRId64
+                      " bytes between pixels\n", n, pixel_step);
+        return;
+    }
     line = g_malloc0(MAX_WIDTH * 4);
     chroma = g_malloc0(MAX_WIDTH * 2);
+    span = (src_w - 1) * ABS(pixel_step) + bpp;
+    if (pixel_step != bpp) {
+        apart = g_malloc0(span);
+    }
 
     for (unsigned y = 0; y < h && y0 + y < height; y++) {
         unsigned sy = y * src_h / h;
-        hwaddr addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
+        uint32_t addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
 
         if (pixel_step == bpp) {
             address_space_read(&address_space_memory, addr,
                                MEMTXATTRS_UNSPECIFIED, line, src_w * bpp);
         } else {
+            size_t first = pixel_step < 0 ? span - bpp : 0;
+
+            address_space_read(&address_space_memory, (uint32_t)(addr - first),
+                               MEMTXATTRS_UNSPECIFIED, apart, span);
             for (unsigned x = 0; x < src_w; x++) {
-                address_space_read(&address_space_memory,
-                                   addr + x * pixel_step,
-                                   MEMTXATTRS_UNSPECIFIED, line + x * bpp, bpp);
+                memcpy(line + x * bpp, apart + first + x * pixel_step, bpp);
             }
         }
         if (f == FMT_NV12) {
-            address_space_read(&address_space_memory,
-                               REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step,
+            addr = REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step;
+            address_space_read(&address_space_memory, addr,
                                MEMTXATTRS_UNSPECIFIED, chroma, src_w);
         }
         for (unsigned x = 0; x < w && x0 + x < width; x++) {
@@ -444,17 +481,6 @@ static const VMStateDescription dispc_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void dispc_reset(DeviceState *dev)
-{
-    Omap5DispcState *s = OMAP5_DISPC(dev);
-
-    timer_del(s->vsync);
-    memset(s->regs, 0, sizeof(s->regs));
-    REG(s, DISPC_SYSSTATUS) = 1;        /* reset done */
-    REG(s, DISPC_GLOBAL_ALPHA) = 0xffffffff;
-    qemu_set_irq(s->pclk, 0);
-}
 
 static void dispc_realize(DeviceState *dev, Error **errp)
 {

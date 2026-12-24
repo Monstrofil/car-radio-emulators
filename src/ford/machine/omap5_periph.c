@@ -54,11 +54,17 @@ static bool uart_tcr_tlr(Omap5UartState *s)
     return (s->efr & 0x10) && (s->mcr & 0x40);
 }
 
+static void uart_reset(DeviceState *dev);
+
+/* The registers are bytes, each in a word of its own. */
 static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
 {
     Omap5UartState *s = opaque;
     uint32_t ret = 0;
 
+    if (offset & 3) {
+        return 0;
+    }
     switch (offset) {
     case 0x00:
         if (s->lcr & 0x80) {
@@ -117,6 +123,9 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
     Omap5UartState *s = opaque;
     uint8_t ch = value;
 
+    if (offset & 3) {
+        return;
+    }
     switch (offset) {
     case 0x00:
         if (s->lcr & 0x80) {
@@ -141,6 +150,7 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
             s->efr = ch;
         } else if (ch & 0x02) {
             fifo8_reset(&s->rx);
+            qemu_chr_fe_accept_input(&s->chr);
         }
         break;
     case 0x0c:
@@ -164,6 +174,9 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     case 0x54:                                  /* SYSC: soft reset */
+        if (value & 2) {
+            uart_reset(DEVICE(s));
+        }
         s->regs[0x54 / 4] = value & ~2;
         break;
     default:
@@ -223,6 +236,8 @@ static void uart_reset(DeviceState *dev)
     s->ier = s->lcr = s->mcr = s->efr = s->spr = s->tcr = s->tlr = 0;
     s->dll = s->dlh = 0;
     memset(s->regs, 0, sizeof(s->regs));
+    uart_update(s);
+    qemu_chr_fe_accept_input(&s->chr);
 }
 
 static void uart_realize(DeviceState *dev, Error **errp)
@@ -346,32 +361,41 @@ static uint32_t gpio_register(Omap5GpioState *s, hwaddr offset)
 
 static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
-    return extract32(gpio_register(opaque, offset & ~3), (offset & 3) * 8,
-                     size * 8);
+    return omap5_part(gpio_register(opaque, offset & ~3), offset, size);
+}
+
+static void gpio_reset(DeviceState *dev)
+{
+    Omap5GpioState *s = OMAP5_GPIO(dev);
+
+    s->oe = 0xffffffff;
+    s->out = 0;
+    memset(s->status, 0, sizeof(s->status));
+    memset(s->enable, 0, sizeof(s->enable));
+    memset(s->regs, 0, sizeof(s->regs));
+    gpio_drive(s);
+    gpio_update(s);
 }
 
 static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
     Omap5GpioState *s = opaque;
+    hwaddr reg = offset & ~3;
+    /* AudioDriver writes byte by byte; the other bytes stay as they are */
+    uint32_t old = reg == 0x134 ? s->oe : reg == 0x13c ? s->out :
+                   (reg >= 0x24 && reg <= 0x40) || reg == 0x190 ||
+                   reg == 0x194 ? 0 : s->regs[reg / 4];
 
-    if (size < 4) {
-        /* AudioDriver writes byte by byte; the other bytes stay as they are */
-        unsigned shift = (offset & 3) * 8;
-        uint32_t mask = MAKE_64BIT_MASK(shift, size * 8);
-
-        offset &= ~3;
-        value = (value << shift) & mask;
-        if (offset == 0x134) {
-            value |= s->oe & ~mask;
-        } else if (offset == 0x13c) {
-            value |= s->out & ~mask;
-        } else if (!(offset >= 0x24 && offset <= 0x40) && offset != 0x190 &&
-                   offset != 0x194) {
-            value |= s->regs[offset / 4] & ~mask;
-        }
-    }
+    value = omap5_merge(old, offset, value, size);
+    offset = reg;
     switch (offset) {
+    case 0x010:                                 /* SYSCONFIG: soft reset */
+        if (value & 2) {
+            gpio_reset(DEVICE(s));
+        }
+        s->regs[0x010 / 4] = value & ~2;
+        return;
     case 0x024: case 0x028:
         s->status[(offset - 0x24) / 4] |= value;
         break;
@@ -428,17 +452,6 @@ static const VMStateDescription gpio_vmstate = {
     }
 };
 
-static void gpio_reset(DeviceState *dev)
-{
-    Omap5GpioState *s = OMAP5_GPIO(dev);
-
-    s->oe = 0xffffffff;
-    s->out = 0;
-    memset(s->status, 0, sizeof(s->status));
-    memset(s->enable, 0, sizeof(s->enable));
-    memset(s->regs, 0, sizeof(s->regs));
-}
-
 static void gpio_init(Object *obj)
 {
     Omap5GpioState *s = OMAP5_GPIO(obj);
@@ -488,6 +501,7 @@ struct Omap5I2cState {
     I2CBus *bus;
     qemu_irq irq;
     uint32_t stat, enable, con, sa, cnt, buf, left;
+    uint32_t called;        /* address of the transfer that is active */
     bool active;
     bool nacked;            /* bus held after a NACK until the stop bit */
     uint8_t fifo[64];       /* transmit bytes written before the start */
@@ -532,6 +546,12 @@ static void i2c_start(Omap5I2cState *s)
 {
     s->con &= ~I2C_CON_STT;
     s->left = s->cnt;
+    if (s->active && s->called != s->sa) {
+        /* a repeated start: QEMU's bus would go on with the same device */
+        i2c_end_transfer(s->bus);
+        s->active = false;
+    }
+    s->called = s->sa;
     if (i2c_start_transfer(s->bus, s->sa & 0x7f, !(s->con & I2C_CON_TRX))) {
         s->stat |= I2C_ST_NACK;
         if (s->active) {
@@ -560,9 +580,8 @@ static void i2c_start(Omap5I2cState *s)
     i2c_step(s);
 }
 
-static uint64_t i2c_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t i2c_register(Omap5I2cState *s, hwaddr offset)
 {
-    Omap5I2cState *s = opaque;
     uint32_t ret;
 
     switch (offset) {
@@ -605,13 +624,64 @@ static uint64_t i2c_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t i2c_read(void *opaque, hwaddr offset, unsigned size)
+{
+    if ((offset & ~3) == 0x9c && (offset & 3)) {
+        return 0;                               /* the data are bytes */
+    }
+    return omap5_part(i2c_register(opaque, offset & ~3), offset, size);
+}
+
+static void i2c_reset(DeviceState *dev)
+{
+    Omap5I2cState *s = OMAP5_I2C(dev);
+
+    if (s->active) {
+        i2c_end_transfer(s->bus);
+    }
+    s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
+    s->filled = s->called = 0;
+    s->active = s->nacked = false;
+    memset(s->regs, 0, sizeof(s->regs));
+    i2c_update(s);
+}
+
+/* What the bytes of a register that a write does not touch are, or 0 */
+static uint32_t i2c_kept(Omap5I2cState *s, hwaddr offset)
+{
+    switch (offset) {
+    case 0x28: case 0x2c: case 0x30: case 0x88: case 0x9c:
+        return 0;                               /* ones do something */
+    case 0x84:
+        return s->enable;
+    case 0x94:
+        return s->buf;
+    case 0x98:
+        return s->cnt;
+    case 0xa4:
+        return s->con;
+    case 0xac:
+        return s->sa;
+    default:
+        return s->regs[(offset & 0xff) / 4];
+    }
+}
+
 static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
                       unsigned size)
 {
     Omap5I2cState *s = opaque;
 
+    if ((offset & ~3) == 0x9c && (offset & 3)) {
+        return;
+    }
+    value = omap5_merge(i2c_kept(s, offset & ~3), offset, value, size);
+    offset &= ~3;
     switch (offset) {
     case 0x10:                                  /* SYSC: soft reset */
+        if (value & 2) {
+            i2c_reset(DEVICE(s));
+        }
         s->regs[0x10 / 4] = value & ~2;
         break;
     case 0x28: case 0x88:
@@ -697,6 +767,7 @@ static const VMStateDescription i2c_vmstate = {
         VMSTATE_UINT32(cnt, Omap5I2cState),
         VMSTATE_UINT32(buf, Omap5I2cState),
         VMSTATE_UINT32(left, Omap5I2cState),
+        VMSTATE_UINT32(called, Omap5I2cState),
         VMSTATE_BOOL(active, Omap5I2cState),
         VMSTATE_BOOL(nacked, Omap5I2cState),
         VMSTATE_UINT8_ARRAY(fifo, Omap5I2cState, 64),
@@ -705,16 +776,6 @@ static const VMStateDescription i2c_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void i2c_reset(DeviceState *dev)
-{
-    Omap5I2cState *s = OMAP5_I2C(dev);
-
-    s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
-    s->filled = 0;
-    s->active = s->nacked = false;
-    memset(s->regs, 0, sizeof(s->regs));
-}
 
 static void i2c_init(Object *obj)
 {
@@ -766,12 +827,17 @@ static uint32_t timer_count(Omap5TimerState *s)
                                timer_rate(s), NANOSECONDS_PER_SECOND);
 }
 
+/* A period that is too short for the emulator: the overflows are counted. */
 static void timer_schedule(Omap5TimerState *s)
 {
     if (s->tclr & 1) {
-        timer_mod(s->overflow, s->epoch +
-                  muldiv64(0x100000000ull - s->count, NANOSECONDS_PER_SECOND,
-                           timer_rate(s)) + 1);
+        int64_t next = s->epoch +
+                       muldiv64(0x100000000ull - s->count,
+                                NANOSECONDS_PER_SECOND, timer_rate(s)) + 1;
+
+        timer_mod(s->overflow,
+                  MAX(next, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            (s->tclr & 2 ? OMAP5_TIMER_MIN_NS : 0)));
     } else {
         timer_del(s->overflow);
     }
@@ -820,10 +886,8 @@ static void timer_overflow(void *opaque)
     timer_update(s);
 }
 
-static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t timer_register(Omap5TimerState *s, hwaddr offset)
 {
-    Omap5TimerState *s = opaque;
-
     switch (offset) {
     case 0x00:
         return 0x40000100;
@@ -846,15 +910,38 @@ static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return omap5_part(timer_register(opaque, offset & ~3), offset, size);
+}
+
+static void timer_reset(DeviceState *dev)
+{
+    Omap5TimerState *s = OMAP5_TIMER(dev);
+
+    timer_del(s->overflow);
+    s->tclr = s->tldr = s->count = s->status = s->enable = s->owed = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+    timer_update(s);
+}
+
 static void timer_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size)
 {
     Omap5TimerState *s = opaque;
-    uint32_t now;
+    uint32_t now, kept;
 
+    /* the registers from 0x24 to 0x30 and 0x44 do something with ones */
+    kept = (offset & ~3) >= 0x24 && (offset & ~3) <= 0x30 ? 0
+           : timer_register(s, offset & ~3);
+    value = omap5_merge(kept, offset, value, size);
+    offset &= ~3;
     switch (offset) {
-    case 0x10:
-        s->regs[0x10 / 4] = value & ~1;         /* TIOCP_CFG soft reset */
+    case 0x10:                                  /* TIOCP_CFG: soft reset */
+        if (value & 1) {
+            timer_reset(DEVICE(s));
+        }
+        s->regs[0x10 / 4] = value & ~1;
         break;
     case 0x24:
         s->status |= value;
@@ -897,7 +984,7 @@ static const MemoryRegionOps timer_ops = {
     .read = timer_read,
     .write = timer_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static const VMStateDescription timer_vmstate = {
@@ -917,15 +1004,6 @@ static const VMStateDescription timer_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void timer_reset(DeviceState *dev)
-{
-    Omap5TimerState *s = OMAP5_TIMER(dev);
-
-    timer_del(s->overflow);
-    s->tclr = s->tldr = s->count = s->status = s->enable = s->owed = 0;
-    memset(s->regs, 0, sizeof(s->regs));
-}
 
 static void timer_init_instance(Object *obj)
 {

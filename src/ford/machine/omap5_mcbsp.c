@@ -18,6 +18,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -29,6 +30,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap5McbspState, OMAP5_MCBSP)
 #define FIFO_WORDS 128
 #define TICK_WORDS 64                   /* moved for each timer tick */
 #define LATE_LIMIT (100 * SCALE_MS)     /* sound time that is made up for */
+/* What one port may put on the disk while the machine runs */
+#define WAV_FILES  100
+#define WAV_BYTES  (2 * GiB)            /* three hours of 48 kHz stereo */
 
 enum {
     R_DRR = 0x00, R_DXR = 0x08, R_SPCR2 = 0x10, R_SPCR1 = 0x14, R_RCR2 = 0x18,
@@ -88,8 +92,9 @@ struct Omap5McbspState {
     uint32_t rate;                      /* frames per second; 0: no clock */
 
     FILE *wav;
-    uint32_t wav_rate, wav_channels, wav_bits, wav_number;
-    uint64_t wav_bytes, sent;           /* sent: frames since power on */
+    uint32_t wav_rate, wav_channels, wav_bits, wav_number, wav_files;
+    uint64_t wav_bytes, wav_total;      /* of this file, of all files */
+    uint64_t sent;                      /* frames since power on */
     Notifier exit;
 };
 
@@ -157,12 +162,13 @@ static void wav_close(Omap5McbspState *s)
     }
 }
 
-/* A file for each format that the port is set to. */
+/*
+ * A file for each format that the port is set to. It gets the first number that
+ * is free: captures of an earlier run stay.
+ */
 static void wav_open(Omap5McbspState *s, uint32_t channels, uint32_t bits)
 {
-    g_autofree char *path = NULL;
-
-    if (!s->capture || !*s->capture) {
+    if (!s->capture || !*s->capture || s->wav_total >= WAV_BYTES) {
         return;
     }
     if (s->wav && s->wav_rate == s->rate && s->wav_channels == channels &&
@@ -170,13 +176,24 @@ static void wav_open(Omap5McbspState *s, uint32_t channels, uint32_t bits)
         return;
     }
     wav_close(s);
-    path = g_strdup_printf("%s-%s-%u.wav", s->capture, s->name,
-                           s->wav_number++);
-    s->wav = fopen(path, "wb");
-    if (!s->wav) {
-        warn_report("%s: cannot create %s", s->name, path);
+    if (s->wav_files == WAV_FILES) {
+        warn_report("%s: %d capture files, there will be no more", s->name,
+                    WAV_FILES);
+        s->wav_total = WAV_BYTES;
         return;
     }
+    while (!s->wav) {
+        g_autofree char *path = g_strdup_printf("%s-%s-%u.wav", s->capture,
+                                                s->name, s->wav_number++);
+
+        s->wav = fopen(path, "wbx");
+        if (!s->wav && errno != EEXIST) {
+            warn_report("%s: cannot create %s: %s", s->name, path,
+                        strerror(errno));
+            return;
+        }
+    }
+    s->wav_files++;
     s->wav_rate = s->rate;
     s->wav_channels = channels;
     s->wav_bits = bits;
@@ -191,7 +208,15 @@ static void wav_word(Omap5McbspState *s, uint32_t word)
 
     if (s->wav) {
         stl_le_p(buf, word);
-        s->wav_bytes += fwrite(buf, 1, bytes, s->wav);
+        s->wav_bytes += bytes;
+        s->wav_total += bytes;
+        if (fwrite(buf, 1, bytes, s->wav) != bytes ||
+            s->wav_total >= WAV_BYTES) {
+            warn_report("%s: the disk or the limit of the sound capture is "
+                        "full, it ends", s->name);
+            s->wav_total = WAV_BYTES;
+            wav_close(s);
+        }
     }
 }
 
@@ -355,8 +380,9 @@ static void mcbsp_tick(void *opaque)
         }
     }
     mcbsp_lines(s);
-    timer_mod(s->timer, now + muldiv64(step, NANOSECONDS_PER_SECOND, s->rate) /
-                        (behind ? 4 : 1));
+    timer_mod(s->timer,
+              now + MAX(muldiv64(step, NANOSECONDS_PER_SECOND, s->rate) /
+                        (behind ? 4 : 1), OMAP5_TIMER_MIN_NS));
 }
 
 static void mcbsp_side(Omap5McbspState *s, McbspSide *side, bool out_of_reset,
@@ -409,7 +435,8 @@ static void mcbsp_update(Omap5McbspState *s)
     if (s->tx.running || s->rx.running) {
         if (!timer_pending(s->timer)) {
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                                NANOSECONDS_PER_SECOND / rate);
+                                MAX(NANOSECONDS_PER_SECOND / rate,
+                                    OMAP5_TIMER_MIN_NS));
         }
     } else {
         timer_del(s->timer);
@@ -419,12 +446,32 @@ static void mcbsp_update(Omap5McbspState *s)
     }
 }
 
-static uint64_t mcbsp_read(void *opaque, hwaddr offset, unsigned size)
+static void mcbsp_reset(DeviceState *dev)
 {
-    Omap5McbspState *s = opaque;
+    Omap5McbspState *s = OMAP5_MCBSP(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    /* OMAP TRM: DMA on, output delay 1; receiver on full cycle */
+    REG(s, R_XCCR) = 0x1008;
+    REG(s, R_RCCR) = 0x0808;
+    memset(&s->tx, 0, sizeof(s->tx));
+    memset(&s->rx, 0, sizeof(s->rx));
+    s->rate = 0;
+    timer_del(s->timer);
+    if (s->wav) {
+        wav_header(s);
+    }
+    mcbsp_lines(s);
+    if (s->slave) {
+        mcbsp_update(s->slave);
+    }
+}
+
+static uint32_t mcbsp_register(Omap5McbspState *s, hwaddr offset)
+{
     uint32_t value;
 
-    switch (offset & ~3) {
+    switch (offset) {
     case R_DRR:
         value = s->rx.fifo.count ? fifo_pop(&s->rx.fifo) : 0;
         mcbsp_lines(s);
@@ -445,8 +492,17 @@ static uint64_t mcbsp_read(void *opaque, hwaddr offset, unsigned size)
     case R_RBUFFSTAT:
         return s->rx.fifo.count;
     default:
-        return offset & 3 ? 0 : REG(s, offset);
+        return REG(s, offset);
     }
+}
+
+/* A part of the data register stands for a whole word of the FIFO. */
+static uint64_t mcbsp_read(void *opaque, hwaddr offset, unsigned size)
+{
+    if ((offset & 3) && offset < R_SPCR2) {
+        return 0;
+    }
+    return omap5_part(mcbsp_register(opaque, offset & ~3), offset, size);
 }
 
 static void mcbsp_write(void *opaque, hwaddr offset, uint64_t value,
@@ -454,7 +510,13 @@ static void mcbsp_write(void *opaque, hwaddr offset, uint64_t value,
 {
     Omap5McbspState *s = opaque;
 
-    switch (offset & ~3) {
+    if ((offset & 3) && offset < R_SPCR2) {
+        return;
+    }
+    value = omap5_merge((offset & ~3) == R_IRQST ? 0 : REG(s, offset & ~3),
+                        offset, value, size);
+    offset &= ~3;
+    switch (offset) {
     case R_DRR:
         return;
     case R_DXR:
@@ -473,12 +535,12 @@ static void mcbsp_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     case R_SYSCON:
         if (value & 2) {
-            device_cold_reset(DEVICE(s));
+            mcbsp_reset(DEVICE(s));
         }
         REG(s, R_SYSCON) = value & ~2;
         return;
     default:
-        REG(s, offset & ~3) = value;
+        REG(s, offset) = value;
         mcbsp_update(s);
         return;
     }
@@ -541,20 +603,6 @@ static const VMStateDescription mcbsp_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void mcbsp_reset(DeviceState *dev)
-{
-    Omap5McbspState *s = OMAP5_MCBSP(dev);
-
-    memset(s->regs, 0, sizeof(s->regs));
-    /* OMAP TRM: DMA on, output delay 1; receiver on full cycle */
-    REG(s, R_XCCR) = 0x1008;
-    REG(s, R_RCCR) = 0x0808;
-    memset(&s->tx, 0, sizeof(s->tx));
-    memset(&s->rx, 0, sizeof(s->rx));
-    s->rate = 0;
-    timer_del(s->timer);
-}
 
 static void mcbsp_realize(DeviceState *dev, Error **errp)
 {
