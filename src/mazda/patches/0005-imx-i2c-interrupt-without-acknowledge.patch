@@ -1,0 +1,24 @@
+i.MX I2C: raise the interrupt also when a byte is not acknowledged
+
+The controller sets IIF at the ninth clock of every byte, with or without an
+acknowledge (i.MX6 reference manual, I2Cx_I2SR). Without it, every access to
+an absent chip runs into the 100 ms time-out of the Linux driver.
+
+--- a/hw/i2c/imx_i2c.c
++++ b/hw/i2c/imx_i2c.c
+@@ -233,6 +233,7 @@
+                                        extract32(s->i2dr_write, 0, 1))) {
+                     /* if non zero is returned, the address is not valid */
+                     s->i2sr |= I2SR_RXAK;
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->address = s->i2dr_write;
+                     s->i2sr &= ~I2SR_RXAK;
+@@ -244,6 +245,7 @@
+                     s->i2sr |= I2SR_RXAK;
+                     s->address = ADDR_RESET;
+                     i2c_end_transfer(s->bus);
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->i2sr &= ~I2SR_RXAK;
+                     imx_i2c_raise_interrupt(s);

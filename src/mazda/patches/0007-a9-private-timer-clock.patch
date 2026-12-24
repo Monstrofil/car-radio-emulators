@@ -1,0 +1,250 @@
+arm_mptimer, imx6_ccm: private timers run at half of the CPU clock
+
+QEMU runs the timers of each Cortex-A9 at a fixed 100 MHz. On the i.MX6 they
+run at half of the CPU clock, which the guest sets up in the clock controller.
+The stock kernel computes its timer values from those registers, so every
+interval came out about four times too long.
+
+--- a/hw/arm/fsl-imx6.c
++++ b/hw/arm/fsl-imx6.c
+@@ -26,6 +26,7 @@
+ #include "hw/usb/imx-usb-phy.h"
+ #include "hw/boards.h"
+ #include "hw/qdev-properties.h"
++#include "hw/qdev-clock.h"
+ #include "system/system.h"
+ #include "chardev/char.h"
+ #include "qemu/error-report.h"
+@@ -146,6 +147,10 @@
+     }
+ 
+     object_property_set_int(OBJECT(mpcore), "num-cpu", smp_cpus, &error_abort);
++    qdev_connect_clock_in(DEVICE(&s->a9mpcore.mptimer), "periphclk",
++                          s->ccm.periphclk);
++    qdev_connect_clock_in(DEVICE(&s->a9mpcore.wdt), "periphclk",
++                          s->ccm.periphclk);
+ 
+     object_property_set_int(OBJECT(mpcore), "num-irq",
+                             FSL_IMX6_MAX_IRQ + GIC_INTERNAL, &error_abort);
+--- a/hw/misc/imx6_ccm.c
++++ b/hw/misc/imx6_ccm.c
+@@ -12,6 +12,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/misc/imx6_ccm.h"
++#include "hw/qdev-clock.h"
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -308,6 +309,28 @@
+     return freq;
+ }
+ 
++/* i.MX6 reference manual, "CCM clock tree": pll1_sw_clk, then ARM_PODF */
++static uint64_t imx6_ccm_get_arm_clk(IMX6CCMState *dev)
++{
++    uint32_t pll = dev->analog[CCM_ANALOG_PLL_ARM];
++    uint64_t freq = 24000000;
++
++    if (EXTRACT(dev->ccm[CCM_CCSR], PLL1_SW_CLK_SEL)) {
++        if (EXTRACT(dev->ccm[CCM_CCSR], STEP_SEL)) {
++            freq = imx6_analog_get_pll2_pfd2_clk(dev);
++        }
++    } else if (!EXTRACT(pll, PLL_ARM_BYPASS)) {
++        freq = freq * EXTRACT(pll, PLL_ARM_DIV) / 2;
++    }
++
++    return freq / (1 + EXTRACT(dev->ccm[CCM_CACRR], ARM_PODF));
++}
++
++static void imx6_ccm_update_periphclk(IMX6CCMState *s)
++{
++    clock_update_hz(s->periphclk, imx6_ccm_get_arm_clk(s) / 2);
++}
++
+ static uint64_t imx6_ccm_get_ahb_clk(IMX6CCMState *dev)
+ {
+     uint64_t freq = 0;
+@@ -461,6 +484,8 @@
+     s->analog[CCM_ANALOG_PLL_VIDEO] |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_MLB]   |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_ENET]  |= CCM_ANALOG_PLL_LOCK;
++
++    imx6_ccm_update_periphclk(s);
+ }
+ 
+ static uint64_t imx6_ccm_read(void *opaque, hwaddr offset, unsigned size)
+@@ -489,6 +514,9 @@
+      * cannot be written to.
+      */
+     s->ccm[index] = (uint32_t)value;
++    if (index == CCM_CCSR || index == CCM_CACRR) {
++        imx6_ccm_update_periphclk(s);
++    }
+ }
+ 
+ static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
+@@ -737,6 +765,9 @@
+         break;
+     }
+     imx6_analog_update_lock(s);
++    if (index <= CCM_ANALOG_PLL_ARM_TOG) {
++        imx6_ccm_update_periphclk(s);
++    }
+ }
+ 
+ static const struct MemoryRegionOps imx6_ccm_ops = {
+@@ -798,6 +829,7 @@
+     memory_region_add_subregion(&s->container, 0x4000, &s->ioanalog);
+ 
+     sysbus_init_mmio(sd, &s->container);
++    s->periphclk = qdev_init_clock_out(DEVICE(obj), "periphclk");
+ }
+ 
+ static void imx6_ccm_class_init(ObjectClass *klass, void *data)
+--- a/hw/timer/arm_mptimer.c
++++ b/hw/timer/arm_mptimer.c
+@@ -22,6 +22,7 @@
+ #include "qemu/osdep.h"
+ #include "hw/hw.h"
+ #include "hw/irq.h"
++#include "hw/qdev-clock.h"
+ #include "hw/ptimer.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/timer/arm_mptimer.h"
+@@ -65,6 +66,17 @@
+ }
+ 
+ /* Must be called within a ptimer transaction block */
++static void timerblock_set_period(TimerBlock *tb, uint32_t control)
++{
++    if (tb->periphclk && clock_is_enabled(tb->periphclk)) {
++        ptimer_set_period_from_clock(tb->timer, tb->periphclk,
++                                     ((control >> 8) & 0xff) + 1);
++    } else {
++        ptimer_set_period(tb->timer, timerblock_scale(control));
++    }
++}
++
++/* Must be called within a ptimer transaction block */
+ static inline void timerblock_set_count(struct ptimer_state *timer,
+                                         uint32_t control, uint64_t *count)
+ {
+@@ -155,7 +167,7 @@
+             ptimer_stop(tb->timer);
+         }
+         if ((control & 0xff00) != (value & 0xff00)) {
+-            ptimer_set_period(tb->timer, timerblock_scale(value));
++            timerblock_set_period(tb, value);
+         }
+         if (value & 1) {
+             uint64_t count = ptimer_get_count(tb->timer);
+@@ -222,7 +234,7 @@
+         ptimer_transaction_begin(tb->timer);
+         ptimer_stop(tb->timer);
+         ptimer_set_limit(tb->timer, 0, 1);
+-        ptimer_set_period(tb->timer, timerblock_scale(0));
++        timerblock_set_period(tb, 0);
+         ptimer_transaction_commit(tb->timer);
+     }
+ }
+@@ -237,6 +249,22 @@
+     }
+ }
+ 
++static void arm_mptimer_clock_update(void *opaque, ClockEvent event)
++{
++    ARMMPTimerState *s = opaque;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(s->timerblock); i++) {
++        TimerBlock *tb = &s->timerblock[i];
++
++        if (tb->timer) {
++            ptimer_transaction_begin(tb->timer);
++            timerblock_set_period(tb, tb->control);
++            ptimer_transaction_commit(tb->timer);
++        }
++    }
++}
++
+ static void arm_mptimer_init(Object *obj)
+ {
+     ARMMPTimerState *s = ARM_MPTIMER(obj);
+@@ -244,6 +272,9 @@
+     memory_region_init_io(&s->iomem, obj, &arm_thistimer_ops, s,
+                           "arm_mptimer_timer", 0x20);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    s->periphclk = qdev_init_clock_in(DEVICE(obj), "periphclk",
++                                      arm_mptimer_clock_update, s,
++                                      ClockUpdate);
+ }
+ 
+ static void arm_mptimer_realize(DeviceState *dev, Error **errp)
+@@ -270,6 +301,7 @@
+     for (i = 0; i < s->num_cpu; i++) {
+         TimerBlock *tb = &s->timerblock[i];
+         tb->timer = ptimer_init(timerblock_tick, tb, PTIMER_POLICY);
++        tb->periphclk = s->periphclk;
+         sysbus_init_irq(sbd, &tb->irq);
+         memory_region_init_io(&tb->iomem, OBJECT(s), &timerblock_ops, tb,
+                               "arm_mptimer_timerblock", 0x20);
+--- a/include/hw/misc/imx6_ccm.h
++++ b/include/hw/misc/imx6_ccm.h
+@@ -150,6 +150,22 @@
+ #define USB_ANALOG_DIGPROG 152
+ #define CCM_ANALOG_MAX 153
+ 
++/* CCM_CCSR */
++#define PLL1_SW_CLK_SEL_SHIFT    (2)
++#define PLL1_SW_CLK_SEL_LENGTH   (1)
++#define STEP_SEL_SHIFT           (8)
++#define STEP_SEL_LENGTH          (1)
++
++/* CCM_CACRR */
++#define ARM_PODF_SHIFT           (0)
++#define ARM_PODF_LENGTH          (3)
++
++/* CCM_ANALOG_PLL_ARM */
++#define PLL_ARM_DIV_SHIFT        (0)
++#define PLL_ARM_DIV_LENGTH       (7)
++#define PLL_ARM_BYPASS_SHIFT     (16)
++#define PLL_ARM_BYPASS_LENGTH    (1)
++
+ /* CCM_CBCMR */
+ #define PRE_PERIPH_CLK_SEL_SHIFT  (18)
+ #define PRE_PERIPH_CLK_SEL_LENGTH (2)
+@@ -192,6 +208,7 @@
+ 
+     uint32_t ccm[CCM_MAX];
+     uint32_t analog[CCM_ANALOG_MAX];
++    Clock *periphclk;       /* half of the CPU clock: timers in the A9 cluster */
+ 
+ };
+ 
+--- a/include/hw/timer/arm_mptimer.h
++++ b/include/hw/timer/arm_mptimer.h
+@@ -22,6 +22,7 @@
+ #define HW_TIMER_ARM_MPTIMER_H
+ 
+ #include "hw/sysbus.h"
++#include "hw/clock.h"
+ #include "qom/object.h"
+ 
+ #define ARM_MPTIMER_MAX_CPUS 4
+@@ -31,6 +32,7 @@
+     uint32_t control;
+     uint32_t status;
+     struct ptimer_state *timer;
++    Clock *periphclk;
+     qemu_irq irq;
+     MemoryRegion iomem;
+ } TimerBlock;
+@@ -46,6 +48,7 @@
+     uint32_t num_cpu;
+     TimerBlock timerblock[ARM_MPTIMER_MAX_CPUS];
+     MemoryRegion iomem;
++    Clock *periphclk;   /* optional; 100 MHz when not connected */
+ };
+ 
+ #endif

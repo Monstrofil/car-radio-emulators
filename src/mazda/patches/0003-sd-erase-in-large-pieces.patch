@@ -1,0 +1,27 @@
+hw/sd: erase cards without write protect groups in one request, with zeros
+
+The stock mkfs.relfs discards a whole eMMC partition. Sector by sector that
+takes ten minutes, with QEMU's main lock held. Zeros are what the card
+announces: ERASED_MEM_CONT in its EXT_CSD is 0 (JEDEC JESD84), and so is
+DATA_STAT_AFTER_ERASE in the SCR of the SD cards.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1079,6 +1079,17 @@
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
+ 
++    if (!sdsc && sd->blk) {
++        uint64_t end = MIN(erase_end + erase_len, sd->size);
++
++        if (erase_start < end &&
++            blk_pwrite_zeroes(sd->blk, erase_start + sd_bootpart_offset(sd),
++                              end - erase_start, BDRV_REQ_MAY_UNMAP) < 0) {
++            fprintf(stderr, "sd_erase: write error on host side\n");
++        }
++        return;
++    }
++
+     memset(sd->data, 0xff, erase_len);
+     for (erase_addr = erase_start; erase_addr <= erase_end;
+          erase_addr += erase_len) {
