@@ -47,7 +47,8 @@ void touch_pointer_event(TouchPointer *p, InputEvent *evt)
 
 bool touch_pointer_sync(TouchPointer *p)
 {
-    TouchContact *last = &p->queue[(p->head + p->count - 1) % TOUCH_CONTACTS];
+    TouchContact *last = &p->queue[(p->head + p->count + TOUCH_CONTACTS - 1) %
+                                   TOUCH_CONTACTS];
     bool moved = p->now.x != p->queued.x || p->now.y != p->queued.y;
 
     if (p->now.down == p->queued.down && !(p->now.down && moved)) {
@@ -95,10 +96,18 @@ static const VMStateDescription vmstate_touch_contact = {
     }
 };
 
+static int touch_pointer_post_load(void *opaque, int version_id)
+{
+    TouchPointer *p = opaque;
+
+    return p->head < TOUCH_CONTACTS && p->count <= TOUCH_CONTACTS ? 0 : -EINVAL;
+}
+
 const VMStateDescription vmstate_touch_pointer = {
     .name = "touch-pointer",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = touch_pointer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(now, TouchPointer, 1, vmstate_touch_contact,
                        TouchContact),

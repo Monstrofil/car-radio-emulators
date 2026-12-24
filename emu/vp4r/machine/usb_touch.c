@@ -2,12 +2,11 @@
  * USB touch screen (a HID digitizer), the kind that comes with a separate
  * monitor: -device usb-touchscreen, fed by QEMU's pointer.
  *
- * QEMU's usb-tablet is a mouse with absolute axes. A driver that calibrates the
- * panel itself, like QNX's devi-hid with a calibration file, works on the raw
- * numbers and expects those of the panel the file was made for. So this device
- * reports what the properties say: the raw values at three corners of the
- * picture, and between them on straight lines. That also covers panels that are
- * mounted turned or mirrored, and slightly skewed ones.
+ * QEMU's usb-tablet is a mouse with absolute axes. This is a touch screen, and
+ * the properties max-x and max-y are what it reports at the right and the lower
+ * edge of the picture: a real panel's sensor seldom ends where the picture ends,
+ * and some drivers, like QNX's devi-hid, take the numbers without looking at the
+ * range that the report descriptor states.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -36,9 +35,7 @@ struct UsbTouchState {
     TouchPointer pointer;
     TouchContact shown;                 /* the last one that the guest got */
     uint8_t idle;
-    struct {
-        uint32_t x, y;
-    } top_left, top_right, bottom_left; /* what the panel reports there */
+    uint32_t max_x, max_y;              /* reported at the picture's edges */
 };
 
 static const uint8_t touch_report_descriptor[] = {
@@ -121,24 +118,11 @@ static const USBDesc touch_desc = {
     .str  = touch_strings,
 };
 
-/* One axis of the raw position: its values at the three corners */
-static uint16_t touch_raw(TouchContact *c, uint32_t origin, uint32_t right,
-                          uint32_t bottom)
-{
-    int64_t sum = ((int64_t)right - origin) * c->x +
-                  ((int64_t)bottom - origin) * c->y;
-
-    sum = origin + (sum + (sum < 0 ? -TOUCH_MAX / 2 : TOUCH_MAX / 2)) / TOUCH_MAX;
-    return MIN(MAX(sum, 0), TOUCH_MAX);
-}
-
 static void touch_report(UsbTouchState *s, uint8_t *report)
 {
     report[0] = s->shown.down;
-    stw_le_p(report + 1, touch_raw(&s->shown, s->top_left.x, s->top_right.x,
-                                   s->bottom_left.x));
-    stw_le_p(report + 3, touch_raw(&s->shown, s->top_left.y, s->top_right.y,
-                                   s->bottom_left.y));
+    stw_le_p(report + 1, s->shown.x);
+    stw_le_p(report + 3, s->shown.y);
 }
 
 static void touch_input(DeviceState *dev, QemuConsole *src, InputEvent *evt)
@@ -225,15 +209,14 @@ static void touch_realize(USBDevice *dev, Error **errp)
 {
     UsbTouchState *s = USB_TOUCHSCREEN(dev);
 
-    if (MAX(MAX(s->top_left.x, s->top_left.y),
-            MAX(MAX(s->top_right.x, s->top_right.y),
-                MAX(s->bottom_left.x, s->bottom_left.y))) > TOUCH_MAX) {
-        error_setg(errp, "the panel's raw values go from 0 to %d", TOUCH_MAX);
+    if (s->max_x > TOUCH_MAX || s->max_y > TOUCH_MAX) {
+        error_setg(errp, "max-x and max-y go up to %d", TOUCH_MAX);
         return;
     }
     usb_desc_init(dev);
     s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
-    s->pointer.width = s->pointer.height = TOUCH_MAX + 1;
+    s->pointer.width = s->max_x + 1;
+    s->pointer.height = s->max_y + 1;
     qemu_input_handler_activate(
         qemu_input_handler_register(DEVICE(dev), &touch_input_handler));
 }
@@ -255,12 +238,8 @@ static const VMStateDescription touch_vmstate = {
 };
 
 static const Property touch_properties[] = {
-    DEFINE_PROP_UINT32("top-left-x", UsbTouchState, top_left.x, 0),
-    DEFINE_PROP_UINT32("top-left-y", UsbTouchState, top_left.y, 0),
-    DEFINE_PROP_UINT32("top-right-x", UsbTouchState, top_right.x, TOUCH_MAX),
-    DEFINE_PROP_UINT32("top-right-y", UsbTouchState, top_right.y, 0),
-    DEFINE_PROP_UINT32("bottom-left-x", UsbTouchState, bottom_left.x, 0),
-    DEFINE_PROP_UINT32("bottom-left-y", UsbTouchState, bottom_left.y, TOUCH_MAX),
+    DEFINE_PROP_UINT32("max-x", UsbTouchState, max_x, TOUCH_MAX),
+    DEFINE_PROP_UINT32("max-y", UsbTouchState, max_y, TOUCH_MAX),
 };
 
 static void touch_class_init(ObjectClass *klass, void *data)

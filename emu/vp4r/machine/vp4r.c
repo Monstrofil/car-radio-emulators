@@ -235,7 +235,7 @@ static void vp4r_preset_ipl(DeviceState *regs)
 }
 
 /*
- * What the touch panel of the 10 inch screen reports at the edges of the picture.
+ * What the 10 inch screen's touch panel reports at the edges of the picture.
  * The start script gives devi-hid a resolution and a calibration file, but this
  * devi-hid never uses the resolution and so finds no line for it in the file.
  * What remains is its scaling without a calibration, raw * 639 / 1023 across and
@@ -244,18 +244,11 @@ static void vp4r_preset_ipl(DeviceState *regs)
  */
 static void vp4r_create_usb_touch(USBBus *bus, Vp4rScreen screen)
 {
-    static const struct {
-        const char *name;
-        uint32_t value;
-    } corners[] = {
-        { "top-right-x", 1639 }, { "bottom-left-y", 1640 },
-    };
     DeviceState *dev = qdev_new("usb-touchscreen");
 
     if (screen == SCREEN_EXTERNAL_10) {
-        for (int i = 0; i < ARRAY_SIZE(corners); i++) {
-            qdev_prop_set_uint32(dev, corners[i].name, corners[i].value);
-        }
+        qdev_prop_set_uint32(dev, "max-x", 1639);
+        qdev_prop_set_uint32(dev, "max-y", 1640);
     }
     usb_realize_and_unref(USB_DEVICE(dev), bus, &error_fatal);
 }
