@@ -1,6 +1,6 @@
 # Open work on the emulated radio
 
-State of 2026-12-23. `HARDWARE.md` lists what works. This file lists what is missing, and where unfinished
+State of 2026-12-24. `HARDWARE.md` lists what works. This file lists what is missing, and where unfinished
 work was left when it was stopped.
 
 ## Started, not merged
@@ -26,10 +26,21 @@ middle and **not reviewed**. They were copied while the speed changes were being
   DMA ring was heard twice; once the track then ran 0.67 s late and lost its last 0.64 s. 14 restarts of the
   track in one boot were clean. For 2 to 3 s after the touch the emulated CPU is at 95-99 % and hardly waits for the PC (seen in
   four clean boots), so a too slow CPU is the likely cause; the two bad boots were not measured.
+  Since the tuner is emulated: 9 first plays in 9 boots clean. That does not prove it gone (at 2 in 10, nine clean ones
+  happen by chance in 13 % of cases). The CPU is still full for about 1.4 s after the touch. A host profile of that time: looking up translated
+  code 30 %, running it 23 %, devices and the rest of QEMU 21 %, address translation 15 %, translating new code 7 %; a later play in
+  the same boot looks the same. So no single cost to remove.
+- QEMU's buffer for translated code (`tb-size=256`) is about 90 % full at the first play. When it is full QEMU drops all of it.
+  Provoked in the middle of a first play (3 boots, `tb-size=232`) this could not be heard, so the size was left.
 - Seen once with the 16 ms version: 26 ms of silence with 1254 `underruns` while a track was repeated. Not explained, not seen again.
 - The Sigma DSP is not emulated (SPI3, chip select 1), so volume, tone and balance do nothing.
 - Left: live playback (PulseAudio, SDL, ALSA) was never heard; Bluetooth McBSP4/5; the microphone records silence.
 - Tools: `drafts/audio/test/an.py` (frequency, level, gaps of a WAV), `drafts/audio/test/tones.c` (tone per voice, in the radio).
+
+### Tuner: works, silent (`hw/si476x.c`, `TUNER.md`)
+- Left: the sound DSP (SPI3, chip select 1), without which the tuner cannot be heard. Known: transfers are a zero byte, a 16-bit
+  address and data; the driver loads a program and switches sources by parameters. What the program does is not understood.
+- Left: why the station heard last is not tuned after a restart; commands 0x1E and 0xF1; markets other than NA and EU were not run.
 
 ### 2D graphics modes: mostly done (`sgx2d/`, `hw/omap3_sgx.c`, `hw/omap3_dss.c`)
 - A test program (`test/blt.c`, run in the radio with the stock PVR2D library) compares each mode with its own
@@ -62,7 +73,6 @@ side by side on a busy PC).
 
 - `idle-branch.patch`: the QNX kernel idles in a branch to itself, without WFI. QEMU now sleeps there.
 - The card had 16 GiB instead of 15007 MiB, and `antiReadDisturbService` read it without a pause. Fixed in `mkemmc.py`.
-- `dev-tuner`, asking for the missing tuner, costs only about 0.5 % of the CPU.
 - Measured on the busy work server, two boots each, before and after these two: the last service starts after 57 and
   55 s before, 58 and 60 s after, so booting is not faster. The CPU thread at rest took 97-99 % of a core before and takes
   25-30 % after. That state comes about 200 s after the start; until then the firmware still starts services.
@@ -78,7 +88,7 @@ side by side on a busy PC).
 
 - Clicking in the SDL window is not confirmed by a test (VNC and `cmc-vm touch` are).
 - Vehicle data: CAN on V850 channel 6, buttons, climate, the rest of the vehicle configuration in FRAM.
-- Tuner, satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
+- HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
 - 3D graphics (OpenGL ES), needed for maps.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.
 - Date and time across power off; reset by the V850.

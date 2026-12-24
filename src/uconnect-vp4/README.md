@@ -74,7 +74,8 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | Serial console | works both ways |
 | CAN / vehicle data | none: temperatures show `--`, climate is off. `mkfram.py --ports` sets the USB, SD and AUX sockets; the rest of the vehicle configuration has the firmware's defaults |
 | Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone, and the sound DSP is not emulated: volume and tone do nothing |
-| Tuner, SiriusXM, HD | no reception; the screens work, but holding a preset did not store it |
+| Tuner | AM and FM with RDS from made-up stations in a text file (`CMC_AIR`), as a US or a European radio; no sound: [TUNER.md](TUNER.md). To store a preset hold it for 3 s: `cmc-vm touch 320 68 3` |
+| SiriusXM, HD Radio | no reception |
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
 
 Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
@@ -89,7 +90,7 @@ have a card of 16 GiB (`qemu-img info`), larger than the real one; the firmware'
 it without a pause. Make them again with `cmc-vm create`. Under WSL keep the images on a Linux drive,
 not on a Windows one.
 
-Open work and unfinished drafts: `TODO.md`. What is emulated: `HARDWARE.md`.
+Open work and unfinished drafts: `TODO.md`. What is emulated: `HARDWARE.md`. US and European FM: `TUNER.md`.
 
 ## Facts found on the way
 
