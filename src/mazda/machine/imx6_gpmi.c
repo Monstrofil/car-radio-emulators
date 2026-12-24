@@ -96,6 +96,9 @@ struct Imx6GpmiState {
     unsigned told_wrong;                /* lines about chunks */
     QEMUTimer *more;                    /* a long chain goes on */
     uint32_t chains;                    /* on which channels */
+    int64_t due[APBH_CHANNELS];         /* and when */
+    int64_t booked;                     /* all work until now ends here */
+    unsigned first;                     /* whose turn comes first */
     uint32_t held;                      /* these wait for a gate or freeze */
     uint8_t buf[0x10000];
 };
@@ -419,9 +422,40 @@ static bool apbh_held(Imx6GpmiState *s, unsigned n)
            s->apbh[APBH_CHANNEL] & (1u << n);
 }
 
+/* the timer runs for the channel that is due first */
+static void apbh_arm(Imx6GpmiState *s)
+{
+    int64_t next = INT64_MAX;
+
+    for (unsigned n = 0; n < APBH_CHANNELS; n++) {
+        if (s->chains & (1u << n)) {
+            next = MIN(next, s->due[n]);
+        }
+    }
+    if (next == INT64_MAX) {
+        timer_del(s->more);
+    } else {
+        timer_mod(s->more, next);
+    }
+}
+
+static void apbh_wait(Imx6GpmiState *s, unsigned n, int64_t until)
+{
+    s->chains |= 1u << n;
+    s->due[n] = until;
+    apbh_arm(s);
+}
+
+/*
+ * All channels share one bus and one BCH unit. What a turn of any of them did
+ * is booked for the time that the hardware would take, and no turn starts more
+ * than TURN_NS before the end of what is booked. A reset does not change that.
+ */
 static void apbh_run(Imx6GpmiState *s, unsigned n)
 {
     uint32_t *ch = s->chan[n];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool more = false;
 
     if (n >= 8) {
         qemu_log_mask(LOG_UNIMP, "apbh: channel %u has no device\n", n);
@@ -434,14 +468,16 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
     if (s->chains & (1u << n)) {        /* its next turn comes */
         return;
     }
+    if (ch[CH_SEMA] >> 16 & 0xff && s->booked > now + TURN_NS) {
+        apbh_wait(s, n, s->booked);
+        return;
+    }
     s->spent = 0;
     for (int turn = 0; ch[CH_SEMA] >> 16 & 0xff; turn++) {
         uint32_t ccw[3], cmd, pio;
 
         if (turn == TURN_COMMANDS || s->spent >= TURN_NS) {
-            s->chains |= 1u << n;
-            timer_mod(s->more, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      MAX(PAUSE_NS, s->spent));
+            more = true;
             break;
         }
         ch[CH_CURCMDAR] = ch[CH_NXTCMDAR];
@@ -478,20 +514,29 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
             break;
         }
     }
+    s->booked = MAX(s->booked, now) + s->spent;
+    if (more) {
+        s->first = (n + 1) % APBH_CHANNELS;
+        apbh_wait(s, n, MAX(now + PAUSE_NS, s->booked));
+    }
     update_irq(s);
 }
 
 static void apbh_more(void *opaque)
 {
     Imx6GpmiState *s = opaque;
-    uint32_t chains = s->chains;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned first = s->first;
 
-    s->chains = 0;
-    for (unsigned n = 0; n < APBH_CHANNELS; n++) {
-        if (chains & (1u << n)) {
+    for (unsigned i = 0; i < APBH_CHANNELS; i++) {
+        unsigned n = (first + i) % APBH_CHANNELS;
+
+        if (s->chains & (1u << n) && s->due[n] <= now) {
+            s->chains &= ~(1u << n);
             apbh_run(s, n);
         }
     }
+    apbh_arm(s);
 }
 
 static uint64_t apbh_read(void *opaque, hwaddr offset, unsigned size)
