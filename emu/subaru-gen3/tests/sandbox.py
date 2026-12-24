@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.abspath(os.environ.get("SUBARU_HOME") or
@@ -48,13 +49,40 @@ def ask(link, lines, command, **arguments):
     sys.exit("QEMU ended")
 
 
+# Runs in the sandbox. It opens the file, and never writes to it.
+INSIDE = """
+import ctypes, os
+try:
+    os.close(os.open("/proc/sys/kernel/core_pattern", os.O_WRONLY))
+    print("core_pattern")
+except OSError:
+    pass
+if ctypes.CDLL(None).unshare(0x10000000) == 0:
+    print("user namespace")
+print("end")
+"""
+
+
+def inside(program):
+    """What a process in the launcher's sandbox can do, one word a line"""
+    launcher = types.ModuleType("launcher")
+    with open(program) as source:
+        exec(compile(source.read(), program, "exec"), launcher.__dict__)
+    folder = os.path.join(HOME, "vm", "sandbox")
+    run = subprocess.run(launcher.sandbox(folder, folder, folder,
+                                          ["/usr/bin/python3", "-I", "-c", INSIDE]),
+                         capture_output=True, text=True, timeout=30)
+    return run.stdout.split("\n")[:-1] or [run.stderr]
+
+
 def main():
     program = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../subaru-vm")
     if os.path.exists(os.path.join(VM, "qmp")):
         os.remove(os.path.join(VM, "qmp"))
     process = subprocess.Popen(
         [program, "run", "--name", "sandbox", "--host-time", "--monitor", "--seconds", "60",
-         "--", "-accel", "qtest"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+         "--", "-accel", "qtest"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        env=dict(os.environ, MADE_UP_SECRET="1", LANG="C.UTF-8"))
     atexit.register(process.terminate)
     link = qmp_link()
     link.settimeout(20)
@@ -81,8 +109,12 @@ def main():
             limits.append(open(os.path.join(group, name)).read().strip())
         except OSError:
             limits.append("max")
+    with open("/proc/%d/environ" % pid) as names:
+        names = {v.split("=")[0] for v in names.read().split("\0")}
     ask(link, lines, "quit")
     process.wait(20)
+
+    can = inside(program)
 
     results = [("QEMU has no network back end", not nets.strip(), nets.strip()),
                ("its namespace has only loopback", own and devices == ["lo"],
@@ -90,6 +122,12 @@ def main():
                ("no capabilities", not any(int(c, 16) for c in caps) and
                 status["NoNewPrivs"] == "1", " ".join(caps)),
                ("/etc holds nothing else", not etc, "%d names" % len(etc)),
+               ("the environment is not the caller's", "MADE_UP_SECRET" not in names and
+                {"LANG", "LD_LIBRARY_PATH"} <= names, "%d names" % len(names)),
+               ("the host's kernel settings are closed", "core_pattern" not in can and
+                can[-1] == "end", str(can)),
+               ("no user namespace in it", "user namespace" not in can and
+                can[-1] == "end", str(can)),
                ("the program is read-only", len(source) == 1 and
                 "ro" in source[0].split(","), str(source))]
     if os.getuid() == 0 and os.path.isdir("/run/systemd/system"):

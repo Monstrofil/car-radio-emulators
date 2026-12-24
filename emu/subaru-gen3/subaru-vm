@@ -6,9 +6,10 @@ usage: subaru-vm run [options] [-- QEMU ARGS]
 QEMU is the build of ../vp4r (machine "subaru-gen3"). It runs in a bubblewrap
 sandbox that shows it the disks, the logs and its libraries, nothing else: no
 network (everything is connected by UNIX sockets in the VM's directory), no
-capabilities, of /etc only what the libraries read, and a QEMU that it cannot
-change. With root and systemd it also has limits for memory (SUBARU_VM_MEMORY) and
-tasks. It is the same as "cage" in ../vp4r/vp4r-vm.
+capabilities, of /etc only what the libraries read, of the caller's environment
+only what is about graphics and language, and a QEMU that it cannot change. With
+root and systemd it also has limits for memory (SUBARU_VM_MEMORY) and tasks. It
+is the same as "cage" in ../vp4r/vp4r-vm.
 """
 import argparse
 import os
@@ -36,21 +37,27 @@ def limits():
 
 
 def sandbox(vm, logs, media, command):
-    etc = []
+    etc, env = [], []
     for name in ("ld.so.cache", "alternatives", "vulkan", "glvnd", "drirc", "fonts",
                  "localtime"):
         etc += ["--ro-bind-try", "/etc/" + name, "/etc/" + name]
+    for name in sorted(os.environ):
+        if name.startswith(("VP4R_GPU", "SGX_", "VK_", "LP_", "SDL_")) or \
+                name in ("DISPLAY", "LANG", "TERM", "TZ"):
+            env += ["--setenv", name, os.environ[name]]
     return limits() + [
             os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
-            "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-            "--uid", "1000", "--gid", "1000", "--hostname", "subaru",
+            "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--uid", "1000", "--gid", "1000", "--hostname", "subaru", "--clearenv", *env,
             "--tmpfs", "/", "--ro-bind", "/usr", "/usr", *etc,
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc",
+            # its files in /proc/sys belong to the host's uid 0 if that starts this
+            "--remount-ro", "/proc", "--dev", "/dev",
             "--ro-bind", SYSROOT, SYSROOT, "--ro-bind", TREE, "/src",
             "--bind", vm, "/vm", "--bind", logs, "/work", "--ro-bind", media, "/media",
             "--setenv", "LD_LIBRARY_PATH", LIBS, "--setenv", "TMPDIR", "/vm",
-            "--setenv", "HOME", "/vm",
+            "--setenv", "HOME", "/vm", "--setenv", "PATH", "/usr/bin:/bin",
             # Vulkan on the CPU; the sandbox has no device of a GPU
             "--setenv", "VP4R_GPU", "cpu",
             "--setenv", "VP4R_GPU_SERVER", "/src/build/hw/arm/vp4r/gpu/sgx-vulkan",
