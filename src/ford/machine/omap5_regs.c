@@ -37,6 +37,7 @@ struct Omap5RegsState {
     GHashTable *seen;     /* word address | is_write -> logged */
     uint32_t rstst;       /* PRM_RSTST before the reset that is under way */
     DeviceState *pmic;
+    void (*reboot)(uint32_t cause);
     /* "values" flattened, only while saving or loading a VM snapshot */
     uint32_t count, *addresses, *words;
 };
@@ -133,21 +134,28 @@ static const struct {
     { 0x4a064014, 0x5, "USB host UHH SYSSTATUS: OCP and EHCI RESETDONE" },
     { 0x4a062014, 0x1, "USB TLL SYSSTATUS: RESETDONE" },
     { 0x4a084c04, 0x2, "USB3 PHY PLL_STATUS: PLL_LOCK" },
+    { 0x4a096804, 0x2, "SATA PHY PLL_STATUS: PLL_LOCK" },
     { 0x48098114, 0x1, "McSPI1 SYSSTATUS: RESETDONE" },
     { 0x4809a114, 0x1, "McSPI2 SYSSTATUS: RESETDONE" },
     { 0x480b8114, 0x1, "McSPI3 SYSSTATUS: RESETDONE" },
     { 0x480ba114, 0x1, "McSPI4 SYSSTATUS: RESETDONE" },
+    { 0x4c000140, 0x3f, "EMIF1 PHY status: all delay lines locked" },
+    { 0x4d000140, 0x3f, "EMIF2 PHY status: all delay lines locked" },
 };
 
-/* SYSCONFIG registers and their self-clearing soft reset bit. */
+/* Bits that start something and clear themselves when it is done: at once. */
 static const struct {
-    uint32_t addr, reset;
-} soft_reset[] = {
+    uint32_t addr, bits;
+} self_clearing[] = {
+    /* SYSCONFIG: soft reset */
     { 0x4a0f4010, 0x1 },                            /* mailbox */
     { 0x48098110, 0x2 }, { 0x4809a110, 0x2 },       /* McSPI1, 2 */
     { 0x480b8110, 0x2 }, { 0x480ba110, 0x2 },       /* McSPI3, 4 */
     { 0x4a064010, 0x1 }, { 0x4a062010, 0x2 },       /* USB host UHH, TLL */
     { 0x4a080010, 0x2 }, { 0x4a090010, 0x2 },       /* OCP2SCP1, 3 */
+    /* EMIF1, 2: clear the PHY's status; full read and write levelling */
+    { 0x4c000094, 0x1 }, { 0x4d000094, 0x1 },
+    { 0x4c0000dc, 0x80000000 }, { 0x4d0000dc, 0x80000000 },
 };
 
 static bool in_table(const uint32_t *table, size_t n, uint32_t addr)
@@ -276,9 +284,9 @@ static void regs_write(void *opaque, hwaddr offset, uint64_t value,
             word |= 0x00030000;
         }
     }
-    for (int i = 0; i < ARRAY_SIZE(soft_reset); i++) {
-        if (addr == soft_reset[i].addr) {
-            word &= ~soft_reset[i].reset;
+    for (int i = 0; i < ARRAY_SIZE(self_clearing); i++) {
+        if (addr == self_clearing[i].addr) {
+            word &= ~self_clearing[i].bits;
         }
     }
     for (int i = 0; i < ARRAY_SIZE(rstctrl); i++) {
@@ -309,8 +317,8 @@ static void regs_write(void *opaque, hwaddr offset, uint64_t value,
     switch (addr) {
     case PRM_RSTCTRL:
         if (word & (RST_GLOBAL_WARM_SW | RST_GLOBAL_COLD_SW)) {
-            sync3_reboot(word & RST_GLOBAL_COLD_SW ? OMAP5_RESET_COLD
-                                                   : OMAP5_RESET_WARM_SW);
+            s->reboot(word & RST_GLOBAL_COLD_SW ? OMAP5_RESET_COLD
+                                                : OMAP5_RESET_WARM_SW);
             return;
         }
         break;
@@ -368,6 +376,11 @@ void omap5_regs_add_reset(DeviceState *dev, uint32_t bits)
 
     s->rstst = bits & OMAP5_RESET_COLD ? OMAP5_RESET_COLD : s->rstst | bits;
     regs_set(s, PRM_RSTST, s->rstst);
+}
+
+void omap5_regs_set_reboot(DeviceState *dev, void (*reboot)(uint32_t cause))
+{
+    OMAP5_REGS(dev)->reboot = reboot;
 }
 
 void omap5_regs_set_pmic(DeviceState *dev, DeviceState *pmic)

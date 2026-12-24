@@ -24,7 +24,6 @@
 #include "omap5.h"
 #include "migration/vmstate.h"
 
-#define DMM_REGS_SIZE         0x800
 #define DMM_PAT_IRQSTATUS_RAW 0x480
 #define DMM_PAT_IRQSTATUS     0x490
 #define DMM_PAT_DESCR         0x500     /* per area: DESCR, AREA, CTRL, DATA */
@@ -60,7 +59,7 @@ struct Omap5DmmState {
     MemoryRegion regs_mr;
     MemoryRegion tiled;
     IOMMUMemoryRegion view;
-    uint32_t regs[DMM_REGS_SIZE / 4];
+    uint32_t regs[OMAP5_DMM_REGS_SIZE / 4];
     uint32_t lut[LUT_SLOTS];            /* physical page, 0: not filled */
 };
 
@@ -255,7 +254,7 @@ static const VMStateDescription dmm_vmstate = {
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_ARRAY(regs, Omap5DmmState, DMM_REGS_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(regs, Omap5DmmState, OMAP5_DMM_REGS_SIZE / 4),
         VMSTATE_UINT32_ARRAY(lut, Omap5DmmState, LUT_SLOTS),
         VMSTATE_END_OF_LIST()
     }
@@ -275,7 +274,7 @@ static void dmm_init(Object *obj)
     Omap5DmmState *s = OMAP5_DMM(obj);
 
     memory_region_init_io(&s->regs_mr, obj, &dmm_ops, s, TYPE_OMAP5_DMM,
-                          DMM_REGS_SIZE);
+                          OMAP5_DMM_REGS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->regs_mr);
     memory_region_init_iommu(&s->view, sizeof(s->view), TYPE_OMAP5_TILER_IOMMU,
                              obj, "omap5.tiler-page", DMM_PAGE_VIEW_SIZE);

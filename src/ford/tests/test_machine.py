@@ -327,10 +327,9 @@ class Sdma(Case):
         self.assertLess(m.seconds() - used, 0.05)
 
     def test_registers(self):
-        """each element started a refill of the DMM or 1 MiB from the card"""
+        """each element started 1 MiB from the card"""
         for name, target, value in (
                 ('eMMC command', EMMC + 0x20c, 18 << 24 | 1 << 21 | 0x33),
-                ('DMM refill', DMM + 0x508, 1),
                 ('sDMA channel', SDMA + 0x80 + 0x60, 1 << 7),
                 ('GPIO', GPIO + 0x13c, 0x55)):
             with self.subTest(name):
@@ -341,8 +340,6 @@ class Sdma(Case):
                 m.write(EMMC + 0x12c, 1 << 20)
                 m.write(EMMC + 0x204, 512 | 2048 << 16)
                 m.write(EMMC + 0x258, RAM + 0x1000)
-                m.write(DMM + 0x504, 0xffff0000)
-                m.write(DMM + 0x50c, RAM + 0x100000)
                 before = m.read(target)
                 m.write(SDMA + 0x88, 1 << 8)
                 used = m.seconds()
@@ -356,6 +353,55 @@ class Sdma(Case):
         self.channel(m, 2, 1, 1, RSTST, RAM + 0x2000, 1 << 14 | 1 << 12)
         m.step(1000)
         self.assertEqual(m.read(RAM + 0x2000), 0)
+
+    def test_dmm_registers(self):
+        """The NBT EVO's tiler server uses them through the sDMA only, as Linux
+        does on the DRA7 for TI's erratum i878: the interconnect lets it"""
+        m = self.machine()
+        m.store(RAM + 0x2000, b''.join(struct.pack('<I', RAM + 0x10000 * i)
+                                       for i in range(1, 5)))
+        for i, data in enumerate((b'one', b'two', b'three', b'four'), 1):
+            m.store(RAM + 0x10000 * i, data)
+        # page list, area (four slots of the page view), start
+        for register, value in ((0x50c, RAM + 0x2000), (0x504, 0x80038000),
+                                (0x508, 1)):
+            m.write(RAM + 0x1000, value)
+            self.channel(m, 2, 1, 1, RAM + 0x1000, DMM + register,
+                         1 << 14 | 1 << 12)
+            m.step(1000)
+        self.assertEqual(m.read(DMM + 0x480) & 3, 3)
+        self.assertEqual(m.load(PAGE_VIEW + 0x2000, 5), b'three')
+        self.channel(m, 2, 1, 1, DMM + 0x504, RAM + 0x3000, 1 << 14 | 1 << 12)
+        m.step(1000)
+        self.assertEqual(m.read(RAM + 0x3000), 0x80038000)
+        for beyond in DMM + 0x800, DMM - 4:
+            m.write(SDMA + 0x8c, 0xffffffff)
+            m.write(SDMA + 0x88, 1 << 8)
+            self.channel(m, 2, 1, 1, RAM, beyond, 1 << 14 | 1 << 12)
+            m.step(1000)
+            self.assertEqual(m.read(SDMA + 0x8c), 1 << 8)
+
+    def test_dmm_refill(self):
+        """Each element starts a refill that is an endless chain itself"""
+        m = self.machine()
+        m.store(RAM + 0x1000, struct.pack('<4I', RAM + 0x1000, 0xffff0000, 1,
+                                          RAM + 0x100000))
+        # the page list is also the table: a refill reads through the view
+        m.write(DMM + 0x500, RAM + 0x1000)
+        m.write(DMM + 0x504, 0xffff0000)
+        m.write(DMM + 0x50c, PAGE_VIEW)
+        self.channel(m, 2, 0xffffff, 0xffff, 0, DMM + 0x508, 1 << 16, 1)
+        for _ in range(20):
+            used = m.seconds()
+            m.step(300000)
+            self.assertIn('return', m.qmp('query-status'))
+            self.assertLess(m.seconds() - used, 0.2)
+        self.assertEqual(m.read(SDMA + 0x80) & 1 << 7, 1 << 7)
+        self.assertRegex(' '.join(m.limits()), 'refill')
+        m.reset()
+        used = m.seconds()
+        m.step(10000000)
+        self.assertLess(m.seconds() - used, 0.05)
 
     def test_turns(self):
         """32 MiB on channel 0 kept the others waiting until their end"""

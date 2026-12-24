@@ -56,8 +56,13 @@ static inline uint32_t omap5_part(uint32_t word, hwaddr offset, unsigned size)
  * is in its manual, which we do not have.)
  */
 extern AddressSpace omap5_dma_space;
-/* The sDMA sees data registers besides: those that it moves data for. */
+/*
+ * The sDMA sees data registers besides, those that it moves data for, and the
+ * registers of the DMM.
+ */
 void omap5_sdma_add_port(DeviceState *sdma, MemoryRegion *memory, hwaddr addr);
+void omap5_sdma_add_window(DeviceState *sdma, MemoryRegion *memory, hwaddr addr,
+                           uint64_t size);
 
 /*
  * Said once, whatever is logged: the guest has met a limit that is ours and not
@@ -80,8 +85,10 @@ void omap5_regs_preset(DeviceState *dev, uint32_t addr, uint32_t value);
 #define OMAP5_RESET_COLD      0x1
 #define OMAP5_RESET_WARM_SW   0x2
 
-/* The SoC or the VMCU, which switches the SoC's supply, starts it again. */
+/* Ford: the SoC or the VMCU, which switches its supply, starts it again. */
 void sync3_reboot(uint32_t cause);
+/* What PRM_RSTCTRL does: the machine's way to such a reset */
+void omap5_regs_set_reboot(DeviceState *dev, void (*reboot)(uint32_t cause));
 /* After the reset: "bits" are the causes of this one. */
 void omap5_regs_add_reset(DeviceState *dev, uint32_t bits);
 
@@ -95,6 +102,8 @@ void palmas_dvs_write(DeviceState *dev, uint8_t reg, uint8_t value);
 
 /* Memory regions: registers, page view (128 MiB), tiled views (384 MiB) */
 #define TYPE_OMAP5_DMM    "omap5-dmm"
+#define OMAP5_DMM_BASE    0x4e000000
+#define OMAP5_DMM_REGS_SIZE 0x800
 /* Display controller with a QEMU console */
 #define TYPE_OMAP5_DISPC  "omap5-dispc"
 #define TYPE_OMAP5_SGX    "omap5-sgx"

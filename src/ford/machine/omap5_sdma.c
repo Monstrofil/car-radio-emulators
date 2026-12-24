@@ -94,11 +94,18 @@ struct Omap5SdmaState {
 
 void omap5_sdma_add_port(DeviceState *sdma, MemoryRegion *memory, hwaddr addr)
 {
+    omap5_sdma_add_window(sdma, memory, addr, 4);
+}
+
+void omap5_sdma_add_window(DeviceState *sdma, MemoryRegion *memory, hwaddr addr,
+                           uint64_t size)
+{
     Omap5SdmaState *s = OMAP5_SDMA(sdma);
     MemoryRegion *port = &s->ports[s->num_ports++];
 
     assert(s->num_ports <= SDMA_PORTS);
-    memory_region_init_alias(port, OBJECT(s), "sdma-port", memory, addr, 4);
+    memory_region_init_alias(port, OBJECT(s), "sdma-port", memory, addr,
+                             size);
     memory_region_add_subregion_overlap(&s->bus, addr, port, 1);
 }
 

@@ -1,0 +1,5 @@
+
+config NBTEVO
+    bool
+    default y
+    depends on SYNC3

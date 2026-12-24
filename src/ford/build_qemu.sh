@@ -7,6 +7,9 @@
 #   SYSROOT   use this sysroot instead of making $WORK/sysroot
 #   SANITIZE=1  a second build in qemu/build-asan with ASan and UBSan
 #   JOBS      parallel jobs, default 4
+#   EXTRA     directory with another board's machine for the same SoC, which is
+#             built in as hw/arm/NAME; its Kconfig defines CONFIG_NAME
+#             (src/nbtevo/build_qemu.sh uses it with NAME=nbtevo)
 #
 # Nothing is installed and no root is needed. Two things are downloaded once:
 # QEMU's release archive (checksum below) from download.qemu.org, and the
@@ -116,9 +119,17 @@ rsync -rc --delete --include='*.[ch]' --exclude='*' \
 rsync -rc --delete --exclude=build --exclude=tests --exclude=tools \
     "$here/gpu/" "$arm/sync3-gpu/"
 files=$(cd "$arm/sync3" && printf "'sync3/%s', " *.c)
-sed "/^hw_arch += {'arm': arm_ss}/i subdir('sync3-gpu')\narm_ss.add(when: 'CONFIG_SYNC3', if_true: [files($files), vp4r_gpu])" \
+extra=
+if [ -n "$EXTRA" ]; then
+    mkdir -p "$arm/$NAME"
+    rsync -rc --delete --include='*.[ch]' --exclude='*' "$EXTRA/" "$arm/$NAME/"
+    extra=$(cd "$arm/$NAME" && printf "'$NAME/%s', " *.c)
+    extra="\\narm_ss.add(when: 'CONFIG_$(echo "$NAME" | tr a-z A-Z)', if_true: files($extra))"
+fi
+sed "/^hw_arch += {'arm': arm_ss}/i subdir('sync3-gpu')\narm_ss.add(when: 'CONFIG_SYNC3', if_true: [files($files), vp4r_gpu])$extra" \
     "$arm/meson.plain" > "$arm/meson.new"
-cat "$arm/Kconfig.plain" "$here/machine/Kconfig" > "$arm/Kconfig.new"
+cat "$arm/Kconfig.plain" "$here/machine/Kconfig" ${EXTRA:+"$EXTRA/Kconfig"} \
+    > "$arm/Kconfig.new"
 for f in meson.build Kconfig; do            # only a real change is a new time
     cmp -s "$arm/${f%.build}.new" "$arm/$f" || cp "$arm/${f%.build}.new" "$arm/$f"
 done

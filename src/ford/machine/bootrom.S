@@ -3,10 +3,11 @@
  *
  * Both cores reset here in secure SVC. The real ROM finds the first loader
  * (MLO) on the boot device and copies it to SRAM; the machine does that copy
- * (sync3_load_mlo in sync3.c), and this code does the rest: it opens the GIC
- * to the non-secure world, installs the monitor services, drops to non-secure
- * SVC, enters MLO on CPU0 with r0 = boot parameters, and parks CPU1 until
- * somebody writes AUX_CORE_BOOT_0/1 and sends an event.
+ * (sync3_load_mlo in sync3.c), or the loader runs in place, in flash on the
+ * memory bus. This code does the rest: it opens the GIC to the non-secure world,
+ * installs the monitor services, drops to non-secure SVC, enters the loader on
+ * CPU0 with r0 = boot parameters, and parks CPU1 until somebody writes
+ * AUX_CORE_BOOT_0/1 and sends an event.
  *
  * Regenerate sync3_bootrom.h with ./gen-bootrom.sh
  */
@@ -88,5 +89,19 @@ smc:
     mcreq   p15, 1, r0, c15, c0, 3
     cmp     r12, #0x07                  @ 0x107: set ACTLR
     mcreq   p15, 0, r0, c1, c0, 1
+    cmp     r12, #0x02                  @ 0x102: go on at r0 in HYP mode
+    movnes  pc, lr
+    mrc     p15, 0, r12, c0, c1, 1      @ ID_PFR1
+    tst     r12, #0xf000                @ virtualization extension?
+    moveqs  pc, lr
+    mrc     p15, 0, r12, c1, c1, 0
+    orr     r12, r12, #0x100            @ SCR: HCE
+    mcr     p15, 0, r12, c1, c1, 0
+    isb
+    mrs     r12, spsr
+    bic     r12, r12, #0x1f
+    orr     r12, r12, #0x1a
+    msr     spsr_cxsf, r12
+    mov     lr, r0
     movs    pc, lr
     .ltorg
