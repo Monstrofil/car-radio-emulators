@@ -15,6 +15,7 @@ import tempfile, time, zlib
 RAM, RAM_END = 0x10000000, 0x50000000
 GC3D, GC2D, VG = 0x00130000, 0x00134000, 0x02204000
 APBH, GPMI, CAAM, SDMA = 0x00110000, 0x00112000, 0x02100000, 0x020ec000
+BCH = 0x00114000
 VPU, IPU, USDHC3, ECSPI2, UART1 = (0x02040000, 0x02600000, 0x02198000,
                                    0x0200c000, 0x02020000)
 SSI1, AUDMUX, I2C1, CCM, UART4 = (0x02028000, 0x021d8000, 0x021a0000,
@@ -183,6 +184,46 @@ def t_no_network(vm):
     assert len(lines) == len(ways) + 1
     for line in lines:
         assert ' -nic none ' in line, line
+
+
+def t_run_sh_words(vm):
+    """File names with spaces and commas reach QEMU in one piece."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    d = vm.dir + '/my files, new * $x'
+    os.mkdir(d)
+    fake, said = d + '/fake', d + '/said'
+    with open(fake, 'w') as f:
+        f.write('#!/bin/sh\nprintf "%s\\0" "$@" > "$SAID"\n')
+    os.chmod(fake, 0o755)
+    store = vm.dir + '/a store'
+    os.mkdir(store)
+    for name in 'nor', 'nand', 'emmc':
+        open(f'{store}/{name}.img', 'w').close()
+    unit, air = d + '/unit, us.ini', d + '/air = 1.ini'
+    for name in unit, air:
+        shutil.copy(here + '/' + ('unit' if name == unit else 'air') +
+                    '-us.ini', name)
+    sound = 'wav,path=/a b,out.frequency=48000'
+    subprocess.run(['sh', here + '/run.sh', '--unit', unit, '--air', air,
+                    '--sound', sound, '--wav', d + '/out.wav', store, '-S'],
+                   check=True, env={**os.environ, 'QEMU': fake, 'SAID': said})
+    with open(said) as f:
+        words = f.read().split('\0')[:-1]
+    for want in (f'cmu-vip.unit={unit}', f'cmu-vip.air={air}',
+                 f'tlv320aic310x.capture={d}/out.wav', sound + ',id=cmu',
+                 'tlv320aic310x.audiodev=cmu', '-S'):
+        assert words.count(want) == 1, (want, words)
+    # and QEMU takes them so
+    r = subprocess.run(
+        [vm.qemu, '-M', 'mazda-cmu', '-accel', 'qtest', '-display', 'none',
+         '-nic', 'none', '-serial', 'null', '-monitor', 'stdio', '-drive',
+         f'if=mtd,index=0,format=raw,file={vm.dir}/nor.img,snapshot=on',
+         '-global', f'cmu-vip.unit={unit}', '-global', f'cmu-vip.air={air}'],
+        input='info qtree\nquit\n', capture_output=True, text=True, timeout=60,
+        env={**os.environ, 'TMPDIR': vm.dir,
+             'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1'})
+    assert r.returncode == 0, r.stderr[-500:]
+    assert f'unit = "{unit}"' in r.stdout and f'air = "{air}"' in r.stdout
 
 
 # ---- the GPU cores
@@ -422,6 +463,113 @@ def t_gc2d_filter_huge(vm):
     assert vm.rss() - before < 400, f'{vm.rss() - before} MiB'
 
 
+def gc2d_blit(vm, extra=(), src=6, dst=6, filter=False, pixel=None):
+    """8 x 8 pixels from RAM + 0x100000 to RAM + 0x280000, which is 0x11..."""
+    size = {4: 2, 6: 4, 9: 1}
+    at, out = RAM + 0x100000, RAM + 0x280000
+    if pixel is not None:
+        vm.put(at, pixel.to_bytes(size[src], 'little') * 64)
+    vm.put(out, bytes([0x11]) * 256)
+    g = GC(vm, GC2D)
+    g.state(0x1200, at, 8 * size[src], 0, src << 24, 0, 8 | 8 << 16)
+    g.state(0x1220, 0x10000, 0x10000)
+    g.state(0x1228, out, 8 * size[dst], 0, dst | (5 if filter else 2) << 12)
+    g.state(0x1260, 0, 0x7fff7fff)
+    g.state(0x125c, 0x20cccc)
+    for a in 0x127c, 0x12d4, 0x12bc, 0x12e4, 0x126c, 0x1300, 0x1218, 0x12dc:
+        g.state(a, 0)
+    taps = [0, 0, 0, 0, 0x4000, 0, 0, 0, 0] * 17 + [0]      # as it is
+    g.state(0x1800, *(taps[i] | taps[i + 1] << 16 for i in range(0, 154, 2)))
+    for e in extra:
+        g.state(*e)
+    if filter:
+        g.state(0x1298, 0, 8 | 8 << 16, 0, 0, 0, 8 | 8 << 16)
+        g.state(0x1294, 0)
+    else:
+        g.v += [4 << 27 | 1 << 8, 0, 0, 8 | 8 << 16]
+    g.go()
+    vm.run()
+    raw = vm.get(out, 64 * size[dst])
+    return [int.from_bytes(raw[i:i + size[dst]], 'little')
+            for i in range(0, len(raw), size[dst])]
+
+
+def t_gc2d_filter_mixes(vm):
+    """A filter blit blends; what it leaves out it says, and draws nothing
+    that would be wrong."""
+    def said(text):
+        return vm.logged('gc320: not carried out: ' + text)
+    old = 0x11111111
+    assert gc2d_blit(vm, filter=True, pixel=0x80402010) == [0x80402010] * 64
+    # the source over the destination: As = 0 leaves it, 0xff replaces it
+    over = (0x127c, 1), (0x1280, 1 << 24 | 3 << 28)
+    for kind in False, True:
+        assert gc2d_blit(vm, over, filter=kind, pixel=0) == [old] * 64
+        assert gc2d_blit(vm, over, filter=kind, pixel=0xff332211) == [
+            0xff332211] * 64
+        half = gc2d_blit(vm, over, filter=kind, pixel=0x80402010)[0]
+        for i, want in enumerate((0x10, 0x20, 0x40, 0x80)):
+            want += 0x11 * 0x7f / 255
+            assert abs((half >> i * 8 & 255) - want) <= 1, hex(half)
+    assert vm.logged('not carried out') == 0
+    gc2d_blit(vm, [(0x1260, 0, 2 | 2 << 16)], filter=True, pixel=0)
+    assert said('clipping of a filter blit') == 1
+    key = (0x1218, 0x40), (0x12dc, 0x40), (0x12d4, 2)
+    assert gc2d_blit(vm, key, filter=True, pixel=0) == [old] * 64
+    assert said('filter blit with transparency') == 1
+    for n, rop in enumerate((0x205555, 0x100003, 0x0f)):
+        got = gc2d_blit(vm, [(0x125c, rop)], filter=True, pixel=0)
+        assert got == [old] * 64
+        assert said('filter blit with raster operation') == n + 1
+
+
+def t_gc2d_color_keys(vm):
+    """A key is in the format of its surface, not in ARGB 8888."""
+    # where the key matches, the second code: the destination stays
+    def key(low, high):
+        return ((0x125c, 0x30aacc), (0x1218, low), (0x12dc, high), (0x12d4, 2))
+
+    def drawn(got):
+        return sum(p not in (0x11111111, 0x1111) for p in got)
+    for fmt, pixel, low, high, want in (
+            (4, 0xf81f, 0xf81f, 0xf81f, 0),
+            (4, 0xf81f, 0xffff00ff, 0xffff00ff, 64),
+            (4, 0xf81f, 0xf81e, 0xf81e, 64), (4, 0x0821, 0x0000, 0x1042, 0),
+            (4, 0x0863, 0x0000, 0x1042, 64),
+            (6, 0xffff00ff, 0xffff00ff, 0xffff00ff, 0),
+            (6, 0xffff00ff, 0x0000f81f, 0x0000f81f, 64)):
+        got = drawn(gc2d_blit(vm, key(low, high), src=fmt, pixel=pixel))
+        assert got == want, (fmt, hex(pixel), hex(low), got)
+    # the destination key: drawn is only where it matches
+    for low, want in (0x1111, 64), (0xff101010, 0):
+        got = gc2d_blit(vm, [(0x125c, 0x30aacc), (0x12c4, low), (0x12e0, low),
+                             (0x12d4, 2 << 8)], dst=4, pixel=0xff00ff00)
+        assert drawn(got) == want, (hex(low), got[0])
+    # a key for an index: not known what it is compared with
+    assert drawn(gc2d_blit(vm, key(5, 5), src=9, pixel=5)) == 0
+    assert vm.logged('colour key for source format 9') == 1
+
+
+def t_gc_one_page_table(vm):
+    """All units use the base and the table of the front end; other values
+    for the others are not ignored in silence."""
+    for r in 0x418, 0x41c, 0x420, 0x424, 0x428:
+        vm.w(GC2D + r, RAM)
+    for r in range(0x400, 0x414, 4):
+        vm.w(GC2D + r, RAM + 0x100000)
+    g = GC(vm, GC2D)
+
+    def start():
+        vm.words(g.at, 2 << 27, 0)
+        vm.w(GC2D + 0x654, g.at - RAM)
+        vm.w(GC2D + 0x658, 0x10000)
+        vm.run()
+        return vm.logged("table that is not the front end's")
+    assert start() == 0
+    vm.w(GC2D + 0x408, RAM + 0x200000)
+    assert start() == 1
+
+
 def t_gc_write_to_rom(vm):
     """A fill of the boot ROM, and a reset while it goes on."""
     g = GC(vm, GC2D)
@@ -657,8 +805,48 @@ def t_apbh_ring(vm):
     assert vm.r(APBH + 0x140) == 0
 
 
+def t_apbh_held(vm):
+    """A chain that was frozen, or without a clock, goes on afterwards; and a
+    channel that was reset can be used again at once."""
+    a, b = RAM + 0x1000, RAM + 0x2000
+    vm.w(APBH + 8, 0xc0000000)
+    for reg, bit in (0x30, 1), (0, 0x40000000), (0, 1):
+        vm.w(APBH + 0x18, 0xffff)
+        vm.words(a, a, 4, 0)            # a ring
+        vm.w(APBH + 0x110, a)
+        vm.w(APBH + 0x140, 1)
+        vm.run()
+        vm.w(APBH + reg + 4, bit)
+        vm.run()
+        vm.words(a, 0, 0x48, 0)         # now with an end
+        vm.run()
+        assert vm.r(APBH + 0x140) >> 16 == 1, 'goes on while it is held'
+        vm.w(APBH + reg + 8, bit)
+        vm.run()
+        assert vm.r(APBH + 0x140) >> 16 == 0, f'{reg:#x} {bit:#x}: stands still'
+        assert vm.r(APBH + 0x10) & 1
+    vm.w(APBH + 0x34, 1)                # a start while it is frozen
+    vm.w(APBH + 0x110, a)
+    vm.w(APBH + 0x140, 1)
+    vm.run()
+    assert vm.r(APBH + 0x140) >> 16 == 1
+    vm.w(APBH + 0x38, 1)
+    vm.run()
+    assert vm.r(APBH + 0x140) >> 16 == 0
+    vm.words(a, a, 4, 0)
+    vm.w(APBH + 0x110, a)
+    vm.w(APBH + 0x140, 1)
+    vm.w(APBH + 0x34, 1 << 16)
+    vm.words(b, 0, 0x48, 0)
+    vm.w(APBH + 0x18, 0xffff)
+    vm.w(APBH + 0x110, b)
+    vm.w(APBH + 0x140, 1)               # no time has passed
+    assert vm.r(APBH + 0x140) >> 16 == 0 and vm.r(APBH + 0x10) & 1
+
+
 def t_gpmi_lengths(vm):
-    """Transfers longer than announced, and a rest that a reset ends."""
+    """Transfers longer than announced, a rest that a reset ends, and page
+    layouts that no page can have."""
     a = RAM + 0x1000
     vm.w(APBH + 8, 0xc0000000)
     for ctrl0 in 0x0000ffff, 0x0100ffff, 0x00000001, 0x0300ffff:
@@ -671,12 +859,39 @@ def t_gpmi_lengths(vm):
             vm.run()
             assert vm.r(APBH + 0x140) == 0
     vm.w(GPMI + 4, 0x80000000)
-    for bits in 0xffffffff, 0x00000000, 0xff07ffff:     # page layouts
-        vm.w(0x00114000 + 0x80, bits)
-        vm.w(0x00114000 + 0x90, bits)
-        vm.words(a, 0, 0x40 | 3 << 12, RAM, 0x0100ffff, 0, 0x1000 | 0x1ff)
+    vm.w(BCH + 8, 0xc0000000)
+    vm.w(BCH + 0x70, 0)
+    data, aux = RAM + 0x200000, RAM + 0x300000
+    refused = 0
+    for l0, l1, good in ((0xffffffff, 0xffffffff, False), (0, 0, True),
+                         (0xff07ffff, 0xff07ffff, False),
+                         (0x0000a880, 4320 << 16, False),       # 42 bits
+                         (0x00000001, 0x4001 << 16, False),     # the page
+                         (0x01000201, 4320 << 16, False),       # a chunk
+                         (0x00ff0200, 2302 << 16, False),       # the sum
+                         (0x00ff0200, 2303 << 16, True)):
+        vm.put(data, bytes([0x55]) * 0x1000)
+        vm.put(aux, bytes([0x55]) * 0x1000)
+        vm.w(BCH + 0x80, l0)
+        vm.w(BCH + 0x90, l1)
+        vm.w(BCH + 8, 1)
+        vm.words(a, 0, 0x40 | 6 << 12, 0, 0x01000000 | l1 >> 16, 0,
+                 0x1000 | 0x1ff, l1 >> 16, data, aux)
         vm.w(APBH + 0x110, a)
         vm.w(APBH + 0x140, 1)
+        vm.run()
+        what = f'{l0:#x} {l1:#x}'
+        assert vm.r(APBH + 0x140) == 0, what
+        refused += not good
+        assert vm.logged('page layout out of range') == refused, what
+        assert vm.r(BCH) & 1 == good, what
+        size = (l0 & 0x3ff) * 4 if good else 0
+        got = vm.get(data, 0x1000)
+        assert got == bytes([0xff]) * size + bytes([0x55]) * (0x1000 - size)
+        meta = l0 >> 16 & 0xff if good else 0
+        got = vm.get(aux, 0x1000)
+        assert got[:meta] == bytes([0xff]) * meta, what
+        assert got[meta + 4:] == bytes([0x55]) * (0xffc - meta), what
 
 
 NAND_BLOCK = 128 * 4320
@@ -688,6 +903,316 @@ def nand_chain(vm, at, cle, following=0, data=RAM + 0x100000):
     n = len(cle)
     vm.words(at, following, (4 if following else 0x40) | n << 16 | 1 << 12 | 2,
              data, 1 << 17 | 1 << 16 | n)
+
+
+class Bch:
+    """The code from its definition: the generator is the product of the
+    minimal polynomials of a, a^3, ... a^(2t-1); the parity is the remainder of
+    the message times x^bits. The first bit is the highest power."""
+    def __init__(self, m, t):
+        prim, self.t = {13: 0x201b, 14: 0x4443}[m], t
+        n, power, log = (1 << m) - 1, [1], {1: 0}
+        for i in range(1, n):
+            x = power[-1] << 1
+            power.append(x ^ prim if x >> m else x)
+            log[power[-1]] = i
+        assert len(log) == n, 'not primitive'
+        self.gen, used = 1, set()
+        for i in range(1, 2 * t, 2):
+            if i in used:
+                continue
+            minimal, r = [1], i         # coefficients in GF(2^m), x^0 first
+            while r not in used:
+                used.add(r)
+                minimal = [(minimal[k - 1] if k else 0) ^
+                           (power[(log[minimal[k]] + r) % n]
+                            if k < len(minimal) and minimal[k] else 0)
+                           for k in range(len(minimal) + 1)]
+                r = r * 2 % n
+            assert set(minimal) <= {0, 1}
+            minimal = sum(c << k for k, c in enumerate(minimal))
+            self.gen = times(self.gen, minimal)
+        self.bits = self.gen.bit_length() - 1
+
+    def parity(self, message):
+        """Bits as a list of 0 and 1, of bytes that go lowest bit first."""
+        r = 0
+        for b in bits_of(message) + [0] * self.bits:
+            r = r << 1 | b
+            if r >> self.bits:
+                r ^= self.gen
+        return [r >> k & 1 for k in range(self.bits - 1, -1, -1)]
+
+
+def times(a, b):
+    """Product of two polynomials over GF(2)."""
+    r = 0
+    while b:
+        r ^= a if b & 1 else 0
+        a, b = a << 1, b >> 1
+    return r
+
+
+def bits_of(data):
+    return [b >> k & 1 for b in data for k in range(8)]
+
+
+class Page:
+    """Pages of the NAND chip through GPMI and BCH, with one layout."""
+    DATA, AUX, TO, TO_AUX = (RAM + i * 0x100000 for i in (2, 3, 4, 5))
+
+    def __init__(self, vm, m, t, size, chunks, meta=10, page=4320):
+        self.vm, self.size, self.chunks, self.meta = vm, size, chunks, meta
+        self.page, self.t = page, t
+        vm.w(APBH + 8, 0xc0000000)
+        vm.w(BCH + 8, 0xc0000000)
+        vm.w(BCH + 0x70, 0)
+        rest = t // 2 << 11 | (m == 14) << 10 | size // 4
+        vm.w(BCH + 0x80, chunks - 1 << 24 | meta << 16 | rest)
+        vm.w(BCH + 0x90, page << 16 | rest)
+
+    def chain(self, *steps):
+        """Steps: bytes for the command latch, or the PIO words."""
+        a, c = RAM + 0x1000, RAM + 0x100000
+        for i, step in enumerate(steps):
+            last = i == len(steps) - 1
+            at, to = a + i * 0x40, 0 if last else a + i * 0x40 + 0x40
+            end = 0x40 if last else 4
+            if isinstance(step, bytes):
+                self.vm.put(c + i * 16, step)
+                self.vm.words(at, to, end | len(step) << 16 | 3 << 12 | 2,
+                              c + i * 16, 3 << 16 | len(step), 0, 0)
+            else:
+                self.vm.words(at, to, end | len(step) << 12, 0, *step)
+        self.vm.w(APBH + 0x110, a)
+        self.vm.w(APBH + 0x140, 1)
+        self.vm.run()
+        assert self.vm.r(APBH + 0x140) == 0
+
+    def address(self, row):
+        return bytes([0, 0]) + row.to_bytes(3, 'little')
+
+    def write(self, row, data, meta, count=0):
+        self.vm.put(self.DATA, data)
+        self.vm.put(self.AUX, meta)
+        self.chain(b'\x60' + self.address(row)[2:], b'\xd0')
+        self.chain(b'\x80' + self.address(row),
+                   [count, 0, 0x3000 | 0x1ff, self.page, self.DATA, self.AUX],
+                   b'\x10')
+
+    def read(self, row, handle=0):
+        """data, metadata, status of the chunks, STATUS0"""
+        self.vm.put(self.TO, bytes([0xcc]) * 4096)
+        self.vm.put(self.TO_AUX, bytes([0xcc]) * 512)
+        self.vm.w(BCH + 8, 1)
+        self.chain(b'\x00' + self.address(row), b'\x30',
+                   [1 << 24 | self.page, 0, handle << 16 | 0x1000 | 0x1ff,
+                    self.page, self.TO, self.TO_AUX])
+        assert self.vm.r(BCH) & 1
+        at = (self.meta + 3) // 4 * 4
+        aux = self.vm.get(self.TO_AUX, at + self.chunks)
+        return (self.vm.get(self.TO, self.size * self.chunks), aux[:self.meta],
+                list(aux[at:]), self.vm.r(BCH + 0x10))
+
+    def flip(self, row, bits):
+        """Change bits of the chip behind the back of the controller."""
+        with open(self.vm.nand, 'r+b') as f:
+            f.seek(row * 4320)
+            raw = bytearray(f.read(4320))
+            for b in bits:
+                raw[b // 8] ^= 1 << b % 8
+            f.seek(row * 4320)
+            f.write(raw)
+
+
+def t_bch_corrects(vm):
+    """What the unit writes has the parity of the definition, and what it reads
+    has up to t wrong bits per chunk corrected and counted."""
+    rnd = random.Random(8)
+    for m, t, size, chunks in ((13, 16, 512, 8), (14, 24, 1024, 4),
+                               (13, 40, 512, 7), (13, 2, 512, 8)):
+        p, code = Page(vm, m, t, size, chunks), Bch(m, t)
+        assert code.bits == m * t
+        data, meta = rnd.randbytes(size * chunks), rnd.randbytes(10)
+        row = 5 * 128 + 1
+        p.write(row, data, meta)
+        want, start = [], []            # bits of the page, chunks in it
+        for i in range(chunks):
+            message = (b'' if i else meta) + data[i * size:(i + 1) * size]
+            start.append(len(want))
+            want += bits_of(message) + code.parity(message)
+        with open(vm.nand, 'rb') as f:
+            f.seek(row * 4320)
+            raw = bits_of(f.read(4320))
+        assert raw[:len(want)] == want, f'parity, m {m}, t {t}'
+        assert all(raw[len(want):])
+        start.append(len(want))
+        assert p.read(row, 0xabc) == (data, meta, [0] * chunks, 0xabc00000)
+
+        def errors(chunk, n, first=0, last=None):
+            """n places in a chunk, from bit first on, before bit last"""
+            here = range(start[chunk], start[chunk + 1])[first:last]
+            return rnd.sample(here, n)
+        parity = -code.bits
+        # one in the metadata; the most possible anywhere, in the parity only,
+        # at both ends, and one in the parity
+        wrong = [errors(0, 1, 0, 80), errors(1, t),
+                 errors(2, t, parity), [start[3], start[4] - 1],
+                 errors(chunks - 1, 1, parity)][:max(4, min(5, chunks))]
+        count = [1, t, t, 2] + [0] * (chunks - 4)
+        if chunks > 4:
+            count[-1] = 1
+        else:
+            wrong = wrong[:4]
+        flips = [b for w in wrong for b in w]
+        p.flip(row, flips)
+        assert p.read(row) == (data, meta, count, 1 << 8 | 8), (m, t)
+        p.flip(row, flips)
+        for n in range(1, t + 1):       # every number of errors
+            flips = errors(n % chunks, n)
+            p.flip(row, flips)
+            got = p.read(row)
+            status = [n if i == n % chunks else 0 for i in range(chunks)]
+            assert got == (data, meta, status, status[0] << 8 | 8), (m, t, n)
+            p.flip(row, flips)
+        if t < 16:                      # often near to another code word
+            continue
+        flips = errors(1, t + 1)
+        p.flip(row, flips)
+        got = p.read(row)
+        assert got[2] == [0, 0xfe] + [0] * (chunks - 2) and got[3] == 4, got[2]
+        bad = bytearray(data)           # as it is on the chip
+        for b in flips:
+            b -= start[1]
+            if b < size * 8:
+                bad[size + b // 8] ^= 1 << b % 8
+        assert got[0] == bytes(bad)
+        p.flip(row, flips)
+        assert p.read(row) == (data, meta, [0] * chunks, 0), 'still an error'
+    assert vm.logged('bch: ') == vm.logged('wrong bits') == 3
+
+
+t_bch_corrects.nand = True
+
+
+def t_bch_erased(vm):
+    """An erased page is told from data by the number of its zero bits."""
+    p, row = Page(vm, 13, 16, 512, 8), 7 * 128
+    ones = bytes([0xff])
+    p.chain(b'\x60' + p.address(row)[2:], b'\xd0')
+    assert p.read(row) == (ones * 4096, ones * 10, [255] * 8, 0xff10)
+    chunk = 512 * 8 + 208
+    zeros = [80 + 3 * chunk + 9, 80 + 4 * chunk - 1, 80 + 6 * chunk + 4]
+    p.flip(row, zeros)                  # two in chunk 3, one of them parity
+    page = bytearray(ones * 4096)
+    page[3 * 512 + 1] ^= 1 << 1
+    page[6 * 512] ^= 1 << 4
+    got = p.read(row)
+    assert got == (bytes(page), ones * 10,
+                   [255] * 3 + [254, 255, 255, 254, 255], 0xff04), got[2:]
+    for threshold, status in (1, [254, 255]), (2, [255, 255]):
+        vm.w(BCH + 0x20, threshold)
+        got = p.read(row)
+        assert got[0] == page and got[2][3::3] == [*status], (threshold, got[2])
+        assert got[3] == (0xff04 if threshold == 1 else 0xff00)
+    # a page of data that has only ones is not an erased one
+    vm.w(BCH + 0x20, 0)
+    p.write(row, ones * 4096, ones * 10)
+    assert p.read(row) == (ones * 4096, ones * 10, [0] * 8, 0x10)
+
+
+t_bch_erased.nand = True
+
+
+def t_bch_costs_time(vm):
+    """Pages take the time of their bytes, whatever the byte count says; and
+    correcting errors costs more than reading."""
+    a = RAM + 0x1000
+
+    def pages(ms, pio, l0, l1):
+        """How many of a chain of 255 pages are done after so long"""
+        vm.w(APBH + 0x34, 1 << 16)
+        vm.run()
+        vm.w(BCH + 0x80, l0)
+        vm.w(BCH + 0x90, l1)
+        vm.words(a, a, 0x44 | 6 << 12, 0, *pio, RAM + 0x200000, RAM + 0x300000)
+        vm.w(APBH + 0x110, a)
+        vm.w(APBH + 0x140, 255)
+        vm.run(ms / 10, 10)
+        return 255 - (vm.r(APBH + 0x140) >> 16)
+    vm.w(APBH + 8, 0xc0000000)
+    vm.w(BCH + 8, 0xc0000000)
+    vm.w(BCH + 0x70, 0)
+    # 16 KiB are 0.41 ms on the bus
+    for l0, l1 in ((7 << 24 | 20 << 11 | 0x500, 0x4000 << 16 | 20 << 11 | 0x500),
+                   (127 << 24 | 1 << 16 | 19 << 11 | 1,
+                    0x4000 << 16 | 19 << 11 | 1)):
+        for count in 0, 0x4000:
+            n = pages(10, [count, 0, 0x3000 | 0x1ff, count], l0, l1)
+            assert 5 <= n <= 28, f'{n} pages in 10 ms'
+    assert vm.logged('bch: write of 0 bytes, the layout has 16384') == 1
+    vm.w(APBH + 0x34, 1 << 16)
+    # a page that is loaded and read again and again, 4 chunks with 24 bits
+    p, row, rnd = Page(vm, 14, 24, 1024, 4), 128, random.Random(10)
+    p.write(row, rnd.randbytes(4096), bytes(10))
+
+    def reads(ms):
+        vm.put(a + 0x800, b'\x00' + p.address(row) + b'\x30')
+        vm.words(a, a + 0x40, 4 | 6 << 16 | 3 << 12 | 2, a + 0x800,
+                 3 << 16 | 6, 0, 0)
+        vm.words(a + 0x40, a + 0x80, 4 | 1 << 16 | 3 << 12 | 2, a + 0x806,
+                 1 << 17 | 1, 0, 0)
+        vm.words(a + 0x80, a, 0x44 | 6 << 12, 0, 1 << 24 | 4320, 0,
+                 0x1000 | 0x1ff, 4320, p.TO, p.TO_AUX)
+        vm.w(APBH + 0x110, a)
+        vm.w(APBH + 0x140, 255)
+        vm.run(ms / 10, 10)
+        n = 255 - (vm.r(APBH + 0x140) >> 16)
+        vm.w(APBH + 0x34, 1 << 16)
+        return n, list(vm.get(p.TO_AUX + 12, 4))
+    clean, status = reads(10)
+    assert 30 < clean < 80 and status == [0] * 4, (clean, status)
+    chunk = 1024 * 8 + 24 * 14
+    p.flip(row, [80 + b for i in range(4)
+                 for b in rnd.sample(range(i * chunk, (i + 1) * chunk), 24)])
+    wrong, status = reads(10)
+    assert status == [24] * 4, status
+    assert wrong < clean / 5, f'{wrong} pages with errors, {clean} without'
+
+
+t_bch_costs_time.nand = True
+
+
+def t_nand_power_on(vm):
+    """The status and the features after power-on. A warm reset does not reach
+    the chip, command 0xff ends what it does."""
+    p, a, out = Page(vm, 13, 16, 512, 8), RAM + 0x1000, RAM + 0x200000
+
+    def ask(command, n):
+        vm.put(out, bytes([0xcc]) * 8)
+        nand_chain(vm, a, command, a + 0x40)
+        vm.words(a + 0x40, 0, 0x40 | n << 16 | 1 << 12 | 1, out, 1 << 24 | n)
+        vm.w(APBH + 0x110, a)
+        vm.w(APBH + 0x140, 1)
+        vm.run()
+        return vm.get(out, n)
+    assert ask([0x70], 1) == b'\xe0', 'status at power-on'
+    assert ask([0xee, 1], 4) == bytes(4)
+    vm.put(out + 16, b'\x05\0\0\0')
+    nand_chain(vm, a, [0xef, 1], a + 0x40)
+    vm.words(a + 0x40, 0, 0x40 | 4 << 16 | 1 << 12 | 2, out + 16, 4)
+    vm.w(APBH + 0x110, a)
+    vm.w(APBH + 0x140, 1)
+    vm.run()
+    assert ask([0xee, 1], 4) == b'\x05\0\0\0'
+    vm.qmp('system_reset')
+    vm.run()
+    vm.w(APBH + 8, 0xc0000000)
+    assert ask([0xee, 1], 4) == b'\x05\0\0\0'
+    assert ask([0x70], 1) == b'\xe0'
+
+
+t_nand_power_on.nand = True
 
 
 def t_nand_erases(vm):
@@ -1027,8 +1552,45 @@ def t_sound_unknown_script(vm):
     assert vm.r(RAM + 0x2000) >> 16 & 1, 'a buffer was taken'
 
 
+def t_ssi_narrow(vm):
+    """Bytes and half words of a register, not all of it."""
+    s = SSI1
+    vm.w(s + 0x10, 0x15a)
+    vm.cmd(f'writeb {s + 0x11:#x} 0x3')
+    assert vm.r(s + 0x10) == 0x35a
+    vm.cmd(f'writew {s + 0x12:#x} 0')
+    assert vm.r(s + 0x10) == 0x35a
+    vm.w(s + 0x24, 0x12345678)
+    for at in range(4):
+        got = int(vm.cmd(f'readb {s + 0x24 + at:#x}'), 16)
+        assert got == 0x12345678 >> at * 8 & 255, (at, hex(got))
+    assert int(vm.cmd(f'readw {s + 0x26:#x}'), 16) == 0x1234
+    vm.cmd(f'writew {s + 0x26:#x} 0xabcd')
+    vm.cmd(f'writeb {s + 0x24:#x} 0xef')
+    assert vm.r(s + 0x24) == 0xabcd56ef
+
+
+def t_said_when_ignored(vm):
+    """Functions that are only stored are named in the log, once."""
+    vm.w(IPU + 0x140000, 1)
+    assert not vm.logged('DP_COM_CONF')
+    for _ in range(3):
+        vm.w(IPU + 0x140000, 0x301)
+        vm.w(IPU + 0x140000, 0x1001)
+        vm.w(IPU + 0x140000, 1)
+    assert vm.logged('ipu: colour conversion of the display processor') == 1
+    assert vm.logged('ipu: gamma correction') == 1
+    sound_on(vm)
+    sound_go(vm)
+    assert not vm.logged('EVTOVR')
+    vm.w(SDMA + 0x10, 2)
+    sound_go(vm)
+    assert vm.logged('channel 1 started with EVTOVR') == 1
+
+
 def t_codec_clocks(vm):
-    """Every divider at its end, changed while the clock runs."""
+    """Every divider at its end, changed while the clock runs; then the rates
+    of the data sheet's examples, and buffers that take as long as they say."""
     rnd = random.Random(5)
     sound_on(vm)
     buffers(vm, (0xfffc | 0x0f << 16 | 2 << 24, RAM + 0x10000))
@@ -1038,11 +1600,33 @@ def t_codec_clocks(vm):
                    rnd.choice((0, 1, 0x80, 0x81, 0xff, rnd.randrange(256)))),
               (8, 0xc0), (37, 0xc0))
         vm.run(1, 1)
+    assert vm.r(SSI1 + 0x10) & 1
+    for (r, j, d), rate in (((1, 7, 5264), 44099), ((1, 8, 1920), 48000),
+                            ((2, 4, 960), 48000)):
+        for divide, by in (0, 1), (2, 2), (10, 6):
+            codec(vm, (8, 0), (101, 0), (102, 2), (7, 0x0a), (11, r), (2, divide),
+                  (3, 0x81), (4, j << 2), (5, d >> 6), (6, d << 2 & 255),
+                  (8, 0xc0), (37, 0xc0))
+            with open(vm.log, errors='replace') as f:
+                said = [x for x in f if 'serial port runs at' in x][-1]
+            assert abs(int(said.split()[-2]) - rate / by) <= 1, (said, rate, by)
+    for divide, ms in (0, 32), (2, 64):     # 1536 frames at 48 and 24 kHz
+        vm.w(SDMA + 0x24, 1)
+        vm.w(SSI1 + 0x10, 0)
+        sound_on(vm)
+        codec(vm, (2, divide))
+        buffers(vm, (0x1800 | 0x0f << 16 | 2 << 24, RAM + 0x10000))
+        sound_go(vm)
+        for t in range(100):
+            if not vm.r(RAM + 0x2000) >> 16 & 1:
+                break
+            vm.run(1, 1)
+        assert ms - 3 <= t <= ms + 1, f'{t} ms, not {ms}'
+    buffers(vm, (0x1800 | 0x0f << 16 | 2 << 24, RAM + 0x10000))
     vm.w(CCM + 0x60, 0)
-    vm.run(1, 3)
-
-
-t_codec_clocks.wav = True
+    sound_go(vm)
+    vm.run(10, 10)
+    assert vm.r(RAM + 0x2000) >> 16 & 1, 'it plays without a clock'
 
 
 # ---- the links to other processors
@@ -1072,15 +1656,53 @@ def t_vip_frames(vm):
 
 
 def t_display_messages(vm):
+    """Registers of the two link chips, up to 255 in one message, around the
+    end; messages to nobody, broken off or with a wrong sum get no answer."""
     rnd = random.Random(3)
     vm.w(UART1 + 0x80, 1)
     vm.w(UART1 + 0x84, 0x6007)
-    for i in range(60):
-        address = rnd.choice((0x80, 0x81, 0x90, 0x91, 4))
-        for b in bytes([0x79, address, rnd.randrange(256), 255 - i % 3]) + (
-                rnd.randbytes(257)):
+
+    def ask(data, want):
+        for b in data:
             vm.w(UART1 + 0x40, b)
-    vm.run(10)
+        got, quiet = b'', 0
+        while quiet < 3:
+            c = vm.r(UART1)
+            if c & 0x8000:
+                got, quiet = got + bytes([c & 255]), 0
+            else:
+                vm.run(2, 1)
+                quiet += 1
+        assert got == want, (data[:8].hex(), got[:8].hex(), len(got), len(want))
+    chips = {0x80: {}, 0x90: {}}
+    for i in range(24):
+        chip, reg = rnd.choice((0x80, 0x90)), rnd.randrange(256)
+        n = rnd.choice((1, 2, 253, 254, 255))
+        data = rnd.randbytes(n)
+        ask(bytes([0x79, chip, reg, n]) + data, b'\xc3')
+        for k, b in enumerate(data):
+            r = (reg + k) % 256         # the link stays locked
+            chips[chip][r] = b | (0x80 if chip == 0x90 and r == 4 else 0)
+        first = rnd.choice(sorted(chips[chip]))
+        n = next(k for k in range(1, 256)
+                 if k == 255 or (first + k) % 256 not in chips[chip])
+        ask(bytes([0x79, chip | 1, first, n]), b'\xc3' + bytes(
+            chips[chip][(first + k) % 256] for k in range(n)))
+
+    def unit(*command):
+        f = bytes([0x79, 4, 0, 6, 1, 1, *command])
+        return f + bytes([sum(f) & 255])
+    f = bytes([0x79, 2, 0, 12, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 70, 90])
+    ask(unit(1, 2, 0, 0), bytes([0x79, 2, 0, 12, 2, 1, 2]) + bytes(9) +
+        bytes([0x79 + 2 + 12 + 2 + 1 + 2]))
+    ask(unit(2, 0, 70, 90), f + bytes([sum(f) & 255]))      # brightness
+    ask(unit(0, 0, 0, 0)[:-1] + b'\0', b'')
+    assert vm.logged('display: bad message') == 1
+    ask(b'\x79\x42\x00\x00', b'')
+    assert vm.logged('display: nobody at address 0x42') == 1
+    ask(b'\x79\x80\x00\xff\x01', b'')     # the rest never comes
+    vm.run(30, 1)
+    ask(unit(2, 0, 70, 90), f + bytes([sum(f) & 255]))
 
 
 def t_bluetooth_packets(vm):
@@ -1113,9 +1735,14 @@ def sd_command(vm, n, arg, kind=0x1a):
     vm.w(USDHC3 + 0x30, 0xffffffff)
 
 
-def t_emmc_erase_all(vm):
+def sd_start(vm):
+    """The card is selected and wants data."""
     for n, arg in (0, 0), (1, 0x40ff8000), (2, 0), (3, 1 << 16), (7, 1 << 16):
         sd_command(vm, n, arg, {0: 0, 1: 2, 2: 9}.get(n, 0x1a))
+
+
+def t_emmc_erase_all(vm):
+    sd_start(vm)
     vm.put(RAM, bytes(range(256)) * 2)
     sd_command(vm, 35, 0)
     sd_command(vm, 36, (4 << 30) // 512 - 1)
@@ -1129,13 +1756,47 @@ t_emmc_erase_all.emmc = True
 
 
 def t_sdhc_adma_ring(vm):
-    a = RAM + 0x1000
-    vm.words(a, 0x31, a)                # link to itself
+    """A descriptor that points to itself, one in a ring with a piece of
+    memory, and an ordinary transfer after both."""
+    a, data, to = RAM + 0x1000, RAM + 0x10000, RAM + 0x20000
+    blocks = random.Random(9).randbytes(8 * 512)
+    sd_start(vm)
+    vm.put(data, blocks)
+    vm.w(USDHC3 + 0x34, 0xffffffff)
     vm.w(USDHC3 + 0x28, 2 << 8 | 0x20)
-    vm.w(USDHC3 + 0x58, a)
-    vm.w(USDHC3 + 4, 8 << 16 | 512)
-    sd_command(vm, 18, 0, 0x3a)
+
+    def transfer(n, count, read, *table):
+        vm.words(a, *table)
+        vm.w(USDHC3 + 0x30, 0xffffffff)
+        vm.w(USDHC3 + 0x58, a)
+        vm.w(USDHC3 + 4, count << 16 | 512)
+        vm.w(USDHC3 + 0x48, 0x27 | read << 4)
+        vm.w(USDHC3 + 0x2c, 7)
+        vm.w(USDHC3 + 8, 0)
+        vm.w(USDHC3 + 0xc, n << 24 | 0x3a << 16)
+        vm.run()
+        return vm.r(USDHC3 + 0x30) & 0xffff0002     # errors, complete
+
+    def back():
+        vm.put(to, bytes(len(blocks)))
+        assert transfer(18, 8, 1, 4096 << 16 | 0x23, to) == 2
+        return vm.get(to, len(blocks))
+    assert transfer(25, 8, 0, 4096 << 16 | 0x23, data) == 2
+    assert back() == blocks
+    assert transfer(18, 8, 1, 0x31, a) == 0, 'the ring has an end'
+    vm.w(USDHC3 + 0x2c, 1 << 24 | 7)        # reset of the controller
     vm.run()
+    sd_command(vm, 12, 0, 0xda)
+    vm.w(USDHC3 + 0x34, 0xffffffff)
+    vm.w(USDHC3 + 0x28, 2 << 8 | 0x20)
+    vm.put(to, bytes(1024))
+    # every block to the same place: the last one is left
+    assert transfer(18, 8, 1, 512 << 16 | 0x21, to, 0x31, a) == 2
+    assert vm.get(to, 1024) == blocks[-512:] + bytes(512)
+    assert back() == blocks
+
+
+t_sdhc_adma_ring.emmc = True
 
 
 # ---- at random
