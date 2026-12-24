@@ -62,7 +62,8 @@ takes it again the time after that.
 
 Google has a server in the app for testing head units, and adb brings it to the
 computer. It needs a telephone, or a system image of one, on which its owner has
-installed Android Auto and agreed to its terms:
+installed Android Auto and agreed to its terms. [android-phone.md](android-phone.md)
+has a virtual one, without the app, and tells what the app is known to need. Then:
 
 1. in the app's settings, tap the version until the developer settings appear, and
    choose "Start head unit server" in its menu;

@@ -228,6 +228,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
 | `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |
 | `guest/aa_phone.py`, `aa_relay.py` | a stand-in for its Android Auto app, and the way to a genuine one |
+| `phone/` | a virtual Android telephone in a machine of its own, for the genuine Android Auto app: `docs/android-phone.md` |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word
