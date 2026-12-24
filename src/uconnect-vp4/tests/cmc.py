@@ -2,7 +2,8 @@
 """Drives the harman-cmc machine through QEMU's qtest protocol, for the tests in this folder.
 
 No firmware is involved: the start image is a few made-up bytes, or the ARM words that a test brings along. With
-qtest the test is the bus master and moves the virtual clock itself; with TCG the words are executed.
+qtest the test is the bus master and moves the virtual clock itself; with TCG the words are executed. Without words
+of its own and with accel="tcg" the test is the bus master and the clock runs.
 
 CMC_QEMU names the program (default: what build.sh made).
 """
@@ -18,7 +19,7 @@ DISPC, SGX, SCM, GPMC = 0x48050400, 0x50000000, 0x48002000, 0x6E000000
 
 
 class Machine:
-    def __init__(self, *args, code=None, options="", timeout=60, log="guest_errors", stdout=None):
+    def __init__(self, *args, code=None, options="", timeout=60, log="guest_errors", stdout=None, accel="qtest"):
         self.dir = tempfile.mkdtemp(prefix="cmc-test-")         # mode 0700
         self.timeout, self.monitor, self.errors = timeout, None, os.path.join(self.dir, "stderr")
         self.sockets = []
@@ -35,8 +36,10 @@ class Machine:
         if code[0] == 0xEAFFFFFE:
             server.bind(self.path("qtest"))
             server.listen(1)
-            command += ["-accel", "qtest", "-qtest", "unix:" + self.path("qtest"), "-qtest-log", "/dev/null"]
-        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="print_stacktrace=1")
+            command += ["-accel", accel, "-qtest", "unix:" + self.path("qtest"), "-qtest-log", "/dev/null"]
+        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="print_stacktrace=1",
+                   # what was freed does not keep its values
+                   MALLOC_PERTURB_="165", GLIBC_TUNABLES="glibc.malloc.tcache_count=0")
         with open(self.errors, "wb") as err:
             self.process = subprocess.Popen(command + list(args), stdin=subprocess.DEVNULL, stdout=stdout, stderr=err, env=env)
         if code[0] == 0xEAFFFFFE:
