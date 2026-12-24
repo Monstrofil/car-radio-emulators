@@ -198,6 +198,9 @@ static uint32_t yuv(const Surface *f, int y, int u, int v)
     return 0xff000000 | r << 16 | g << 8 | b;
 }
 
+/* The largest co-ordinate; more than that in a register is no picture */
+#define MAX_COORD   0xffff
+
 /* Raw bytes of pixels X.. of line Y, between memory and a line */
 static bool line_bytes(Imx6GcState *s, const Surface *f, int x, int y, int n,
                        uint8_t *line, bool write)
@@ -552,7 +555,8 @@ static void clear(Imx6GcState *s, const Surface *dst, const Rect *r)
         line[i] = reg(s, CLEAR_VALUE32);
     }
     for (int y = r->top; y < r->bottom; y++) {
-        if (!store_line(s, dst, r->left, y, n, line)) {
+        if (!gc_spend(s, 64 + n * 2) ||
+            !store_line(s, dst, r->left, y, n, line)) {
             return;
         }
     }
@@ -573,20 +577,32 @@ static void blit(Imx6GcState *s, const Surface *src, const Surface *dst,
                  (r->left - from_x) * fx;
     int64_t y0 = ((int64_t)(int16_t)(origin >> 16) << 16) + (frac >> 16) +
                  (r->top - from_y) * fy;
-    int first = x0 >> 16, last = (x0 + (n - 1) * fx) >> 16;
-    g_autofree uint32_t *in = g_new(uint32_t, last - first + 1);
+    int64_t first = x0 >> 16, last = (x0 + (n - 1) * fx) >> 16;
+    g_autofree uint32_t *in = NULL;
     g_autofree uint32_t *line = g_new(uint32_t, n);
     uint8_t codes = reg(s, ROP);
     /* does the operation look at the source at all? */
     bool needed = ((codes >> 2) & 0x33) != (codes & 0x33) ||
                   (reg(s, TRANSPARENCY) & 3) == 2;
 
+    if (needed) {
+        if (first < 0 || last > MAX_COORD) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gc2d: source from %" PRId64
+                          " to %" PRId64 "\n", first, last);
+            return;
+        }
+        in = g_new(uint32_t, last - first + 1);
+    }
     for (int y = r->top; y < r->bottom; y++) {
-        int sy = (y0 + (y - r->top) * fy) >> 16;
+        int64_t sy = (y0 + (y - r->top) * fy) >> 16;
 
+        if (!gc_spend(s, 64 + n * 16 + (needed ? last - first : 0) * 4)) {
+            return;
+        }
         if (!needed) {
             memset(line, 0, n * 4);
-        } else if (!load_line(s, src, first, sy, last - first + 1, in)) {
+        } else if (sy < 0 || sy > MAX_COORD ||
+                   !load_line(s, src, first, sy, last - first + 1, in)) {
             return;
         } else {
             for (int i = 0; i < n; i++) {
@@ -625,6 +641,9 @@ void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,
             (int16_t)rects[i * 2 + 1], (int16_t)(rects[i * 2 + 1] >> 16),
         }, c;
 
+        if (!gc_spend(s, 64)) {
+            return;
+        }
         if (!clip(s, &r, &c)) {
             continue;
         }
@@ -690,10 +709,18 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
         qemu_log_mask(LOG_GUEST_ERROR, "gc2d: filter blit of %dx%d\n", w, h);
         return;
     }
-    in = g_new0(uint32_t, (size_t)w * h);
+    if (win.left < 0 || win.top < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "gc2d: filter blit to %d,%d\n",
+                      win.left, win.top);
+        return;
+    }
+    in = g_try_new0(uint32_t, (size_t)w * h);
     line = g_new(uint32_t, n);
+    if (!in) {
+        return;
+    }
     for (int y = 0; y < h; y++) {
-        if (!load_line(s, &src, img.left, img.top + y, w, in + y * w)) {
+        if (!gc_spend(s, 64 + w * 4) || !load_line(s, &src, img.left, img.top + y, w, in + y * w)) {
             return;
         }
     }
@@ -705,15 +732,18 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
             uint32_t column[9];
             const uint32_t *px[9];
 
+            if (i % 32 == 0 && !gc_spend(s, hor && ver ? 32 * 400 : 32 * 60)) {
+                return;
+            }
             for (int t = 0; t < 9; t++) {
-                int row = (sy >> 16) + (ver ? t - 4 : 0) - img.top;
+                int64_t row = (sy >> 16) + (ver ? t - 4 : 0) - img.top;
 
                 if (!ver && t) {
                     break;
                 }
                 row = MAX(0, MIN(h - 1, row));
                 for (int k = 0; k < 9; k++) {
-                    int col = (sx >> 16) + (hor ? k - 4 : 0) - img.left;
+                    int64_t col = (sx >> 16) + (hor ? k - 4 : 0) - img.left;
 
                     px[k] = &in[row * w + MAX(0, MIN(w - 1, col))];
                 }

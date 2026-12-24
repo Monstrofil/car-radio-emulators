@@ -16,18 +16,22 @@ struct Imx6GcState {
     MemoryRegion io;
     qemu_irq irq;
     QEMUTimer *fe_timer;
+    struct Coroutine *co;       /* the front end, while it has work to do */
+    int64_t budget;             /* work left in this turn, see gc_spend() */
+    bool abort;                 /* the work is to be given up */
 
     uint32_t hi[0x800 / 4];     /* host interface registers */
     uint32_t state[0x10000];    /* states, by word number */
     uint32_t pending;           /* events not yet acknowledged */
     bool running;               /* the front end executes commands */
+    bool vg;                    /* they have the format of the GC355 */
     uint32_t fe_addr;           /* GPU address of the next command */
     uint32_t wait_addr;         /* the last WAIT, and how often in a row */
     uint32_t wait_count;
     uint32_t call_return;
     struct GcPage {
         uint32_t page;
-        uint8_t *host;
+        uint8_t *host;          /* from address_space_map() */
     } page[2][64];              /* used by gc_host(): for reading, writing */
 };
 
@@ -35,8 +39,19 @@ struct Imx6GcState {
 bool gc_read(Imx6GcState *s, uint32_t addr, void *buf, uint32_t len);
 bool gc_write(Imx6GcState *s, uint32_t addr, const void *buf, uint32_t len);
 
-/* The same without a copy, valid to the end of the 4 KiB page; or NULL */
-uint8_t *gc_host(Imx6GcState *s, uint32_t addr, bool write);
+/*
+ * The same without a copy: len bytes in one 4 KiB page of RAM, or NULL. The
+ * pointer is good until the next gc_spend().
+ */
+uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write);
+
+/*
+ * To be called before a piece of work, with its rough size: about 2 to 4 ns of
+ * the host each. When the budget of a turn is used up, QEMU's main loop runs
+ * before this returns, so the guest may have changed memory and states. False:
+ * the core was reset or stopped, return at once.
+ */
+bool gc_spend(Imx6GcState *s, unsigned work);
 
 /* The 2D engine of the GC320 (imx6_gc2d.c). rects: x,y pairs, 2 words each */
 void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,

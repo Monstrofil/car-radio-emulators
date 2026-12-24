@@ -14,6 +14,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/coroutine.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -89,11 +90,16 @@ enum {
 
 #define STATE_GL_EVENT      (0x3804 / 4)
 
-#define FE_SLICE            4096        /* commands between two breaks */
+#define TURN_WORK           2000000     /* of gc_spend(), between two breaks */
+#define TURN_NS             200000      /* length of the break, guest time */
+#define COMMAND_WORK        256
 #define WAIT_NS             20000
 #define WAIT_MAX_NS         500000
 
 /* ---- memory ---- */
+
+/* The cores reach memory only, no registers: neither others' nor their own */
+static const MemTxAttrs ram_only = { .memory = 1 };
 
 /* MMU version 1: below 2 GiB base + address, above it one flat page table */
 static bool gc_translate(Imx6GcState *s, uint32_t addr, hwaddr *phys)
@@ -104,8 +110,11 @@ static bool gc_translate(Imx6GcState *s, uint32_t addr, hwaddr *phys)
         *phys = (hwaddr)s->hi[MC_BASE_FE] + addr;
         return true;
     }
-    cpu_physical_memory_read(s->hi[MC_FE_PAGE_TABLE] +
-                             ((addr & 0x7fffffff) >> 12) * 4ull, &entry, 4);
+    if (address_space_read(&address_space_memory, s->hi[MC_FE_PAGE_TABLE] +
+                           ((addr & 0x7fffffff) >> 12) * 4ull, ram_only,
+                           &entry, 4) != MEMTX_OK) {
+        return false;
+    }
     entry = le32_to_cpu(entry);
     *phys = (entry & ~0xfffu) | (addr & 0xfff);
     return entry != 0;
@@ -118,12 +127,13 @@ static bool gc_access(Imx6GcState *s, uint32_t addr, uint8_t *buf,
         uint32_t n = MIN(len, 0x1000 - (addr & 0xfff));
         hwaddr phys;
 
-        if (!gc_translate(s, addr, &phys)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of unmapped 0x%08x\n",
+        if (!gc_translate(s, addr, &phys) ||
+            address_space_rw(&address_space_memory, phys, ram_only, buf, n,
+                             write) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of 0x%08x: no memory\n",
                           s->model, write ? "write" : "read", addr);
             return false;
         }
-        cpu_physical_memory_rw(phys, buf, n, write);
         addr += n;
         buf += n;
         len -= n;
@@ -141,38 +151,59 @@ bool gc_write(Imx6GcState *s, uint32_t addr, const void *buf, uint32_t len)
     return gc_access(s, addr, (uint8_t *)buf, len, true);
 }
 
-/*
- * Host address of guest RAM, valid up to the end of the 4 KiB page. The last
- * pages are remembered; gc_fe_run() forgets them, as the page table may change.
- */
-uint8_t *gc_host(Imx6GcState *s, uint32_t addr, bool write)
+static void gc_page_release(struct GcPage *c, bool write)
+{
+    if (c->host) {
+        /* this also drops translated code of a page that was written */
+        address_space_unmap(&address_space_memory, c->host, 4096, write, 4096);
+        c->host = NULL;
+    }
+}
+
+/* Forget the pages of gc_host(): the page table may change from here on */
+static void gc_release(Imx6GcState *s)
+{
+    for (int write = 0; write < 2; write++) {
+        for (int i = 0; i < ARRAY_SIZE(s->page[0]); i++) {
+            gc_page_release(&s->page[write][i], write);
+        }
+    }
+}
+
+uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write)
 {
     uint32_t page = addr >> 12;
     struct GcPage *c = &s->page[write][page % ARRAY_SIZE(s->page[0])];
 
+    if ((addr & 0xfff) + len > 4096) {
+        qemu_log_mask(LOG_GUEST_ERROR, "gc%x: 0x%08x is not aligned\n",
+                      s->model, addr);
+        return NULL;
+    }
     if (!c->host || c->page != page) {
-        hwaddr phys, xlat, len = 4096;
+        hwaddr phys, xlat, size = 4096;
         MemoryRegion *mr;
 
-        c->host = NULL;
+        gc_page_release(c, write);
         if (!gc_translate(s, page << 12, &phys)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of unmapped 0x%08x\n",
+            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of 0x%08x: no memory\n",
                           s->model, write ? "write" : "read", addr);
             return NULL;
         }
         RCU_READ_LOCK_GUARD();
-        mr = address_space_translate(&address_space_memory, phys, &xlat, &len,
-                                     write, MEMTXATTRS_UNSPECIFIED);
-        if (!memory_region_is_ram(mr) || len < 4096) {
-            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: access to 0x%08x, which is "
-                          "not memory\n", s->model, addr);
+        mr = address_space_translate(&address_space_memory, phys, &xlat, &size,
+                                     write, ram_only);
+        if (!memory_access_is_direct(mr, write, ram_only) || size < 4096) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gc%x: %s of 0x%08x, which is not "
+                          "memory\n", s->model, write ? "write" : "read", addr);
             return NULL;
         }
-        if (write) {
-            memory_region_set_dirty(mr, xlat, 4096);
+        c->host = address_space_map(&address_space_memory, phys, &size, write,
+                                    ram_only);
+        if (!c->host) {
+            return NULL;
         }
         c->page = page;
-        c->host = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
     }
     return c->host + (addr & 0xfff);
 }
@@ -222,16 +253,33 @@ static void gc_fe_stop(Imx6GcState *s, const char *why)
                       s->model, s->fe_addr, why);
     }
     s->running = false;
-    timer_del(s->fe_timer);
 }
 
-static void gc_fe_run(void *opaque)
+/*
+ * The front end is a coroutine: commands and drawing can go on for as long as
+ * the guest likes, but leave to the main loop after every TURN_WORK. Counted
+ * is work and not time, so that a run with -icount stays reproducible.
+ */
+bool gc_spend(Imx6GcState *s, unsigned work)
 {
-    Imx6GcState *s = opaque;
+    if (s->abort) {
+        return false;
+    }
+    s->budget -= work;
+    if (s->budget < 0) {
+        gc_release(s);
+        timer_mod(s->fe_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TURN_NS);
+        qemu_coroutine_yield();
+    }
+    return !s->abort;
+}
+
+static void gc_fe_run(Imx6GcState *s)
+{
     uint32_t buf[1024 + 2];
 
-    memset(s->page, 0, sizeof(s->page));
-    for (int n = 0; n < FE_SLICE && s->running; n++) {
+    while (s->running && gc_spend(s, COMMAND_WORK)) {
         uint32_t cmd[4], at = s->fe_addr, h;
 
         if (!gc_read(s, at, cmd, sizeof(cmd))) {
@@ -255,7 +303,7 @@ static void gc_fe_run(void *opaque)
                 return;
             }
             s->fe_addr = at + ROUND_UP(4 + count * 4, 8);
-            for (unsigned i = 0; i < count; i++) {
+            for (unsigned i = 0; i < count && !s->abort; i++) {
                 uint32_t v = le32_to_cpu(buf[i]);
 
                 gc_load_state(s, state + i,
@@ -341,9 +389,6 @@ static void gc_fe_run(void *opaque)
         }
         }
     }
-    if (s->running) {
-        timer_mod(s->fe_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
-    }
 }
 
 /*
@@ -351,11 +396,9 @@ static void gc_fe_run(void *opaque)
  * are the commands of the kernel driver; the opcodes that feed the
  * tessellator are not, they stop the stream.
  */
-static void vg_fe_run(Imx6GcState *s, uint32_t addr)
+static void vg_fe_run(Imx6GcState *s)
 {
-    s->running = true;
-    s->fe_addr = addr & ~3u;
-    for (int n = 0; n < 1000000; n++) {
+    while (s->running && gc_spend(s, COMMAND_WORK)) {
         uint32_t at = s->fe_addr, cmd[2];
 
         if (!gc_read(s, at, cmd, sizeof(cmd))) {
@@ -373,6 +416,9 @@ static void vg_fe_run(Imx6GcState *s, uint32_t addr)
             unsigned count = extract32(cmd[0], 16, 12) ?: 4096;
             unsigned state = extract32(cmd[0], 0, 12);
 
+            if (!gc_spend(s, count * 32)) {
+                return;
+            }
             for (unsigned i = 0; i < count; i++) {
                 uint32_t v;
 
@@ -403,22 +449,62 @@ static void vg_fe_run(Imx6GcState *s, uint32_t addr)
             return;
         }
     }
-    gc_fe_stop(s, "endless command stream");
 }
 
-static void gc_fe_start(Imx6GcState *s, uint32_t addr)
+static void coroutine_fn gc_fe_entry(void *opaque)
 {
+    Imx6GcState *s = opaque;
+
+    if (s->vg) {
+        vg_fe_run(s);
+    } else {
+        gc_fe_run(s);
+    }
+    gc_release(s);
+    s->co = NULL;
+}
+
+/* One turn */
+static void gc_fe_turn(void *opaque)
+{
+    Imx6GcState *s = opaque;
+
+    if (!s->co) {
+        s->co = qemu_coroutine_create(gc_fe_entry, s);
+    }
+    s->budget = TURN_WORK;
+    qemu_coroutine_enter(s->co);
+}
+
+/* Stop from outside: work that is under way is given up */
+static void gc_fe_halt(Imx6GcState *s)
+{
+    if (s->co) {
+        s->abort = true;
+        qemu_coroutine_enter(s->co);
+        assert(!s->co);
+        s->abort = false;
+    }
+    s->running = false;
+    timer_del(s->fe_timer);
+}
+
+static void gc_fe_start(Imx6GcState *s, uint32_t addr, bool vg)
+{
+    gc_fe_halt(s);
     s->fe_addr = addr;
+    s->vg = vg;
     s->wait_count = 0;
     s->running = true;
-    gc_fe_run(s);
+    timer_mod(s->fe_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 /* ---- host interface ---- */
 
 static void gc_core_reset(Imx6GcState *s)
 {
-    gc_fe_stop(s, NULL);
+    gc_fe_halt(s);
+    s->fe_addr = s->wait_addr = s->wait_count = s->call_return = 0;
     memset(s->hi, 0, sizeof(s->hi));
     memset(s->state, 0, sizeof(s->state));
     s->hi[HI_CLOCK_CONTROL] = 0x900;
@@ -435,10 +521,11 @@ static uint64_t gc_io_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (r) {
     case HI_CLOCK_CONTROL:
-        return s->hi[r] | CLOCK_IDLE_3D | CLOCK_IDLE_2D | CLOCK_IDLE_VG;
+        return s->hi[r] | (s->co ? 0 : CLOCK_IDLE_3D | CLOCK_IDLE_2D |
+                                       CLOCK_IDLE_VG);
     case HI_IDLE_STATE:
         /* a front end that polls the idle queue is not idle, the rest is */
-        return s->running ? 0x7ffffffe : 0x7fffffff;
+        return s->co ? 0x7ffff000 : s->running ? 0x7ffffffe : 0x7fffffff;
     case HI_INTR_ACKNOWLEDGE:
         v = s->pending;
         s->pending = 0;
@@ -509,14 +596,14 @@ static void gc_io_write(void *opaque, hwaddr offset, uint64_t value,
     case FE_COMMAND_CONTROL:
         s->hi[r] = value;
         if (value & (1u << 16)) {
-            gc_fe_start(s, s->hi[FE_COMMAND_ADDRESS]);
+            gc_fe_start(s, s->hi[FE_COMMAND_ADDRESS], false);
         } else {
-            gc_fe_stop(s, NULL);
+            gc_fe_halt(s);
         }
         break;
     case VG_FE_COUNT:
         s->hi[r] = value;
-        vg_fe_run(s, s->hi[VG_FE_ADDRESS]);
+        gc_fe_start(s, s->hi[VG_FE_ADDRESS] & ~3u, true);
         break;
     case HI_AXI_CONFIG:
     case HI_MEMORY_COUNTER_RESET:
@@ -571,7 +658,7 @@ static void gc_realize(DeviceState *dev, Error **errp)
                           0x4000);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
-    s->fe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gc_fe_run, s);
+    s->fe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gc_fe_turn, s);
 }
 
 static const Property gc_props[] = {

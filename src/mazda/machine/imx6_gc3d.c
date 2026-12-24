@@ -27,6 +27,11 @@
 #define MAX_VARY    12
 #define SAMPLERS    12
 
+/* Limits of this model, not of the chip; what goes beyond them is logged */
+#define MAX_PRIMS   0x10000             /* in one draw: 41 MB of vertices */
+#define MAX_TEXELS  (64 << 20)          /* in one draw: 256 MB */
+#define MAX_MISSING 200                 /* different lines of missing() */
+
 #define ST(a)       (s->state[(a) / 4])
 
 typedef float Reg[4][N];
@@ -51,8 +56,15 @@ static bool G_GNUC_PRINTF(1, 2) missing(const char *fmt, ...)
     if (!seen) {
         seen = g_hash_table_new(g_str_hash, g_str_equal);
     }
-    if (g_hash_table_add(seen, text)) {
-        qemu_log_mask(LOG_UNIMP, "gc2000: not carried out: %s\n", text);
+    if (g_hash_table_size(seen) == MAX_MISSING ||
+        g_hash_table_contains(seen, text)) {
+        g_free(text);
+        return false;
+    }
+    g_hash_table_add(seen, text);
+    qemu_log_mask(LOG_UNIMP, "gc2000: not carried out: %s\n", text);
+    if (g_hash_table_size(seen) == MAX_MISSING) {
+        qemu_log_mask(LOG_UNIMP, "gc2000: no more of these are logged\n");
     }
     return false;
 }
@@ -155,7 +167,7 @@ static uint8_t *ts_byte(Imx6GcState *s, uint32_t addr, int *shift)
     uint32_t off = addr - ST(0x165c);
 
     *shift = (off >> 6 & 3) * 2;
-    return gc_host(s, ST(0x1658) + (off >> 8), true);
+    return gc_host(s, ST(0x1658) + (off >> 8), 1, true);
 }
 
 static bool tile_is_clear(Imx6GcState *s, uint32_t addr)
@@ -175,19 +187,21 @@ static uint8_t *surface_draw_ptr(Imx6GcState *s, const Surface *f,
                                  uint32_t addr)
 {
     if (f->ts && tile_is_clear(s, addr)) {
-        uint8_t *tile = gc_host(s, addr & ~63u, true);
         int shift;
-        uint8_t *p = ts_byte(s, addr, &shift);
+        uint8_t *p = ts_byte(s, addr, &shift), *tile;
 
+        if (p) {
+            *p &= ~(3 << shift);
+        }
+        tile = gc_host(s, addr & ~63u, 64, true);
         if (!tile) {
             return NULL;
         }
         for (int i = 0; i < 64; i += 4) {
             stl_le_p(tile + i, ST(0x1660));
         }
-        *p &= ~(3 << shift);
     }
-    return gc_host(s, addr, true);
+    return gc_host(s, addr, 4 * f->bpp, true);
 }
 
 static bool surface_has_ts(Imx6GcState *s, uint32_t addr)
@@ -302,6 +316,9 @@ static bool resolve(Imx6GcState *s)
         unsigned oy = extract32(ST(0x1700 + p * 4), 16, 13);
 
         for (unsigned y = oy; y < oy + h; y++) {
+            if (!gc_spend(s, 64 + w * 4)) {
+                return false;
+            }
             for (unsigned x = ox & ~3; x < ox + w; x += 4) {
                 uint32_t to_addr = surface_addr(&dst, x,
                                                 flip ? total - 1 - y : y);
@@ -310,7 +327,7 @@ static bool resolve(Imx6GcState *s)
                 uint8_t *out;
 
                 if (clear & 0x10000) {
-                    out = gc_host(s, to_addr, true);
+                    out = gc_host(s, to_addr, 4 * dst.bpp, true);
                     if (!out) {
                         return false;
                     }
@@ -328,7 +345,7 @@ static bool resolve(Imx6GcState *s)
                         px[i] = pixel_get(fill + (i * src.bpp & 3), from);
                     }
                 } else {
-                    in = gc_host(s, addr, false);
+                    in = gc_host(s, addr, 4 * src.bpp, false);
                     if (!in) {
                         return false;
                     }
@@ -336,7 +353,7 @@ static bool resolve(Imx6GcState *s)
                         px[i] = pixel_get(in + i * src.bpp, from);
                     }
                 }
-                out = gc_host(s, to_addr, true);
+                out = gc_host(s, to_addr, 4 * dst.bpp, true);
                 if (!out) {
                     return false;
                 }
@@ -410,7 +427,8 @@ static uint32_t yuv_to_rgb(int y, int u, int v)
            (uint32_t)MAX(0, MIN(g, 255)) << 8 | (uint32_t)MAX(0, MIN(r, 255));
 }
 
-static bool texture_load(Imx6GcState *s, unsigned n, Texture *t)
+/* room: how many texels may still be loaded for this draw */
+static bool texture_load(Imx6GcState *s, unsigned n, Texture *t, size_t *room)
 {
     enum { YUY2 = 14 };
     static const uint8_t bpp[] = {
@@ -451,12 +469,24 @@ static bool texture_load(Imx6GcState *s, unsigned n, Texture *t)
     align = halign == 2 ? 64 : halign == 1 ? 16 : 4;
     f.stride = ROUND_UP(t->w, align) * 4 * f.bpp;
 
-    t->texel = g_new(uint32_t, (size_t)t->w * t->h);
+    if ((size_t)t->w * t->h > *room) {
+        return missing("more than %d texels in a draw", MAX_TEXELS);
+    }
+    *room -= (size_t)t->w * t->h;
+    t->texel = g_try_new(uint32_t, (size_t)t->w * t->h);
+    if (!t->texel) {
+        return missing("texture: no memory on the host");
+    }
     for (int y = 0; y < t->h; y++) {
         uint32_t *out = t->texel + (size_t)y * t->w;
 
+        if (!gc_spend(s, 64 + t->w * 2)) {
+            return false;
+        }
+
         for (int x = 0; x < t->w; x += 4) {
-            const uint8_t *p = gc_host(s, surface_addr(&f, x, y), false);
+            const uint8_t *p = gc_host(s, surface_addr(&f, x, y), 4 * f.bpp,
+                                       false);
 
             if (!p) {
                 return false;
@@ -827,6 +857,9 @@ static bool vertices_run(Imx6GcState *s, Shader *vs, const uint32_t *index,
     for (unsigned at = 0; at < total; at += N) {
         unsigned n = MIN(N, total - at);
 
+        if (!gc_spend(s, 256 + n * inputs * 64 + vs->len * 64)) {
+            return false;
+        }
         memset(vs->t, 0, sizeof(vs->t));
         for (unsigned i = 0; i < n; i++) {
             float in[16][4];
@@ -1035,6 +1068,9 @@ static bool triangle(Imx6GcState *s, Raster *r, const Vertex *a,
     for (int64_t py = y0; py < y1; py++) {
         int64_t from = x0, to = x1, e[3];
 
+        if (!gc_spend(s, 32)) {
+            return false;
+        }
         for (int i = 0; i < 3; i++) {
             int p = (i + 1) % 3;
             int64_t step = dx[i] * 256, v0;
@@ -1057,6 +1093,9 @@ static bool triangle(Imx6GcState *s, Raster *r, const Vertex *a,
         for (int64_t px = from; px < to; px += N) {
             float bary[3][N];
 
+            if (!gc_spend(s, 512 + r->ps->len * 64)) {
+                return false;
+            }
             for (int i = 0; i < 3; i++) {
                 double at = (e[i] + dx[i] * 256 * px) * inv;
                 double step = dx[i] * 256 * inv;
@@ -1075,6 +1114,14 @@ static bool triangle(Imx6GcState *s, Raster *r, const Vertex *a,
 }
 
 /* ---- draw ---- */
+
+/* A pixel is inside of an edge when its centre is */
+static int scissor(uint32_t edge)
+{
+    float v = as_float(edge) - 0.5f;
+
+    return v > 0 ? v < 8192 ? (int)ceilf(v) : 8192 : 0;
+}
 
 static bool raster_setup(Imx6GcState *s, Raster *r)
 {
@@ -1137,11 +1184,10 @@ static bool raster_setup(Imx6GcState *s, Raster *r)
         return missing("pixel shader set-up 0x%08x 0x%08x", ST(0x1008),
                        ST(0x1010));
     }
-    /* a pixel is inside when its centre is */
-    r->left = MAX(0, ceilf(as_float(ST(0xc00)) - 0.5f));
-    r->top = MAX(0, ceilf(as_float(ST(0xc04)) - 0.5f));
-    r->right = MIN(8192, ceilf(as_float(ST(0xc08)) - 0.5f));
-    r->bottom = MIN(8192, ceilf(as_float(ST(0xc0c)) - 0.5f));
+    r->left = scissor(ST(0xc00));
+    r->top = scissor(ST(0xc04));
+    r->right = scissor(ST(0xc08));
+    r->bottom = scissor(ST(0xc0c));
     r->right = MIN(r->right, r->rt.stride / (4 * r->rt.bpp));
     return true;
 }
@@ -1155,6 +1201,7 @@ static bool draw(Imx6GcState *s, unsigned type, const uint32_t *index,
     g_autofree Vertex *vtx = g_new(Vertex, count);
     Texture tex[SAMPLERS] = { };
     Raster r = { .ps = ps };
+    size_t room = MAX_TEXELS;
     bool ok;
 
     vs->uniform = &ST(0x5000);
@@ -1168,10 +1215,10 @@ static bool draw(Imx6GcState *s, unsigned type, const uint32_t *index,
         unsigned n = ps->code[i].tex;
 
         if (ps->code[i].op == OP_TEXLD && !tex[n].texel) {
-            ok = texture_load(s, n, &tex[n]);
+            ok = texture_load(s, n, &tex[n], &room);
         }
     }
-    for (unsigned i = 0; ok && i < prims; i++) {
+    for (unsigned i = 0; ok && i < prims && (ok = gc_spend(s, 64)); i++) {
         ok = type == 4 ? triangle(s, &r, &vtx[i * 3], &vtx[i * 3 + 1],
                                   &vtx[i * 3 + 2]) :
              type == 5 ? triangle(s, &r, &vtx[i], &vtx[i + 1], &vtx[i + 2]) :
@@ -1189,8 +1236,8 @@ void gc3d_draw(Imx6GcState *s, bool indexed, unsigned type, uint32_t start,
     unsigned size = extract32(ST(0x648), 0, 2), count;
     g_autofree uint32_t *index = NULL;
 
-    if (type < 4 || type > 6 || !prims || prims > 1000000) {
-        missing("primitive type %d", type);
+    if (type < 4 || type > 6 || !prims || prims > MAX_PRIMS) {
+        missing("primitive type %d, %u of them", type, prims);
         return;
     }
     count = type == 4 ? prims * 3 : prims + 2;
@@ -1207,7 +1254,7 @@ void gc3d_draw(Imx6GcState *s, bool indexed, unsigned type, uint32_t start,
         for (unsigned i = 0; i < count; i++) {
             uint8_t raw[4] = { };
 
-            if (!gc_read(s, ST(0x644) + (i << size), raw, 1 << size)) {
+            if (!gc_spend(s, 32) || !gc_read(s, ST(0x644) + (i << size), raw, 1 << size)) {
                 return;
             }
             index[i] = ldl_le_p(raw) + base;
@@ -1236,9 +1283,13 @@ static bool yuv_tiler(Imx6GcState *s)
         return missing("YUV tiler with configuration 0x%08x", cfg);
     }
     for (unsigned y = 0; y < h; y++) {
+        if (!gc_spend(s, 64 + w * 8)) {
+            return false;
+        }
         for (unsigned x = 0; x < w; x += 4) {
-            const uint8_t *luma = gc_host(s, y_base + y * y_stride + x, false);
-            uint8_t *out = gc_host(s, surface_addr(&dst, x, y), true);
+            const uint8_t *luma = gc_host(s, y_base + y * y_stride + x, 4,
+                                          false);
+            uint8_t *out = gc_host(s, surface_addr(&dst, x, y), 8, true);
 
             if (!luma || !out) {
                 return false;
@@ -1247,7 +1298,7 @@ static bool yuv_tiler(Imx6GcState *s)
                 int plane = (i & 1) ^ swap;
                 const uint8_t *c = gc_host(s, c_base[plane] +
                                            y / 2 * c_stride[plane] +
-                                           (x + i) / 2 * step, false);
+                                           (x + i) / 2 * step, 1, false);
 
                 if (!c) {
                     return false;
