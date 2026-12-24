@@ -947,6 +947,7 @@ static void timer_overflow(void *opaque)
         s->status |= TIMER_ST_OVF;
         s->count = 0;
         s->tclr &= ~1;
+        timer_del(s->overflow);         /* if the guest was here before it */
     }
     timer_update(s);
 }
