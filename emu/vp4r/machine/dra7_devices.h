@@ -20,5 +20,8 @@
 
 /* Preset the value a register of the regfile returns after reset. */
 void dra7_regfile_preset(DeviceState *dev, hwaddr addr, uint32_t value);
+/* Its GPIO outputs of this name: IPU2's bits in RM_IPU2_RSTCTRL */
+#define DRA7_REGFILE_IPU2_RESET "ipu2-reset"
+#define DRA7_REGFILE_IPU2_RESETS 3
 
 #endif

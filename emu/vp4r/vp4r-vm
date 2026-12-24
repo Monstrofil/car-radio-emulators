@@ -30,6 +30,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
                                       boot to the system manager, then discard
+       vp4r-vm check [NAME...]        what no guest may do to QEMU, and what a reset
+                                      resets: tests/faults.py, needs no firmware
        vp4r-vm tap X Y [--to X Y] [--hold S]
                                       touch the screen of a running VM, in the
                                       pixels of its picture; --to drags
@@ -151,7 +153,7 @@ build() {
 command=${1:-}; [ $# -gt 0 ] && shift
 dump=$default_dump
 air=
-if [ "$command" != exec ] && [ "$command" != build ]; then
+if [ "$command" != exec ] && [ "$command" != build ] && [ "$command" != check ]; then
     n=$#
     while [ "$n" -gt 0 ]; do        # take --dump out, pass the rest on
         arg=$1; shift; n=$((n - 1))
@@ -220,6 +222,7 @@ case "$command" in
     build) build "$@" ;;
     run) enter python3 /vm/guest/boot.py "$@" ;;
     test) enter python3 /vm/guest/boot.py --test "$@" ;;
+    check) sandbox "$source" --ro-bind "$here" /vm -- python3 /vm/tests/faults.py "$@" ;;
     exec) enter "$@" ;;
     tap) enter python3 /vm/guest/tap.py "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;

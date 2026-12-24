@@ -3,6 +3,9 @@
  * with linking and completion interrupts. Not modelled: chaining, QDMA, missed
  * events, error interrupts, the event map (channel n takes event n).
  *
+ * Transfers are done at once, one after the other. One that is large goes on
+ * from the main loop, and events that come in the meantime wait for it.
+ *
  * Global registers at 0x1000 and the shadow region registers at 0x2000.. act
  * on the same state.
  *
@@ -10,6 +13,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
@@ -22,10 +27,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
 
 #define EDMA_SIZE       0x8000
 #define EDMA_PARAM      0x4000
-#define EDMA_CHANNELS   64
 #define EDMA_OPT_SYNCDIM (1u << 2)
 #define EDMA_OPT_TCINTEN (1u << 20)
 #define EDMA_LINK_NULL  0xffff
+/* work in one go: bytes, and what each access costs in addition */
+#define EDMA_TURN       (4 * MiB)
+#define EDMA_ACCESS     256
 
 struct PaRam {
     uint32_t opt, src, a_b_cnt, dst, src_dst_bidx, link_bcntrld,
@@ -37,6 +44,12 @@ struct Dra7EdmaState {
     MemoryRegion iomem;
     qemu_irq irq;
     uint64_t event, enabled, int_enabled, int_pending;
+    uint64_t waiting;                   /* channels whose transfer is due */
+    bool running;                       /* a transfer, on this channel: */
+    uint32_t channel, arrays, frame_src, frame_dst;
+    bool in_run;
+    QEMUBH *more;
+    uint8_t buf[0x10000];               /* one array on its way */
     uint32_t regs[EDMA_SIZE / 4];       /* PaRAM and everything else */
 };
 
@@ -45,36 +58,25 @@ static void edma_update(Dra7EdmaState *s)
     qemu_set_irq(s->irq, (s->int_pending & s->int_enabled) != 0);
 }
 
-/* One event: ACNT bytes, or BCNT times that if the set is AB-synchronised. */
-static void edma_transfer(Dra7EdmaState *s, unsigned ch)
+static struct PaRam *edma_param(Dra7EdmaState *s, unsigned ch)
 {
-    struct PaRam *p = (struct PaRam *)&s->regs[EDMA_PARAM / 4 + ch * 8];
-    uint32_t acnt = p->a_b_cnt & 0xffff, bcnt = p->a_b_cnt >> 16;
-    uint32_t src = p->src, dst = p->dst;
-    g_autofree uint8_t *buf = NULL;
+    return (struct PaRam *)&s->regs[EDMA_PARAM / 4 + ch * 8];
+}
 
-    if (!acnt || !bcnt || !p->ccnt) {
-        return;                         /* null or exhausted set */
-    }
-    buf = g_malloc(acnt);
-    do {
-        address_space_read(&address_space_memory, p->src,
-                           MEMTXATTRS_UNSPECIFIED, buf, acnt);
-        address_space_write(&address_space_memory, p->dst,
-                            MEMTXATTRS_UNSPECIFIED, buf, acnt);
-        p->src += (int16_t)p->src_dst_bidx;
-        p->dst += (int16_t)(p->src_dst_bidx >> 16);
-        bcnt--;
-    } while (bcnt && (p->opt & EDMA_OPT_SYNCDIM));
-    if (bcnt) {
-        p->a_b_cnt = acnt | bcnt << 16;
+/* The transfer has moved its last array: prepare the set for the next event. */
+static void edma_frame_done(Dra7EdmaState *s, struct PaRam *p)
+{
+    uint32_t acnt = p->a_b_cnt & 0xffff, bcnt = p->a_b_cnt >> 16;
+
+    if (!(p->opt & EDMA_OPT_SYNCDIM) && bcnt > 1) {
+        p->a_b_cnt = acnt | (bcnt - 1) << 16;
         return;
     }
     if (p->ccnt > 1) {
         p->ccnt--;
         if (p->opt & EDMA_OPT_SYNCDIM) {        /* from the frame's start */
-            p->src = src;
-            p->dst = dst;
+            p->src = s->frame_src;
+            p->dst = s->frame_dst;
         } else {
             p->a_b_cnt = acnt | (p->link_bcntrld & 0xffff0000);
         }
@@ -88,7 +90,7 @@ static void edma_transfer(Dra7EdmaState *s, unsigned ch)
     if ((p->link_bcntrld & 0xffff) != EDMA_LINK_NULL) {
         uint32_t from = p->link_bcntrld & (EDMA_SIZE - 1) & ~31;
 
-        memcpy(p, &s->regs[from / 4], sizeof(*p));
+        memmove(p, &s->regs[from / 4], sizeof(*p));
     } else {
         memset(p, 0, sizeof(*p));
         p->link_bcntrld = EDMA_LINK_NULL;
@@ -96,12 +98,69 @@ static void edma_transfer(Dra7EdmaState *s, unsigned ch)
     edma_update(s);
 }
 
+/*
+ * Do what is due, up to EDMA_TURN. One event moves ACNT bytes, or BCNT times
+ * that if the set is AB-synchronised.
+ */
+static void edma_run(void *opaque)
+{
+    Dra7EdmaState *s = opaque;
+    uint32_t work = 0;
+
+    if (s->in_run) {
+        return;                 /* a transfer raised an event: it waits */
+    }
+    s->in_run = true;
+    while (s->running || s->waiting) {
+        struct PaRam *p;
+        uint32_t acnt;
+
+        if (!s->running) {
+            s->channel = ctz64(s->waiting);
+            s->waiting &= ~(1ull << s->channel);
+            p = edma_param(s, s->channel);
+            if (!(p->a_b_cnt & 0xffff) || !(p->a_b_cnt >> 16) || !p->ccnt) {
+                continue;                       /* null or exhausted set */
+            }
+            s->running = true;
+            s->arrays = p->opt & EDMA_OPT_SYNCDIM ? p->a_b_cnt >> 16 : 1;
+            s->frame_src = p->src;
+            s->frame_dst = p->dst;
+        }
+        p = edma_param(s, s->channel);
+        acnt = p->a_b_cnt & 0xffff;
+        while (s->arrays && work < EDMA_TURN) {
+            address_space_read(&address_space_memory, p->src,
+                               MEMTXATTRS_UNSPECIFIED, s->buf, acnt);
+            address_space_write(&address_space_memory, p->dst,
+                                MEMTXATTRS_UNSPECIFIED, s->buf, acnt);
+            p->src += (int16_t)p->src_dst_bidx;
+            p->dst += (int16_t)(p->src_dst_bidx >> 16);
+            s->arrays--;
+            work += acnt + EDMA_ACCESS;
+        }
+        if (s->arrays) {
+            qemu_bh_schedule(s->more);
+            break;
+        }
+        s->running = false;
+        edma_frame_done(s, p);
+    }
+    s->in_run = false;
+}
+
+static void edma_start(Dra7EdmaState *s, uint64_t channels)
+{
+    s->waiting |= channels;
+    edma_run(s);
+}
+
 void dra7_edma_event(DeviceState *dev, unsigned ch)
 {
     Dra7EdmaState *s = DRA7_EDMA(dev);
 
     if (s->enabled & (1ull << ch)) {
-        edma_transfer(s, ch);
+        edma_start(s, 1ull << ch);
     } else {
         s->event |= 1ull << ch;
     }
@@ -169,11 +228,7 @@ static void edma_write(void *opaque, hwaddr offset, uint64_t value,
         s->event &= ~bits;
         break;
     case 0x10:                          /* ESR: started by software */
-        for (unsigned ch = 0; ch < EDMA_CHANNELS; ch++) {
-            if (bits & (1ull << ch)) {
-                edma_transfer(s, ch);
-            }
-        }
+        edma_start(s, bits);
         break;
     case 0x28:                          /* EECR */
         s->enabled &= ~bits;
@@ -208,6 +263,10 @@ static void edma_reset(DeviceState *dev)
 
     s->event = s->enabled = s->int_enabled = s->int_pending = 0;
     memset(s->regs, 0, sizeof(s->regs));
+    s->waiting = 0;
+    s->running = false;
+    qemu_bh_cancel(s->more);
+    edma_update(s);
 }
 
 static void edma_init(Object *obj)
@@ -218,17 +277,38 @@ static void edma_init(Object *obj)
                           EDMA_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->more = qemu_bh_new(edma_run, s);
+}
+
+static void edma_finalize(Object *obj)
+{
+    qemu_bh_delete(DRA7_EDMA(obj)->more);
+}
+
+static int edma_post_load(void *opaque, int version_id)
+{
+    Dra7EdmaState *s = opaque;
+
+    qemu_bh_schedule(s->more);
+    return s->channel < 64 ? 0 : -EINVAL;
 }
 
 static const VMStateDescription edma_vmstate = {
     .name = TYPE_DRA7_EDMA,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = edma_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(event, Dra7EdmaState),
         VMSTATE_UINT64(enabled, Dra7EdmaState),
         VMSTATE_UINT64(int_enabled, Dra7EdmaState),
         VMSTATE_UINT64(int_pending, Dra7EdmaState),
+        VMSTATE_UINT64(waiting, Dra7EdmaState),
+        VMSTATE_BOOL(running, Dra7EdmaState),
+        VMSTATE_UINT32(channel, Dra7EdmaState),
+        VMSTATE_UINT32(arrays, Dra7EdmaState),
+        VMSTATE_UINT32(frame_src, Dra7EdmaState),
+        VMSTATE_UINT32(frame_dst, Dra7EdmaState),
         VMSTATE_UINT32_ARRAY(regs, Dra7EdmaState, EDMA_SIZE / 4),
         VMSTATE_END_OF_LIST()
     }
@@ -256,6 +336,7 @@ static const TypeInfo edma_types[] = {
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Dra7EdmaState),
         .instance_init = edma_init,
+        .instance_finalize = edma_finalize,
         .class_init = edma_class_init,
     },
 };

@@ -1,0 +1,74 @@
+Cortex-A15: a failed store does not abort
+
+The error of a write response only sets L2ECTLR[29] (ARM DDI 0438I, 7.6).
+
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -439,6 +439,7 @@
+ 
+         uint32_t c9_insn; /* Cache lockdown registers.  */
+         uint32_t c9_data;
++        uint64_t c9_l2ectlr; /* Cortex-A15 L2 extended control register */
+         uint64_t c9_pmcr; /* performance monitor control register */
+         uint64_t c9_pmcnten; /* perf monitor counter enables */
+         uint64_t c9_pmovsr; /* perf monitor overflow status */
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -466,6 +466,13 @@
+ }
+ #endif
+ 
++/* Software can only clear the two error bits */
++static void a15_l2ectlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                              uint64_t value)
++{
++    env->cp15.c9_l2ectlr &= value;
++}
++
+ static const ARMCPRegInfo cortexa15_cp_reginfo[] = {
+ #ifndef CONFIG_USER_ONLY
+     { .name = "L2CTLR", .cp = 15, .crn = 9, .crm = 0, .opc1 = 1, .opc2 = 2,
+@@ -473,7 +480,9 @@
+       .writefn = arm_cp_write_ignore, },
+ #endif
+     { .name = "L2ECTLR", .cp = 15, .crn = 9, .crm = 0, .opc1 = 1, .opc2 = 3,
+-      .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
++      .access = PL1_RW, .resetvalue = 0,
++      .fieldoffset = offsetof(CPUARMState, cp15.c9_l2ectlr),
++      .writefn = a15_l2ectlr_write, .raw_writefn = raw_write },
+ };
+ 
+ static void cortex_a7_initfn(Object *obj)
+--- a/target/arm/tcg/tlb_helper.c
++++ b/target/arm/tcg/tlb_helper.c
+@@ -11,6 +11,7 @@
+ #include "cpu-features.h"
+ #include "exec/exec-all.h"
+ #include "exec/helper-proto.h"
++#include "qemu/log.h"
+ 
+ 
+ /*
+@@ -314,6 +315,22 @@
+     ARMCPU *cpu = ARM_CPU(cs);
+     ARMMMUFaultInfo fi = {};
+ 
++    /*
++     * Cortex-A15: only a load hears of the error. One on the write response
++     * channel sets a bit in L2ECTLR and asserts nAXIERRIRQ, not connected
++     * here; the CPU goes on (ARM DDI 0438I, 7.6 "Asynchronous errors").
++     */
++    if (access_type == MMU_DATA_STORE &&
++        (cpu->midr & 0xff00fff0) == 0x4100c0f0) {
++        if (!(cpu->env.cp15.c9_l2ectlr & (1 << 29))) {
++            qemu_log_mask(LOG_GUEST_ERROR, "CPU %d: AXI asynchronous error, "
++                          "write to 0x%" HWADDR_PRIx "\n",
++                          cs->cpu_index, physaddr);
++        }
++        cpu->env.cp15.c9_l2ectlr |= 1 << 29;
++        return;
++    }
++
+     /* now we have a real cpu fault */
+     cpu_restore_state(cs, retaddr);
+ 

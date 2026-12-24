@@ -168,6 +168,7 @@ static void vp4r_init(MachineState *machine)
         .boot_entry = BOOT_IFS_ADDR,
         .secure_bridge = true,
         .straps[3] = s->boot_mode << 3,
+        .ipu2 = true,
     };
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
     DeviceState *dirana3;
@@ -269,6 +270,7 @@ static void vp4r_instance_init(Object *obj)
 {
     VP4R_MACHINE(obj)->board_info = 0x02000003; /* MY20, area 0 (USA), display 3 */
     VP4R_MACHINE(obj)->boot_option = 2;         /* internal; 0 is SD card */
+    dra7_soc_machine_init_ipu2(MACHINE(obj));
 }
 
 static void vp4r_class_init(ObjectClass *oc, void *data)

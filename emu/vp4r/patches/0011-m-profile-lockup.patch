@@ -1,0 +1,65 @@
+ARMv7-M: a locked up CPU stands still
+
+QEMU ended, and with it the application processors of the machine.
+
+--- a/hw/intc/armv7m_nvic.c
++++ b/hw/intc/armv7m_nvic.c
+@@ -521,6 +521,28 @@
+     }
+ }
+ 
++/*
++ * The CPU stands still until its reset. Without this QEMU would end, together
++ * with the other CPUs of the machine. Only ever called by the CPU itself.
++ */
++static G_NORETURN G_GNUC_PRINTF(2, 3)
++void nvic_lockup(NVICState *s, const char *format, ...)
++{
++    CPUState *cs = CPU(s->cpu);
++    va_list arguments;
++    char text[128];
++
++    va_start(arguments, format);
++    vsnprintf(text, sizeof(text), format, arguments);
++    va_end(arguments);
++    qemu_log_mask(LOG_GUEST_ERROR, "CPU %d: pc 0x%08x %s", cs->cpu_index,
++                  s->cpu->env.regs[15], text);
++    s->cpu->power_state = PSCI_OFF;
++    cs->halted = 1;
++    cs->exception_index = EXCP_HLT;
++    cpu_loop_exit(cs);
++}
++
+ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
+                                        bool derived)
+ {
+@@ -579,8 +601,7 @@
+              * which saves having to have an extra argument is_terminal
+              * that we'd only use in one place.
+              */
+-            cpu_abort(CPU(s->cpu),
+-                      "Lockup: can't take terminal derived exception "
++            nvic_lockup(s, "Lockup: can't take terminal derived exception "
+                       "(original exception priority %d)\n",
+                       s->vectpending_prio);
+         }
+@@ -645,8 +666,7 @@
+                  * Lockup condition due to a guest bug. We don't model
+                  * Lockup, so report via cpu_abort() instead.
+                  */
+-                cpu_abort(CPU(s->cpu),
+-                          "Lockup: can't escalate %d to HardFault "
++                nvic_lockup(s, "Lockup: can't escalate %d to HardFault "
+                           "(current priority %d)\n", irq, running);
+             }
+ 
+@@ -743,8 +763,7 @@
+              * We want to escalate to HardFault but the context the
+              * FP state belongs to prevents the exception pre-empting.
+              */
+-            cpu_abort(CPU(s->cpu),
+-                      "Lockup: can't escalate to HardFault during "
++            nvic_lockup(s, "Lockup: can't escalate to HardFault during "
+                       "lazy FP register stacking\n");
+         }
+     }

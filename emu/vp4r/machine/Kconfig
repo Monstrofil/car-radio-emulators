@@ -4,6 +4,7 @@ config VP4R
     default y
     depends on TCG && ARM
     select A15MPCORE
+    select ARM_V7M
     select I2C
     select SDHCI
     select SSI

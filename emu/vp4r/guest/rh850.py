@@ -39,6 +39,9 @@ FIRST_DATA_SEQUENCE, LAST_SEQUENCE = 2, 0x7FFF
 # without loading the emulated CPU.
 BUSY_DELAY, IDLE_DELAY = 0.005, 0.050
 SIGNAL_PERIOD = 10              # seconds, for --signal
+# A guest that asks without end must not fill our memory or the disk
+QUEUE_MAX = 1024
+LOG_MAX = 256 << 20
 
 MODULE_AUDIO = 3                # as_audio_service
 MODULE_CAN = 6                  # vs_can
@@ -62,11 +65,13 @@ class Log:
     def __init__(self, path):
         self.file = open(path, "w", buffering=1) if path else None
         self.start = time.monotonic()
+        self.room = LOG_MAX
 
     def __call__(self, text, show=False):
         line = "%9.3f %s" % (time.monotonic() - self.start, text)
-        if self.file:
-            print(line, file=self.file)
+        if self.file and self.room > 0:
+            self.room -= len(line) + 1
+            print(line if self.room > 0 else "the log is full", file=self.file)
         if show or not self.file:
             sys.stderr.write("\r\n[rh850] %s\r\n" % line)
 
@@ -319,6 +324,8 @@ def on_clock_setting(rh850, payload):
     second, minute, hour, year, month, day = struct.unpack_from("<BBBHBB",
                                                                 payload, 1)
     try:
+        if kind in (1, 4) and month and not 2000 <= year < 2100:
+            raise ValueError("year %d" % year)
         if kind in (0, 1):
             old = clock.shown()
             new = (old.replace(hour=hour, minute=minute, second=second)
@@ -340,7 +347,10 @@ def on_clock_setting(rh850, payload):
             clock.utc_offset += round((gps - clock.utc()).total_seconds())
             answer = 3
         elif kind == 5:
-            clock.bias = struct.unpack_from("<i", payload, 15)[0]
+            bias = struct.unpack_from("<i", payload, 15)[0]
+            if abs(bias) > 24 * 60:
+                raise ValueError("%d minutes from UTC" % bias)
+            clock.bias = bias
             answer = 3
         else:
             rh850.log("UNKNOWN kind %d of clock setting" % kind)
@@ -461,6 +471,7 @@ class Rh850:
 
     def restart_link(self):
         self.queue.clear()
+        self.overflowed = False
         self.clock_wanted = False       # vs_can is up
         self.clock_minute = None        # the last one sent
         self.signal_at = None           # when to (re)send the vs_can signals
@@ -492,6 +503,12 @@ class Rh850:
 
     def send(self, module, message_id, payload):
         assert len(payload) <= PAYLOAD_MAX
+        if len(self.queue) >= QUEUE_MAX:
+            if not self.overflowed:
+                self.overflowed = True
+                self.log("%d messages wait for the J6: further ones are dropped"
+                         % QUEUE_MAX, True)
+            return
         self.queue.append((module, message_id, payload))
         if self.clock_at is not None:
             self.clock_at = min(self.clock_at, time.monotonic() + BUSY_DELAY)
@@ -570,7 +587,10 @@ class Rh850:
         self.log("spi <- %s 0x%02x id 0x%02x %s: %s"
                  % (sender, module, message_id, name, hexdump(payload)))
         if handler:
-            handler(self, payload)
+            try:
+                handler(self, payload)
+            except (IndexError, struct.error):
+                self.log("%s: too short, no answer" % name, True)
 
     def periodic(self, now):
         """What the RH850 sends by itself once ss_power has started (and the

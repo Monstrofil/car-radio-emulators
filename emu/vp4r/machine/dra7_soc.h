@@ -34,12 +34,20 @@ typedef struct Dra7SocConfig {
     bool secure_bridge;         /* smc #1 reaches the vp4r.secure device */
     Chardev *uart[DRA7_UARTS];
     uint32_t straps[DRA7_GPIOS]; /* levels of input pins nobody drives */
+    /*
+     * IPU2 with its two Cortex-M4 cores, and what it shares with the MPU: the
+     * interrupt crossbar, mailboxes 5 to 8, timers 5 to 8 and 12 to 16, DSP1's
+     * memories (the DSP itself has no model). The machine needs
+     * dra7_soc_machine_init_ipu2() too.
+     */
+    bool ipu2;
 } Dra7SocConfig;
 
 typedef struct Dra7Soc {
     A15MPPrivState mpcore;
     DeviceState *gic;           /* shared interrupts are its GPIO inputs */
     DeviceState *regs;          /* TYPE_DRA7_REGFILE */
+    DeviceState *xbar, *ipu2;   /* only with Dra7SocConfig.ipu2 */
     DeviceState *gpio[DRA7_GPIOS], *i2c[DRA7_I2CS], *mmc[DRA7_MMCS];
 } Dra7Soc;
 
@@ -61,5 +69,7 @@ void dra7_soc_create_display(Dra7Soc *soc, bool gpu_power_management);
 DeviceState *dra7_soc_create(const char *type, hwaddr base, qemu_irq irq);
 /* Common part of a board's MachineClass */
 void dra7_soc_machine_class_init(MachineClass *mc);
+/* In the instance_init of a machine that sets Dra7SocConfig.ipu2 */
+void dra7_soc_machine_init_ipu2(MachineState *machine);
 
 #endif

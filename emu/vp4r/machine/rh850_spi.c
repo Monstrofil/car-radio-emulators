@@ -167,12 +167,22 @@ static uint64_t mcspi_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+/* What has come of the next frame stays: the framing would be lost with it. */
+static void mcspi_clear(Dra7McspiState *s)
+{
+    timer_del(s->rest);
+    s->armed = false;
+    s->length = s->position = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
 static void mcspi_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size)
 {
     Dra7McspiState *s = opaque;
 
     if (offset == MCSPI_SYSCONFIG && (value & 2)) {
+        mcspi_clear(s);
         value = 1;      /* soft reset done; the driver waits for AUTOIDLE */
     }
     s->regs[offset / 4] = value;
@@ -198,12 +208,7 @@ static const MemoryRegionOps mcspi_ops = {
 
 static void mcspi_reset(DeviceState *dev)
 {
-    Dra7McspiState *s = DRA7_MCSPI_SLAVE(dev);
-
-    timer_del(s->rest);
-    s->armed = false;
-    s->in_length = 0;
-    memset(s->regs, 0, sizeof(s->regs));
+    mcspi_clear(DRA7_MCSPI_SLAVE(dev));
 }
 
 static int mcspi_post_load(void *opaque, int version_id)
