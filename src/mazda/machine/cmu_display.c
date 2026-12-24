@@ -373,8 +373,9 @@ static void unit_input(DeviceState *dev, QemuConsole *src, InputEvent *evt)
             s->x = qemu_input_scale_axis(move->value, 0, INPUT_EVENT_ABS_MAX,
                                          0, 799);
         } else if (move->axis == INPUT_AXIS_Y) {
+            /* counts from the bottom; the kernel's driver turns it round */
             s->y = qemu_input_scale_axis(move->value, 0, INPUT_EVENT_ABS_MAX,
-                                         0, 479);
+                                         479, 0);
         }
         s->report |= s->down;
     } else if (evt->type == INPUT_EVENT_KIND_BTN &&
