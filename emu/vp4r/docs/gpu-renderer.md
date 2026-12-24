@@ -68,7 +68,7 @@ Limits. What is over them is left out and logged, never waited for:
 |---|---|
 | a loop in a shader | 1024 turns, then the pixel is dropped |
 | a program | 1024 instructions, 131072 words of SPIR-V |
-| a submission | 4 thousand million instructions, estimated; larger draws are split by triangles, then by rows |
+| a submission | 4 thousand million instructions, estimated, on a GPU 250 million; larger draws are split by triangles, then by rows |
 | a scene | 4 s on the device, 64 MiB of vertices and constants |
 | the process | killed after 10 s without progress, or 30 s for a packet |
 | interpreter | 16 million steps for a command |
@@ -164,24 +164,34 @@ colours are drawn as clamping.
 
 ## Measured
 
-2026-12-24, 86 captured commands (32 renders in 9 scenes, 54 transfers, 333 draws)
-from the disclaimer to the home page: all complete, no message of the validation
-layer, and all 63 targets byte for byte the same on lavapipe and on an NVIDIA RTX
-4000 SFF Ada. CarLife icon and Uconnect logo equal their files in every opaque pixel.
+2026-12-24, on a server that other work shared, so times are indicative.
 
-| Per scene, all kicks | lavapipe | NVIDIA |
-|---|---|---|
-| 1024x768, median (worst) | 27 (39) ms | 18 (22) ms |
-| 1024x576, median (worst) | 8 (12) ms | 5 (9) ms |
-| transfer, median (worst) | 0.6 (7) ms | 0.4 (6) ms |
+**Captures**, 1191 commands of the start of the navigation, its map, and seven pages
+of the HMI: all complete on lavapipe but one, a scene that began before its capture;
+no draw left out. CarLife icon and Uconnect logo equal their files in every opaque
+pixel.
 
-The first scenes take up to 62 ms (lavapipe) and 18 ms (NVIDIA, with a filled
-driver cache). Of an NVIDIA scene about 0.5 ms is the GPU; most is checking the
-textures again for each kick. 108 MiB of video memory in use. The machine waits for
-the renderer with QEMU's lock held.
+**The VM on lavapipe**, 25 minutes and 23 rounds through the pages of the menu bar with a new route
+each time: 55,433 commands, 8912 scenes, nothing left out, no loss of the process.
 
-**Not measured:** the VM itself with this renderer; its device model was checked
-offline with the captured command queues.
+| | |
+|---|---|
+| a scene, median by quarter of the time | 26, 22, 25, 21 ms |
+| 95 of 100 scenes, by quarter | 48, 28, 40, 38 ms |
+| longest scene | 579 ms, in the first quarter |
+| pictures in an animation | 13 in a second |
+| tap to the first scene of the new page, median of 17 | 69 ms; 130 ms when the renderer had QEMU's lock |
+| first scene after the start | 8.3 s; before 10.7 s |
+| memory after the first round and at the end | QEMU 2225 and 2283 MiB, `sgx-vulkan` 523 and 535 MiB |
+
+**What the second process costs.** Replaying the climate page 40 times took 2.5 s with
+it and 3.1 s without, the map 5 times 8.4 and 11.4 s: the renderer prepares the next
+kick while nothing waits for it, but drawing alone takes longer (map: 5.8 against
+3.5 s). Handing a command to the thread holds QEMU's lock for up to 0.003 ms.
+
+**Bad shaders and faults** (`test-abuse`, lavapipe): endless programs on four squares
+of 64, 1024 and 2048 pixels end after 0.1, 2.0 and 4.1 s. While the process hangs,
+stopping or resetting the VM takes 1 s.
 
 ## Using it in another machine
 
