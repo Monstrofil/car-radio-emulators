@@ -42,7 +42,6 @@ RH850_SPI = "/tmp/rh850-spi"
 RH850_KNOBS = "/tmp/rh850-knobs"  # for knob.py
 INPUT_QMP = "/tmp/input-qmp"      # for tap.py, while `run` is running
 DISK_SIZE = "32G"           # the emulated eMMC needs a power of two
-TEST_TIMEOUT = 420
 # --net: a USB Ethernet adapter on the first controller, behind QEMU user
 # networking. The address is the one the vp4r layer of the dump gives ax0.
 GUEST_IP = "192.168.2.8"
@@ -106,6 +105,12 @@ def unit_fuses():
     return ":".join(fields["DIE_ID"].split() + [mac[:8], mac[8:]])
 
 
+def patience(command):
+    """Seconds after which a start counts as failed. With the host's clock the
+    firmware itself has given up by then; else the host may just be slow."""
+    return 1500 if "-icount" in command else 420
+
+
 def secure_key():
     """Create the keys of the secure world stand-in on first use."""
     if not os.path.exists(SECURE_KEY):
@@ -166,6 +171,10 @@ def qemu_command(args, disk=STATE, discard=False):
         "-d", "unimp,guest_errors", "-D", "/work/devices.log",
         "-global", "saf775x.air=" + args.air,
     ]
+    if args.clock == "counted" and "-icount" not in args.qemu_args:
+        # 2 ns for each instruction: however slow the host is, the firmware does
+        # not find its programs too slow and give up on them
+        command += ["-icount", "shift=1"]
     if args.shell:
         subprocess.check_call([sys.executable,
                                os.path.join(os.path.dirname(__file__), "..",
@@ -306,7 +315,8 @@ def save_snapshot(command, directory, settle, rh850_options):
         output = collect(console)
         start = time.monotonic()
         while not re.search(MILESTONES[-1][1].encode(), bytes(output)):
-            if time.monotonic() - start > TEST_TIMEOUT or qemu.poll() is not None:
+            if (time.monotonic() - start > patience(command) or
+                    qemu.poll() is not None):
                 sys.exit("vp4r-vm: the system manager did not start, see "
                          "console.log")
             time.sleep(0.5)
@@ -473,7 +483,7 @@ def run_test(command, shell, net, rh850_options):
 
     def wait_for(pattern):
         while not re.search(pattern.encode(), bytes(output)):
-            if time.monotonic() - start > TEST_TIMEOUT or not running(qemu):
+            if time.monotonic() - start > patience(command) or not running(qemu):
                 return False
             time.sleep(0.2)
         return True
@@ -499,7 +509,7 @@ def run_test(command, shell, net, rh850_options):
         if net and not failed:
             # user networking accepts at once, the banner needs the guest
             while not ssh_banner():
-                if time.monotonic() - start > TEST_TIMEOUT or not running(qemu):
+                if time.monotonic() - start > patience(command) or not running(qemu):
                     failed = True
                     break
                 time.sleep(2)
@@ -515,7 +525,7 @@ def run_test(command, shell, net, rh850_options):
             if failed:
                 break
             while not reached():
-                if (time.monotonic() - start > TEST_TIMEOUT
+                if (time.monotonic() - start > patience(command)
                         or not running(qemu)):
                     failed = True
                     break
@@ -565,6 +575,9 @@ def main():
                              "snapshot is taken")
     parser.add_argument("--vnc", action="store_true")
     parser.add_argument("--sdl", action="store_true")
+    parser.add_argument("--clock", choices=("counted", "host"), default="counted",
+                        help="the guest's time: what its processors have done, "
+                             "or the host's")
     parser.add_argument("--board-info")
     parser.add_argument("--air", default="/vm/guest/air-us.ini",
                         help="the stations that the radio receives")

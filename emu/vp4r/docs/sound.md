@@ -89,7 +89,7 @@ content again, gaps where it stopped, and the ends of the file.
 **The clock is ours.** A port runs at the board's frame rate, given in
 `machine/vp4r.c`. The driver has one block (1024 frames,
 21 ms, on McASP7) to handle the interrupt of the
-one before. A busy host can stop a virtual CPU for longer. The driver then loses count
+one before. With `--clock host` a busy host can stop a virtual CPU for longer. The driver then loses count
 of its interrupts and repeats old blocks for good. So the port's clock waits, up to
 250 ms, until the interrupt was handled; a real clock would not. This is so only
 with `--audio`, and QEMU prints at its end how often it happened. The files have no

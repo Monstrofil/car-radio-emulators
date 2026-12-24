@@ -26,9 +26,9 @@ usage() {
 usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
        vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--sdl]
                    [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
-                   [--air FILE] [--audio]
+                   [--air FILE] [--audio] [--clock counted|host]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
-       vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
+       vp4r-vm test [--net | --resume] [--shell] [--dump NAME] [--clock counted|host]
                                       boot to the system manager, then discard
        vp4r-vm check [NAME...]        what no guest may do to QEMU, and what a reset
                                       resets: tests/faults.py, needs no firmware
@@ -48,6 +48,9 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
 guest/air-eu.ini; the running radio notices changes of the file, if the editor
 writes to the same file instead of replacing it
 --audio: a WAV file for each serial audio port, in the folder audio beside the logs
+--clock counted (default): the radio's time follows what its processors have done, so
+that a slow or busy computer only makes it slower. --clock host: the computer's time;
+faster on a fast, idle computer, on others the firmware gives up on its programs
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
 (what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
 to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
@@ -92,7 +95,8 @@ cage() {
         set -- --share-net --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
             --ro-bind-try /mnt/wsl /mnt/wsl "$@"
     fi
-    set -- "$root/usr/bin/bwrap" --unshare-all --unshare-user --disable-userns \
+    # env -i: bubblewrap stays in sight as process 1, with the environment it got
+    set -- env -i "$root/usr/bin/bwrap" --unshare-all --unshare-user --disable-userns \
         --die-with-parent --new-session \
         --cap-drop ALL --uid 1000 --gid 1000 --hostname vp4r --clearenv \
         --tmpfs / --ro-bind /usr /usr \

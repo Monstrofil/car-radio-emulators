@@ -247,6 +247,8 @@ def test_sandbox():
     equal("capabilities", int(status["CapEff"], 16) | int(status["CapBnd"], 16), 0)
     with open("/proc/net/dev") as f:
         equal("network interfaces", len(f.readlines()) - 2, 1)      # lo
+    with open("/proc/1/environ", "rb") as f:    # bubblewrap itself
+        assert not f.read(), "the caller's environment is in sight"
 
 
 # --------------------------------------------------------------------- EDMA
@@ -607,6 +609,25 @@ def test_timer_late_interrupts():
         run()
         m.write(timer + 0x3c, 0)
         equal("overflows after a new count", acknowledged(), 1)
+        run()
+        m.write(timer + 0x38, 1)
+        equal("overflows after a change to one shot", acknowledged(), 1)
+
+
+# 1000 times: starts the timer 64 counts before its overflow, waits until the
+# count has wrapped and writes another reload value at once. How often the count
+# went on from that value goes to RAM + 0x10, then 1 to RAM + 0x14.
+RELOAD_PROGRAM = bytes.fromhex(
+    "0281a0e3000002e3030844e30221a0e30172a0e33f30e0e30050a0e3fa6fa0e30010a0e33810"
+    "80e5402080e53c3080e50310a0e3381080e53c4090e5030054e1fcffff2a407080e53c4090e5"
+    "020054e101508532016056e2f0ffff1a105088e50110a0e3141088e5feffffea")
+
+
+def test_timer_new_reload_value():
+    """It counts from the next overflow on, not for one that has happened"""
+    with Machine("vp4r", program=RELOAD_PROGRAM) as m:
+        wait_for("the guest's timer", lambda: m.read(RAM + 0x14) == 1)
+        equal("overflows with the later value", m.read(RAM + 0x10), 0)
 
 
 def test_timer_single_shot():
@@ -1256,23 +1277,27 @@ def test_dmm_refills_in_a_row():
         equal("status", m.read(RAM + 0x10), 3)
 
 
-# The first CPU starts the second and counts at RAM + 0x10. The second notes at
-# RAM + 0x14 how many of its rounds (9 instructions) the longest standstill of
-# that count took.
+# The first CPU starts the second and counts its rounds of 3 instructions at
+# RAM + 0x10. The second, with 11 in a round, notes at RAM + 0x14 between which
+# bounds the difference of what both have done moves, in instructions.
 TURNS_PROGRAM = bytes.fromhex(
-    "0251a0e320108fe250209fe5041082e52000a0e3000082e54ff07ff504f020e3013083e2"
-    "103085e5fcffffea0251a0e30060a0e30070a0e30080a0e3100095e5060050e10060a011"
-    "0070a013017087e2080057e10780a0c1148085c5f6ffffea00182848")
+    "0251a0e320108fe25c209fe5041082e52000a0e3000082e54ff07ff504f020e3013083e21030"
+    "85e5fcffffea0251a0e3106095e5866086e00070a0e30080a0e3100095e5800080e00b6086e2"
+    "060040e0070050e10070a0c1080050e10080a0b1081047e0141085e5f4ffffea00182848")
 
 
 def test_icount_turns():
-    """With -icount no CPU goes on for long while the others stand still"""
+    """With -icount no CPU gets ahead of another by more than one turn"""
+    timer = 0x48032000
     with Machine("vp4r", "-icount", "shift=1", program=TURNS_PROGRAM) as m:
         wait_for("the second CPU", lambda: m.read(RAM + 0x14))
-        time.sleep(3)
+        m.write(timer + 0x38, 1)
+        end = time.monotonic() + 3
+        while time.monotonic() < end:   # each interrupts somebody's turn
+            m.write(timer + 0x3c, 0xffff0000)
         assert m.read(RAM + 0x10) > 1000, "the first CPU stands still"
-        rounds = m.read(RAM + 0x14)
-        assert rounds <= 2000 // 9 + 2, "%d instructions in one turn" % (rounds * 9)
+        ahead = m.read(RAM + 0x14)
+        assert ahead <= 2000 + 20, "%d instructions ahead" % ahead
 
 
 def test_masters_and_gic():

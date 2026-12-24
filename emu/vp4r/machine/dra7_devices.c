@@ -1424,9 +1424,11 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     case 0x2c:
+        timer_catch_up(s);
         s->enable |= value;
         break;
     case 0x30:
+        timer_catch_up(s);
         s->enable &= ~value;
         if (value & TIMER_ST_OVF) {
             s->owed = 0;
@@ -1436,7 +1438,7 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
         timer_catch_up(s);
         now = timer_count(s);
         s->tclr = value;
-        if (!(value & 1)) {
+        if ((value & 3) != 3) {
             s->owed = 0;                        /* late ones of this run */
         }
         timer_load(s, now);
@@ -1447,6 +1449,7 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
         timer_load(s, value);
         break;
     case 0x40:
+        timer_catch_up(s);              /* what is due still takes the old value */
         s->tldr = value;
         break;
     case 0x44:                                  /* TTGR: reload now */

@@ -34,6 +34,11 @@ The VM shows the chip identity of the dumped unit (DIE_ID and MAC fuses) if
 The guest's graphics are drawn with Vulkan on the host's CPU, with lavapipe (package
 `mesa-vulkan-drivers`), or with `VP4R_GPU=gpu` on its GPU: `docs/gpu-renderer.md`.
 
+The radio's time follows what its processors have done, 2 ns for each instruction. On
+a slow or busy computer the radio gets slower and does not notice. `--clock host`
+gives it the computer's time: faster, if the computer is fast and has nothing else to
+do; see [below](#what-does-not).
+
 `VP4R_VM_NAME=foo` gives a separate QEMU build, disks and log folder, so several
 copies can be developed and run side by side. `VP4R_VM_JOBS` limits the compiler
 jobs (default 4). `./vp4r-vm exec COMMAND` runs a command beside a running VM: it
@@ -85,7 +90,7 @@ are there because a program wants them, and tell nothing about a real radio:
 | PLLs | locked, as the replaced IPL would leave them |
 | Reset cause (`RSTST`) | always a cold reset, also after the guest's own restart |
 | Touch sensor | the configuration checksum that the unit's `mtouch.conf` names, so its driver never writes a configuration |
-| General purpose timers | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
+| General purpose timers, with `--clock host` | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
 | GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
 | Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
 | Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
@@ -123,25 +128,25 @@ files that they change.
     the boots that failed by themselves is inferred.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
-- **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
-  `quickci_app` wait less than a second, in guest time, which runs with the
-  host's clock. In some boots `quickci_app` starts its door update and never
-  completes it, with no error on the console. One cause was the page table engine's
-  shared budget (fixed). In 1 of 130 starts since then `quickci_app` was not started
-  at all, after an unusually slow mount of the eMMC; the cause is not known. Holding
-  QEMU for 12 s during the mount did not bring it back.
-- **On an overloaded host the menu may never come.** The guest's clock is the
-  host's, and the firmware gives up on programs that are too slow: with a load of 35
-  on 20 cores three of three complete starts ended after the first picture. With
-  `./vp4r-vm run -- -icount shift=1` the guest's time follows what its processors have
-  done, and the same start passed all steps under the same load, more slowly.
-- **Kernel crashes with `-icount` (fixed).** 2 of 11 starts ended in a crash of the
-  guest's kernel, on a list or table in its heap. While one CPU waits for the other,
-  QNX's idle loop calls itself, 128 bytes deeper each time, and the CPUs took turns of
-  up to 10000 instructions: a dump had 101 such frames, 5 KiB beyond the end of the
-  8 KiB stack. A turn is now 2000 instructions at the most (patch 0008, test
-  `icount_turns`). Without `-icount` the host can stop one CPU's thread as well, for
-  much longer; whether that explains the rare hang above is not known.
+- **With `--clock host` early boot can miss its answer on a heavily loaded host**:
+  `UpdateRTC` and `quickci_app` wait less than a second. In some boots `quickci_app`
+  starts its door update and never completes it, with no error on the console. One
+  cause was the page table engine's shared budget (fixed). In 1 of 130 starts since
+  then `quickci_app` was not started at all, after an unusually slow mount of the
+  eMMC; the cause is not known. Holding QEMU for 12 s during the mount did not bring
+  it back.
+- **With `--clock host` the menu may never come on a busy computer.** The firmware
+  gives up on programs that are too slow for it. On a server with a load of 30 to 50 on
+  20 processors 6 of 8 complete starts ended after the first picture. With the counted
+  clock (the default) all 5 starts passed, in 6 to 9 minutes, and in one of them the
+  menus answered 37 taps after 0.2 s (median), at most 1.1 s.
+- **Kernel crashes with the counted clock (fixed).** One host thread runs all
+  processors in turn. While one CPU waits for the other, QNX's idle loop calls itself,
+  128 bytes deeper each time. With turns of up to 10000 instructions a dump had 101 such
+  frames, 5 KiB beyond the end of the 8 KiB stack, and 2 of 11 starts ended in a crash
+  of the kernel. A turn is now 2000 instructions, also if a timer interrupts it (patch
+  0008, test `icount_turns`). With `--clock host` the computer can stop one CPU's thread
+  as well, for much longer; whether that explains the rare hang above is not known.
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
 - No Wi-Fi, sound of the radio stations ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter
