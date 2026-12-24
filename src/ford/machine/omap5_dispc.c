@@ -198,17 +198,22 @@ static void dispc_vsync(void *opaque)
     }
 }
 
-static void dispc_reset(DeviceState *dev)
+static void dispc_soft_reset(Omap5DispcState *s)
 {
-    Omap5DispcState *s = OMAP5_DISPC(dev);
-
     timer_del(s->vsync);
     memset(s->regs, 0, sizeof(s->regs));
-    s->next_picture = 0;
     REG(s, DISPC_SYSSTATUS) = 1;        /* reset done */
     REG(s, DISPC_GLOBAL_ALPHA) = 0xffffffff;
     dispc_update_irq(s);
     qemu_set_irq(s->pclk, 0);
+}
+
+static void dispc_reset(DeviceState *dev)
+{
+    Omap5DispcState *s = OMAP5_DISPC(dev);
+
+    dispc_soft_reset(s);
+    s->next_picture = 0;                /* not for the soft reset: a way round it */
 }
 
 static uint64_t dispc_read(void *opaque, hwaddr offset, unsigned size)
@@ -233,7 +238,7 @@ static void dispc_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     case DISPC_SYSCONFIG:
         if (value & SYSCONFIG_SOFTRESET) {
-            dispc_reset(DEVICE(s));
+            dispc_soft_reset(s);
         }
         REG(s, offset) = value & ~SYSCONFIG_SOFTRESET;
         return;
