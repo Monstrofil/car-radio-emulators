@@ -151,7 +151,8 @@ since the device has no such application.
 ```bash
 python3 -I tests/test_machine.py                    # no firmware needed
 python3 -I tests/test_scripts.py
-SANITIZE=1 ./build_qemu.sh                          # a second build in build-asan
+SANITIZE=1 ./build_qemu.sh                          # a second build in build-asan,
+                                                    # with a USB device for tests
 QEMU=~/.cache/sync3-qemu/qemu/build-asan/qemu-system-arm \
     python3 -I tests/test_machine.py                # finds more
 ```
@@ -173,10 +174,15 @@ firmware does not notice, but nobody should learn the hardware from these:
 | PLLs lock at once, power domains and voltages change at once, and some "reset done" and "locked" bits are constant. | `omap5_regs.c`, `ready[]` |
 | The clock state of the GPU's domain is the one value for which its driver waits, 0x702; other domains report all clocks as running. | `omap5_regs.c`, `CM_GPU_CLKSTCTRL` |
 | The chip's temperature is always 45 degrees. | `omap5_regs.c` |
+| The DMA masters (sDMA, the card controllers' ADMA, xHCI, display, DMM refill) reach memory only, and the sDMA the data registers of the card controllers and sound links besides. Which registers the interconnect of the chip lets them reach is in its manual, which we do not have. A channel that tries stops with the chip's "transaction error", ADMA with an ADMA error; both are logged. | `sync3.c`, `sync3_create_dma_space()` |
+| When a card takes no part in a data transfer, the controller reports its data timeout at once, not after the time that was set. | `omap5_mmchs.c` |
+| A warm reset resets the whole SoC. The chip spares parts of its power management and the memory controller then. | `omap5_regs.c`, `sync3.c` |
 | After the end of a block, the DMA controller's frame counter stays 0 until the event is cleared; in the chip it is loaded again soon after. The sound driver has to see the 0, and the emulated processor can be too slow for that. | `omap5_sdma.c`, `CCFN` |
 | Timer overflows that the guest is too slow for are not lost, as they are in the chip, but delivered later, one for each that is cleared. Otherwise the guest's clock runs slow. | `omap5_periph.c`, `owed` |
 | The sound link sends a little faster after the host was late, up to 100 ms, instead of dropping. | `omap5_mcbsp.c` |
-| The picture always comes 60 times a second, whatever the pixel clock says. | `omap5_dispc.c` |
+| The clock input CLKS of the sound links always has 12.288 MHz, with which the driver's dividers give 48 kHz, and port 3 drives the clock pins of port 2. Both are inferred from the drivers' settings, not seen on a board. | `omap5_mcbsp.c`, `sync3_create_sound()` |
+| The runtime registers and doorbells of the USB controller are at 0x480 and 0x500: free places in the one page that its driver maps. The driver takes them from the registers that tell the offsets; the chip's own are not known. | `sync3_usb.c` |
+| The picture always comes 60 times a second, whatever the pixel clock says. The display controller has no colour keys, colour phase rotation, gamma tables, writeback, rotation or interlacing, and scales by taking the nearest pixel. A guest that sets one of them is logged ("which is not modelled"), except for interlacing. | `omap5_dispc.c` |
 | The microcontroller reports the number of the firmware's own CAN signal database (0x031b). A different one would be logged as an error. | `sync3_vmcu.c`, `CAN_DATABASE` |
 | When the link is set up, it returns the signature that the SoC has sent, and so has the board type that the SoC expects. | `sync3_vmcu.c`, `vmcu_link()` |
 | It says yes to configuration values that the SoC stores in it, and to CAN signals for ECUs that are not there, and does nothing with them (logged as "not kept", "CAN signals", "not done"). | `sync3_vmcu.c` |
@@ -185,12 +191,18 @@ firmware does not notice, but nobody should learn the hardware from these:
 | Apple's authentication chip has a version and nothing else. | `sync3_appleic.c` |
 
 Limits that a real unit does not have, and that a guest meets only if it runs
-wild; each is logged: 4 MiB of memory in the WLAN chip and 32 packets that wait,
-65536 registers without a model, 1024 links in a chain of DMM refills, 50
-microseconds between two interrupts of a timer or two steps of a sound link, 100
-files and 2 GiB of captured sound for each link, 64 bytes from one pixel to the
-next, 4096 groups of CAN signals. Long DMA and eMMC transfers are done in parts,
-so that the emulator stays usable meanwhile.
+wild: 4 MiB of memory in the WLAN chip and 32 packets that wait, 65536 registers
+without a model, 1024 links in a chain of DMM refills, 50 microseconds between
+two interrupts of a timer and 5000 that wait, 50 microseconds between two steps
+of a sound link, 100 files and 2 GiB of captured sound for each link, 64 bytes
+from one pixel to the next, 4096 groups of CAN signals, 32 graphics contexts with
+commands, and for the UARTs 64 KiB that wait in the microcontroller, 16 KiB in
+the Bluetooth controller and 1024 bytes in the virtual telephone. QEMU says once on its standard error when one is met
+("limit of the model", or for the sound files "capture").
+
+Long DMA and eMMC transfers are done in parts, so that the emulator stays usable
+meanwhile, and the DMA's channels take turns. That is no limit and is not said.
+How busy the host is can change where a part ends, but not what is moved.
 
 ## Chosen, not measured
 

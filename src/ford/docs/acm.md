@@ -128,6 +128,8 @@ frames is the least that is needed was not tried.
   refuses it, rounds it or takes it is the open question above, and our step
   answers nothing about it. Seek goes to the next station of the file, whatever
   the step, round the end of the band.
+- The volume in `0x2d8` is always 10. The knob and its real range are not
+  modelled.
 - Presets are kept while the machine runs, not longer. A real ACM keeps them.
 - One entertainment source at a time; telephone, voice and news interrupt it.
 - The radio has no sound here. It is made and amplified inside the ACM; the APIM
