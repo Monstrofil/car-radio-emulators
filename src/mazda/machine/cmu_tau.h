@@ -38,6 +38,7 @@ typedef struct CmuTau {
     uint8_t af, reg, ta;
     int seeking;                /* +1, -1, 0 */
     unsigned seek_from;
+    bool storing;               /* auto store: a seek that notes all stations */
 
     /* what it has received of the station */
     uint64_t groups;

@@ -51,6 +51,7 @@
 #define REP_UNIT        0x195   /* type, destination, XM, connected, ... */
 #define REP_LIST        0x18c
 #define REP_LIST_ENTRY  0x191
+#define REP_STORED      0x194   /* the stations of an auto store */
 #define REP_RDS         0x197
 #define REP_TUNER       0x198   /* mode and band, step, station name */
 #define REP_AUDIO       0x19b   /* mutes, volume */
@@ -76,6 +77,9 @@
 #define MODE_RECEIVING  1
 #define MODE_SEEK_UP    6
 #define MODE_SEEK_DOWN  7
+#define MODE_STORING    10
+
+#define STORED_MAX      10      /* VBS_RADIO_SendSignal_PresetInfo() */
 
 static const uint8_t band_code[TAU_BANDS] = { 0, 16, 17 };
 
@@ -100,7 +104,8 @@ static const RadioStation *tau_station(CmuTau *t, double *level)
 static void tau_report_tuner(CmuTau *t, bool name)
 {
     unsigned step = t->step[t->band];
-    uint8_t mode = t->seeking > 0 ? MODE_SEEK_UP :
+    uint8_t mode = t->storing ? MODE_STORING :
+                   t->seeking > 0 ? MODE_SEEK_UP :
                    t->seeking < 0 ? MODE_SEEK_DOWN : MODE_RECEIVING;
     uint8_t d[13] = { name ? 7 : 3, mode, band_code[t->band], step, step >> 8 };
 
@@ -203,31 +208,100 @@ static const RadioStation *tau_receivable(CmuTau *t)
            ? s : NULL;
 }
 
+/*
+ * One entry of a list as three messages: head, seven characters of the name,
+ * the last character. Both kinds of list are built like this.
+ */
+static void tau_send_entry(CmuTau *t, uint16_t id, uint8_t a, uint8_t b,
+                           unsigned step)
+{
+    uint8_t first[8] = { 1, 0, a, b }, name[9] = { 1, 1 };
+    uint8_t last[5] = { 1, 2 };
+    unsigned now = t->step[t->band];
+    const RadioStation *s;
+
+    stw_le_p(first + 4, step);
+    if (step) {
+        t->step[t->band] = step;
+        s = tau_receivable(t);
+        t->step[t->band] = now;
+        if (s && s->pi >= 0 && t->rds) {
+            stw_le_p(first + 6, s->pi);
+            memcpy(name + 2, s->ps, 7);
+            last[2] = s->ps[7];
+            last[3] = s->pty;
+            last[4] = s->tp;
+        }
+    }
+    t->send(t->opaque, id, first, sizeof(first));
+    t->send(t->opaque, id, name, sizeof(name));
+    t->send(t->opaque, id, last, sizeof(last));
+}
+
+/*
+ * The stations of an auto store. The CMU takes ten at most and a step of 0 as
+ * the end of the list. In the order of the band [GUESSED].
+ */
+static void tau_send_stored(CmuTau *t)
+{
+    uint8_t band = t->band == TAU_FM ? 2 : 1;
+
+    for (int i = 0; i < t->listed; i++) {
+        tau_send_entry(t, REP_STORED, band, i + 1, t->list[i]);
+    }
+    if (t->listed < STORED_MAX) {
+        tau_send_entry(t, REP_STORED, band, t->listed + 1, 0);
+    }
+}
+
 /* one channel of a seek, or the end of it */
 static void tau_retune(void *opaque)
 {
     CmuTau *t = opaque;
+    bool found;
 
     if (!t->seeking) {
         return;
     }
     tau_step(t, t->seeking);
-    if (t->step[t->band] == t->seek_from || tau_receivable(t)) {
-        t->seeking = 0;
+    found = tau_receivable(t);
+    if (t->storing && found && t->listed < STORED_MAX) {
+        t->list[t->listed++] = t->step[t->band];
     }
-    if (t->seeking) {
+    if (t->step[t->band] != t->seek_from && (t->storing || !found)) {
         timer_mod(t->retune, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + TUNE_MS);
-    } else {
-        tau_tuned(t);
+        return;
     }
+    t->seeking = 0;
+    if (t->storing) {
+        t->storing = false;
+        tau_send_stored(t);
+    }
+    tau_tuned(t);
 }
 
-static void tau_seek(CmuTau *t, int direction)
+static void tau_seek(CmuTau *t, int direction, bool store)
 {
+    if (t->storing) {                   /* back to where it began */
+        t->step[t->band] = t->seek_from;
+    }
+    t->storing = store;
+    t->listed = store ? 0 : t->listed;
     t->seeking = direction;
     t->seek_from = t->step[t->band];
     tau_report_tuner(t, false);
     timer_mod(t->retune, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + TUNE_MS);
+}
+
+/* before every request that tunes */
+static void tau_stop(CmuTau *t)
+{
+    if (t->storing) {
+        t->step[t->band] = t->seek_from;
+        t->storing = false;
+        t->listed = 0;
+    }
+    t->seeking = 0;
 }
 
 /* one RDS group of the station that is tuned in */
@@ -311,28 +385,9 @@ static void tau_list(CmuTau *t, uint8_t kind)
 
 static void tau_list_entry(CmuTau *t, unsigned n)
 {
-    unsigned now = t->step[t->band];
-    uint8_t first[8] = { 1, 0, t->listed, n }, name[9] = { 1, 1 };
-    uint8_t last[5] = { 1, 2 };
-    const RadioStation *s;
-
-    if (!n || n > t->listed) {
-        return;
+    if (n && n <= t->listed) {
+        tau_send_entry(t, REP_LIST_ENTRY, t->listed, n, t->list[n - 1]);
     }
-    t->step[t->band] = t->list[n - 1];
-    s = tau_receivable(t);
-    t->step[t->band] = now;
-    stw_le_p(first + 4, t->list[n - 1]);
-    if (s && s->pi >= 0 && t->rds) {
-        stw_le_p(first + 6, s->pi);
-        memcpy(name + 2, s->ps, 7);
-        last[2] = s->ps[7];
-        last[3] = s->pty;
-        last[4] = s->tp;
-    }
-    t->send(t->opaque, REP_LIST_ENTRY, first, sizeof(first));
-    t->send(t->opaque, REP_LIST_ENTRY, name, sizeof(name));
-    t->send(t->opaque, REP_LIST_ENTRY, last, sizeof(last));
 }
 
 static void tau_source(CmuTau *t, uint8_t on, uint8_t off)
@@ -343,6 +398,7 @@ static void tau_source(CmuTau *t, uint8_t on, uint8_t off)
     t->off = off;
     t->send(t->opaque, REP_SOURCE, d, sizeof(d));
     tau_report_source(t);
+    tau_stop(t);
     if (on == SOURCE_FM && t->raster[TAU_FM].step > 0) {
         t->band = TAU_FM;
         tau_tuned(t);
@@ -364,7 +420,7 @@ static bool tau_direct(CmuTau *t, const uint8_t *v)
                       "tau: step %u is outside of band %d\n", step, band);
         return true;
     }
-    t->seeking = 0;
+    tau_stop(t);
     t->band = band;
     t->step[band] = step;
     tau_tuned(t);
@@ -381,22 +437,32 @@ bool cmu_tau_request(CmuTau *t, uint16_t id, const uint8_t *d, int len)
     switch (id << 8 | d[1]) {
     case REQ_TUNE << 8 | 0x01:          /* steps up */
     case REQ_TUNE << 8 | 0x02:          /* steps down, a negative number */
-        t->seeking = 0;
+        tau_stop(t);
         tau_step(t, value);
         tau_tuned(t);
         return true;
     case REQ_TUNE << 8 | 0x03:          /* seek: 2 up, 1 down */
     case REQ_TUNE << 8 | 0x05:          /* "quick seek" */
         if (value == 1 || value == 2) {
-            tau_seek(t, value == 2 ? 1 : -1);
+            tau_seek(t, value == 2 ? 1 : -1, false);
         } else {
-            t->seeking = 0;
+            tau_stop(t);
+            tau_tuned(t);
+        }
+        return true;
+    case REQ_CONTROL << 8 | 0x11:       /* auto store: 1 start, else cancel */
+        if (value == 1) {
+            tau_seek(t, 1, true);
+        } else if (t->storing) {
+            tau_stop(t);
+            tau_tuned(t);
         }
         return true;
     case REQ_LIST << 8 | 0x38:
         if (d[2] < 1 || d[2] > 3) {
             return false;
         }
+        tau_stop(t);
         tau_list(t, d[2]);
         return true;
     case REQ_LIST_ENTRY << 8 | 0x3b:
@@ -469,6 +535,7 @@ void cmu_tau_reset(CmuTau *t)
     }
     t->band = TAU_FM;
     t->seeking = t->listed = 0;
+    t->storing = false;
     t->source = t->off = t->interrupt = 0;
     t->pi = t->pty = t->tp = -1;
     t->ps_seen = t->rt_seen = 0;
