@@ -21,7 +21,12 @@
  *    this is a display without it;
  *  - that the display unit starts in sleep mode;
  *  - the status byte of a touch, except 0x20 for a release;
- *  - that line 0 of the touch panel is at the top.
+ *  - that line 0 of the touch panel is at the top;
+ *  - the period of the touch interrupt, 500 ms, each time with a new edge.
+ *    That the unit repeats it without a touch while it is on follows from
+ *    lvds_service: without an interrupt for one second it switches the
+ *    display on again, in sleep mode it takes the silence as confirmation,
+ *    and it drops a touch message that is equal to the one before.
  *
  * Not answered, but logged: version requests.
  *
@@ -66,6 +71,8 @@ typedef struct CmuDisplayChardev {
     CmuDisplayState *unit;
 } CmuDisplayChardev;
 
+#define BEAT_MS     500
+
 #define TYPE_CMU_DISPLAY_CHARDEV "chardev-cmu-display"
 DECLARE_INSTANCE_CHECKER(CmuDisplayChardev, CMU_DISPLAY_CHARDEV,
                          TYPE_CMU_DISPLAY_CHARDEV)
@@ -75,6 +82,7 @@ struct CmuDisplayState {
 
     Chardev *chr;
     QEMUTimer *retry;
+    QEMUTimer *beat;
     qemu_irq irq;
     Fifo8 out;
     GmslChip ser, des;
@@ -87,7 +95,11 @@ struct CmuDisplayState {
     uint8_t mode, level[2];
 
     int x, y;
-    bool down, was_down, report;
+    bool down, was_down;        /* now, and in the last message */
+    bool report;                /* a change to tell */
+    bool repeat;                /* the periodic interrupt */
+    uint8_t touch[8];           /* the last message */
+    unsigned touch_len;
 };
 
 static void unit_flush(CmuDisplayState *s)
@@ -123,7 +135,7 @@ static void unit_send(CmuDisplayState *s, const uint8_t *p, unsigned n)
 
 static void unit_update_irq(CmuDisplayState *s)
 {
-    bool active = s->report && !s->off &&
+    bool active = (s->report || s->repeat) && !s->off &&
                   !(s->des.reg[DES_INT_REG] & DES_INT_OFF);
 
     qemu_set_irq(s->irq, !active);
@@ -201,25 +213,40 @@ static void unit_answer(CmuDisplayState *s, const uint8_t *data, unsigned n)
     unit_send(s, f, 5 + n);
 }
 
+static void unit_beat(void *opaque)
+{
+    CmuDisplayState *s = opaque;
+
+    s->repeat = s->mode >= MODE_NORMAL;
+    /* a new edge, also when nobody has read the message of the last one */
+    qemu_set_irq(s->irq, 1);
+    unit_update_irq(s);
+    timer_mod(s->beat, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + BEAT_MS);
+}
+
 static void unit_touch(CmuDisplayState *s)
 {
-    /* one message of the touch controller: finger 0 is number 2 */
-    uint8_t d[8] = { 3, 2 };
+    if (s->report) {
+        /* a touch that ended before it was told is told as two messages */
+        bool missed = !s->down && !s->was_down;
+        bool down = s->down || missed;
+        /* one message of the touch controller: finger 0 is number 2 */
+        uint8_t d[8] = {
+            3, 2, down ? (s->was_down ? 0x90 : 0xc0) : 0x20,
+            s->x >> 2, s->y >> 2, (s->x & 3) << 6 | (s->y & 3) << 2,
+            down, down ? 0x20 : 0,
+        };
 
-    if (!s->report) {
-        unit_answer(s, d, 1);
-        return;
+        memcpy(s->touch, d, sizeof(d));
+        s->touch_len = sizeof(d);
+        s->was_down = down;
+        s->report = missed;
     }
-    d[2] = s->down ? (s->was_down ? 0x90 : 0xc0) : 0x20;
-    d[3] = s->x >> 2;
-    d[4] = s->y >> 2;
-    d[5] = (s->x & 3) << 6 | (s->y & 3) << 2;
-    d[6] = s->down;
-    d[7] = s->down ? 0x20 : 0;
-    s->was_down = s->down;
-    s->report = false;
+    s->repeat = false;
+    /* high in between, so that the next message makes an edge again */
+    qemu_set_irq(s->irq, 1);
     unit_update_irq(s);
-    unit_answer(s, d, sizeof(d));
+    unit_answer(s, s->touch, s->touch_len);
 }
 
 static void unit_command(CmuDisplayState *s)
@@ -386,7 +413,10 @@ static void unit_reset(DeviceState *dev)
     s->pos = 0;
     s->mode = MODE_SLEEP;
     s->level[0] = s->level[1] = 0;
-    s->down = s->was_down = s->report = false;
+    s->down = s->was_down = s->report = s->repeat = false;
+    s->touch[0] = 3;                    /* no finger yet */
+    s->touch_len = 1;
+    timer_mod(s->beat, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + BEAT_MS);
     unit_update_irq(s);
 }
 
@@ -405,6 +435,7 @@ static void unit_realize(DeviceState *dev, Error **errp)
     CmuDisplayState *s = CMU_DISPLAY(dev);
 
     s->retry = timer_new_ms(QEMU_CLOCK_VIRTUAL, unit_retry, s);
+    s->beat = timer_new_ms(QEMU_CLOCK_VIRTUAL, unit_beat, s);
     qdev_init_gpio_out(dev, &s->irq, 1);
     qdev_init_gpio_in(dev, unit_power, 1);
     qemu_input_handler_register(dev, &unit_input_handler);
