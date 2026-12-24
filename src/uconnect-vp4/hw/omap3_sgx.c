@@ -244,6 +244,8 @@ static const struct { uint32_t code[4]; uint8_t words, op, rop; } programs[] = {
     { { 0xa0000080, 0x50841009 }, 2, OP_ROP, 0xee },
 };
 
+#define MAX_LAYERS 3            /* the two bits of the command can hold no more */
+
 /* load-immediate instruction of the pixel programs */
 #define IS_LIMM(hi) (((hi) & 0xfff80e0e) == 0xfca00000)
 #define LIMM(lo, hi) (((lo) & 0x1fffff) | ((hi) & 0x1f0) << 17 | ((hi) >> 12 & 0x3f) << 26)
@@ -329,7 +331,7 @@ static uint32_t rop_pixel(uint8_t rop, uint32_t s, uint32_t d)
 static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
 {
     uint32_t pds = s->reg[R_PDS_BASE / 4];
-    uint32_t vtx[3 + 4 * 3 + 8], sec[24], prim[24], ev[4], code[14], pbe[5], use[4];
+    uint32_t vtx[3 + 3 * 2 * MAX_LAYERS + 8], sec[24], prim[24], ev[4], code[14], pbe[5], use[4];
     uint32_t va = (cmd[6] & 0xfff00000) + ((cmd[0] & 0x1ffffff) << 4);
     int layers = cmd[0] >> 25 & 3;
     uint32_t colour = 0, ga;
