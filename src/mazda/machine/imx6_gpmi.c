@@ -6,9 +6,9 @@
  * Dual/Quad reference manual, chapters APBH, GPMI and BCH.
  *
  * A chain runs to its end when the guest writes the channel semaphore.
- * The BCH unit computes true parity when it writes, and compares it when it
- * reads. It does not correct errors: the emulated array has none, so a
- * mismatch is reported as an uncorrectable chunk and logged.
+ * The BCH unit computes true parity when it writes, and corrects up to the
+ * number of wrong bits of its layout when it reads. The emulated array makes no
+ * errors of its own, but the dump of a real chip has them.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -47,6 +47,15 @@ enum {
 #define TURN_NS         1000000
 #define PAUSE_NS        100000  /* at least */
 #define BYTE_NS         25      /* on the bus */
+/*
+ * The work of the host for a page of a strong code is longer than its bus time,
+ * so it counts as well: per byte, ns for each parity byte of the chunk above
+ * the first 26 (the bus time covers those), and ns for 16 steps of a
+ * correction.
+ */
+#define PARITY_FREE     26
+#define PARITY_NS       1
+#define CORRECT_NS      64
 #define MAX_CYCLES      16      /* command and address bytes in one transfer */
 #define CH_CURCMDAR 0
 #define CH_NXTCMDAR 1
@@ -83,9 +92,11 @@ struct Imx6GpmiState {
     uint32_t bch[REG(0x170)];
     uint32_t pending, filled;           /* transfer under way */
     unsigned spent;                     /* ns of work in this turn */
-    bool told_cycles;
+    bool told_cycles, told_count;
+    unsigned told_wrong;                /* lines about chunks */
     QEMUTimer *more;                    /* a long chain goes on */
     uint32_t chains;                    /* on which channels */
+    uint32_t held;                      /* these wait for a gate or freeze */
     uint8_t buf[0x10000];
 };
 
@@ -120,12 +131,22 @@ static void copy_bits(uint8_t *dst, size_t dbit, const uint8_t *src,
         memcpy(dst + dbit / 8, src + sbit / 8, n / 8);
         return;
     }
-    while (n--) {
-        unsigned bit = src[sbit / 8] >> (sbit % 8) & 1;
+    while (n) {
+        unsigned step = 1, value = src[sbit / 8] >> (sbit % 8);
 
-        dst[dbit / 8] = (dst[dbit / 8] & ~(1u << dbit % 8)) | bit << dbit % 8;
-        dbit++;
-        sbit++;
+        if (n >= 8 && !(dbit % 8)) {    /* a whole byte at once */
+            step = 8;
+            if (sbit % 8) {
+                value |= src[sbit / 8 + 1] << (8 - sbit % 8);
+            }
+            dst[dbit / 8] = value;
+        } else {
+            dst[dbit / 8] = (dst[dbit / 8] & ~(1u << dbit % 8)) |
+                            (value & 1) << dbit % 8;
+        }
+        dbit += step;
+        sbit += step;
+        n -= step;
     }
 }
 
@@ -165,30 +186,60 @@ static bool layout_ok(const Layout *l)
     return false;
 }
 
-static void bch_page(Imx6GpmiState *s, bool encode)
+static unsigned zero_bits(const uint8_t *p, unsigned bits, unsigned enough)
 {
-    uint32_t ctrl0 = s->gpmi[GPMI_CTRL0];
-    unsigned mask = s->gpmi[GPMI_ECCCTRL] & 0x1ff;
+    unsigned zeros = 0;
+
+    for (unsigned i = 0; i < bits && zeros < enough; i += 8) {
+        unsigned mask = bits - i < 8 ? (1u << (bits - i)) - 1 : 0xff;
+
+        zeros += ctpop8(~p[i / 8] & mask);
+    }
+    return zeros;
+}
+
+/*
+ * One page through the BCH unit; returns the time to charge for it.
+ *
+ * STATUS0 describes the last page only. An erased chunk is one with no more
+ * zero bits, parity included, than BCH_MODE allows. It is not decoded and
+ * goes to memory as it was read, as an uncorrectable one does.
+ */
+static unsigned bch_page(Imx6GpmiState *s, bool encode)
+{
+    uint32_t ctrl0 = s->gpmi[GPMI_CTRL0], ecc = s->gpmi[GPMI_ECCCTRL];
+    unsigned mask = ecc & 0x1ff, threshold = s->bch[BCH_MODE] & 0xff;
+    unsigned count = encode ? s->gpmi[GPMI_ECCCOUNT] & 0xffff : ctrl0 & 0xffff;
     Layout l = get_layout(s, ctrl0 >> 20 & 7);
     uint32_t payload = s->gpmi[GPMI_PAYLOAD], aux = s->gpmi[GPMI_AUXILIARY];
+    uint32_t status0;
     g_autofree uint8_t *raw = NULL;
     size_t bit = 0;
-    unsigned done = 0;
+    unsigned done = 0, ns;
+    bool all_ones = true;
 
     if (!layout_ok(&l)) {
-        return;
+        return count * BYTE_NS;
     }
+    if (count != l.page && (encode || mask == 0x1ff) && !s->told_count) {
+        qemu_log_mask(LOG_GUEST_ERROR, "bch: %s of %u bytes, the layout has "
+                      "%u\n", encode ? "write" : "read", count, l.page);
+        s->told_count = true;
+    }
+    /* handle and chip select; the lowest byte says what a read found */
+    status0 = (ecc >> 16 & 0xfff) << 20 | (ctrl0 >> 20 & 7) << 16;
     raw = g_malloc(l.page + 16);
     memset(raw, 0xff, l.page + 16);
     if (!encode) {                      /* a shorter count: fewer chunks */
-        l.page = MIN(l.page, ctrl0 & 0xffff);
+        l.page = MIN(l.page, count);
         nand_onfi_read(s->nand, raw, l.page);
     } else if (mask != 0x1ff) {
         qemu_log_mask(LOG_UNIMP, "bch: encode with buffer mask 0x%x\n", mask);
     }
+    ns = l.page * BYTE_NS;
 
     for (unsigned i = 0; i < l.chunks; i++) {
-        uint8_t msg[256 + 2048], parity[80], stored[80];
+        uint8_t msg[256 + 2048], parity[80] = { 0 };
         unsigned meta = i ? 0 : l.meta, size = i ? l.sizen : l.size0;
         unsigned t = i ? l.eccn : l.ecc0, m = i ? l.mn : l.m0;
         unsigned len = meta + size;
@@ -201,6 +252,9 @@ static void bch_page(Imx6GpmiState *s, bool encode)
             }
             qemu_log_mask(LOG_GUEST_ERROR, "bch: layout exceeds the page\n");
             break;
+        }
+        if (pbits / 8 > PARITY_FREE) {
+            ns += (len + pbits / 8) * (pbits / 8 - PARITY_FREE) * PARITY_NS;
         }
         if (encode) {
             if (meta) {
@@ -216,30 +270,32 @@ static void bch_page(Imx6GpmiState *s, bool encode)
             uint8_t status = 0;
 
             copy_bits(msg, 0, raw, bit, len * 8);
-            if (code) {
-                memset(stored, 0, sizeof(stored));
-                copy_bits(stored, 0, raw, bit + len * 8, pbits);
-                memset(parity, 0, sizeof(parity));
-                bch_encode(code, msg, len, parity);
-                if (pbits % 8) {
-                    parity[pbits / 8] &= (1u << pbits % 8) - 1;
-                }
-                if (memcmp(parity, stored, DIV_ROUND_UP(pbits, 8))) {
-                    bool erased = true;
+            copy_bits(parity, 0, raw, bit + len * 8, pbits);
+            all_ones = all_ones && !zero_bits(msg, len * 8, 1);
+            if (code && zero_bits(msg, len * 8, threshold + 1) +
+                zero_bits(parity, pbits, threshold + 1) <= threshold) {
+                status = 0xff;
+            } else if (code) {
+                unsigned steps;
+                int wrong = bch_decode(code, msg, len, parity, &steps);
 
-                    for (unsigned k = 0; erased && k < len; k++) {
-                        erased = msg[k] == 0xff;
-                    }
-                    for (unsigned k = 0; erased && k < pbits / 8; k++) {
-                        erased = stored[k] == 0xff;
-                    }
-                    status = erased ? 0xff : 0xfe;
-                    if (!erased) {
+                ns += steps / 16 * CORRECT_NS;
+                status = wrong < 0 ? 0xfe : wrong;
+                if (wrong < 0) {
+                    status0 |= 1u << 2;         /* UNCORRECTABLE */
+                    if (s->told_wrong < 200) {
                         qemu_log_mask(LOG_GUEST_ERROR, "bch: page 0x%x chunk "
-                                      "%u: wrong parity\n",
-                                      nand_onfi_row(s->nand), i);
+                                      "%u: more than %u wrong bits%s\n",
+                                      nand_onfi_row(s->nand), i, t,
+                                      ++s->told_wrong < 200 ? "" :
+                                      "; no more of these lines");
                     }
+                } else if (wrong) {
+                    status0 |= 1u << 3;         /* CORRECTED */
                 }
+            }
+            if (!i) {
+                status0 |= status << 8;         /* STATUS_BLK0 */
             }
             if (meta) {
                 ram_write(aux, msg, meta);
@@ -249,17 +305,18 @@ static void bch_page(Imx6GpmiState *s, bool encode)
             }
             /* one status byte per chunk, after the metadata, word aligned */
             ram_write(aux + ROUND_UP(l.meta, 4) + i, &status, 1);
-            if (status == 0xfe) {
-                s->bch[BCH_STATUS0] |= 1u << 2;
-            }
         }
         done += size;
         bit += len * 8 + pbits;
     }
     if (encode) {
         nand_onfi_write(s->nand, raw, l.page);
+    } else if (bit && all_ones) {
+        status0 |= 1u << 4;                     /* ALLONES */
     }
+    s->bch[BCH_STATUS0] = status0;
     s->bch[BCH_CTRL] |= 1;              /* COMPLETE_IRQ */
+    return ns;
 }
 
 /* All bytes of a write are there: hand them to the chip. */
@@ -311,8 +368,7 @@ static void gpmi_run(Imx6GpmiState *s)
     case 0:                             /* write */
     case 1:                             /* read */
         if ((s->gpmi[GPMI_ECCCTRL] & (1u << 12)) && line == 0) {
-            bch_page(s, mode == 0);     /* the BCH does its own DMA */
-            s->spent += (ctrl0 & 0xffff) * BYTE_NS;
+            s->spent += bch_page(s, mode == 0); /* it does its own DMA */
         } else {
             s->pending = ctrl0 & 0xffff;
         }
@@ -356,6 +412,13 @@ static void gpmi_dma(Imx6GpmiState *s, uint32_t addr, uint32_t len,
     }
 }
 
+/* Reset, or its clock is off, or frozen */
+static bool apbh_held(Imx6GpmiState *s, unsigned n)
+{
+    return s->apbh[APBH_CTRL0] & (SFTRST | CLKGATE | 1u << n) ||
+           s->apbh[APBH_CHANNEL] & (1u << n);
+}
+
 static void apbh_run(Imx6GpmiState *s, unsigned n)
 {
     uint32_t *ch = s->chan[n];
@@ -364,8 +427,8 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
         qemu_log_mask(LOG_UNIMP, "apbh: channel %u has no device\n", n);
         return;
     }
-    if (s->apbh[APBH_CTRL0] & (SFTRST | CLKGATE) ||
-        s->apbh[APBH_CHANNEL] & (1u << n)) {
+    if (apbh_held(s, n)) {
+        s->held |= 1u << n;             /* goes on when that ends */
         return;
     }
     if (s->chains & (1u << n)) {        /* its next turn comes */
@@ -452,7 +515,7 @@ static void apbh_reset(Imx6GpmiState *s)
 {
     memset(s->apbh, 0, sizeof(s->apbh));
     memset(s->chan, 0, sizeof(s->chan));
-    s->chains = 0;
+    s->chains = s->held = 0;
     timer_del(s->more);
     s->apbh[APBH_CTRL0] = 0xe0000000;
     s->apbh[APBH_VERSION] = 0x03010000;
@@ -491,9 +554,17 @@ static void apbh_write(void *opaque, hwaddr offset, uint64_t value,
             for (unsigned n = 0; n < APBH_CHANNELS; n++) {
                 if (new & (1u << (16 + n))) {
                     memset(s->chan[n], 0, sizeof(s->chan[n]));
+                    s->chains &= ~(1u << n);
+                    s->held &= ~(1u << n);
                 }
             }
             s->apbh[r] &= 0xffff;       /* RESET_CHANNEL clears itself */
+        }
+        for (unsigned n = 0; n < APBH_CHANNELS; n++) {
+            if (s->held & (1u << n) && !apbh_held(s, n)) {
+                s->held &= ~(1u << n);
+                apbh_run(s, n);
+            }
         }
         update_irq(s);
         return;

@@ -8,8 +8,9 @@
  * followed by 224 spare bytes, erased = 0xff. This is the order of a dump
  * made with a NAND reader.
  *
- * Programming can only clear bits, as in the real array. There are no
- * bad blocks, no bit errors and no wear. The typical time of an array operation
+ * Programming can only clear bits, as in the real array. The array makes no
+ * errors of its own and does not wear out; the bit errors and the marks of bad
+ * blocks in a dump of a real chip are read as they are. The typical time of an array operation
  * is reported to the controller, which decides what to make of it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -361,10 +362,13 @@ void nand_onfi_read(NandOnfiState *s, uint8_t *buf, uint32_t len)
     }
 }
 
-static void nand_onfi_reset(DeviceState *dev)
+/*
+ * The state after power-on. The chip has no reset pin, so a reset of the board
+ * that leaves the power on does not come here: an ONFI chip keeps its features
+ * and what it was doing until the software sends command 0xff.
+ */
+static void power_on(NandOnfiState *s)
 {
-    NandOnfiState *s = NAND_ONFI(dev);
-
     s->status = STATUS_READY;
     s->out = OUT_NONE;
     s->cmd = 0xff;
@@ -392,8 +396,10 @@ static void nand_onfi_realize(DeviceState *dev, Error **errp)
         if (have < want) {
             error_setg(errp, "NAND image has %" PRId64 " bytes, need %" PRId64,
                        have, want);
+            return;
         }
     }
+    power_on(s);
 }
 
 static const Property nand_onfi_props[] = {
@@ -406,7 +412,6 @@ static void nand_onfi_class_init(ObjectClass *oc, void *data)
 
     dc->realize = nand_onfi_realize;
     dc->desc = "Micron MT29F8G08ABABA NAND flash";
-    device_class_set_legacy_reset(dc, nand_onfi_reset);
     device_class_set_props(dc, nand_onfi_props);
 }
 
