@@ -77,19 +77,23 @@ static unsigned dmm_fill(Omap5DmmState *s, uint32_t area, uint32_t data)
     }
     for (unsigned y = y0; y <= y1; y++) {
         uint32_t *slot = &s->lut[y * LUT_WIDTH + x0];
+        uint32_t list[LUT_WIDTH] = { 0 };
         unsigned n = x1 - x0 + 1;
 
         address_space_read(&omap5_dma_space, data, MEMTXATTRS_UNSPECIFIED,
-                           slot, n * 4);
+                           list, n * 4);
         data += n * 4;
         for (unsigned i = 0; i < n; i++) {
-            slot[i] = le32_to_cpu(slot[i]) & ~((1u << SLOT_SHIFT) - 1);
-            if (slot[i] && slot[i] < DRAM_BASE) {
+            uint32_t page = le32_to_cpu(list[i]) & ~((1u << SLOT_SHIFT) - 1);
+
+            if (page && page < DRAM_BASE) {
                 qemu_log_mask(LOG_GUEST_ERROR, "dmm: slot (%u,%u) leads to "
                               "0x%08x, which is not memory\n", x0 + i, y,
-                              slot[i]);
-                slot[i] = 0;
+                              page);
+                page = 0;
             }
+            /* CPUs translate through the table meanwhile, without the lock */
+            qatomic_set(&slot[i], page);
         }
     }
     return (x1 - x0 + 1) * (y1 - y0 + 1);
@@ -229,7 +233,7 @@ static IOMMUTLBEntry dmm_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
 {
     Omap5DmmState *s = container_of(iommu, Omap5DmmState, view);
     hwaddr mask = (1u << SLOT_SHIFT) - 1;
-    uint32_t page = s->lut[LUT_PAGE_VIEW + (addr >> SLOT_SHIFT)];
+    uint32_t page = qatomic_read(&s->lut[LUT_PAGE_VIEW + (addr >> SLOT_SHIFT)]);
 
     return (IOMMUTLBEntry) {
         .target_as = &address_space_memory,
