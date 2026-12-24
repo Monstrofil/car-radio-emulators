@@ -315,7 +315,14 @@ static bool start(const WireRequest *r)
     if (r->magic != WIRE_MAGIC || r->layout != WIRE_LAYOUT) {
         out_of_step("sgx-vulkan is not of the same build as the renderer");
     }
-    failed = confine(r->device == SGX_DEVICE_CPU ? CPU_DEVICE_MEMORY : 0);
+    if (r->device == SGX_DEVICE_CPU && !getenv("VK_DRIVER_FILES") &&
+        !getenv("VK_ICD_FILENAMES")) {
+        /* or the loader loads all to ask what they have, and a GPU's driver
+         * then keeps the GPU open */
+        setenv("VK_LOADER_DRIVERS_SELECT", "*lvp*,*swiftshader*", 0);
+    }
+    failed = confine(r->device == SGX_DEVICE_CPU ? CPU_DEVICE_MEMORY : 0,
+                     r->device == SGX_DEVICE_GPU);
     if (failed) {
         char text[200];
 

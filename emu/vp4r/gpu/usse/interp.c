@@ -495,7 +495,13 @@ static void do_test(Run *run)
         uint32_t a = get_int(run, &p->src[0], 0), b = get_int(run, &p->src[1], 0);
 
         a = p->src[0].neg ? -a : a;
-        mask = p->op == OP_IADD ? a + b : p->op == OP_ISUB ? a - b : a * b;
+        switch (p->op) {
+        case OP_IADD: mask = a + b; break;
+        case OP_ISUB: mask = a - b; break;
+        case OP_FPADD: mask = a + b > 255 ? 255 : a + b; break;
+        case OP_FPSUB: mask = a > b ? a - b : 0; break;
+        default: mask = a * b; break;
+        }
     }
     mask <<= 32 - integer(t).bits;
     run->cpu->p[in->tst.pdst] = passes(in, mask == 0, mask >> 31);

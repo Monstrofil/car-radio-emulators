@@ -82,8 +82,8 @@ from half a second to 30 s, and start again from none after 10 good seconds. It
 never stops trying. Running out of memory is not a loss: textures are dropped and
 the command is done once more.
 
-What the process can still reach: the GPU as far as the kernel's driver lets it,
-CPU time, and reading libraries, driver settings, `/proc` and `/sys`. It has no
+What the process can still reach: the GPU, if it is to draw on one, as far as the
+kernel's driver lets it, CPU time, and reading libraries, driver settings, `/proc` and `/sys`. It has no
 network, starts nothing, writes no files, and has none of the guest's memory, disks
 or keys (Landlock and seccomp; without Landlock in the kernel a message says so). It
 dies with QEMU.
@@ -221,7 +221,9 @@ to bring:
    Vulkan 1.3 headers, a kernel with memfd and seccomp, at run time `libvulkan.so.1`
    and Mesa's lavapipe. `sgx-vulkan` has to be beside the program, or
    `SgxOptions.server` says where. `.compiler` stays NULL.
-7. **The device**: options that are all zero mean the CPU. `SGX_DEVICE_GPU` is for a
+7. **The device**: options that are all zero mean the CPU. Then no GPU's driver is
+   loaded, unless `VK_ICD_FILENAMES` or `VK_DRIVER_FILES` names one, and none can be
+   opened: only listing the devices would keep a GPU open while the VM runs. `SGX_DEVICE_GPU` is for a
    user who asks for it, on a card with nothing else to do, and a sandbox then has to
    let its nodes in, as `vp4r-vm` does.
 
@@ -230,15 +232,17 @@ to bring:
 One thread owns the renderer, so take `worker.h` and not `sgx_gpu.h`: the process
 ends with the thread that has started it.
 
+**The Ford SYNC 3** (OMAP5432, SGX544MP2, another build of the driver) draws its
+pages with this directory unchanged: 746 captured commands of 17 folders, none left
+out. Nothing in its commands speaks of the second core.
+
 **Check first on another unit.** The offsets in `SGXMKIF_CMDTA` and `_TRANSFERCMD` are
 of DDK 1.9 build 2291151; another driver may have others. The same goes for what the
 driver generates (pixel event programs, state blocks, vertex fetch programs): what
 differs is logged with its words. Captures in the format of
 [graphics.md](graphics.md#capturing-command-streams) can be drawn offline with
-`sgx-replay` before the machine is ready for it. **Not tried:** any other driver, and
-a chip with more than one core such as the OMAP5432's SGX544MP2. One core is all the
-renderer knows; how that driver divides a scene, and whether its commands say so, has
-to be looked up in its captures.
+`sgx-replay` before the machine is ready for it. **Not tried:** any
+third driver.
 
 ## Licences
 

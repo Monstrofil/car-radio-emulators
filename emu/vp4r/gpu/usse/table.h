@@ -6,7 +6,8 @@
  * usse_translator_entry.cpp, for the SGX543), except EMIT, which is from
  * captures of the SGX544 driver, as is WDF, whose name only is from Vita3K, and
  * x in the tests: Vita3K has it as reserved, a program of the navigation sets it,
- * and in the formats around it is "nosched" there. '?'
+ * and in the formats around it is "nosched" there. w and o of KILL are from the
+ * SGX544MP2's driver (OMAP5432), what they mean is not known. '?'
  * marks bits whose meaning is not known but that are seen set: the decoder
  * reports them.
  *
@@ -40,7 +41,7 @@ X(NOP,     "11111----000-e------n--101--------------------------------------") \
 X(BR,      "11111ppps000e-----wynba00r----------------iloooooooooooooooooooo") \
 X(SMLSI,   "11111010--01-n--ttttppppssssdrcieeeeeeeeaaaaaaaabbbbbbbbffffffff") \
 X(SMBO,    "11111011--01-n--ddddddddddddssssssssssssrrrrrrrrrrrrcccccccccccc") \
-X(KILL,    "11111001--11000000000pp0000001101111----------------------------") \
+X(KILL,    "11111001--110w0000000pp0000001101111oooooooooooooooooooooooooooo") \
 X(WDF,     "11111001001000000000n0000000000000000000000000000000000000000000") \
 X(LIMM,    "11111100sn10deiiiiiipppmmmmm--tt----uuuuuuuvvvvvvvvvvvvvvvvvvvvv") \
 X(DEPTHF,  "11111011s-11recb----npp---tffa--kkddggggggghhhhhhhiiiiiiijjjjjjj") \
@@ -61,5 +62,5 @@ X(VTSTMSK, "sx", "oy") X(VBW, "sn", "ry") X(SOP2, "sn", "") \
 X(SOP2M, "sn", "") X(SOP3, "sn", "") X(I8MAD, "sn", "") X(I16MAD, "sn", "") \
 X(I32MAD, "n", "") X(I32MAD2, "n", "") X(SMP, "sn", "yh") X(PHAS, "", "") \
 X(NOP, "n", "") X(BR, "n", "swy") X(SMLSI, "n", "tps") X(SMBO, "n", "") \
-X(KILL, "", "") X(WDF, "n", "") X(LIMM, "sn", "") X(DEPTHF, "sn", "") \
+X(KILL, "", "wo") X(WDF, "n", "") X(LIMM, "sn", "") X(DEPTHF, "sn", "") \
 X(EMIT, "s", "") X(LDST, "sn", "mycjl")

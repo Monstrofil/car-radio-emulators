@@ -1585,8 +1585,14 @@ bool usse_supported(const Insn *in, char reason[160])
         if (in->kind == K_TESTMASK && (!vector || in->tst.mask_type == 1)) {
             return refuse(reason, "VTSTMSK: kind of mask not done");
         }
-        if (!vector && (in->tst.channel || p->src[0].type == T_U8 ||
-                        p->src[0].type == T_S8)) {
+        if (!vector && in->tst.channel) {
+            return refuse(reason, "VTST: channel of integers not known");
+        }
+        /* the lowest bytes, as numbers from 0 to 1; what is seen is a test for
+         * zero (SGX544MP2) */
+        if (!vector && (p->src[0].type == T_U8 || p->src[0].type == T_S8) &&
+            ((p->op != OP_FPADD && p->op != OP_FPSUB) || in->tst.sign ||
+             p->src[0].neg)) {
             return refuse(reason, "VTST: test of bytes not done");
         }
         break;
