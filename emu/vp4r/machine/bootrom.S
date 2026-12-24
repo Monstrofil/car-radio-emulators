@@ -1,9 +1,10 @@
 /*
- * Stand-in for the DRA74x boot ROM and the secure half of the IPL. Both cores
- * reset here in secure SVC. It opens the GIC to the non-secure world, drops to
- * non-secure SVC, sends CPU0 to the boot IFS and parks CPU1 the way the real
- * ROM does (AUX_CORE_BOOT_0/1 + SEV).
- * Regenerate the array in vp4r_bootrom.h with ./gen-bootrom.sh
+ * Stand-in for the DRA74x boot ROM (and, on the VP4R, the secure half of its
+ * IPL). Both cores reset here in secure SVC. It opens the GIC to the non-secure
+ * world, drops to non-secure SVC, sends CPU0 to the program that the machine
+ * names in the words at DRA7_BOOTROM_PARAMS (dra7_soc.h) and parks CPU1 the way
+ * the real ROM does (AUX_CORE_BOOT_0/1 + SEV).
+ * Regenerate the array in dra7_bootrom.h with ./gen-bootrom.sh
  */
     .arch armv7-a
     .arch_extension sec
@@ -32,8 +33,9 @@ _start:
     msr     spsr_cxsf, r0
     mrc     p15, 0, r0, c0, c0, 5       @ MPIDR
     ands    r0, r0, #3
-    ldreq   lr, =0x80100000             @ first word of the boot IFS
     ldrne   lr, =secondary
+    ldreq   lr, entry
+    ldreq   r0, argument
     movs    pc, lr
 
 secondary:
@@ -47,7 +49,12 @@ secondary:
     beq     2b
     bx      r0
 
-    .balign 32
+    .org    0xe0
+entry:      .word 0                     @ set by the machine, see dra7_soc.h
+argument:   .word 0
+bridge:     .word 0
+
+    .org    0x100
 monitor_vectors:
     b       .
     b       .
@@ -62,12 +69,15 @@ monitor_vectors:
  * ROM services of the kernel succeed silently. A call of the secure world
  * bridge (smc #1 with r6 = 0xff, r12 = 0; r0 = service, r3 = physical address of
  * the parameters) goes to the vp4r.secure device, which has registers per core.
- * The machine always has the device.
+ * "bridge" tells whether the machine has the device.
  */
 smc:
     cmp     r6, #0xff
     cmpeq   r12, #0
     bne     1f
+    ldr     r12, bridge
+    cmp     r12, #0
+    beq     1f
     mrc     p15, 0, r12, c0, c0, 5      @ MPIDR
     and     r12, r12, #3
     lsl     r12, r12, #4
