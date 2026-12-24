@@ -39,7 +39,8 @@ static const MemoryRegionOps offsets_ops = {
 };
 
 /* One USB 2 and one USB 3 root port, one interrupter. */
-void sync3_usb_create(MemoryRegion *memory, hwaddr base, qemu_irq irq)
+void sync3_usb_create(MemoryRegion *memory, MemoryRegion *dma, hwaddr base,
+                      qemu_irq irq)
 {
     DeviceState *dev = qdev_new(TYPE_USB_DWC3);
     XHCISysbusState *sysbus = &USB_DWC3(dev)->sysbus_xhci;
@@ -50,6 +51,7 @@ void sync3_usb_create(MemoryRegion *memory, hwaddr base, qemu_irq irq)
 
     qdev_prop_set_uint32(dev, "intrs", 1);
     qdev_prop_set_uint32(dev, "slots", XHCI_MAXSLOTS);
+    object_property_set_link(OBJECT(sysbus), "dma", OBJECT(dma), &error_abort);
     qdev_prop_set_uint32(DEVICE(xhci), "p2", 1);
     qdev_prop_set_uint32(DEVICE(xhci), "p3", 1);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);

@@ -47,6 +47,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Sync3MachineState, SYNC3_MACHINE)
 #define SRAM_BASE        0x40300000
 #define SRAM_SIZE        (128 * KiB)
 #define PERIPHBASE       0x48210000
+#define DMM_VIEWS_BASE   0x60000000
 #define RAM_BASE         0x80000000
 
 /* ROM boot parameters: U-Boot struct omap_boot_parameters */
@@ -190,6 +191,31 @@ static void sync3_machine_reset(MachineState *machine, ResetType type)
     sync3_load_mlo(s, cause);
 }
 
+AddressSpace omap5_dma_space;
+
+/* Parts of the CPUs' address space, for the DMA masters */
+static MemoryRegion *sync3_create_dma_space(MemoryRegion *sysmem,
+                                            uint64_t ram_size)
+{
+    const struct { const char *name; hwaddr base; uint64_t size; } parts[] = {
+        { "dma-sram", SRAM_BASE, SRAM_SIZE },
+        { "dma-dmm-views", DMM_VIEWS_BASE, RAM_BASE - DMM_VIEWS_BASE },
+        { "dma-ram", RAM_BASE, ram_size },
+    };
+    MemoryRegion *dma = g_new(MemoryRegion, 1);
+
+    memory_region_init(dma, NULL, "dma", 4 * GiB);
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
+        MemoryRegion *part = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(part, NULL, parts[i].name, sysmem,
+                                 parts[i].base, parts[i].size);
+        memory_region_add_subregion(dma, parts[i].base, part);
+    }
+    address_space_init(&omap5_dma_space, dma, "sync3-dma");
+    return dma;
+}
+
 static void sync3_cpu_reset(void *opaque)
 {
     ARMCPU *cpu = opaque;
@@ -212,7 +238,7 @@ static DeviceState *sync3_create_graphics(DeviceState *mp)
     DeviceState *dmm = sync3_create(TYPE_OMAP5_DMM, 0x4e000000, NULL);
 
     sysbus_mmio_map(SYS_BUS_DEVICE(dmm), 1, 0x78000000);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dmm), 2, 0x60000000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dmm), 2, DMM_VIEWS_BASE);
     sync3_create(TYPE_OMAP5_SGX, 0x56000000, qdev_get_gpio_in(mp, 21));
     return sync3_create(TYPE_OMAP5_DISPC, 0x58001000, qdev_get_gpio_in(mp, 25));
 }
@@ -278,6 +304,9 @@ static void sync3_create_sound(Sync3MachineState *s, DeviceState *mp,
                                     qdev_get_gpio_in(sdma, sync3_mcbsp[i].tx));
         qdev_connect_gpio_out_named(port[i], "dma-rx", 0,
                                     qdev_get_gpio_in(sdma, sync3_mcbsp[i].rx));
+        /* DRR_REG, DXR_REG */
+        omap5_sdma_add_port(sdma, get_system_memory(), sync3_mcbsp[i].base);
+        omap5_sdma_add_port(sdma, get_system_memory(), sync3_mcbsp[i].base + 8);
     }
     omap5_mcbsp_set_clock(port[1], port[2]);
 }
@@ -285,7 +314,7 @@ static void sync3_create_sound(Sync3MachineState *s, DeviceState *mp,
 static void sync3_init(MachineState *machine)
 {
     Sync3MachineState *s = SYNC3_MACHINE(machine);
-    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *sysmem = get_system_memory(), *dma;
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
     DeviceState *gpio[ARRAY_SIZE(sync3_gpio)], *cpld, *wlan;
@@ -323,6 +352,7 @@ static void sync3_init(MachineState *machine)
     memory_region_init_ram(&s->sram, NULL, "sync3.sram", SRAM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, SRAM_BASE, &s->sram);
+    dma = sync3_create_dma_space(sysmem, machine->ram_size);
 
     s->regs = regs = qdev_new(TYPE_OMAP5_REGS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(regs), &error_fatal);
@@ -415,6 +445,8 @@ static void sync3_init(MachineState *machine)
                                     qdev_get_gpio_in(sdma, sync3_mmc[i].tx));
         qdev_connect_gpio_out_named(dev, "dma-rx", 0,
                                     qdev_get_gpio_in(sdma, sync3_mmc[i].rx));
+        /* MMCHS_DATA */
+        omap5_sdma_add_port(sdma, sysmem, sync3_mmc[i].base + 0x220);
         if (i == SYNC3_EMMC) {
             DeviceState *card = qdev_new(TYPE_EMMC);
 
@@ -427,7 +459,7 @@ static void sync3_init(MachineState *machine)
     }
     sync3_i2c_slave(i2c[3], TYPE_SYNC3_APPLEIC, 0x10);
     sync3_create_sound(s, mp, sdma, i2c, gpio[7]);
-    sync3_usb_create(get_system_memory(), 0x4a030000, qdev_get_gpio_in(mp, 92));
+    sync3_usb_create(sysmem, dma, 0x4a030000, qdev_get_gpio_in(mp, 92));
     cpld = sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
     qdev_connect_gpio_out_named(cpld, "wlan-power", 0,
                                 qdev_get_gpio_in_named(wlan, "power", 0));

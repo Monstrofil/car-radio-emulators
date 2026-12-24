@@ -7,8 +7,10 @@
 #define HW_ARM_SYNC3_OMAP5_H
 
 #include "chardev/char.h"
+#include "exec/address-spaces.h"
 #include "hw/sysbus.h"
 #include "qemu/bitops.h"
+#include "qemu/error-report.h"
 #include "qom/object.h"
 
 #define TYPE_OMAP5_REGS   "omap5-regs"
@@ -47,6 +49,22 @@ static inline uint32_t omap5_part(uint32_t word, hwaddr offset, unsigned size)
 
 /* No model's timer comes more often, whatever rate the guest sets. */
 #define OMAP5_TIMER_MIN_NS 50000
+
+/*
+ * What the DMA masters of the SoC see: memory, also through the DMM's views, and
+ * no registers. (What the interconnect of the real one lets each of them reach
+ * is in its manual, which we do not have.)
+ */
+extern AddressSpace omap5_dma_space;
+/* The sDMA sees data registers besides: those that it moves data for. */
+void omap5_sdma_add_port(DeviceState *sdma, MemoryRegion *memory, hwaddr addr);
+
+/*
+ * Said once, whatever is logged: the guest has met a limit that is ours and not
+ * the chip's. (The README lists them.)
+ */
+#define OMAP5_LIMIT(...) \
+    warn_report_once("limit of the model: " __VA_ARGS__)
 
 #define OMAP5_REGS_BASE   0x40000000u
 #define OMAP5_REGS_SIZE   0x20000000u
@@ -95,7 +113,8 @@ void omap5_mmchs_set_sdio(DeviceState *mmchs, const Omap5SdioOps *ops,
 void sync3_wlan_attach(DeviceState *dev, DeviceState *mmchs);
 
 /* The USB host port */
-void sync3_usb_create(MemoryRegion *memory, hwaddr base, qemu_irq irq);
+void sync3_usb_create(MemoryRegion *memory, MemoryRegion *dma, hwaddr base,
+                      qemu_irq irq);
 
 /* A serial port whose clock pins are driven by another one. */
 void omap5_mcbsp_set_clock(DeviceState *mcbsp, DeviceState *clock);

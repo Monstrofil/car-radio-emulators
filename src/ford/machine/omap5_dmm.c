@@ -79,7 +79,7 @@ static unsigned dmm_fill(Omap5DmmState *s, uint32_t area, uint32_t data)
         uint32_t *slot = &s->lut[y * LUT_WIDTH + x0];
         unsigned n = x1 - x0 + 1;
 
-        address_space_read(&address_space_memory, data, MEMTXATTRS_UNSPECIFIED,
+        address_space_read(&omap5_dma_space, data, MEMTXATTRS_UNSPECIFIED,
                            slot, n * 4);
         data += n * 4;
         for (unsigned i = 0; i < n; i++) {
@@ -123,12 +123,12 @@ static void dmm_refill(Omap5DmmState *s, int engine)
         uint32_t descr[4];              /* next, area, ctrl, data */
 
         if (links++ == REFILL_MAX_LINKS || slots > REFILL_MAX_SLOTS) {
-            qemu_log_mask(LOG_GUEST_ERROR, "dmm: endless chain of descriptors, "
-                          "stopped at 0x%08x\n", next);
+            OMAP5_LIMIT("a refill of the DMM ends after %u descriptors, at "
+                        "0x%08x", links, next);
             status = IRQ_ERR_INV_DSC;
             break;
         }
-        address_space_read(&address_space_memory, next, MEMTXATTRS_UNSPECIFIED,
+        address_space_read(&omap5_dma_space, next, MEMTXATTRS_UNSPECIFIED,
                            descr, sizeof(descr));
         slots += dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
         next = le32_to_cpu(descr[0]);

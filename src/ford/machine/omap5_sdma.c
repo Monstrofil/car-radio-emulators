@@ -14,7 +14,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "exec/address-spaces.h"
+#include "qemu/units.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "omap5.h"
@@ -24,8 +24,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap5SdmaState, OMAP5_SDMA)
 #define SDMA_CHANNELS 32
 #define SDMA_REQUESTS 128
 #define SDMA_LINES    4
-#define SDMA_BUDGET   65536               /* elements per timer run */
-#define SDMA_PAUSE_NS (250 * SCALE_US)    /* before it goes on: 1 GB/s */
+/*
+ * A run ends after so many elements, or so much of the host's time: an element
+ * may be a block for a card. The channel that was cut goes on after a pause.
+ */
+#define SDMA_BUDGET   65536
+#define SDMA_HOST_NS  (3 * SCALE_MS)
+#define SDMA_PAUSE_NS (250 * SCALE_US)    /* 1 GB/s */
+#define SDMA_PORTS    32
 
 /* channel registers, offsets from 0x80 + channel * 0x60 */
 enum {
@@ -53,6 +59,7 @@ enum {
 #define CSR_BLOCK     (1u << 5)
 #define CSR_SYNC      (1u << 6)
 #define CSR_PACKET    (1u << 7)
+#define CSR_TRANS_ERR (1u << 8)
 
 typedef struct SdmaChannel {
     uint32_t regs[C_SIZE / 4];
@@ -60,6 +67,7 @@ typedef struct SdmaChannel {
     uint32_t element, frame;        /* transferred so far */
     uint64_t burst;                 /* elements left of the last request */
     bool ended;                     /* CCFN still tells the end of a block */
+    bool cut;                       /* waits for the end of the pause */
 } SdmaChannel;
 
 struct Omap5SdmaState {
@@ -67,16 +75,32 @@ struct Omap5SdmaState {
     MemoryRegion iomem;
     qemu_irq irq[SDMA_LINES];
     QEMUTimer *timer;
+    MemoryRegion bus;               /* what the channels reach */
+    AddressSpace space;
+    MemoryRegion ports[SDMA_PORTS];
+    unsigned num_ports;
     SdmaChannel ch[SDMA_CHANNELS];
+    uint8_t next;                   /* the channel after the last served */
+    int64_t resume;                 /* end of the pause */
     uint8_t request[SDMA_REQUESTS];
     uint32_t status[SDMA_LINES], enable[SDMA_LINES], sysconfig, gcr;
 };
 
 #define CH(c, r) ((c)->regs[(r) / 4])
 
-static void sdma_schedule(Omap5SdmaState *s, int ns)
+void omap5_sdma_add_port(DeviceState *sdma, MemoryRegion *memory, hwaddr addr)
 {
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+    Omap5SdmaState *s = OMAP5_SDMA(sdma);
+    MemoryRegion *port = &s->ports[s->num_ports++];
+
+    assert(s->num_ports <= SDMA_PORTS);
+    memory_region_init_alias(port, OBJECT(s), "sdma-port", memory, addr, 4);
+    memory_region_add_subregion_overlap(&s->bus, addr, port, 1);
+}
+
+static void sdma_schedule(Omap5SdmaState *s)
+{
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static void sdma_update(Omap5SdmaState *s)
@@ -109,6 +133,17 @@ static void sdma_start(SdmaChannel *c)
     c->src = CH(c, C_CSSA);
     c->dst = CH(c, C_CDSA);
     c->element = c->frame = c->burst = 0;
+    c->cut = false;
+}
+
+/* The chip stops a channel whose access the interconnect refuses. */
+static void sdma_error(Omap5SdmaState *s, int n, const char *what, uint32_t addr)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "sdma: channel %d is stopped: it cannot %s "
+                  "0x%08x, neither memory nor a data register that has a "
+                  "request line\n", n, what, addr);
+    CH(&s->ch[n], C_CCR) &= ~CCR_ENABLE;
+    sdma_event(s, n, CSR_TRANS_ERR);
 }
 
 static unsigned sdma_type(SdmaChannel *c)
@@ -132,7 +167,7 @@ static uint32_t sdma_step(uint32_t addr, unsigned mode, unsigned size,
     }
 }
 
-/* Move one element. Returns false when the block has ended. */
+/* Move one element. Returns false when the block has ended, or on an error. */
 static bool sdma_element(Omap5SdmaState *s, int n)
 {
     SdmaChannel *c = &s->ch[n];
@@ -144,12 +179,16 @@ static bool sdma_element(Omap5SdmaState *s, int n)
     assert(size <= sizeof(value));
     if (ccr & CCR_CONST_FILL) {
         value = CH(c, C_COLOR);
-    } else {
-        address_space_read(&address_space_memory, c->src,
-                           MEMTXATTRS_UNSPECIFIED, &value, size);
+    } else if (address_space_read(&s->space, c->src, MEMTXATTRS_UNSPECIFIED,
+                                  &value, size) != MEMTX_OK) {
+        sdma_error(s, n, "read", c->src);
+        return false;
     }
-    address_space_write(&address_space_memory, c->dst, MEMTXATTRS_UNSPECIFIED,
-                        &value, size);
+    if (address_space_write(&s->space, c->dst, MEMTXATTRS_UNSPECIFIED, &value,
+                            size) != MEMTX_OK) {
+        sdma_error(s, n, "write", c->dst);
+        return false;
+    }
     if (!(CH(c, C_CSR) & CSR_FRAME)) {
         c->ended = false;
     }
@@ -190,18 +229,31 @@ static uint64_t sdma_burst(SdmaChannel *c)
 }
 
 /*
- * A run ends after SDMA_BUDGET elements, also in the middle of a burst: the
- * emulator does nothing else meanwhile.
+ * The channels take turns: each run begins behind the channel that was the last
+ * in the run before. A run may end in the middle of a burst. The host's time
+ * decides only where, never what is moved.
  */
 static void sdma_run(void *opaque)
 {
     Omap5SdmaState *s = opaque;
-    int budget = SDMA_BUDGET;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t until = get_clock() + SDMA_HOST_NS;
+    int budget = SDMA_BUDGET, first = s->next;
     bool again = false;
 
-    for (int n = 0; n < SDMA_CHANNELS; n++) {
+    if (now >= s->resume) {
+        for (int n = 0; n < SDMA_CHANNELS; n++) {
+            s->ch[n].cut = false;
+        }
+    }
+    for (int i = 0; i < SDMA_CHANNELS; i++) {
+        int n = (first + i) % SDMA_CHANNELS;
         SdmaChannel *c = &s->ch[n];
 
+        if (c->cut && (CH(c, C_CCR) & CCR_ENABLE)) {
+            again = true;           /* a request of another channel came */
+            continue;
+        }
         while (CH(c, C_CCR) & CCR_ENABLE) {
             int sync = sdma_sync(c);
             bool more = CH(c, C_CEN) && CH(c, C_CFN);
@@ -210,6 +262,13 @@ static void sdma_run(void *opaque)
                 break;
             }
             if (budget <= 0) {
+                /* those that had no turn at all are the first next time */
+                if (s->next == (n + 1) % SDMA_CHANNELS) {
+                    c->cut = true;
+                }
+                if (now >= s->resume) {
+                    s->resume = now + SDMA_PAUSE_NS;
+                }
                 again = true;
                 break;
             }
@@ -222,14 +281,14 @@ static void sdma_run(void *opaque)
             if (!c->burst) {
                 c->burst = MAX(sync ? sdma_burst(c) : CH(c, C_CEN), 1);
             }
+            s->next = (n + 1) % SDMA_CHANNELS;
             do {
                 more = more && sdma_element(s, n);
-                budget--;
-                /* an element may reach registers, also those of its channel */
-            } while (more && c->burst && --c->burst && budget > 0 &&
-                     (CH(c, C_CCR) & CCR_ENABLE) &&
-                     sdma_type(c) != TYPE_RESERVED);
-            if (!more) {
+                budget = get_clock() < until ? budget - 1 : 0;
+            } while (more && --c->burst && budget > 0);
+            if (!more && !(CH(c, C_CCR) & CCR_ENABLE)) {
+                c->burst = 0;                       /* an error, no link */
+            } else if (!more) {
                 uint32_t link = CH(c, C_CLNK);
 
                 c->burst = 0;
@@ -239,6 +298,9 @@ static void sdma_run(void *opaque)
 
                     sdma_start(next);
                     CH(next, C_CCR) |= CCR_ENABLE;
+                    if (now >= s->resume) {
+                        s->resume = now + SDMA_PAUSE_NS;
+                    }
                     again = true;
                 }
             }
@@ -246,7 +308,7 @@ static void sdma_run(void *opaque)
     }
     sdma_update(s);
     if (again) {
-        sdma_schedule(s, SDMA_PAUSE_NS);
+        timer_mod(s->timer, s->resume);
     }
 }
 
@@ -256,7 +318,7 @@ static void sdma_request(void *opaque, int line, int level)
 
     s->request[line] = level;
     if (level) {
-        sdma_schedule(s, 0);
+        sdma_schedule(s);
     }
 }
 
@@ -271,6 +333,8 @@ static void sdma_reset(DeviceState *dev)
     memset(s->enable, 0, sizeof(s->enable));
     s->sysconfig = 0;
     s->gcr = 0x00010010;
+    s->next = 0;
+    s->resume = 0;
     sdma_update(s);
 }
 
@@ -343,7 +407,7 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
             if (value & ~CH(c, C_CCR) & CCR_ENABLE) {
                 sdma_start(c);
                 c->ended = false;
-                sdma_schedule(s, 0);
+                sdma_schedule(s);
             }
             CH(c, C_CCR) = value & ~(CCR_RD_ACTIVE | CCR_WR_ACTIVE);
             break;
@@ -393,7 +457,7 @@ static const MemoryRegionOps sdma_ops = {
 
 static int sdma_post_load(void *opaque, int version_id)
 {
-    sdma_schedule(OMAP5_SDMA(opaque), 0);
+    sdma_schedule(OMAP5_SDMA(opaque));
     return 0;
 }
 
@@ -409,6 +473,7 @@ static const VMStateDescription sdma_channel_vmstate = {
         VMSTATE_UINT32(frame, SdmaChannel),
         VMSTATE_UINT64(burst, SdmaChannel),
         VMSTATE_BOOL(ended, SdmaChannel),
+        VMSTATE_BOOL(cut, SdmaChannel),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -426,6 +491,8 @@ static const VMStateDescription sdma_vmstate = {
         VMSTATE_UINT32_ARRAY(enable, Omap5SdmaState, SDMA_LINES),
         VMSTATE_UINT32(sysconfig, Omap5SdmaState),
         VMSTATE_UINT32(gcr, Omap5SdmaState),
+        VMSTATE_UINT8(next, Omap5SdmaState),
+        VMSTATE_INT64(resume, Omap5SdmaState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -433,8 +500,14 @@ static const VMStateDescription sdma_vmstate = {
 static void sdma_init(Object *obj)
 {
     Omap5SdmaState *s = OMAP5_SDMA(obj);
+    MemoryRegion *memory = g_new(MemoryRegion, 1);
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdma_run, s);
+    memory_region_init(&s->bus, obj, "sdma-bus", 4 * GiB);
+    memory_region_init_alias(memory, obj, "sdma-memory", omap5_dma_space.root,
+                             0, 4 * GiB);
+    memory_region_add_subregion(&s->bus, 0, memory);
+    address_space_init(&s->space, &s->bus, TYPE_OMAP5_SDMA);
     memory_region_init_io(&s->iomem, obj, &sdma_ops, s, TYPE_OMAP5_SDMA,
                           0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
