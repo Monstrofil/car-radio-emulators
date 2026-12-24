@@ -19,6 +19,7 @@
 #include "qom/object.h"
 #include "vp4r_dmm.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "qemu/main-loop.h"
 
 #define DMM_REGS_SIZE         0x800
@@ -60,6 +61,7 @@ struct Vp4rDmmState {
     PatEngine engine[DMM_PAT_AREAS];
     unsigned work, first;               /* in this turn of the main loop */
     QEMUBH *more;
+    VMChangeStateEntry *vm_state;
 };
 
 /* The next page of the area goes into the table. Return false after the last. */
@@ -144,6 +146,9 @@ static void dmm_more(void *opaque)
 {
     Vp4rDmmState *s = opaque;
 
+    if (!runstate_is_running()) {       /* dmm_vm_state() goes on */
+        return;
+    }
     s->work = 0;
     s->first = (s->first + 1) % DMM_PAT_AREAS;
     for (int i = 0; i < DMM_PAT_AREAS; i++) {
@@ -236,12 +241,6 @@ static int dmm_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
     return 0;
 }
 
-static int dmm_post_load(void *opaque, int version_id)
-{
-    qemu_bh_schedule(VP4R_DMM(opaque)->more);
-    return 0;
-}
-
 static const VMStateDescription engine_vmstate = {
     .name = TYPE_VP4R_DMM "-engine",
     .version_id = 1,
@@ -260,7 +259,6 @@ static const VMStateDescription dmm_vmstate = {
     .name = TYPE_VP4R_DMM,
     .version_id = 3,
     .minimum_version_id = 3,
-    .post_load = dmm_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rDmmState, DMM_REGS_SIZE / 4),
         VMSTATE_UINT32_ARRAY(lut, Vp4rDmmState, LUT_SLOTS),
@@ -282,6 +280,14 @@ static void dmm_reset(DeviceState *dev)
     s->regs[DMM_LISA_MAP_3 / 4] = DMM_LISA_2GIB;
 }
 
+/* A machine that stands still does not go on refilling; also after a snapshot. */
+static void dmm_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        qemu_bh_schedule(((Vp4rDmmState *)opaque)->more);
+    }
+}
+
 static void dmm_init(Object *obj)
 {
     Vp4rDmmState *s = VP4R_DMM(obj);
@@ -293,10 +299,12 @@ static void dmm_init(Object *obj)
                              obj, "vp4r.tiler-page", VP4R_TILER_PAGE_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), MEMORY_REGION(&s->view));
     s->more = qemu_bh_new(dmm_more, s);
+    s->vm_state = qemu_add_vm_change_state_handler(dmm_vm_state, s);
 }
 
 static void dmm_finalize(Object *obj)
 {
+    qemu_del_vm_change_state_handler(VP4R_DMM(obj)->vm_state);
     qemu_bh_delete(VP4R_DMM(obj)->more);
 }
 

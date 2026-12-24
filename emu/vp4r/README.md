@@ -134,9 +134,14 @@ files that they change.
   host's, and the firmware gives up on programs that are too slow: with a load of 35
   on 20 cores three of three complete starts ended after the first picture. With
   `./vp4r-vm run -- -icount shift=1` the guest's time follows what its processors have
-  done, and the same start passed all steps under the same load, more slowly. One
-  other start with it ended in a crash of the guest's kernel (a damaged list in its
-  heap); the cause is not known yet.
+  done, and the same start passed all steps under the same load, more slowly.
+- **Kernel crashes with `-icount` (fixed).** 2 of 11 starts ended in a crash of the
+  guest's kernel, on a list or table in its heap. While one CPU waits for the other,
+  QNX's idle loop calls itself, 128 bytes deeper each time, and the CPUs took turns of
+  up to 10000 instructions: a dump had 101 such frames, 5 KiB beyond the end of the
+  8 KiB stack. A turn is now 2000 instructions at the most (patch 0008, test
+  `icount_turns`). Without `-icount` the host can stop one CPU's thread as well, for
+  much longer; whether that explains the rare hang above is not known.
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
 - No Wi-Fi, sound of the radio stations ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter

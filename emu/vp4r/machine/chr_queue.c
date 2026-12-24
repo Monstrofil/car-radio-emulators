@@ -35,6 +35,10 @@ static void chr_queue_write(ChrQueue *q)
             }
             continue;
         }
+        if (n < 0 && errno != EAGAIN) {         /* the reader has gone */
+            chr_queue_closed(q);
+            return;
+        }
         if (!q->watch) {
             q->watch = qemu_chr_fe_add_watch(q->chr, G_IO_OUT | G_IO_HUP,
                                              chr_queue_ready, q);

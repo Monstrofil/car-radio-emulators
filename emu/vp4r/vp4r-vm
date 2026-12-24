@@ -64,7 +64,7 @@ sandbox() {
     "$root/usr/bin/bwrap" --unshare-user --unshare-pid --unshare-ipc --die-with-parent \
         --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-        --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --dev /dev --tmpfs /tmp \
+        --ro-bind-try /mnt/wsl /mnt/wsl --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
         --ro-bind "$root" "$root" --bind "$tree" /src \
         --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
         --setenv PKG_CONFIG_PATH "$libs/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig" \
@@ -92,11 +92,12 @@ cage() {
         set -- --share-net --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
             --ro-bind-try /mnt/wsl /mnt/wsl "$@"
     fi
-    set -- "$root/usr/bin/bwrap" --unshare-all --die-with-parent --new-session \
+    set -- "$root/usr/bin/bwrap" --unshare-all --unshare-user --disable-userns \
+        --die-with-parent --new-session \
         --cap-drop ALL --uid 1000 --gid 1000 --hostname vp4r --clearenv \
         --tmpfs / --ro-bind /usr /usr \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-        --proc /proc --dev /dev --tmpfs /tmp \
+        --proc /proc --remount-ro /proc --dev /dev --tmpfs /tmp \
         --ro-bind "$root" "$root" --ro-bind "$tree" /src \
         --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
         --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
