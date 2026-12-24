@@ -106,6 +106,17 @@ def part_of_a_message(m):
     assert m.transfer(bytes(5)) == bytes([4, 1, 2, 3, 4])
 
 
+def header_again(m):
+    """The driver repeats it when the acknowledgement comes after more than 1 ms."""
+    program = m.connect("ioc")
+    for _ in range(2):                  # an even number: the old model took each
+        m.transfer(b"\xa2\x03")         # second one for a body
+    m.transfer(b"\x04\x01\x02")
+    program.settimeout(2)
+    got = program.recv(16)
+    assert got == b"\x03\x04\x01\x02", got
+
+
 def program_goes(m):
     program = m.connect("ioc")
     program.sendall(bytes([2, 4, 1]))
@@ -221,5 +232,5 @@ def run(cases):
 
 
 if __name__ == "__main__":
-    run((whole_message, part_of_a_message, program_goes, empty_message,
+    run((whole_message, part_of_a_message, header_again, program_goes, empty_message,
          endless_dma, reset_lets_go, program_does_not_read, program_shuts_its_ear))

@@ -111,6 +111,11 @@ static void ioc_end_of_transfer(SubaruIocState *s)
     s->out_length = 0;
     switch (s->state) {
     case IOC_WRITE_BODY:
+        if (s->in_length == 2 && s->announced != 2 && s->in[0] == CMD_WRITE) {
+            /* the driver has not seen the ACK within 1 ms and starts again */
+            s->announced = s->in[1];
+            break;
+        }
         s->state = IOC_IDLE;
         if (s->in_length != s->announced) {
             qemu_log_mask(LOG_GUEST_ERROR,
