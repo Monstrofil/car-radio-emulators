@@ -94,6 +94,20 @@ static void cmc_reset(void *opaque)
     poke(0x6d0000b0, 0x02000000 | (128 << 8) | 0x99);
 }
 
+/* What a bus master with an interconnect port of its own reaches: these regions and nothing else */
+static MemoryRegion *master_bus(const char *name, MemoryRegion *const *part, const hwaddr *at, int parts)
+{
+    MemoryRegion *bus = g_new(MemoryRegion, 1);
+
+    memory_region_init(bus, NULL, name, 4 * GiB);
+    for (int i = 0; i < parts; i++) {
+        MemoryRegion *alias = g_new(MemoryRegion, 1);
+        memory_region_init_alias(alias, NULL, name, part[i], 0, memory_region_size(part[i]));
+        memory_region_add_subregion(bus, at[i], alias);
+    }
+    return bus;
+}
+
 static qemu_irq tuner_reset[3];
 static int n_tuners;
 
@@ -153,7 +167,7 @@ static void cmc_init(MachineState *m)
         [0x70 / 4] = SRAM_BASE + 0xfcb0,
     };
     MemoryRegion *sys = get_system_memory();
-    MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1);
+    MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1), *ram_bus;
     DeviceState *prcm, *sdma, *gpmc, *d, *dsp, *mcbsp2 = NULL, *mmc[3], *i2c[3], *spi[4], *gpio[6];
     BlockBackend *blk;
     DriveInfo *di;
@@ -168,6 +182,8 @@ static void cmc_init(MachineState *m)
     memory_region_add_subregion(sys, SRAM_BASE, sram);
     memory_region_init_rom(romr, NULL, "omap3.rom", 128 * KiB, &error_fatal);
     memory_region_add_subregion(sys, ROM_BASE, romr);
+    /* TRM table 9-14: the display and the GPU reach the SDRAM and the on-chip RAM */
+    ram_bus = master_bus("omap3.ram-bus", (MemoryRegion *[]){ m->ram, sram }, (hwaddr[]){ RAM_BASE, SRAM_BASE }, 2);
 
     /* Anything not modelled below: registers that keep what is written. */
     stub("l4-core", 0x48000000, 0x300000, ~0u, false);
@@ -338,7 +354,11 @@ static void cmc_init(MachineState *m)
     /* power management chip: the IPL writes and reads back core voltage settings */
     i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
 
-    add(TYPE_OMAP3_SGX, 0x50000000, 21);
+    d = qdev_new(TYPE_OMAP3_SGX);
+    object_property_set_link(OBJECT(d), "memory", OBJECT(ram_bus), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x50000000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(21));
     add(TYPE_OMAP3_DSS, 0x48050000, 25);
     d = qdev_new(TYPE_EXYNOS4210_EHCI);         /* same register layout as OMAP3 */
     sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);

@@ -133,7 +133,6 @@ class SlowReader(Test):
         m = self.machine(*(a.replace("SOCKET", folder + "/s") for a in args), timeout=20)
         c = m.connect(folder + "/s")
         c.settimeout(3)
-        self.addCleanup(c.close)
         m.qmp("query-status")
         return m, c
 

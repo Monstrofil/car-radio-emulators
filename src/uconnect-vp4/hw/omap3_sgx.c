@@ -8,19 +8,30 @@
  * (screen) needs. The operation of a transfer is identified by its small pixel program, compared
  * with those contained in libsrv_um.so. 3D (OpenGL ES) kicks are reported and not drawn.
  *
+ * Like the GPU this works beside the CPU, in a thread of its own: a kick returns at once, the interrupt
+ * comes when the work is done, and a soft reset ends it. The thread never takes the main lock, for
+ * which the CPU may hold it up; the GPU's bus therefore has only RAM on it (cmc.c).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/bswap.h"
+#include "qemu/lockable.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
+#include "qapi/error.h"
 #include "exec/address-spaces.h"
+#include "hw/qdev-properties.h"
 #include "hw/irq.h"
 #include "omap3.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sgx, OMAP3_SGX)
 
+#define R_SOFT_RESET   0x080
 #define R_EVENT_STATUS 0x12c
 #define R_EVENT_ENABLE 0x130
 #define R_EVENT_CLEAR  0x134
@@ -36,41 +47,62 @@ struct Omap3Sgx {
     SysBusDevice parent;
     MemoryRegion io;
     qemu_irq irq;
+    MemoryRegion *memory;           /* property: what the GPU reaches */
+    AddressSpace as;
     uint32_t reg[0x10000 / 4];
+
+    QemuThread thread;
+    QEMUBH *done_bh;
+    QemuMutex lock;
+    QemuCond work, idle;
+    /* under the lock */
+    bool kicked, busy, done;
+    struct SgxJob { uint32_t pd, kicker, pds, use; } next;      /* registers at the time of the kick */
+    bool cancel;                    /* atomic; the thread gives up at the next line of a picture */
+    /* of the thread; others change it only while that is idle */
+    struct SgxJob job;
     uint32_t control;               /* GPU address of the microkernel's control block */
 };
 
 /* --- GPU memory: two level page tables, 4 KiB pages, 28 bit addresses --- */
 
-static uint32_t phys_ldl(hwaddr a)
+static uint32_t phys_ldl(Omap3Sgx *s, hwaddr a)
 {
-    return address_space_ldl_le(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, NULL);
+    MemTxResult r;
+    uint32_t v = address_space_ldl_le(&s->as, a, MEMTXATTRS_UNSPECIFIED, &r);
+    return r == MEMTX_OK ? v : 0;
 }
 
-static bool gpu_page(uint32_t pd, uint32_t va, hwaddr *pa)
+static bool gpu_page(Omap3Sgx *s, uint32_t pd, uint32_t va, hwaddr *pa)
 {
-    uint32_t e = phys_ldl((pd & ~0xfffu) + ((va >> 22) & 0x3ff) * 4);
+    uint32_t e = phys_ldl(s, (pd & ~0xfffu) + ((va >> 22) & 0x3ff) * 4);
     if (e & 1) {
-        e = phys_ldl((e & ~0xfffu) + ((va >> 12) & 0x3ff) * 4);
+        e = phys_ldl(s, (e & ~0xfffu) + ((va >> 12) & 0x3ff) * 4);
     }
     *pa = (e & ~0xfffu) | (va & 0xfff);
     return e & 1;
 }
 
-static bool gpu_rw(uint32_t pd, uint32_t va, void *buf, uint32_t len, bool write)
+static bool gpu_rw(Omap3Sgx *s, uint32_t pd, uint32_t va, void *buf, uint32_t len, bool write)
 {
     uint8_t *p = buf;
     while (len) {
         uint32_t n = MIN(len, 0x1000 - (va & 0xfff));
         hwaddr pa;
-        if (!gpu_page(pd, va, &pa)) {
+        if (!gpu_page(s, pd, va, &pa)) {
             qemu_log_mask(LOG_GUEST_ERROR, "sgx: page fault at %08x (directory %08x)\n", va, pd);
             if (!write) {
                 memset(p, 0, len);
             }
             return false;
         }
-        address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, p, n, write);
+        if (address_space_rw(&s->as, pa, MEMTXATTRS_UNSPECIFIED, p, n, write) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sgx: no memory at %08x (GPU address %08x)\n", (unsigned)pa, va);
+            if (!write) {
+                memset(p, 0, len);
+            }
+            return false;
+        }
         p += n;
         va += n;
         len -= n;
@@ -78,22 +110,22 @@ static bool gpu_rw(uint32_t pd, uint32_t va, void *buf, uint32_t len, bool write
     return true;
 }
 
-static uint32_t gpu_ldl(uint32_t pd, uint32_t va)
+static uint32_t gpu_ldl(Omap3Sgx *s, uint32_t pd, uint32_t va)
 {
     uint32_t v = 0;
-    gpu_rw(pd, va, &v, 4, false);
+    gpu_rw(s, pd, va, &v, 4, false);
     return le32_to_cpu(v);
 }
 
-static void gpu_stl(uint32_t pd, uint32_t va, uint32_t v)
+static void gpu_stl(Omap3Sgx *s, uint32_t pd, uint32_t va, uint32_t v)
 {
     v = cpu_to_le32(v);
-    gpu_rw(pd, va, &v, 4, true);
+    gpu_rw(s, pd, va, &v, 4, true);
 }
 
-static bool gpu_words(uint32_t pd, uint32_t va, uint32_t *w, int n)
+static bool gpu_words(Omap3Sgx *s, uint32_t pd, uint32_t va, uint32_t *w, int n)
 {
-    bool ok = gpu_rw(pd, va, w, n * 4, false);
+    bool ok = gpu_rw(s, pd, va, w, n * 4, false);
     for (int i = 0; i < n; i++) {
         w[i] = le32_to_cpu(w[i]);
     }
@@ -258,14 +290,14 @@ typedef struct {
 static uint32_t use_address(Omap3Sgx *s, uint32_t w)
 {
     return ((w & 0xf0) << 11 | (w & 0x7ff00) >> 4 | (w & 0xf) << 19) +
-        ((s->reg[R_USE_BASE / 4] & 0xffffff) << 8);
+        ((s->job.use & 0xffffff) << 8);
 }
 
-static bool image_read(uint32_t pd, const uint32_t *t, const float uv[3][2], Image *im)
+static bool image_read(Omap3Sgx *s, uint32_t pd, const uint32_t *t, const float uv[3][2], Image *im)
 {
-    uint32_t s = (t[0] >> 3 & 0x3f) << 3 | (t[0] >> 18 & 7) << 9 | (t[0] >> 1 & 3) << 12 |
+    uint32_t words = (t[0] >> 3 & 0x3f) << 3 | (t[0] >> 18 & 7) << 9 | (t[0] >> 1 & 3) << 12 |
         t[1] >> 29 | (t[1] >> 23 & 1) << 14;
-    int bpp, stride = (s + 1) * 4;
+    int bpp, stride = (words + 1) * 4;
     float u0, u1, v0, v1;
 
     im->fmt = t[1] >> 24 & 0x1f;
@@ -286,8 +318,8 @@ static bool image_read(uint32_t pd, const uint32_t *t, const float uv[3][2], Ima
     int n = im->x1 - im->x0;
     g_autofree uint8_t *row = g_malloc((n + 1) * bpp);
     im->px = g_new(uint32_t, (size_t)n * (im->y1 - im->y0));
-    for (int y = im->y0; y < im->y1; y++) {
-        gpu_rw(pd, (t[2] & ~3u) + y * stride + im->x0 * bpp, row, ((n + 1) & ~1) * bpp, false);
+    for (int y = im->y0; y < im->y1 && !qatomic_read(&s->cancel); y++) {
+        gpu_rw(s, pd, (t[2] & ~3u) + y * stride + im->x0 * bpp, row, ((n + 1) & ~1) * bpp, false);
         for (int x = 0; x < n; x++) {
             im->px[(size_t)(y - im->y0) * n + x] = tex_decode(im->fmt, row, x);
         }
@@ -330,7 +362,7 @@ static uint32_t rop_pixel(uint8_t rop, uint32_t s, uint32_t d)
 
 static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
 {
-    uint32_t pds = s->reg[R_PDS_BASE / 4];
+    uint32_t pds = s->job.pds;
     uint32_t vtx[3 + 3 * 2 * MAX_LAYERS + 8], sec[24], prim[24], ev[4], code[14], pbe[5], use[4];
     uint32_t va = (cmd[6] & 0xfff00000) + ((cmd[0] & 0x1ffffff) << 4);
     int layers = cmd[0] >> 25 & 3;
@@ -341,8 +373,8 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     float uv[3][2] = { 0 };
 
     /* where it goes: an end-of-tile program with five immediates for the pixel back end */
-    if (!gpu_words(pd, cmd[0xf] + cmd[9], ev, 4) ||
-        !gpu_words(pd, use_address(s, ev[0]), code, 14)) {
+    if (!gpu_words(s, pd, cmd[0xf] + cmd[9], ev, 4) ||
+        !gpu_words(s, pd, use_address(s, ev[0]), code, 14)) {
         return;
     }
     for (int i = 0; i < 5; i++) {
@@ -364,10 +396,10 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     }
 
     /* what is drawn: a rectangle given by three corners, with its programs */
-    if (!gpu_words(pd, va, vtx, 3 + layers * 6 + 8) ||
-        !gpu_words(pd, pds + ((vtx[0] & 0xffffff) << 4), sec, 24) ||
-        !gpu_words(pd, pds + ((vtx[2] & 0xffffff) << 4), prim, 24) ||
-        !gpu_words(pd, use_address(s, prim[0]), use, 4)) {
+    if (!gpu_words(s, pd, va, vtx, 3 + layers * 6 + 8) ||
+        !gpu_words(s, pd, pds + ((vtx[0] & 0xffffff) << 4), sec, 24) ||
+        !gpu_words(s, pd, pds + ((vtx[2] & 0xffffff) << 4), prim, 24) ||
+        !gpu_words(s, pd, use_address(s, prim[0]), use, 4)) {
         return;
     }
     const uint32_t *pos = vtx + 3 + layers * 6 + 2;
@@ -398,7 +430,7 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
             memcpy(&uv[i][0], &vtx[3 + i * layers * 2], 4);
             memcpy(&uv[i][1], &vtx[4 + i * layers * 2], 4);
         }
-        if (!layers || !image_read(pd, (uint32_t[]){ prim[4], prim[5], prim[9] }, uv, &im)) {
+        if (!layers || !image_read(s, pd, (uint32_t[]){ prim[4], prim[5], prim[9] }, uv, &im)) {
             return;
         }
     }
@@ -416,10 +448,10 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
     }
     g_autofree uint8_t *row = g_malloc(MAX(stride, 16) + 16);
     bool reads = op != OP_COPY && op != OP_FILL;
-    for (int y = by0; y < by1 && bx1 * bpp <= stride; y++) {
+    for (int y = by0; y < by1 && bx1 * bpp <= stride && !qatomic_read(&s->cancel); y++) {
         uint32_t line = dst + y * stride + bx0 * bpp;
         if (reads) {
-            gpu_rw(pd, line, row, (bx1 - bx0) * bpp, false);
+            gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, false);
         }
         for (int x = bx0; x < bx1; x++) {
             uint32_t c = colour, d = 0;
@@ -459,15 +491,15 @@ static void sgx_blit(Omap3Sgx *s, uint32_t pd, const uint32_t *cmd)
             }
             pbe_put(fmt, row, x - bx0, c);
         }
-        gpu_rw(pd, line, row, (bx1 - bx0) * bpp, true);
+        gpu_rw(s, pd, line, row, (bx1 - bx0) * bpp, true);
     }
     g_free(im.px);
 }
 
-static void sync_done(uint32_t pd, uint32_t addr, uint32_t pending)
+static void sync_done(Omap3Sgx *s, uint32_t pd, uint32_t addr, uint32_t pending)
 {
     if (addr) {
-        gpu_stl(pd, addr, pending + 1);
+        gpu_stl(s, pd, addr, pending + 1);
     }
 }
 
@@ -475,39 +507,48 @@ static void sync_done(uint32_t pd, uint32_t addr, uint32_t pending)
 
 static void sgx_transfer(Omap3Sgx *s, uint32_t ctx)
 {
-    uint32_t kpd = s->reg[R_PAGE_DIR / 4], c[5], ptr[2], cmd[0x4a];
+    uint32_t c[5], ptr[2], cmd[0x4a], done = 0;
 
-    if (!gpu_words(kpd, ctx, c, 5) || !gpu_words(c[1], c[4], ptr, 2)) {
+    if (!gpu_words(s, s->job.pd, ctx, c, 5) || !gpu_words(s, c[1], c[4], ptr, 2)) {
         return;
     }
-    for (int n = 0; ptr[0] != ptr[1] && n < 4096; n++) {
-        uint32_t pd = c[1], at = c[3] + ptr[1];
-        if (!gpu_words(pd, at, cmd, 0x4a)) {
+    while (ptr[0] != ptr[1]) {
+        uint32_t pd = c[1], at = c[3] + ptr[1], size;
+        if ((ptr[0] | ptr[1]) >= TRANSFER_RING || !gpu_words(s, pd, at, cmd, 0x4a)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sgx: transfer ring %08x, pointers %x %x\n", c[3], ptr[0], ptr[1]);
+            return;
+        }
+        size = cmd[0x1a];
+        done += size;
+        if (!size || size & 3 || size >= TRANSFER_RING || done > TRANSFER_RING) {
+            /* the read pointer would never meet the write pointer */
+            qemu_log_mask(LOG_GUEST_ERROR, "sgx: transfer command of %#x bytes, ring dropped\n", size);
+            gpu_stl(s, pd, c[4] + 4, ptr[0]);
             return;
         }
         if (!(cmd[0x1b] & 0x20)) {
             sgx_blit(s, pd, cmd);
         }
+        if (qatomic_read(&s->cancel)) {
+            return;
+        }
+        smp_wmb();                              /* the picture before the word that says it is complete */
         /* let the waiting parties go on: sources, targets, the two queues, status words */
         for (int i = 0; i < MIN(cmd[0x1c], 4); i++) {
-            sync_done(pd, cmd[0x1e + i * 4], cmd[0x1d + i * 4]);
+            sync_done(s, pd, cmd[0x1e + i * 4], cmd[0x1d + i * 4]);
         }
         for (int i = 0; i < MIN(cmd[0x2d], 2); i++) {
-            sync_done(pd, cmd[0x31 + i * 4], cmd[0x30 + i * 4]);
+            sync_done(s, pd, cmd[0x31 + i * 4], cmd[0x30 + i * 4]);
         }
-        sync_done(pd, cmd[0x37], cmd[0x36]);
-        sync_done(pd, cmd[0x3b], cmd[0x3a]);
+        sync_done(s, pd, cmd[0x37], cmd[0x36]);
+        sync_done(s, pd, cmd[0x3b], cmd[0x3a]);
         for (int i = 0; i < MIN(cmd[0x3e], 4); i++) {
             if (cmd[0x3f + i * 2]) {
-                gpu_stl(pd, cmd[0x3f + i * 2], cmd[0x40 + i * 2]);
+                gpu_stl(s, pd, cmd[0x3f + i * 2], cmd[0x40 + i * 2]);
             }
         }
-        if (!cmd[0x1a]) {
-            qemu_log_mask(LOG_GUEST_ERROR, "sgx: transfer command without a size\n");
-            ptr[1] = ptr[0];
-        }
-        ptr[1] = (ptr[1] + cmd[0x1a]) & (TRANSFER_RING - 1);
-        gpu_stl(pd, c[4] + 4, ptr[1]);
+        ptr[1] = (ptr[1] + size) & (TRANSFER_RING - 1);
+        gpu_stl(s, pd, c[4] + 4, ptr[1]);
     }
 }
 
@@ -518,86 +559,161 @@ enum { UK_POWER = 0x1e6, UK_TRANSFER = 0x20d, UK_TA = 0x22c, UK_CLEANUP = 0x25d,
        UK_INVALIDATE = 0x29b, UK_PROCESS = 0x2a1, UK_MISC = 0x2d1 };
 enum { HOST_INIT = 0, HOST_POWER = 4, HOST_CLEANUP = 8, HOST_INVALIDATE = 12 };
 
-static void sgx_or(uint32_t pd, uint32_t a, uint32_t bits)
+static void sgx_or(Omap3Sgx *s, uint32_t pd, uint32_t a, uint32_t bits)
 {
-    gpu_stl(pd, a, gpu_ldl(pd, a) | bits);
+    gpu_stl(s, pd, a, gpu_ldl(s, pd, a) | bits);
 }
 
 /* build and structure sizes that the driver compares with its own */
-static void sgx_version(uint32_t pd, uint32_t a)
+static void sgx_version(Omap3Sgx *s, uint32_t pd, uint32_t a)
 {
     static const uint32_t sizes[] = { 0x24c, 0x1a0, 0x450, 0xac, 0x88, 0x48, 0x3c, 0x148, 0x2c,
                                       0x6c, 0x70, 0x40, 0x20 };
-    gpu_stl(pd, a + 0x0c, 0x10610);
-    gpu_stl(pd, a + 0x10, 0xf89);
-    gpu_stl(pd, a + 0x1c, 0x6001c);
+    gpu_stl(s, pd, a + 0x0c, 0x10610);
+    gpu_stl(s, pd, a + 0x10, 0xf89);
+    gpu_stl(s, pd, a + 0x1c, 0x6001c);
     for (int i = 0; i < ARRAY_SIZE(sizes); i++) {
-        gpu_stl(pd, a + 0x28 + i * 4, sizes[i]);
+        gpu_stl(s, pd, a + 0x28 + i * 4, sizes[i]);
     }
-    sgx_or(pd, a, 1);
+    sgx_or(s, pd, a, 1);
 }
 
-static void sgx_kick(Omap3Sgx *s)
+/* The interrupt to the CPU, by way of the main loop */
+static void sgx_done(Omap3Sgx *s)
 {
-    uint32_t pd = s->reg[R_PAGE_DIR / 4], kicker = s->reg[R_KICKER_BASE / 4];
+    WITH_QEMU_LOCK_GUARD(&s->lock) {
+        s->done = true;
+    }
+    qemu_bh_schedule(s->done_bh);
+}
+
+static void sgx_work(Omap3Sgx *s)
+{
+    uint32_t pd = s->job.pd, kicker = s->job.kicker;
+    bool idle = true;
     uint32_t host, ccb, ctl, w, r;
 
     /* the control block begins with its own address; the driver allocates it after the kicker */
     for (uint32_t a = (kicker + 31) & ~31u; !s->control && a < kicker + 0x1000; a += 32) {
-        if (gpu_ldl(pd, a) == a) {
+        if (gpu_ldl(s, pd, a) == a) {
             s->control = a;
         }
     }
-    if (!s->control || gpu_ldl(pd, s->control) != s->control) {
+    if (!s->control || gpu_ldl(s, pd, s->control) != s->control) {
         qemu_log_mask(LOG_UNIMP, "sgx: no control block near %08x\n", kicker);
         s->control = 0;
         return;
     }
-    host = gpu_ldl(pd, s->control + 4);
-    ctl = gpu_ldl(pd, s->control + 8);
-    ccb = gpu_ldl(pd, s->control + 0x68);
-    if (!(gpu_ldl(pd, host + HOST_INIT) & 1)) {
-        gpu_stl(pd, host + HOST_INIT, 1);
+    host = gpu_ldl(s, pd, s->control + 4);
+    ctl = gpu_ldl(s, pd, s->control + 8);
+    ccb = gpu_ldl(s, pd, s->control + 0x68);
+    if (!(gpu_ldl(s, pd, host + HOST_INIT) & 1)) {
+        gpu_stl(s, pd, host + HOST_INIT, 1);
     }
 
-    w = gpu_ldl(pd, ctl) & 0xff;
-    for (r = gpu_ldl(pd, ctl + 4) & 0xff; r != w; r = (r + 1) & 0xff) {
+    w = gpu_ldl(s, pd, ctl) & 0xff;
+    for (r = gpu_ldl(s, pd, ctl + 4) & 0xff; r != w && !qatomic_read(&s->cancel); r = (r + 1) & 0xff) {
         uint32_t c[8];
-        gpu_words(pd, ccb + r * 32, c, 8);
+        gpu_words(s, pd, ccb + r * 32, c, 8);
         switch (c[0]) {
         case UK_TRANSFER:
             sgx_transfer(s, c[3]);
             break;
         case UK_POWER:
             if (c[3] == 1 || c[3] == 2) {
-                gpu_stl(pd, host + HOST_POWER, gpu_ldl(pd, host + HOST_POWER) |
+                gpu_stl(s, pd, host + HOST_POWER, gpu_ldl(s, pd, host + HOST_POWER) |
                         (c[3] == 1 ? 8 : 4));
             }
             break;
         case UK_CLEANUP:
-            sgx_or(pd, host + HOST_CLEANUP, 1);
+            sgx_or(s, pd, host + HOST_CLEANUP, 1);
             break;
         case UK_INVALIDATE:
-            sgx_or(pd, host + HOST_INVALIDATE, 1);
+            sgx_or(s, pd, host + HOST_INVALIDATE, 1);
             break;
         case UK_PROCESS:
             break;
         case UK_MISC:
-            sgx_version(pd, c[3]);
+            sgx_version(s, pd, c[3]);
             break;
         default:
             qemu_log_mask(LOG_UNIMP, "sgx: command %x %08x %08x %08x %08x %08x%s\n", c[0], c[1],
                           c[2], c[3], c[4], c[5], c[0] == UK_TA ? " (3D, not drawn)" : "");
             break;
         }
-        gpu_stl(pd, ctl + 4, (r + 1) & 0xff);
+        if (qatomic_read(&s->cancel)) {
+            return;
+        }
+        gpu_stl(s, pd, ctl + 4, (r + 1) & 0xff);
+        sgx_done(s);
+        idle = false;
     }
-    s->reg[R_EVENT_STATUS / 4] |= EVENT_SW;
+    if (idle) {                         /* a kick without a command is answered too */
+        sgx_done(s);
+    }
+}
+
+static void *sgx_thread(void *opaque)
+{
+    Omap3Sgx *s = opaque;
+
+    rcu_register_thread();
+    for (;;) {
+        WITH_QEMU_LOCK_GUARD(&s->lock) {
+            s->busy = false;
+            qemu_cond_signal(&s->idle);
+            while (!s->kicked) {
+                qemu_cond_wait(&s->work, &s->lock);
+            }
+            s->kicked = false;
+            s->busy = true;
+            s->job = s->next;
+        }
+        sgx_work(s);
+    }
+    return NULL;
+}
+
+/* Ends what the thread does, at the latest after a line of a picture, and forgets it */
+static void sgx_stop(Omap3Sgx *s)
+{
+    qatomic_set(&s->cancel, true);
+    WITH_QEMU_LOCK_GUARD(&s->lock) {
+        s->kicked = false;
+        while (s->busy) {
+            qemu_cond_wait(&s->idle, &s->lock);
+        }
+        s->done = false;
+        s->control = 0;
+    }
+    qatomic_set(&s->cancel, false);
 }
 
 static void sgx_update(Omap3Sgx *s)
 {
     qemu_set_irq(s->irq, !!(s->reg[R_EVENT_STATUS / 4] & s->reg[R_EVENT_ENABLE / 4]));
+}
+
+static void sgx_done_bh(void *opaque)
+{
+    Omap3Sgx *s = opaque;
+
+    WITH_QEMU_LOCK_GUARD(&s->lock) {
+        if (s->done) {
+            s->reg[R_EVENT_STATUS / 4] |= EVENT_SW;
+            s->done = false;
+        }
+    }
+    sgx_update(s);
+}
+
+static void sgx_kick(Omap3Sgx *s)
+{
+    QEMU_LOCK_GUARD(&s->lock);
+    s->next = (struct SgxJob) { s->reg[R_PAGE_DIR / 4], s->reg[R_KICKER_BASE / 4], s->reg[R_PDS_BASE / 4],
+                                s->reg[R_USE_BASE / 4] };
+    s->kicked = true;
+    qemu_cond_signal(&s->work);
 }
 
 static uint64_t sgx_read(void *opaque, hwaddr a, unsigned size)
@@ -620,9 +736,15 @@ static void sgx_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     case R_EVENT_CLEAR:
         s->reg[R_EVENT_STATUS / 4] &= ~v;
         break;
-    case R_KICKER_BASE:
+    case R_SOFT_RESET:
+        if (v) {
+            sgx_stop(s);
+        }
         s->reg[a / 4] = v;
-        s->control = 0;
+        break;
+    case R_KICKER_BASE:                 /* another microkernel */
+        sgx_stop(s);
+        s->reg[a / 4] = v;
         break;
     case R_EVENT_KICK:
         if (v & 1) {
@@ -644,9 +766,26 @@ static const MemoryRegionOps sgx_ops = {
 static void sgx_reset(DeviceState *dev)
 {
     Omap3Sgx *s = OMAP3_SGX(dev);
+    sgx_stop(s);
     memset(s->reg, 0, sizeof(s->reg));
-    s->control = 0;
     sgx_update(s);
+}
+
+static void sgx_realize(DeviceState *dev, Error **errp)
+{
+    Omap3Sgx *s = OMAP3_SGX(dev);
+
+    if (!s->memory) {
+        error_setg(errp, "omap3-sgx: the memory property is not set");
+        return;
+    }
+    address_space_init(&s->as, s->memory, "omap3-sgx");
+    qemu_mutex_init(&s->lock);
+    qemu_cond_init(&s->work);
+    qemu_cond_init(&s->idle);
+    s->done_bh = qemu_bh_new(sgx_done_bh, s);
+    s->busy = true;
+    qemu_thread_create(&s->thread, "sgx", sgx_thread, s, QEMU_THREAD_DETACHED);
 }
 
 static void sgx_init(Object *obj)
@@ -657,8 +796,14 @@ static void sgx_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
+static const Property sgx_props[] = {
+    DEFINE_PROP_LINK("memory", Omap3Sgx, memory, TYPE_MEMORY_REGION, MemoryRegion *),
+};
+
 static void sgx_class_init(ObjectClass *oc, void *data)
 {
+    DEVICE_CLASS(oc)->realize = sgx_realize;
+    device_class_set_props(DEVICE_CLASS(oc), sgx_props);
     device_class_set_legacy_reset(DEVICE_CLASS(oc), sgx_reset);
 }
 

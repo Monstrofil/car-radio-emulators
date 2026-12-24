@@ -21,6 +21,7 @@ class Machine:
     def __init__(self, *args, code=None, options="", timeout=60, log="guest_errors"):
         self.dir = tempfile.mkdtemp(prefix="cmc-test-")         # mode 0700
         self.timeout, self.monitor, self.errors = timeout, None, os.path.join(self.dir, "stderr")
+        self.sockets = []
         code = code or [0xEAFFFFFE] * 16                        # b .
         payload = struct.pack("<%dI" % len(code), *code)
         with open(self.path("ipl"), "wb") as f:
@@ -46,6 +47,7 @@ class Machine:
                 self.process.kill()
                 raise RuntimeError("QEMU did not start: " + open(self.errors).read()) from None
             self.socket.settimeout(timeout)
+            self.sockets.append(self.socket)
             self.buffer = b""
         server.close()
 
@@ -58,6 +60,7 @@ class Machine:
             try:
                 s.connect(self.path(name))
                 s.settimeout(self.timeout)
+                self.sockets.append(s)
                 return s
             except OSError:
                 s.close()
@@ -101,6 +104,7 @@ class Machine:
     def qmp(self, execute, **arguments):
         if not self.monitor:
             self.monitor = self.connect("qmp").makefile("rw")
+            self.sockets.append(self.monitor)
             self.monitor.readline()
             self.qmp("qmp_capabilities")
         self.monitor.write(json.dumps({"execute": execute, "arguments": arguments}) + "\n")
@@ -126,6 +130,8 @@ class Machine:
 
     def close(self):
         """Ends QEMU, also one that hangs; the text of its error output"""
+        for s in self.sockets:
+            s.close()
         self.process.terminate()
         try:
             self.process.wait(5)

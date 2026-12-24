@@ -5,7 +5,7 @@ from cmc import *
 
 DIRECTORY, TABLE, MEMORY = 0x80100000, 0x80101000, 0x80400000     # GPU address v is MEMORY + v below 8 MiB
 CONTROL, HOST, CTL, CCB, CONTEXT, POINTERS, CODE, EVENT, VERTEX, PDS = (i * 0x1000 for i in range(1, 11))
-RING, TARGET, SYNC = 0x20000, 0x400000, 0x30000
+RING, TARGET, SYNC = 0x20000, 0x400000, 0x40000
 COLOUR = 0x12345678
 
 
@@ -26,15 +26,15 @@ class Gpu:
         m.words(DIRECTORY, TABLE | 1, TABLE + 0x1000 | 1)
         self.put(CONTROL, CONTROL, HOST, CTL)
         self.put(CONTROL + 0x68, CCB)
-        self.put(CTL, commands, 0)
-        for i in range(commands):
-            self.put(CCB + i * 32, 0x20D, 0, 0, CONTEXT, 0, 0, 0, 0)
+        self.put(CTL, 1, 0)
+        self.put(CCB, 0x20D, 0, 0, CONTEXT, 0, 0, 0, 0)
         self.put(CONTEXT, 0, DIRECTORY, 0, RING, POINTERS)
-        self.put(POINTERS, size, 0)
+        self.put(POINTERS, size * commands, 0)
         command = [0] * 0x4A
         command[0], command[0xF], command[0x1A] = VERTEX >> 4 | layers << 25, EVENT, size
         command[0x3E], command[0x3F], command[0x40] = 1, SYNC, 0x600D
-        self.put(RING, *command)
+        for i in range(commands):
+            self.put(RING + i * size, *command)
         self.put(EVENT, 0, 0, 0, 0)
         last = (width - 1) | (height - 1) << 12
         self.put(CODE, *sum(map(immediate, (0, last, 0, TARGET, 0x3FFF & (width + 1) // 2 - 1)), []), 0, 0, 0, 0)
@@ -71,6 +71,54 @@ class Sgx(Test):
             gpu.kick()
             self.assertTrue(gpu.finished(), layers)
             self.assertEqual(gpu.get(TARGET), COLOUR, layers)
+
+    def test_beside_the_cpu(self):
+        """A kick returns at once, the interrupt comes at the end, and a soft reset or a reset ends the work"""
+        for end in "soft", "reset":
+            m = self.machine(timeout=20)
+            gpu = Gpu(m, width=1024, height=1024, commands=200)
+            gpu.kick()
+            self.assertNotEqual(gpu.get(POINTERS), gpu.get(POINTERS + 4), "the register write did all the work")
+            self.assertFalse(m.read(INTC + 0x80) & 1 << 21)
+            if end == "soft":
+                m.write(SGX + 0x80, 1)
+                m.write(SGX + 0x80, 0)
+            else:
+                m.reset()
+            left = gpu.get(POINTERS + 4)
+            time.sleep(.5)
+            self.assertEqual(gpu.get(POINTERS + 4), left, "goes on after the reset")
+            self.works(m)
+
+    def test_bad_sizes(self):
+        """Commands whose sizes never lead to the write pointer"""
+        for size in 0, 0x12A, 0x10000:
+            m = self.machine(timeout=20)
+            gpu = Gpu(m, width=1024, height=1024)
+            gpu.put(RING + 0x1A * 4, size)
+            gpu.kick()
+            end = time.monotonic() + 10
+            while gpu.get(POINTERS) != gpu.get(POINTERS + 4) and time.monotonic() < end:
+                time.sleep(.05)
+            self.assertEqual(gpu.get(POINTERS), gpu.get(POINTERS + 4), hex(size))
+            self.assertIn("ring dropped", m.logged())
+            self.works(m)
+
+    def works(self, m):
+        gpu = Gpu(m)
+        gpu.put(SYNC, 0)
+        gpu.put(TARGET, 0)
+        m.write(SGX + 0x130, 0x4000)
+        gpu.kick()
+        self.assertTrue(gpu.finished())
+        self.assertEqual(gpu.get(TARGET), COLOUR)
+        for _ in range(100):                                    # the interrupt follows
+            if m.read(INTC + 0x80) & 1 << 21:
+                break
+            time.sleep(.05)
+        self.assertTrue(m.read(INTC + 0x80) & 1 << 21)
+        m.write(SGX + 0x134, 0x4000)
+        self.assertFalse(m.read(INTC + 0x80) & 1 << 21)
 
 
 if __name__ == "__main__":
