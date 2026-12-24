@@ -1059,7 +1059,9 @@ static void hsmmc_write(void *opaque, hwaddr offset, uint64_t value,
     if ((offset == 0x010 && (value & 1)) ||     /* HL_SYSCONFIG, SYSCONFIG */
         (offset == 0x110 && (value & 2))) {
         memset(s->regs, 0, sizeof(s->regs));
-        device_cold_reset(DEVICE(&s->sdhci));
+        /* SWRST_ALL; a reset of the device would also reset the card */
+        memory_region_dispatch_write(&s->sdhci.iomem, 0x2c, 1 << 24,
+                                     MO_32 | MO_LE, MEMTXATTRS_UNSPECIFIED);
         value &= offset == 0x010 ? ~1 : ~2;
     }
     if (offset < 0x200) {

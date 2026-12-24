@@ -286,7 +286,7 @@ def test_edma_reset():
 
 # ---------------------------------------------------------------- SD, eMMC
 
-MMC2 = 0x480b4000
+MMC1, MMC2 = 0x4809c000, 0x480b4000
 
 
 def adma(m, block=512):
@@ -332,6 +332,39 @@ def test_hsmmc_soft_reset():
         equal("SD_ARG", m.read(MMC2 + 0x208), 0)
         equal("SD_CON", m.read(MMC2 + 0x12c), 0)
         equal("SYSSTATUS", m.read(MMC2 + 0x114), 1)
+
+
+def sd_command(m, number, argument, response=2):
+    """Return the response, or None after a timeout."""
+    m.write(MMC1 + 0x22c, 5)
+    m.write(MMC1 + 0x234, 0x317f8033)
+    m.write(MMC1 + 0x230, 0xffffffff)
+    m.write(MMC1 + 0x208, argument)
+    m.write(MMC1 + 0x20c, number << 24 | response << 16)
+    return None if m.read(MMC1 + 0x230) & 1 << 16 else m.read(MMC1 + 0x210)
+
+
+def test_hsmmc_reset_keeps_card():
+    """the controller's soft reset is not one of the card"""
+    with tempfile.NamedTemporaryFile() as image:
+        image.truncate(64 * MIB)
+        with Machine("subaru-gen3", "-drive",
+                     "if=sd,index=1,format=raw,file=" + image.name) as m:
+            sd_command(m, 0, 0, 0)
+            equal("CMD8", sd_command(m, 8, 0x1aa), 0x1aa)
+            for _ in range(5):
+                sd_command(m, 55, 0)
+                if sd_command(m, 41, 0x40300000) >> 31:
+                    break
+                m.step(100000000)
+            sd_command(m, 2, 0, 1)
+            address = sd_command(m, 3, 0) & 0xffff0000
+            before = sd_command(m, 13, address)
+            assert before is not None, "the card does not answer"
+            m.write(MMC1 + 0x110, 2)
+            after = sd_command(m, 13, address)
+            assert after is not None, "the card has lost its address"
+            equal("card status", after, before)
 
 
 # ----------------------------------------------------------- register file
