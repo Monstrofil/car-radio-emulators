@@ -124,7 +124,10 @@ frames is the least that is needed was not tried.
 - Region, step and the stations are in the car's file (`acm-fm`, `acm-am`,
   `station`). All stations are invented.
 - Any frequency in the range is tuned to; there is a name only where a station
-  is. Seek goes to the next station of the file, round the end of the band.
+  is. One off the raster is tuned to as well, and logged: whether a real ACM
+  refuses it, rounds it or takes it is the open question above, and our step
+  answers nothing about it. Seek goes to the next station of the file, whatever
+  the step, round the end of the band.
 - Presets are kept while the machine runs, not longer. A real ACM keeps them.
 - One entertainment source at a time; telephone, voice and news interrupt it.
 - The radio has no sound here. It is made and amplified inside the ACM; the APIM

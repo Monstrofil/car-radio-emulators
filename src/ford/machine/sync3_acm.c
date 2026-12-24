@@ -266,6 +266,13 @@ static void acm_tune(Sync3Acm *acm, uint16_t freq)
                       am ? "AM" : "FM", freq);
         return;
     }
+    if ((freq - (am ? acm->am_min : acm->fm_min)) %
+        (am ? acm->am_step : acm->fm_step)) {
+        /* our choice: it is tuned to all the same */
+        qemu_log_mask(LOG_UNIMP, "acm: %s channel %d is off the raster of this "
+                      "ACM; what a real one does then is not known\n",
+                      am ? "AM" : "FM", freq);
+    }
     acm->freq[am] = freq;
     acm->current_preset = PRESET_NONE;
     for (int i = 1; i < ACM_PRESETS; i++) {
@@ -459,9 +466,13 @@ static int acm_channel(bool am, const char *text)
 {
     char *end;
     double f = g_ascii_strtod(text, &end);
-    int n = am ? (int)f - AM_BASE : (int)(f * 1000 + 0.5) - FM_BASE;
+    int n;
 
-    if (end == text || *end || n < 0) {
+    if (end == text || *end || !(f >= 0 && f < 10000)) {
+        return -1;
+    }
+    n = am ? (int)f - AM_BASE : (int)(f * 1000 + 0.5) - FM_BASE;
+    if (n < 0) {
         return -1;
     }
     n = am ? n : n / 50;
@@ -483,11 +494,12 @@ bool sync3_acm_config(Sync3Acm *acm, const char *key, const char *value,
         uint16_t *range = am ? &acm->am_min : &acm->fm_min;
         int lo = words == 3 ? acm_channel(am, word[0]) : -1;
         int hi = words == 3 ? acm_channel(am, word[1]) : -1;
-        int step = words == 3 ? g_ascii_strtod(word[2], NULL) *
-                                (am ? 1 : 20) + 0.5 : 0;
+        double width = words == 3 ? g_ascii_strtod(word[2], NULL) : 0;
+        int step = width > 0 && width < 1000 ? width * (am ? 1 : 20) + 0.5 : 0;
 
-        if (lo < 0 || hi <= lo || step <= 0) {
-            error_setg(errp, "expected: %s LOWEST HIGHEST STEP", key);
+        if (lo < 0 || hi <= lo || step <= 0 || (hi - lo) % step) {
+            error_setg(errp, "expected: %s LOWEST HIGHEST STEP, with a whole "
+                       "number of steps", key);
             return true;
         }
         range[0] = lo;

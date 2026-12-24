@@ -16,7 +16,7 @@ One statement per line, `#` starts a comment:
 | `config OID VALUE` | one configuration value ("DE bit", as-built data): minor number of object 160 |
 | `config-other VALUE` | all values that are not listed; without it the VMCU answers "not supported" |
 | `frame ID B0 .. B7` | the last content of a CAN frame that some ECU sends, in hexadecimal |
-| `acm-fm`, `acm-am` `LOW HIGH STEP` | there is an audio control module, and its tuner has this range (MHz, kHz) |
+| `acm-fm`, `acm-am` `LOW HIGH STEP` | there is an audio control module, and its tuner has this range and raster (MHz, kHz). It refuses what is outside of the range; what is off the raster is tuned to and logged, because nobody knows what a real one does |
 | `acm-rds 1` | it decodes RDS |
 | `station fm\|am FREQ [PI PTY NAME]` | something to receive |
 
