@@ -78,8 +78,8 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | Date and time after power off | Missing | the clock starts at 12:00 at each start |
 | OMAP watchdog | Stub | a hung system is not reset |
-| Reset by software | Written, not tested | |
-| Reset by the V850, deep sleep | Missing | |
+| Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead |
+| Reset by the V850, deep sleep | Missing | after `reset` the radio stops its services and then waits for ever. `./cmc-vm monitor system_reset` starts it anew |
 
 ## What this means for modifications
 
