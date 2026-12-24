@@ -118,7 +118,7 @@ Measured over 15 taps on the bottom bar, build host busy with other work:
 The first opening of a page can take 1 to 2.5 s with either: the guest loads it.
 
 The time comes from the microcontroller, which sends its clock once a second
-(`-rtc` sets it). The HMI shows it as UTC until an offset is set in it.
+(`-rtc` sets it; with `ICOUNT` it goes with the guest's time). The HMI shows it as UTC until an offset is set in it.
 
 No radio, no host adapter and no network is behind the radio chip; its peers are
 part of the model:
@@ -136,17 +136,29 @@ place.
 A stick with music plays in the stock player. The sound leaves the SoC on McBSP3
 (48 kHz, 2 x 16 bit) and `AUDIO` writes it to a file: apart from the player's own
 fades at begin and end, and gaps when the emulated CPU falls behind, it is the
-file's content bit for bit. The gaps come from speed: both processors are busy
-all the time here, and the firmware mixes sound in blocks of 16 ms, so a short
-delay is enough. `ICOUNT=0` gives the guest a counted clock instead of the
-host's: two captures made so (98 and 139 s, 4 and 6 repeats of the file) have no
-gap but the player's own pause of about 720 frames between two repeats, and no
-tap out of 50 was lost, where a busy host cost 1 to 3 of 19 to 50 otherwise. The
-price is time: the guest then runs at about 0.3 to 0.45 of real time, the start
-to the first page takes five to seven minutes, and the sound is only right in
-the file. The other two links are modelled but were never used
+file's content bit for bit. The other two links are modelled but were never used
 by the firmware here. The radio's own sound is not among them: it stays in the
 ACM (`docs/acm.md`).
+
+### Gaps in the sound and taps without effect
+
+Both come from the speed of the emulated processors, not from a device. The
+firmware mixes sound in blocks of 16 ms and is only one block ahead. On a busy
+host (20 processors, load 8 to 15) QEMU's threads waited up to 114 ms for a host
+processor; each gap followed an interrupt that was answered 13 ms late or more.
+On the same host at a load of 4 to 8 a capture of 98 s had no gap, and the guest
+was idle for about half of the time. A tap has no effect if it comes while the
+page of the one before is still being made for the first time: on the busy host
+3 of 100, all of them at the first two pages; in shorter tours of 19 taps 1 to 3,
+the last one among them once.
+
+`ICOUNT=0` gives the guest a counted clock, so that the host's load does not
+matter: two captures (98 and 139 s, 4 and 6 repeats of the file) have no gap but
+the player's own pause of about 720 frames between two repeats, and each of 50
+taps had its effect. (With `ICOUNT=2`, processors of a quarter of the speed, 5 of
+50 had none.) The price is time: the guest runs at about 0.3 to 0.45 of real
+time, the start to the first page takes five to seven minutes, and the sound is
+only right in the file.
 
 `accessory-phone` shows what the stock software does with a telephone that knows
 Android's accessory mode: it asks for the protocol, names itself, starts the
@@ -187,10 +199,13 @@ firmware does not notice, but nobody should learn the hardware from these:
 | When a card takes no part in a data transfer, the controller reports its data timeout at once, not after the time that was set. | `omap5_mmchs.c` |
 | A warm reset resets the whole SoC. The chip spares parts of its power management and the memory controller then. | `omap5_regs.c`, `sync3.c` |
 | After the end of a block, the DMA controller's frame counter stays 0 until the event is cleared; in the chip it is loaded again soon after. The sound driver has to see the 0, and the emulated processor can be too slow for that. | `omap5_sdma.c`, `CCFN` |
-| Timer overflows that the guest is too slow for are not lost, as they are in the chip, but delivered later, one for each that is cleared. Otherwise the guest's clock runs slow. | `omap5_periph.c`, `owed` |
-| The sound link sends a little faster after the host was late, up to 100 ms, instead of dropping. | `omap5_mcbsp.c` |
+| It never reports the events "half of a frame", "synchronised" and "end of packet". | `omap5_sdma.c` |
+| The DMM fills its table before the write that starts it returns, and has no interrupt: the status bit is there, the line is not. | `omap5_dmm.c` |
+| Timer overflows that the guest is too slow for are not lost, as they are in the chip, but delivered later, one for each that is cleared. Otherwise the guest's clock runs slow. This ends when the timer is stopped or set, or its interrupt disabled. | `omap5_periph.c`, `owed` |
+| The sound link sends a little faster after the host was late, up to 100 ms, instead of dropping. A frame of more than 128 words, which two phases can make, does not fit into the FIFO here and never goes. | `omap5_mcbsp.c` |
 | The clock input CLKS of the sound links always has 12.288 MHz, with which the driver's dividers give 48 kHz, and port 3 drives the clock pins of port 2. Both are inferred from the drivers' settings, not seen on a board. | `omap5_mcbsp.c`, `sync3_create_sound()` |
 | The runtime registers and doorbells of the USB controller are at 0x480 and 0x500: free places in the one page that its driver maps. The driver takes them from the registers that tell the offsets; the chip's own are not known. | `sync3_usb.c` |
+| When the output is off the last picture stays. The colour around and behind the pictures is always black, not the one that the guest sets. | `omap5_dispc.c` |
 | The picture always comes 60 times a second, whatever the pixel clock says. The display controller has no colour keys, colour phase rotation, gamma tables, writeback, rotation or interlacing, and scales by taking the nearest pixel. A guest that sets one of them is logged ("which is not modelled"), except for interlacing. | `omap5_dispc.c` |
 | The microcontroller reports the number of the firmware's own CAN signal database (0x031b). A different one would be logged as an error. | `sync3_vmcu.c`, `CAN_DATABASE` |
 | When the link is set up, it returns the signature that the SoC has sent, and so has the board type that the SoC expects. | `sync3_vmcu.c`, `vmcu_link()` |
@@ -198,13 +213,17 @@ firmware does not notice, but nobody should learn the hardware from these:
 | The Bluetooth controller reports the ROM version 10.28, so that the firmware loads a script that it has. Which one a real unit has is not known. The script's vendor commands are all answered with "done" and only logged. | `sync3_bluetooth.c` |
 | The WLAN chip's firmware is loaded, not executed. It would tell its versions; the model finds the two texts that begin with "Rev " in the image that the driver loads. | `sync3_wlan.c`, `wlan_find_version()` |
 | Apple's authentication chip has a version and nothing else. | `sync3_appleic.c` |
+| The bit of the CPLD that enables Bluetooth is stored and does nothing: the chip is always there. | `sync3_cpld.c` |
+| The power chip does not switch off when it is told to. | `palmas.c` |
+| Without a first loader on the eMMC QEMU does not start; if the guest has destroyed it, the processor stays in the boot ROM after the next reset. The real one looks for other boot devices. | `sync3.c`, `bootrom.S` |
 
 Limits that a real unit does not have, and that a guest meets only if it runs
 wild: 4 MiB of memory in the WLAN chip and 32 packets that wait, 65536 registers
 without a model, 1024 links in a chain of DMM refills, 50 microseconds between
 two interrupts of a timer and 5000 that wait, 50 microseconds between two steps
 of a sound link, 100 files and 2 GiB of captured sound for each link, 64 bytes
-from one pixel to the next, 4096 groups of CAN signals, 32 graphics contexts with
+from one pixel to the next, 2097152 accesses to the DMM's tiles for a picture, a
+pause after one that took 100 ms of the host's time, 4096 groups of CAN signals, 32 graphics contexts with
 commands, and for the UARTs 64 KiB that wait in the microcontroller, 16 KiB in
 the Bluetooth controller, 1024 bytes in the virtual telephone and 1 MiB for the
 reader of a serial port. QEMU says once on its standard error when one is met
