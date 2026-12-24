@@ -57,6 +57,7 @@ enum {
 #define ERR_AUTHENTICATION  0x05
 #define ERR_KEY_MISSING     0x06
 #define ERR_EXISTS          0x0b
+#define ERR_PARAMETER       0x12
 #define ERR_DISCONNECTED    0x16            /* by this side */
 #define ERR_ROLE_SWITCH     0x21            /* not allowed */
 #define ERR_NO_PAIRING      0x18            /* not allowed */
@@ -238,18 +239,68 @@ static void bt_later(Sync3BtState *s, int ms, uint16_t op, uint8_t code,
 }
 
 /* op 0: all */
-static bool bt_forget(Sync3BtState *s, uint16_t op)
+static void bt_forget(Sync3BtState *s, uint16_t op)
 {
-    bool any = false;
-
     for (int i = 0; i < MAX_LATER; i++) {
         if (s->later[i].when && (!op || s->later[i].op == op)) {
             s->later[i].when = 0;
-            any = true;
         }
     }
     bt_set_timer(s);
-    return any;
+}
+
+/* What belongs to the connection, not to a search or to another device */
+static void bt_forget_link(Sync3BtState *s)
+{
+    for (int i = 0; i < MAX_LATER; i++) {
+        if (s->later[i].op != OP_INQUIRY && s->later[i].op != OP_NAME &&
+            s->later[i].op != OP_CONNECT) {
+            s->later[i].when = 0;
+        }
+    }
+    bt_set_timer(s);
+}
+
+/* The place in later[] of a name or connection request to a device, or -1 */
+static int bt_under_way(Sync3BtState *s, uint16_t op, const uint8_t *address)
+{
+    /* the event's code, its status, for a connection the handle */
+    int at = op == OP_NAME ? 2 : 4;
+
+    for (int i = 0; i < MAX_LATER; i++) {
+        if (s->later[i].when && s->later[i].op == op &&
+            !memcmp(s->later[i].data + at, address, 6)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The request ends with its own event, after the answer to this command. */
+static void bt_cancel(Sync3BtState *s, uint16_t op, uint16_t request,
+                      const uint8_t *address, uint8_t error)
+{
+    int i = bt_under_way(s, request, address);
+
+    bt_complete(s, op, i < 0 ? error : OK, address, 6);
+    if (i >= 0) {
+        s->later[i].data[1] = ERR_NO_CONNECTION;
+        s->later[i].when = 0;
+        bt_event(s, s->later[i].data[0], s->later[i].data + 1,
+                 s->later[i].len);
+        bt_set_timer(s);
+    }
+}
+
+static void bt_connected(Sync3BtState *s)
+{
+    qemu_log_mask(LOG_UNIMP, "bluetooth: connected\n");
+    s->connected = true;
+    s->encrypted = false;
+    s->policy = lduw_le_p(s->setting[SET_LINK_POLICY]);
+    s->supervision = 0x7d00;
+    s->acl_len = 0;
+    sync3_phone_connected(&s->phone);
 }
 
 static void bt_time(void *opaque)
@@ -260,6 +311,9 @@ static void bt_time(void *opaque)
     for (int i = 0; i < MAX_LATER; i++) {
         if (s->later[i].when && s->later[i].when <= now) {
             s->later[i].when = 0;
+            if (s->later[i].op == OP_CONNECT && s->later[i].data[1] == OK) {
+                bt_connected(s);
+            }
             bt_event(s, s->later[i].data[0], s->later[i].data + 1,
                      s->later[i].len);
         }
@@ -538,13 +592,6 @@ static void bt_connect(Sync3BtState *s, const uint8_t *data)
     memcpy(body + 3, data, 6);
     body[9] = 1;                        /* ACL */
     if (peer) {
-        qemu_log_mask(LOG_UNIMP, "bluetooth: connected\n");
-        s->connected = true;
-        s->encrypted = false;
-        s->policy = lduw_le_p(s->setting[SET_LINK_POLICY]);
-        s->supervision = 0x7d00;
-        s->acl_len = 0;
-        sync3_phone_connected(&s->phone);
         body[0] = OK;
         stw_le_p(body + 1, HANDLE);
     }
@@ -633,7 +680,7 @@ static bool bt_link(Sync3BtState *s, uint16_t op, const uint8_t *data)
     switch (op) {
     case OP_DISCONNECT:
         qemu_log_mask(LOG_UNIMP, "bluetooth: the car disconnects\n");
-        bt_forget(s, 0);
+        bt_forget_link(s);
         s->connected = s->encrypted = false;
         body[0] = ERR_DISCONNECTED;
         bt_link_event(s, 50, op, EV_DISCONNECTED, OK, body, 1);
@@ -803,7 +850,8 @@ static void bt_command(Sync3BtState *s, uint16_t op, const uint8_t *data,
         bt_name(s, data);
         return;
     case OP_CONNECT:
-        if (s->connected && !memcmp(data, peer_address, 6)) {
+        if ((s->connected && !memcmp(data, peer_address, 6)) ||
+            bt_under_way(s, OP_CONNECT, data) >= 0) {
             bt_status(s, op, ERR_EXISTS);
             return;
         }
@@ -814,11 +862,12 @@ static void bt_command(Sync3BtState *s, uint16_t op, const uint8_t *data,
         bt_status(s, op, ERR_ROLE_SWITCH);
         return;
     case OP_NAME_CANCEL:
+        bt_cancel(s, op, OP_NAME, data, ERR_PARAMETER);
+        return;
     case OP_CONNECT_CANCEL:
-        /* the peer's address comes back */
-        bt_complete(s, op, bt_forget(s, op == OP_NAME_CANCEL ? OP_NAME :
-                                     OP_CONNECT) ? OK : ERR_NO_CONNECTION,
-                    data, 6);
+        bt_cancel(s, op, OP_CONNECT, data,
+                  s->connected && !memcmp(data, peer_address, 6) ?
+                  ERR_EXISTS : ERR_NO_CONNECTION);
         return;
     }
     if (op >> 10 == 0x3f) {
