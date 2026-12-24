@@ -131,7 +131,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |

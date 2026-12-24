@@ -1,0 +1,31 @@
+icount: CPUs take short turns
+
+Only with -icount and more than one CPU.
+
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -89,6 +89,14 @@
+     }
+ }
+ 
++/*
++ * The longest turn of one CPU while the others stand still. Without a limit it
++ * lasts until the next timer. QNX's idle loop calls itself again, each time
++ * 128 bytes deeper, until the other CPU has taken a thread that became ready:
++ * nanoseconds on hardware, but here a turn of 0.5 ms overflowed its stack.
++ */
++#define ICOUNT_MAX_TURN 10000
++
+ /* Distribute the budget evenly across all CPUs */
+ int64_t icount_percpu_budget(int cpu_count)
+ {
+@@ -98,6 +106,9 @@
+     if (timeslice == 0) {
+         timeslice = limit;
+     }
++    if (cpu_count > 1) {
++        timeslice = MIN(timeslice, ICOUNT_MAX_TURN);
++    }
+ 
+     return timeslice;
+ }

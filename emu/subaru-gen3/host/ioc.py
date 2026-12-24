@@ -34,8 +34,10 @@ Channel 6, frames of the car's CAN bus, read from canservice_bc7: number of the
 frame (2 bytes, high byte first) and its data. The first message must be 3fff and
 the car's variant (1 HR3, 2 BC7); it selects the table of signals. For BC7 the
 instrument cluster's frame 282 holds the market (MARKETS) in byte 6, bits 7-4,
-from which the firmware takes the radio's region. MARKET is its number, without
-it the United States. The other signals of that frame are 0 here: no frame of a
+from which the firmware takes the radio's region, and in bits 3-1 the series of
+the car; until both are valid the audio services do not start. MARKET is the
+number of the market, without it the United States. The series is the one that
+fits the vehicle type BC7. The other signals of that frame are 0 here: no frame of a
 car was recorded. The variant is sent after the unit's first message on that
 channel, the frame after each later one (its clock, every second); how often a
 car repeats it is not known.
@@ -57,6 +59,7 @@ import time
 BOOT_LOADER, APPLICATION = 1, 2
 IDENTITY, KWP, CAN = 2, 4, 6    # channels
 VARIANT_BC7 = bytes([0x3f, 0xff, 2])
+SERIES_B = 4            # Legacy, Outback
 MARKETS = {     # from vehicleConfiguration.lua
     0: "not valid", 1: "Japan", 2: "United States", 3: "Canada", 4: "Europe",
     5: "Latin America", 6: "Middle East", 7: "England", 8: "Thailand, Singapore",
@@ -128,7 +131,8 @@ class Ioc:
             self.note("market: %s" % MARKETS[self.market])
             self.send(CAN, VARIANT_BC7)
         elif channel == CAN:
-            self.send(CAN, bytes([0x02, 0x82, 0, 0, 0, 0, 0, 0, self.market << 4, 0]))
+            car = self.market << 4 | SERIES_B << 1
+            self.send(CAN, bytes([0x02, 0x82, 0, 0, 0, 0, 0, 0, car, 0]))
 
     def identity(self, number):
         if number not in FIELDS:

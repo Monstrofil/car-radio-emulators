@@ -54,6 +54,10 @@ Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
 Install without `--host-time`: the updater's drivers have limits of 1 ms.
 
+Then QEMU runs the two processors in turn, in turns of 20 us
+(`../vp4r/patches/0008`): with longer ones the idle loop of QNX overflowed its
+stack and the kernel crashed during the update, in two of three runs.
+
 The picture and the touch panel are those of any QEMU display (`-display` after
 `--`, or screendump and input-send-event on the QMP socket). Drawing is done by
 the renderer of `../vp4r/docs/gpu-renderer.md`, on the CPU.
@@ -96,7 +100,8 @@ tried).
 | PVR driver is DDK build 1.9@2291151, as in VP4R, plus active power management | F, M |
 | Cluster's frame 282, byte 6 bits 7-4: market (BC7 cars); 390, byte 2 bits 6-3 (HR3) | F; first one M |
 | How often the frame comes, and zero for its other signals | G |
-| Vehicle BC7; the values of the car state and when it is sent | G |
+| Same byte, bits 3-1: series of the car; audio waits for it | F |
+| Vehicle BC7, series B; the values of the car state and when it is sent | G |
 | Tuners on McSPI1: main CS0, phase diversity CS1, background CS3, with reset pins | F; main and background M |
 | Tuner commands and lengths of the replies | F, M |
 | Part number, power-up state; a tuner without reception answers zeros | G |
@@ -105,4 +110,4 @@ tried).
 
 Not modelled: the camera's video decoder (I2C 0x45), Wi-Fi and Bluetooth, the
 satellite radio, the processors of the DSP and IPU. The unit logs their absence and
-goes on. The second tuner (phase diversity) is never started; why is not known.
+goes on. The phase diversity tuner stays off: `tuner.json` says so.
