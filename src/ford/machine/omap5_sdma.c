@@ -53,6 +53,7 @@ typedef struct SdmaChannel {
     uint32_t regs[C_SIZE / 4];
     uint32_t src, dst;              /* current addresses */
     uint32_t element, frame;        /* transferred so far */
+    bool ended;                     /* CCFN still tells the end of a block */
 } SdmaChannel;
 
 struct Omap5SdmaState {
@@ -137,6 +138,9 @@ static bool sdma_element(Omap5SdmaState *s, int n)
     }
     address_space_write(&address_space_memory, c->dst, MEMTXATTRS_UNSPECIFIED,
                         &value, size);
+    if (!(CH(c, C_CSR) & CSR_FRAME)) {
+        c->ended = false;
+    }
     c->element++;
     frame_end = c->element >= CH(c, C_CEN);
     c->src = sdma_step(c->src, (ccr >> 12) & 3, size, frame_end,
@@ -144,12 +148,13 @@ static bool sdma_element(Omap5SdmaState *s, int n)
     c->dst = sdma_step(c->dst, (ccr >> 14) & 3, size, frame_end,
                        CH(c, C_CDEI), CH(c, C_CDFI));
     if (frame_end) {
+        c->element = 0;
         c->frame++;
         if (c->frame >= CH(c, C_CFN)) {
+            c->ended = true;
             sdma_event(s, n, CSR_FRAME | CSR_LAST | CSR_BLOCK);
             return false;
         }
-        c->element = 0;
         sdma_event(s, n, CSR_FRAME);
     }
     return true;
@@ -244,10 +249,18 @@ static uint64_t sdma_read(void *opaque, hwaddr offset, unsigned size)
             return c->src;
         case C_CDAC:
             return c->dst;
+        /*
+         * What is left, not what is done: deva-ctrl-mcbsp-omap4 takes both
+         * from CEN and CFN. At the end of a block it expects CCFN to be 0,
+         * although the channel is linked to itself; so the counters are loaded
+         * again with the next request, here 0.17 ms later. The emulated CPU
+         * may need longer to get there, so the 0 stays until the guest has
+         * cleared the event.
+         */
         case C_CCEN:
-            return c->element;
+            return CH(c, C_CEN) - (c->ended ? 0 : c->element);
         case C_CCFN:
-            return c->frame;
+            return c->ended ? 0 : CH(c, C_CFN) - c->frame;
         default:
             return c->regs[offset / 4];
         }
@@ -291,6 +304,7 @@ static void sdma_write(void *opaque, hwaddr offset, uint64_t value,
         case C_CCR:
             if (value & ~CH(c, C_CCR) & CCR_ENABLE) {
                 sdma_start(c);
+                c->ended = false;
                 sdma_schedule(s);
             }
             CH(c, C_CCR) = value & ~(CCR_RD_ACTIVE | CCR_WR_ACTIVE);
@@ -349,6 +363,7 @@ static const VMStateDescription sdma_channel_vmstate = {
         VMSTATE_UINT32(dst, SdmaChannel),
         VMSTATE_UINT32(element, SdmaChannel),
         VMSTATE_UINT32(frame, SdmaChannel),
+        VMSTATE_BOOL(ended, SdmaChannel),
         VMSTATE_END_OF_LIST()
     }
 };
