@@ -541,6 +541,7 @@ static void sdma_class_init(ObjectClass *oc, void *data)
 #define MMC_BRR  (1 << 5)
 #define MMC_ERRI (1 << 15)
 #define MMC_CTO  (1 << 16)
+#define MMC_DTO  (1 << 20)
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Hsmmc, OMAP3_HSMMC)
 struct Omap3Hsmmc {
@@ -548,18 +549,18 @@ struct Omap3Hsmmc {
     MemoryRegion mmio;
     SDBus bus;
     qemu_irq irq, dma_tx, dma_rx;
-    QEMUTimer *cmd_timer;
+    QEMUTimer *cmd_timer, *data_timer;
     uint32_t sysconfig, csre, con, pwcnt, blk, arg, cmd, rsp[4], hctl, sysctl;
     uint32_t stat, ie, ise, ac12, capa;
     uint8_t buf[2048];
     uint32_t pos, len, blocks;
-    bool reading, writing;
+    bool reading, writing, waiting;     /* waiting: for the next block to read */
 };
 
 static void mmc_update(Omap3Hsmmc *s)
 {
     /* A request can run the whole transfer before it returns, so the interrupt comes last. */
-    qemu_set_irq(s->dma_rx, s->reading && (s->cmd & 1));
+    qemu_set_irq(s->dma_rx, s->reading && !s->waiting && (s->cmd & 1));
     qemu_set_irq(s->dma_tx, s->writing && (s->cmd & 1));
     qemu_set_irq(s->irq, !!(s->stat & s->ise));
 }
@@ -581,9 +582,27 @@ static void mmc_auto_stop(Omap3Hsmmc *s)
 
 static void mmc_fill(Omap3Hsmmc *s)
 {
+    if (!sdbus_data_ready(&s->bus)) {           /* the card sends nothing: 2^(13 + DTO) clocks of the bus, then an error */
+        int div = MAX(extract32(s->sysctl, 6, 10), 1);
+        s->waiting = true;
+        timer_mod(s->data_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  muldiv64((uint64_t)div << (13 + extract32(s->sysctl, 16, 4)), NANOSECONDS_PER_SECOND, 96000000));
+        return;
+    }
+    s->waiting = false;
     sdbus_read_data(&s->bus, s->buf, s->len);
     s->pos = 0;
     mmc_set(s, MMC_BRR);
+}
+
+static void mmc_data_timeout(void *opaque)
+{
+    Omap3Hsmmc *s = opaque;
+    if (s->reading && s->waiting) {
+        s->reading = s->waiting = false;
+        mmc_set(s, MMC_DTO);
+        mmc_update(s);
+    }
 }
 
 static void mmc_block_done(Omap3Hsmmc *s)
@@ -616,7 +635,8 @@ static void mmc_command(Omap3Hsmmc *s)
         return;
     }
     if (rq.cmd == 1 && (rq.arg & 0x80)) {
-        rq.arg |= 0x00ff8000;                   /* QEMU's card knows no 1.8 V supply bit */
+        /* Not hardware: QEMU's card knows no 1.8 V supply, so it is asked for 3 V, and the bit is put into its answer */
+        rq.arg |= 0x00ff8000;
     }
     n = sdbus_do_command(&s->bus, &rq, r, sizeof(r));
     if (rq.cmd == 1 && n) {
@@ -688,7 +708,7 @@ static uint64_t mmc_read(void *opaque, hwaddr a, unsigned size)
     case 0x10c: return s->cmd;
     case 0x110 ... 0x11c: return s->rsp[(a - 0x110) / 4];
     case 0x120:
-        if (s->reading) {
+        if (s->reading && !s->waiting) {
             memcpy(&v, s->buf + s->pos, MIN(4, s->len - s->pos));
             s->pos += 4;
             if (s->pos >= s->len) {
@@ -698,7 +718,7 @@ static uint64_t mmc_read(void *opaque, hwaddr a, unsigned size)
         }
         return le32_to_cpu(v);
     case 0x124:
-        return (s->reading ? 0x200 | (1 << 11) | 4 : 0) |
+        return (s->reading ? 0x200 | (s->waiting ? 0 : 1 << 11) | 4 : 0) |
                (s->writing ? 0x100 | (1 << 10) | 4 : 0) |
                (timer_pending(s->cmd_timer) ? 1 : 0) | 0x01f70000;
     case 0x128: return s->hctl;
@@ -720,7 +740,8 @@ static void mmc_reset(DeviceState *dev)
     s->hctl = s->sysctl = s->stat = s->ie = s->ise = s->ac12 = 0;
     s->capa = 0x06e10080;
     timer_del(s->cmd_timer);
-    s->reading = s->writing = false;
+    timer_del(s->data_timer);
+    s->reading = s->writing = s->waiting = false;
     mmc_update(s);
 }
 
@@ -755,8 +776,9 @@ static void mmc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     case 0x128: s->hctl = v; break;
     case 0x12c:
         if (v & (7 << 24)) {
-            s->reading = s->writing = false;
+            s->reading = s->writing = s->waiting = false;
             timer_del(s->cmd_timer);
+            timer_del(s->data_timer);
             if (v & (1 << 24)) {
                 s->stat = 0;
             }
@@ -782,6 +804,7 @@ static void mmc_init(Object *obj)
 {
     Omap3Hsmmc *s = OMAP3_HSMMC(obj);
     s->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmc_timer, s);
+    s->data_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mmc_data_timeout, s);
     memory_region_init_io(&s->mmio, obj, &mmc_ops, s, TYPE_OMAP3_HSMMC, 0x1000);
     s->mmio.disable_reentrancy_guard = true;    /* SDMA reads the data register back */
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
@@ -959,8 +982,12 @@ static void i2c_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         s->sysc = v & ~2;
         break;
     case 0x24:
-        if (!(v & 0x8000)) {
-            i2c_reset(DEVICE(s));
+        if (!(v & 0x8000)) {                    /* off: FIFO and status are cleared, the settings stay */
+            if (s->active) {
+                i2c_end_transfer(s->bus);
+            }
+            s->active = false;
+            s->left = s->stat = 0;
             s->con = v;
             break;
         }

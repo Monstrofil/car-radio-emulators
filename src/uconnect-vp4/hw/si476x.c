@@ -271,7 +271,6 @@ static const Station *heard(Si476x *s, double offset, double *level)
 {
     const Station *best = NULL;
 
-    air_load(s);
     *level = s->noise;
     for (unsigned i = 0; i < s->stations->len; i++) {
         const Station *t = g_ptr_array_index(s->stations, i);
@@ -508,6 +507,7 @@ static void tune(Si476x *s)
 
 static void settle(Si476x *s)
 {
+    air_load(s);        /* only here, at the start of an access: it frees the stations that others point to */
     if (s->tuning && now_ns() >= s->tune_end) {
         s->tuning = false;
         s->tuned = s->stc = true;

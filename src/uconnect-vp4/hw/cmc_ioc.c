@@ -311,6 +311,7 @@ static void ioc_realize(SSIPeripheral *p, Error **errp)
 {
     CmcIoc *s = CMC_IOC(p);
 
+    memcpy(s->power, power_on, sizeof(s->power));
     s->ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_ack, s);
     s->req_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_req, s);
     qdev_init_gpio_out_named(DEVICE(s), &s->req, "req", 1);
@@ -329,8 +330,7 @@ static void ioc_reset(DeviceState *dev)
     s->clients = 0;
     s->last_len = 0;
     s->down = s->sent_down = false;
-    memcpy(s->power, power_on, sizeof(s->power));
-    timer_del(s->ack_timer);
+    timer_del(s->ack_timer);                /* the ignition stays as the car has it */
     timer_del(s->req_timer);
 }
 

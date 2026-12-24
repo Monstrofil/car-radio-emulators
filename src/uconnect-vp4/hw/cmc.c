@@ -29,6 +29,7 @@
 #include "hw/sd/sd.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/hcd-ehci.h"
+#include "hw/usb/hcd-ohci.h"
 #include "chardev/char.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -218,6 +219,7 @@ static void cmc_init(MachineState *m)
     /* Anything not modelled below: registers that keep what is written. */
     stub("l4-core", 0x48000000, 0x300000, ~0u, false);
     stub("l4-wkup", 0x48300000, 0x100000, ~0u, false);
+    add(TYPE_OMAP3_SYNC, 0x48320000, -1);
     stub("l4-per", 0x49000000, 0x100000, ~0u, false);
     stub("iva2", 0x5c000000, 0x2000000, ~0u, false);
     stub("l3", 0x68000000, 0x1000000, ~0u, true);
@@ -390,9 +392,21 @@ static void cmc_init(MachineState *m)
     usb_as = g_new(AddressSpace, 1);
     address_space_init(usb_as, usb_bus, "omap3-ehci");
     SYS_BUS_EHCI(d)->ehci.as = usb_as;
+    /* three ports, which one OHCI has until the driver takes them: HCSPARAMS 0x1313, TRM table 22-214 */
+    SYS_BUS_EHCI(d)->ehci.portnr = SYS_BUS_EHCI(d)->ehci.caps[4] = 3;
+    SYS_BUS_EHCI(d)->ehci.companion_enable = true;
+    DEVICE(d)->id = g_strdup("ehci");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    SYS_BUS_EHCI(d)->ehci.caps[4] |= 1 << 4;
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48064800);
     sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(77));
+    d = qdev_new(TYPE_SYSBUS_OHCI);
+    qdev_prop_set_string(d, "masterbus", "ehci.0");
+    qdev_prop_set_uint32(d, "num-ports", 3);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    SYSBUS_OHCI(d)->ohci.as = usb_as;
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48064400);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(76));
     d = add(TYPE_OMAP3_USB, 0x480ab000, -1);
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 1, 0x48064000);
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 2, 0x48062000);

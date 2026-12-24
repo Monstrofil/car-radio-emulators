@@ -18,6 +18,7 @@
 
 #define TYPE_OMAP3_INTC   "omap3-intc"
 #define TYPE_OMAP3_TIMER  "omap3-gptimer"
+#define TYPE_OMAP3_SYNC   "omap3-32ksync"
 #define TYPE_OMAP3_UART   "omap3-uart"
 #define TYPE_OMAP3_PRCM   "omap3-prcm"
 #define TYPE_OMAP3_GPIO   "omap3-gpio"

@@ -27,7 +27,7 @@ struct Omap3Intc {
     uint32_t level[3], soft[3], mir[3];
     uint32_t ilr[OMAP3_NUM_IRQ];
     uint32_t threshold, sysconfig, idle;
-    int cur;                    /* number latched by a SIR read, -1 if none */
+    int cur[2];                 /* IRQ, FIQ: number latched by a SIR read, -1 if none */
 };
 
 static int intc_best(Omap3Intc *s, bool fiq)
@@ -50,9 +50,11 @@ static int intc_best(Omap3Intc *s, bool fiq)
 
 static void intc_update(Omap3Intc *s)
 {
-    /* After SIR is read the output stays as it is until NEWIRQAGR. */
-    if (s->cur < 0) {
+    /* After SIR is read the output stays as it is until NEWIRQAGR or NEWFIQAGR. */
+    if (s->cur[0] < 0) {
         qemu_set_irq(s->irq, intc_best(s, false) >= 0);
+    }
+    if (s->cur[1] < 0) {
         qemu_set_irq(s->fiq, intc_best(s, true) >= 0);
     }
 }
@@ -71,7 +73,7 @@ static void intc_set(void *opaque, int n, int level)
 static uint64_t intc_read(void *opaque, hwaddr a, unsigned size)
 {
     Omap3Intc *s = opaque;
-    int n;
+    int n, *cur;
 
     if (a >= 0x80 && a < 0xe0) {
         int b = (a - 0x80) / 0x20;
@@ -98,14 +100,18 @@ static uint64_t intc_read(void *opaque, hwaddr a, unsigned size)
     case 0x14: return 1;
     case 0x40:
     case 0x44:
-        n = s->cur >= 0 ? s->cur : intc_best(s, a == 0x44);
+        cur = &s->cur[a == 0x44];
+        n = *cur >= 0 ? *cur : intc_best(s, a == 0x44);
         if (n < 0) {
             return 0xffffff80;          /* spurious */
         }
-        s->cur = n;
+        *cur = n;
         return n;
     case 0x50: return s->idle;
-    case 0x60: return s->cur >= 0 ? (s->ilr[s->cur] >> 2) & 0x3f : 0xffffffc0;
+    case 0x60:
+    case 0x64:
+        n = s->cur[a == 0x64];
+        return n >= 0 ? (s->ilr[n] >> 2) & 0x3f : 0xffffffc0;
     case 0x68: return s->threshold;
     }
     return 0;
@@ -118,7 +124,7 @@ static void intc_reset(DeviceState *dev)
     memset(s->soft, 0, sizeof(s->soft));
     memset(s->ilr, 0, sizeof(s->ilr));
     s->threshold = 0xff;
-    s->cur = -1;
+    s->cur[0] = s->cur[1] = -1;
 }
 
 static void intc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
@@ -145,8 +151,10 @@ static void intc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
             s->sysconfig = v & 1;
             break;
         case 0x48:
-            if (v & 3) {
-                s->cur = -1;
+            for (int i = 0; i < 2; i++) {
+                if (v & (1 << i)) {
+                    s->cur[i] = -1;
+                }
             }
             break;
         case 0x50: s->idle = v; break;
@@ -187,6 +195,7 @@ struct Omap3Prcm {
     SysBusDevice parent_obj;
     MemoryRegion cm_mr, prm_mr;
     uint32_t cm[0x2000 / 4], prm[0x2000 / 4];
+    uint32_t cause;             /* of the next reset, for PRM_RSTST */
 };
 
 uint32_t omap3_prcm_timer_clk(DeviceState *dev, int t)
@@ -246,6 +255,7 @@ static void prm_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     Omap3Prcm *s = opaque;
     if (a == 0x1250 && (v & 6)) {               /* PRM_RSTCTRL */
         qemu_log_mask(LOG_UNIMP, "omap3-prcm: software reset\n");
+        s->cause = v & 4 ? 1 : 2;               /* that of DPLL3 is a cold one */
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         return;
     }
@@ -286,7 +296,8 @@ static void prcm_reset(DeviceState *dev)
     s->cm[0xd00 / 4] = 0x00370037;
     s->prm[0xd40 / 4] = 3;              /* PRM_CLKSEL: 26 MHz */
     s->prm[0x1270 / 4] = 0x80;          /* PRM_CLKSRC_CTRL: divide by 2 */
-    s->prm[0x1258 / 4] = 1;             /* cold reset */
+    s->prm[0x1258 / 4] = s->cause ?: 1; /* PRM_RSTST: global software reset, or cold */
+    s->cause = 0;
 }
 
 static void prcm_init(Object *obj)
@@ -301,6 +312,63 @@ static void prcm_init(Object *obj)
 static void prcm_class_init(ObjectClass *oc, void *data)
 {
     device_class_set_legacy_reset(DEVICE_CLASS(oc), prcm_reset);
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
+}
+
+/* ------------------------------------------- 32 kHz synchronisation counter */
+
+OBJECT_DECLARE_SIMPLE_TYPE(Omap3Sync, OMAP3_SYNC)
+struct Omap3Sync {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    int64_t start;
+    uint32_t sysconfig;
+};
+
+static uint64_t sync_read(void *opaque, hwaddr a, unsigned size)
+{
+    Omap3Sync *s = opaque;
+    switch (a) {
+    case 0x00: return 0x10;
+    case 0x04: return s->sysconfig;
+    case 0x10:
+        return 3 + muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->start, OMAP3_32K_CLK, NANOSECONDS_PER_SECOND);
+    }
+    return 0;
+}
+
+static void sync_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    Omap3Sync *s = opaque;
+    if (a == 0x04) {
+        s->sysconfig = v & 0x18;
+    }
+}
+
+static Omap3RegKind sync_kind(hwaddr a)
+{
+    return OMAP3_REG_WORD;
+}
+
+OMAP3_REG_OPS(sync);
+
+static void sync_reset(DeviceState *dev)
+{
+    Omap3Sync *s = OMAP3_SYNC(dev);
+    s->start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->sysconfig = 0;
+}
+
+static void sync_init(Object *obj)
+{
+    Omap3Sync *s = OMAP3_SYNC(obj);
+    memory_region_init_io(&s->mmio, obj, &sync_ops, s, TYPE_OMAP3_SYNC, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+}
+
+static void sync_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), sync_reset);
     DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
@@ -1082,6 +1150,8 @@ static void stub_class_init(ObjectClass *oc, void *data)
 }
 
 static const TypeInfo omap3_core_types[] = {
+    { .name = TYPE_OMAP3_SYNC, .parent = TYPE_SYS_BUS_DEVICE, .instance_size = sizeof(Omap3Sync),
+      .instance_init = sync_init, .class_init = sync_class_init },
     { .name = TYPE_OMAP3_INTC, .parent = TYPE_SYS_BUS_DEVICE,
       .instance_size = sizeof(Omap3Intc), .instance_init = intc_init,
       .class_init = intc_class_init },

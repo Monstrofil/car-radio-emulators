@@ -19,6 +19,8 @@ config HARMAN_CMC
     select SSI
     select USB_EHCI_SYSBUS
 EOF
+sed -n '/^config HARMAN_CMC/,$p' "$1/hw/arm/Kconfig" | grep -q USB_OHCI_SYSBUS ||
+    sed -i '/^config HARMAN_CMC/,$ s/^    select USB_EHCI_SYSBUS$/&\n    select USB_OHCI_SYSBUS/' "$1/hw/arm/Kconfig"
 grep -q "subdir('cmc')" "$1/hw/arm/meson.build" || echo "subdir('cmc')" >> "$1/hw/arm/meson.build"
 # faster card reads: host requests of 64 KiB, no drive check for every byte
 grep -q SD_READ_AHEAD "$1/hw/sd/sd.c" || patch -d "$1" -p1 < "$here/sd-read-ahead.patch"
