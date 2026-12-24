@@ -36,7 +36,10 @@ the car's variant (1 HR3, 2 BC7); it selects the table of signals. For BC7 the
 instrument cluster's frame 282 holds the market (MARKETS) in byte 6, bits 7-4,
 from which the firmware takes the radio's region, and in bits 3-1 the series of
 the car; until both are valid the audio services do not start. MARKET is the
-number of the market, without it the United States. The series is the one that
+number of the market this program sends; 2, the United States, if it is left out.
+Market 0 names no market: the unit then takes the region stored on its own disk,
+and without one its radio does not start (both seen here). A valid market from the
+cluster wins over the stored region, which stays as it is. The series is the one that
 fits the vehicle type BC7. The other signals of that frame are 0 here: no frame of a
 car was recorded. The variant is sent after the unit's first message on that
 channel, the frame after each later one (its clock, every second); how often a
@@ -52,7 +55,9 @@ up, one step for a message whatever its count; for the volume it is a guess.
 
 Guesses: the block size (the longest message the link carries), the boot loader
 version of a unit from the factory (the one in this package), and that the IOC
-runs a downloaded application at once.
+runs a downloaded application at once. The Bluetooth address is invented (one of
+those that no maker owns); by its code the unit starts neither Bluetooth nor the
+services for telephones without a valid one.
 
 STATE is a JSON file: mode and versions, kept between runs. Received files are
 stored next to it.
@@ -102,7 +107,7 @@ FIELDS = {
 }
 BLOCK = 254             # longest message without the channel byte
 FACTORY = {"mode": APPLICATION, "bolo": "00113415",
-           "fields": {"8": "BC7"}}
+           "fields": {"8": "BC7", "29": "\2\0\0\0\0\1"}}
 
 
 class Ioc:
@@ -172,8 +177,8 @@ class Ioc:
         if number not in FIELDS:
             return
         name, length = FIELDS[number]
-        value = self.state["fields"].get(str(number))
-        value = value.encode() if value else b"\xff" * length
+        value = self.state["fields"].get(str(number), FACTORY["fields"].get(str(number)))
+        value = value.encode("latin1") if value else b"\xff" * length
         self.note("%s: %s" % (name, value))
         self.send(IDENTITY, bytes([0x10, number, len(value)]) + value)
 
