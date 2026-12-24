@@ -6,6 +6,11 @@ OMAP5432 ES2.0 and the chips around it. It runs the stock firmware (3.4 build
 file is changed and no code is hooked. The only stand-in for code is the SoC's
 boot ROM, which is not part of an update package.
 
+**On a busy host, or for a first start, use the counted clock: `ICOUNT=0
+./run.sh`.** It is slower than real time, but the starts tried with it reached
+the home screen. It is not the default. In real time a start on a busy host can
+end with a black screen for good (see "Black screen in real time").
+
 No firmware is in this repository. You need an update package of your own with
 `MLO`, `QNX-IFS` and `apps.img`.
 
@@ -22,8 +27,9 @@ packages of the distribution, needs no root and installs nothing; `WORK` is wher
 all of it goes, for `run.sh` too. A change of `patches/` starts again from the
 release.
 
-The left mouse button is the finger. The home screen takes about 75 s to appear
-on the build host, then the firmware asks its first-start question. `run.sh`
+The left mouse button is the finger. In real time the home screen takes about
+75 s to appear on the build host when that is not busy, then the firmware asks
+its first-start question. `run.sh`
 and `build_qemu.sh` list their variables at the top; the ones used most:
 
 | Variable | Meaning |
@@ -33,7 +39,7 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `DISPLAY_MODE` | `sdl` or `none` |
 | `VEHICLE` | the car, default `vehicles/us.conf` |
 | `AUDIO` | path prefix of WAV files with what the sound links send, in a directory of their own |
-| `ICOUNT=0` | counted clock: slower than real time, but no gaps in the sound (see below) |
+| `ICOUNT=0` | counted clock: slower than real time, but the guest's own time limits hold and the sound has no gaps (see below) |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
 | `GDB=1` | wait for a debugger on the socket `logs/gdb.sock` |
@@ -159,6 +165,34 @@ fades at begin and end, and gaps when the emulated CPU falls behind, it is the
 file's content bit for bit. The other two links are modelled but were never used
 by the firmware here. The radio's own sound is not among them: it stays in the
 ACM (`docs/acm.md`).
+
+### Black screen in real time
+
+Open. With the build host at a load of 17 to 55 (20 processors, fast and slow
+ones), no real-time start from an untouched image reached the home screen; the
+longest was watched for 15 minutes. The guest is not slow then but idle: it waits
+for something that does not come any more. Older versions of the machine do the
+same, so it is not a recent fault. A start with a `STATE` from earlier did reach
+the HMI at a load of 23 to 27. Three things are known:
+
+- `SS_SCM_IPC`, the firmware's program for the link to the vehicle
+  microcontroller, had ended in the two failed starts whose memory was examined,
+  and ended early in three more that were traced. In the traces no other program
+  sent it a signal, and none of its own accesses failed; the kernel seems to end
+  it, **why is not known**. Without it `SS_PowerManager` gives up after about 7.5 s ("Max retry
+  of wakeup requests has been exceeded for IPC Link setup"), does not try again,
+  and the HMI never gets the power state in which it shows its pages.
+- `disp_rsrmgr` asks the display's serializer 100 times, 50 ms apart, for the
+  pixel clock. If the display controller is switched on later than that, it gives
+  up for good, and the display module stays off. This alone is not the cause: one
+  start passed it and still stayed black.
+- The model of the microcontroller has two weak points when the guest is late. It
+  does not repeat a message that the firmware has not acknowledged, so after one
+  that the firmware dropped, all later ones of that channel are refused
+  ("Sequence # incorrect"). And it answers each repeated request for the link with
+  a new identifier, so that the set-up took about 100 messages once.
+
+No time limit of the firmware has been lengthened to hide this.
 
 ### Gaps in the sound and taps without effect
 
