@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--sd", metavar="IMAGE", help="SD card image of the media folder")
     parser.add_argument("--uart-boot", metavar="MLO",
                         help="boot loader (media folder) sent over the UART if the eMMC is blank")
+    parser.add_argument("--uart-first", action="store_true",
+                        help="... also if the eMMC has a boot loader")
     parser.add_argument("--usb", metavar="IMAGE", help="USB stick image of the media folder")
     parser.add_argument("--monitor", action="store_true", help="QMP and HMP sockets")
     parser.add_argument("--host-time", action="store_true",
@@ -83,6 +85,8 @@ def main():
         command += ["-icount", "shift=1"]
     if args.uart_boot:
         command[2] += ",uart-boot=/media/" + args.uart_boot
+        if args.uart_first:
+            command[2] += ",uart-first=on"
     if args.sd:
         command += ["-drive", "if=sd,index=1,format=raw,snapshot=on,file=/media/" + args.sd]
     if args.usb:

@@ -10,6 +10,8 @@
  * -drive if=sd,index=1   SD card
  * uart-boot=FILE         a boot image that the ROM receives over UART3 while
  *                        the eMMC is blank: the way in of a service bench
+ * uart-first=on          ... although the eMMC has one, as with other SYSBOOT
+ *                        pins
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -78,6 +80,7 @@ struct SubaruGen3MachineState {
     DeviceState *emmc_card;
     char *emmc_nv;              /* file with the eMMC's non-volatile EXT_CSD */
     char *uart_boot;
+    bool uart_first;
 };
 
 /* Check a boot image and copy it to where its header says. */
@@ -207,7 +210,7 @@ static void rom_boot(SubaruGen3MachineState *s)
     uint32_t entry = 0, words[3] = { 0 };
     uint8_t device = 0;
 
-    if (s->emmc) {
+    if (s->emmc && !s->uart_first) {
         unsigned config = object_property_get_uint(OBJECT(s->emmc_card),
                                                    "boot-config", &error_abort);
         unsigned enabled = extract32(config, 3, 3);     /* 1, 2: boot area */
@@ -220,7 +223,7 @@ static void rom_boot(SubaruGen3MachineState *s)
             device = ROM_DEV_EMMC;
         }
     }
-    if (s->sd && !device && rom_load_raw(s->sd, 0, &entry)) {
+    if (s->sd && !s->uart_first && !device && rom_load_raw(s->sd, 0, &entry)) {
         device = ROM_DEV_SD;
     }
     if (!device && s->uart_boot) {
@@ -399,6 +402,16 @@ static void subaru_set_uart_boot(Object *obj, const char *value, Error **errp)
     SUBARU_GEN3_MACHINE(obj)->uart_boot = g_strdup(value);
 }
 
+static bool subaru_get_uart_first(Object *obj, Error **errp)
+{
+    return SUBARU_GEN3_MACHINE(obj)->uart_first;
+}
+
+static void subaru_set_uart_first(Object *obj, bool value, Error **errp)
+{
+    SUBARU_GEN3_MACHINE(obj)->uart_first = value;
+}
+
 static void subaru_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -417,6 +430,10 @@ static void subaru_class_init(ObjectClass *oc, void *data)
                                   subaru_set_uart_boot);
     object_class_property_set_description(oc, "uart-boot",
         "boot image that arrives over UART3 when no medium has one");
+    object_class_property_add_bool(oc, "uart-first", subaru_get_uart_first,
+                                   subaru_set_uart_first);
+    object_class_property_set_description(oc, "uart-first",
+        "look for the boot image on UART3 only");
 }
 
 static const TypeInfo subaru_machine_type = {
