@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Can a guest, or a program that stops, end or hang QEMU through the SPI links?
+
+links.py [PATH_OF_SUBARU_VM]
+
+Starts the machine without a processor (-accel qtest) and plays the guest's
+register accesses. Made-up data only, no firmware.
+"""
+import os
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
+SPI1, SPI2, EDMA, RAM = 0x48098000, 0x4809a000, 0x43300000, 0x80000000
+CONF, CTRL, TX, RX = 0x12c, 0x134, 0x138, 0x13c
+BYTES, TX_ONLY, DMAW, SELECT = 7 << 7, 2 << 12, 1 << 14, 1 << 20
+DMA_LINE = 34
+
+
+class Machine:
+    def __init__(self, program):
+        self.vm = os.path.join(HOME, "vm", "links")
+        for name in ("qtest", "ioc"):       # those of the case before
+            if os.path.exists(os.path.join(self.vm, name)):
+                os.remove(os.path.join(self.vm, name))
+        self.process = subprocess.Popen(
+            [program, "run", "--name", "links", "--host-time", "--", "-accel", "qtest",
+             "-qtest", "unix:/vm/qtest,server=on,wait=off"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        self.test = self.connect("qtest")
+        self.test.settimeout(10)
+        self.replies = self.test.makefile("r")
+
+    def connect(self, name):
+        path = os.path.join(self.vm, name)
+        for _ in range(100):
+            link = socket.socket(socket.AF_UNIX)
+            try:
+                link.connect(path)
+                return link
+            except OSError:
+                link.close()
+                time.sleep(0.1)
+        sys.exit("no VM at " + path)
+
+    def ask(self, *words):
+        self.test.sendall((" ".join(map(str, words)) + "\n").encode())
+        while True:
+            reply = self.replies.readline().split()
+            if not reply:
+                raise EOFError
+            if reply[0] == "OK":
+                return int(reply[1], 0) if len(reply) > 1 else None
+
+    def write(self, address, value):
+        self.ask("writel", hex(address), hex(value))
+
+    def read(self, address):
+        return self.ask("readl", hex(address))
+
+    def transfer(self, data):
+        """One chip select period on the link to the RH850."""
+        self.write(SPI2 + CTRL, 1)
+        self.write(SPI2 + CONF, BYTES | SELECT)
+        reply = []
+        for byte in data:
+            self.write(SPI2 + TX, byte)
+            reply.append(self.read(SPI2 + RX) & 0xff)
+        self.write(SPI2 + CONF, BYTES)
+        return bytes(reply)
+
+    def stop(self):
+        try:
+            self.test.close()
+            self.process.terminate()
+        finally:
+            self.process.wait()
+
+
+def whole_message(m):
+    program = m.connect("ioc")
+    program.sendall(bytes([3, 4, 0x61, 0xfe]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    head = m.transfer(bytes(2))
+    body = m.transfer(bytes(3))
+    assert (head, body) == (b"\xa1\x03", b"\x04\x61\xfe"), (head, body)
+
+
+def part_of_a_message(m):
+    program = m.connect("ioc")
+    program.sendall(bytes([5, 4, 1]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    assert m.transfer(bytes(2)) == b"\xa1\x00"
+    program.sendall(bytes([2, 3, 4]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    assert m.transfer(bytes(2)) == b"\xa1\x05"
+    assert m.transfer(bytes(5)) == bytes([4, 1, 2, 3, 4])
+
+
+def program_goes(m):
+    program = m.connect("ioc")
+    program.sendall(bytes([2, 4, 1]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    program.close()
+    time.sleep(0.3)
+    assert m.transfer(bytes(2)) == b"\xa1\x02"
+    assert m.transfer(bytes(2)) == bytes(2)
+
+
+def empty_message(m):
+    program = m.connect("ioc")
+    program.sendall(bytes([0, 2, 4, 1]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    assert m.transfer(bytes(2)) == b"\xa1\x02"
+
+
+def endless_dma(m):
+    conf = BYTES | TX_ONLY | DMAW | SELECT
+    for number in DMA_LINE, 100:        # the second one links to itself
+        entry = EDMA + 0x4000 + 32 * number
+        for i, word in enumerate((0, RAM, 1 << 16 | 1, SPI1 + TX, 0,
+                                  0x4000 + 32 * 100, 0, 1)):
+            m.write(entry + 4 * i, word)
+    m.write(EDMA + 0x1034, 1 << (DMA_LINE - 32))
+    m.write(SPI1 + CONF, conf)
+    m.write(SPI1 + CTRL, 1)
+    m.ask("clock_step", 5000000)
+    m.write(SPI1 + CTRL, 0)
+
+
+def reset_lets_go(m):
+    program = m.connect("ioc")
+    m.write(SPI2 + CTRL, 1)
+    m.write(SPI2 + CONF, BYTES | SELECT)
+    m.write(SPI2 + TX, 0xa2)
+    m.write(SPI2 + TX, 1)
+    m.write(SPI2 + 0x110, 2)            # soft reset: also ends the transfer
+    m.transfer(b"\x04")
+    program.settimeout(2)
+    assert program.recv(2) == b"\x01\x04"
+
+
+def main():
+    program = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../subaru-vm")
+    failed = 0
+    for case in (whole_message, part_of_a_message, program_goes, empty_message,
+                 endless_dma, reset_lets_go):
+        m = Machine(program)
+        try:
+            case(m)
+            result = "ok"
+        except (EOFError, ConnectionError):
+            result = "FAILED: QEMU ended"
+        except socket.timeout:
+            result = "FAILED: no answer"
+        except AssertionError as error:
+            result = "FAILED: wrong data %s" % error
+        failed += result != "ok"
+        m.stop()
+        print("%-20s %s" % (case.__name__, result), flush=True)
+    sys.exit(failed != 0)
+
+
+if __name__ == "__main__":
+    main()
