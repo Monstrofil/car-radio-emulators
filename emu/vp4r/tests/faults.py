@@ -521,6 +521,55 @@ def test_uart_soft_reset():
         equal("SYSS", m.read(uart + 0x58), 1)
 
 
+def uart4(path):
+    """The four ports before it have nothing at the other end."""
+    return ("-chardev", "socket,id=line,path=" + path,
+            *("-serial", "null") * 3, "-serial", "chardev:line")
+
+
+def test_uart_slow_reader():
+    """A program that does not read must not stop the emulator: the port's FIFO
+    fills, the guest sees it, and nothing that it accepted is lost."""
+    uart, busy, full = 0x4806e000, 0x68, 0x44
+    with tempfile.TemporaryDirectory() as directory, \
+            socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(directory + "/line")
+        listener.listen(1)
+        with Machine("vp4r", *uart4(directory + "/line")) as m:
+            line = listener.accept()[0]
+            sent = bytearray()
+            while not m.read(uart + full) & 1:
+                chunk = bytes((len(sent) + i) * 7 & 0xff for i in range(32))
+                for i in range(0, 32):
+                    if m.read(uart + full) & 1:
+                        break
+                    m.write(uart, chunk[i])
+                    sent.append(chunk[i])
+                assert len(sent) < 4 << 20, "the port never gets full"
+            equal("bytes in a full FIFO", m.read(uart + busy), 64)
+            equal("transmitter empty", m.read(uart + 0x14) & 0x60, 0)
+            m.write(uart, 0x55)                     # one too many: not taken
+            assert "return" in m.qmp("query-status")
+            got = bytearray()
+            line.settimeout(5)
+            while len(got) < len(sent):
+                got += line.recv(65536)
+            equal("what the reader got", bytes(got) == bytes(sent), True)
+            wait_for("an empty FIFO", lambda: m.read(uart + busy) == 0)
+            equal("transmitter empty", m.read(uart + 0x14) & 0x60, 0x60)
+
+
+def test_rh850_nobody_reads():
+    """The program at the SPI link has stopped."""
+    spi = 0x48098000
+    with Machine("vp4r") as m:
+        m.write(spi + 0x12c, 3 << 14)
+        for _ in range(100):
+            m.commands(*("writel 0x%x 1" % (spi + 0x134),
+                         "writel 0x%x 0" % (spi + 0x134)) * 100)
+        assert "return" in m.qmp("query-status")
+
+
 def test_gpio_soft_reset():
     gpio = 0x48055000
     with Machine("subaru-gen3") as m:
