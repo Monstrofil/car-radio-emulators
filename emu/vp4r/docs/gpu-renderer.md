@@ -119,7 +119,8 @@ USSE code, 6 attribute; first operand index in bits 23:18, second in 17:12. Copy
 is index × stride, the stride in word n/2 of the second bank (C).
 
 **Iterator word** (C unless noted): bits 3:0 coordinate to sample with (f: none),
-9:8 2D, projected, cube (V), 15:12 varying (0-9 coordinates, a and b colours),
+9:8 2D, projected, cube (V), 15:12 varying (0-9 coordinates, a and b colours, d the
+pixel's position: C, its meaning V),
 23:22 components - 1, 29:28 what the shader gets: 1 C10, 2 F16, 0 F32 (V) or, for
 colours, U8.
 

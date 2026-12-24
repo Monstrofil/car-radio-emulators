@@ -99,7 +99,8 @@ typedef struct {
  * In the captures an iterator word has the format in bits 29:28 (0 F32, but U8
  * for the colours; 1 C10; 2 F16), the slot in 15:12 (15: none), and in 3:0 the
  * slot of the texture coordinate (15: none). Of these only C10, F16 and the U8
- * colour are captured; F32 is from Vita3K. The iterated value comes first, then
+ * colour are captured; F32 is from Vita3K. Slot 13 is the pixel's position
+ * (captured with two F32; the meaning is from Vita3K). The iterated value comes first, then
  * the texel. The PDS program's DOUTI word (0x7040c..) has their registers minus
  * one in bits 5:4 and 7:6; its DOUTT word (0x70410..) says in bits 5:4 whether
  * the texel is as in the texture (0) or F16x4 (2).
@@ -113,6 +114,8 @@ typedef struct {
     bool cube;              /* a cube: three coordinates, not divided */
     bool linear;            /* not corrected for perspective */
     bool flat;
+    bool position;          /* the pixel's place in the target, x and y of its
+                             * centre, instead of a varying; no slot */
     bool sampled;           /* the value is that of texture "unit" */
     uint8_t unit;           /* set 1, binding "unit" */
 } UsseInput;

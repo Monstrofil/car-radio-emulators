@@ -232,7 +232,8 @@ static bool same_config(const UsseConfig *a, const UsseConfig *b)
         if (v->slot != w->slot || v->reg != w->reg ||
             v->components != w->components || v->format != w->format ||
             v->projected != w->projected || v->linear != w->linear ||
-            v->flat != w->flat || v->sampled != w->sampled ||
+            v->flat != w->flat || v->position != w->position ||
+            v->sampled != w->sampled ||
             v->cube != w->cube || v->unit != w->unit) {
             return false;
         }

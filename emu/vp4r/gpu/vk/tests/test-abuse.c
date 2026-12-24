@@ -139,6 +139,8 @@ static void programs(void)
     CODE_AT(PROGRAM(SOLID), PACK);
     CODE_AT(PROGRAM(TEXTURED), MOVE_2);
     CODE_AT(PROGRAM(COPY), MOVE);
+    CODE_AT(PROGRAM(PLACE),
+            assemble("VPCK", "f6 t0 m15 h0 b1 k2 l2 w1 i1 j2 o3 e1"));
     CODE_AT(PROGRAM(8), assemble("NOP", "e1"));         /* the constants' */
 }
 
@@ -233,6 +235,17 @@ static void test_programs(void)
     EXPECT(&t, 63, 63, 0x44332211);
     CHECK(transfer(&u, &t, COPY, 0, 0, 64, 64), "transfer");
     EXPECT(&u, 63, 63, 0x44112233);
+    /* the pixel's own position; halves are rounded either way */
+    begin();
+    look(&stream, &LOOK(.program = PLACE));
+    QUAD(&stream, 0, 0, 64, 64, 0.5, WHITE);
+    CHECK(kick(&t, 2, &stream, true, true), "position");
+    for (int i = 0; i < 64; i += 9) {
+        uint32_t got = pixel(&t, i, 63 - i);
+
+        CHECK((got & 0xff) - i <= 1 && (got >> 8 & 0xff) - (63 - i) <= 1,
+              "pixel %d,%d has the position %08x", i, 63 - i, got);
+    }
     CHECK(!unexpected, "%u messages", unexpected);
 }
 

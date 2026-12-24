@@ -95,6 +95,7 @@ typedef struct {
     Id predicate, pc, turns;
     Id to_f16, from_f16;    /* functions, once needed */
     Id state, state_base;   /* test */
+    Id frag_coord;              /* FragCoord, if it is needed */
     Id colour, position, varying[USSE_MAX_VARYINGS];
     Id texture[USSE_MAX_TEXTURES], pixel, coordinate;
     Id t_pixel;
@@ -1570,6 +1571,14 @@ static Id built_in(Spv *s, uint32_t class, Id type, uint32_t which)
     return id;
 }
 
+static Id frag_coord(Spv *s)
+{
+    if (!s->frag_coord) {
+        s->frag_coord = built_in(s, ClassInput, vec(s, s->t_f32, 4), FragCoord);
+    }
+    return s->frag_coord;
+}
+
 static void vertex_begin(Spv *s)
 {
     Id v4 = vec(s, s->t_f32, 4), base;
@@ -1627,6 +1636,10 @@ static void fragment_begin(Spv *s)
     for (unsigned n = 0; n < s->config->inputs; n++) {
         const UsseInput *in = &s->config->input[n];
 
+        if (in->position) {
+            fragment_input(s, in, frag_coord(s));
+            continue;
+        }
         if (!slot[in->slot]) {
             slot[in->slot] = located(s, ClassInput, v4, in->slot);
             if (in->flat || in->linear) {
@@ -1637,7 +1650,7 @@ static void fragment_begin(Spv *s)
         fragment_input(s, in, slot[in->slot]);
     }
     if (pixel == USSE_PIXEL_INTERLOCK) {
-        Id at = OP(OpLoad, v4, built_in(s, ClassInput, v4, FragCoord));
+        Id at = OP(OpLoad, v4, frag_coord(s));
 
         s->t_pixel = TYPE(OpTypeImage, s->t_u32, 1, 0, 0, 0, 2, R32ui);
         s->pixel = variable(s, ClassUniformConstant, s->t_pixel);
@@ -1856,11 +1869,13 @@ static bool check(const UsseConfig *c, const Program *p, bool test,
         if (!size || in->reg + size > USSE_MAX_REGS ||
             in->slot >= USSE_MAX_VARYINGS ||
             (in->sampled && in->unit >= USSE_MAX_TEXTURES) ||
-            (in->cube && (!in->sampled || in->projected))) {
+            (in->cube && (!in->sampled || in->projected)) ||
+            (in->position && (in->sampled || in->components > 2))) {
             return refuse(e, p, "input not possible");
         }
         for (unsigned k = 0; k < n; k++) {
-            if (c->input[k].slot == in->slot &&
+            if (c->input[k].slot == in->slot && !in->position &&
+                !c->input[k].position &&
                 (c->input[k].flat != in->flat ||
                  c->input[k].linear != in->linear)) {
                 return refuse(e, p, "a varying interpolated in two ways");

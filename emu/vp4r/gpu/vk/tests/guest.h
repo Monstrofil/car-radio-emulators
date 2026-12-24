@@ -81,7 +81,7 @@ static void message(void *opaque, SgxLogLevel level, const char *text)
 }
 
 /* fragment programs: number n is at CODE + n * 0x100 */
-enum { SOLID = 1, BLEND, TEXTURED, COPY, CUBE };
+enum { SOLID = 1, BLEND, TEXTURED, COPY, CUBE, PLACE };
 
 static SgxGpu *gpu;
 
@@ -157,6 +157,10 @@ static uint32_t pixel_program(unsigned program, const uint32_t texture[4])
                            program == CUBE ? 0x0c00fb00 : 0x0c00f900, texture[0],
                            texture[1], texture[2], texture[3], 0x070001b5,
                            0x07040c02, 0x07041004, 0xaf000000);
+    }
+    if (program == PLACE) {     /* two F32: the pixel's position */
+        return PDS_PROGRAM(4, doutu, 6, 0, 0x0d40d00f, 0x07000195, 0x07040c12,
+                           0xaf000000);
     }
     return PDS_PROGRAM(4, doutu, 6, 0, 0x2fc0000f, 0x070001b5, 0x07040c12,
                        0xaf000000);

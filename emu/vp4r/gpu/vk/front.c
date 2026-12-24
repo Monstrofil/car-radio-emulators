@@ -441,9 +441,11 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
             }
             if (varying != 15) {
                 bool colour = varying == 10 || varying == 11;
+                bool position = varying == 13;
                 UsseFormat format = iterated_format[(w >> 28) & 3];
 
-                if (varying > 11 || p->inputs == USSE_MAX_INPUTS) {
+                if (varying == 12 || varying == 14 ||
+                    p->inputs == USSE_MAX_INPUTS) {
                     front_say(f, SGX_UNKNOWN, "iterator %08x: varying %u", w,
                               varying);
                     return false;
@@ -452,7 +454,8 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
                     format = w & 0x00100000 ? USSE_F32 : USSE_U8;
                 }
                 p->input[p->inputs++] = (UsseInput) {
-                    .slot = varying, .reg = reg,
+                    .slot = position ? 0 : varying, .reg = reg,
+                    .position = position,
                     .components = ((w >> 22) & 3) + 1,
                     .format = format, .linear = linear,
                 };
