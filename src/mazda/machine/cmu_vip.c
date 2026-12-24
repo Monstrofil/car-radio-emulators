@@ -60,7 +60,13 @@
  * reverse (1, 0xe6f94).
  *
  * NOT SENT: 0x039, every 5 s, how often the idle loop of the VIP ran. There is
- * no such loop here. The host only passes it on to a service log.
+ * no such loop here. The host puts it into a queue; no use of it was found.
+ * NOT ANSWERED: 0x244, which gets 0x245 with three stored volumes. What they
+ * are in a VIP with nothing stored was not found out.
+ * GUESSED: that 0x0e0 and 0x118 come right after the settings. The VIP sends
+ * them with the next message of the vehicle.
+ *
+ * And what it does for the sound:
  *
  *  - It keeps the last audio sources: 0x240 sets them, 0x241 asks for them,
  *    0x242 is the answer (0xf642e).
