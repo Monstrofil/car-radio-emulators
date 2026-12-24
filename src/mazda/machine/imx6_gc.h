@@ -27,10 +27,16 @@ struct Imx6GcState {
     QemuCond cond;
     unsigned turns;             /* to be run by the thread, or running */
     bool at_work;               /* it found more than an idle queue */
+    bool hold, held;            /* the VM is stopped; the thread waits */
     QEMUBH *irq_bh;
 
     uint32_t hi[0x800 / 4];     /* host interface registers */
     uint32_t state[0x10000];    /* states, by word number */
+    uint32_t *known;            /* their bits that this model knows */
+    uint32_t *told;             /* the other bits that were logged */
+    uint32_t *initial;          /* states after a reset */
+    unsigned told_lines;
+    GHashTable *seen;           /* what gc_missing() has said */
     uint32_t pending;           /* events not yet acknowledged */
     bool running;               /* the front end executes commands */
     bool vg;                    /* they have the format of the GC355 */
@@ -62,6 +68,29 @@ uint8_t *gc_host(Imx6GcState *s, uint32_t addr, unsigned len, bool write);
  * stopped, return at once.
  */
 bool gc_spend(Imx6GcState *s, unsigned work);
+
+/* The same for small pieces, without a break: the next gc_spend() makes it */
+static inline void gc_charge(Imx6GcState *s, unsigned work)
+{
+    s->budget -= work;
+}
+
+/*
+ * What an engine does with its states: bits that it carries out, reports when
+ * a draw needs them, or that make no difference for the picture. A state with
+ * any other bit set is logged once. So a log without such lines says that
+ * nothing was asked for that the engine silently ignored. By byte address; the
+ * list ends with a count of 0. RESET is the value after a reset where that is
+ * not 0 (rnndb); to write it again needs no line in the log.
+ */
+typedef struct GcKnown {
+    uint32_t address, count, bits, reset;
+} GcKnown;
+
+extern const GcKnown gc2d_known[], gc3d_known[];
+
+/* Log once what an engine cannot do; false, to be returned by the caller */
+bool G_GNUC_PRINTF(2, 3) gc_missing(Imx6GcState *s, const char *fmt, ...);
 
 /* The 2D engine of the GC320 (imx6_gc2d.c). rects: x,y pairs, 2 words each */
 void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,

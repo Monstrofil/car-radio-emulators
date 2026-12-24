@@ -30,7 +30,6 @@
 /* Limits of this model, not of the chip; what goes beyond them is logged */
 #define MAX_PRIMS   0x10000             /* in one draw: 41 MB of vertices */
 #define MAX_TEXELS  (64 << 20)          /* in one draw: 256 MB */
-#define MAX_MISSING 200                 /* different lines of missing() */
 
 #define ST(a)       (s->state[(a) / 4])
 
@@ -43,31 +42,7 @@ static float as_float(uint32_t v)
     return x.f;
 }
 
-/* Say once what is missing. Always false, to be returned by the caller */
-static bool G_GNUC_PRINTF(1, 2) missing(const char *fmt, ...)
-{
-    static GHashTable *seen;
-    va_list ap;
-    char *text;
-
-    va_start(ap, fmt);
-    text = g_strdup_vprintf(fmt, ap);
-    va_end(ap);
-    if (!seen) {
-        seen = g_hash_table_new(g_str_hash, g_str_equal);
-    }
-    if (g_hash_table_size(seen) == MAX_MISSING ||
-        g_hash_table_contains(seen, text)) {
-        g_free(text);
-        return false;
-    }
-    g_hash_table_add(seen, text);
-    qemu_log_mask(LOG_UNIMP, "gc2000: not carried out: %s\n", text);
-    if (g_hash_table_size(seen) == MAX_MISSING) {
-        qemu_log_mask(LOG_UNIMP, "gc2000: no more of these are logged\n");
-    }
-    return false;
-}
+#define missing(...)    gc_missing(s, __VA_ARGS__)
 
 /* ---- states with write masks ---- */
 
@@ -91,7 +66,86 @@ static const MaskedField masked[] = {
     { 0x142c, 4, 3, 0 }, { 0x142c, 12, 11, 8 }, { 0x142c, 17, 16, 16 },
     { 0x142c, 21, 20, 20 }, { 0x142c, 31, 30, 24 },
     { 0x14a4, 4, 3, 0 }, { 0x14a4, 10, 6, 5 }, { 0x14a4, 7, 9, 8 },
+    { 0x14a4, 11, 19, 12 }, { 0x14a4, 23, 21, 20 }, { 0x14a4, 27, 26, 24 },
     { 0x14a4, 30, 31, 31 },
+};
+
+/*
+ * The bits of every state that make a difference here, or that make none for
+ * the picture. "Checked" are those that end a draw with a line in the log.
+ */
+const GcKnown gc3d_known[] = {
+    /* front end */
+    { 0x0600, 16, 0xffffffbf }, { 0x0644, 1, ~0u }, { 0x0648, 1, 0x103 },
+    { 0x0670, 1, ~0u },                 /* when to flush caches */
+    { 0x0674, 1, ~0u },                 /* restart index: checked in 0x648 */
+    { 0x067c, 1, 0, 0xffffffff }, { 0x0780, 16, 0, 0x3f800000 },
+    { 0x0680, 8, ~0u }, { 0x06a0, 8, ~0u },
+    { 0x3814, 1, 0x11 },                /* reuse of vertices: a cache */
+    { 0x3818, 1, 0x000bf1fb },          /* checked */
+    { 0x381c, 1, 0xff }, { 0x3820, 1, ~0u },    /* sizes of the varyings */
+    { 0x3834, 2, ~0u },                 /* more varyings than there can be */
+    { 0x3828, 2, ~0u },                 /* their use; point sprites: checked */
+    /* vertex shader, primitive assembly */
+    { 0x0804, 1, 0xff }, { 0x0808, 1, 0x80001f1f }, { 0x080c, 1, 0x3f },
+    { 0x0810, 4, ~0u }, { 0x0820, 4, ~0u }, { 0x085c, 1, ~0u },
+    { 0x0800, 1, ~0u }, { 0x1000, 1, ~0u }, { 0x1018, 1, 0, 0x01000000 },
+                                        /* the code's range, for older chips */
+    { 0x0850, 1, 0, 0x3e8 }, { 0x0854, 1, 0, 0x100 }, { 0x0858, 1, 0, 0x1005 },
+    { 0x0830, 1, ~0u },                 /* load balancing */
+    { 0x0a00, 6, ~0u },
+    { 0x0a18, 2, ~0u },                 /* lines and points: checked */
+    { 0x0a28, 1, 0x11 }, { 0x0a2c, 1, ~0u },
+    { 0x0a30, 1, 0xffff },              /* number of varyings */
+    { 0x0a34, 1, 0x00c7773c },          /* checked */
+    { 0x0a38, 2, ~0u },                 /* wide lines */
+    { 0x0a40, 16, 0x2f1 },              /* flat shading: checked */
+    /* set-up, rasteriser */
+    { 0x0c00, 2, ~0u }, { 0x0c08, 2, ~0u, 0x45000000 },     /* 2048.0 */
+    { 0x0c1c, 1, 0, 0x42000000 },
+    { 0x0c10, 2, ~0u },                 /* depth offset: no depth buffer */
+    { 0x0c18, 1, 1 },                   /* last pixel of a line */
+    { 0x0c20, 2, ~0u },                 /* the scissor again, with a margin */
+    { 0x0e00, 1, 0xf3 },
+    { 0x0e04, 1, ~0u }, { 0x0e10, 4, ~0u }, { 0x0e40, 16, ~0u },
+                                        /* sample positions */
+    { 0x0e08, 1, 0x17000031 },          /* early depth test */
+    /* pixel shader */
+    { 0x1004, 1, 0x3f }, { 0x1008, 1, 0x00011f1f }, { 0x100c, 1, 0x7f },
+    { 0x1010, 1, 0x71e }, { 0x101c, 1, ~0u },
+    /* pixel engine */
+    { 0x1400, 1, 0x0f3f3f3b },          /* depth and stencil: checked */
+    { 0x1404, 5, ~0u }, { 0x1418, 2, ~0u }, { 0x1480, 2, ~0u },
+    { 0x14a0, 1, ~0u }, { 0x14b8, 1, ~0u },
+    { 0x1420, 1, 0x0001fff3 },          /* alpha test: checked */
+    { 0x1424, 1, ~0u }, { 0x1428, 1, ~0u }, { 0x142c, 1, 0xff331f1f },
+    { 0x1430, 1, ~0u },                 /* chips with one pixel pipe */
+    { 0x1434, 1, 0x3ffff }, { 0x1460, 2, ~0u },
+    { 0x145c, 1, 0, 0x10 },
+    { 0x14a4, 1, 0xc80fffff, 0x000e400c },              /* checked */
+    { 0x14a8, 2, ~0u, 0xffffffff },     /* no dithering; checked */
+    /* resolve engine and tile status */
+    { 0x1600, 1, ~0u }, { 0x1604, 1, 0x60005fff },
+    { 0x1608, 1, ~0u }, { 0x1610, 1, ~0u },     /* one pixel pipe */
+    { 0x160c, 1, 0xe803ffff }, { 0x1614, 1, 0xe803ffff },
+    { 0x1620, 1, ~0u }, { 0x1630, 2, ~0u }, { 0x163c, 1, 0x3ffff },
+    { 0x1640, 4, ~0u }, { 0x16a0, 1, 0x303 }, { 0x16b0, 1, ~0u },
+    { 0x16c0, 2, ~0u }, { 0x16e0, 2, ~0u }, { 0x1700, 2, 0x1fff1fff },
+    { 0x1650, 1, 1 },                   /* flush the cache */
+    { 0x1654, 1, 0x6ffb, 0x00200000 },            /* switch-off when all is drawn over */
+    { 0x1658, 8, ~0u },
+    { 0x16a4, 3, ~0u },                 /* depth */
+    { 0x1720, 24, ~0u },                /* status of textures: checked */
+    { 0x1678, 1, 0x131 }, { 0x167c, 9, ~0u },
+    /* textures */
+    { 0x2000, 12, 0xfffbffff },         /* bit 19 rounds the co-ordinates */
+    { 0x2040, 12, ~0u }, { 0x2080, 12, 0x200fffff },
+    { 0x20c0, 12, ~0u },                /* mip levels: checked */
+    { 0x21c0, 12, 0x7fffff3f, 0x00321000 },
+    { 0x2400, 0x380 / 4, ~0u },
+    /* uniforms, code */
+    { 0x5000, 1024, ~0u }, { 0x7000, 1024, ~0u }, { 0xc000, 2048, ~0u },
+    { }
 };
 
 /* A set mask bit in the written value keeps the old contents of its field */
@@ -305,6 +359,12 @@ static bool resolve(Imx6GcState *s)
         (extract32(clear, 16, 2) && (clear & 15) != 15)) {
         return missing("resolve with clear control 0x%08x", clear);
     }
+    if (!extract32(clear, 16, 2) && to <= 4 && from > 4 &&
+        (ST(0x1630) != 0xffffffff || ST(0x1634) != 0xffffffff)) {
+        /* it changes the lowest bit of a colour here and there: go on */
+        missing("dithering in a resolve, 0x%08x 0x%08x", ST(0x1630),
+                ST(0x1634));
+    }
     if (ST(0x16a0) & 0x303) {
         return missing("resolve with extra configuration 0x%08x", ST(0x16a0));
     }
@@ -445,6 +505,9 @@ static bool texture_load(Imx6GcState *s, unsigned n, Texture *t, size_t *room)
     if ((c0 & 7) != 2 || !format || format >= ARRAY_SIZE(bpp) ||
         extract32(c0, 20, 4) || (c1 & 0x4100003f) || halign > 2) {
         return missing("texture with configuration 0x%08x 0x%08x", c0, c1);
+    }
+    if (n < 8 && (ST(0x1720 + n * 4) & 1)) {
+        return missing("texture with tile status");
     }
     if (extract32(c0, 9, 2) && extract32(ST(0x20c0 + n * 4), 1, 10)) {
         return missing("texture with mip levels");
@@ -878,10 +941,13 @@ static bool vertices_run(Imx6GcState *s, Shader *vs, const uint32_t *index,
         shader_run(vs, n);
         for (unsigned i = 0; i < n; i++) {
             Vertex *v = &out[at + i];
-            float w = vs->t[pos & 63][3][i];
+            float w = vs->t[pos & 63][3][i], z = vs->t[pos & 63][2][i];
 
             if (!(w > 1e-6f)) {
                 return missing("clipping at the eye plane");
+            }
+            if (!(z >= -1e-4f * w && z <= 1.0001f * w)) {
+                return missing("clipping at the near or far plane");
             }
             v->rhw = 1 / w;
             v->x = vs->t[pos & 63][0][i] * v->rhw * as_float(ST(0xa00)) +
@@ -1140,13 +1206,33 @@ static bool raster_setup(Imx6GcState *s, Raster *r)
     if (extract32(pa, 8, 2) || extract32(pa, 12, 2) != 2 || (pa & 0x14)) {
         return missing("primitive assembly 0x%08x", pa);
     }
+    for (unsigned k = 0; !extract32(pa, 16, 2) && k + 1 < (ST(0x1008) & 31) &&
+                         k < 16; k++) {
+        if (!(ST(0xa40 + k * 4) & 1)) {
+            return missing("flat shading");
+        }
+    }
+    if (!(ST(0xa28) & 0x10)) {
+        return missing("pixels with their centre at the corner");
+    }
     if (ST(0x3818) & 3) {
         return missing("multisampling 0x%08x", ST(0x3818));
     }
     if (extract32(colour, 24, 7) || (ST(0x14a4) & 0x80000300)) {
         return missing("colour format 0x%08x, 0x%08x", colour, ST(0x14a4));
     }
+    if ((ST(0x14a4) & 15) != 12) {
+        return missing("logic operation %d", ST(0x14a4) & 15);
+    }
+    if (extract32(ST(0x14a4), 12, 8) != 0xe4) {
+        return missing("colour channels in the order 0x%02x",
+                       extract32(ST(0x14a4), 12, 8));
+    }
     r->format = colour & 15;
+    if (r->format <= 4 && (ST(0x14a8) & ST(0x14ac)) != 0xffffffff) {
+        /* it changes the lowest bit of a colour here and there: go on */
+        missing("dithering, 0x%08x 0x%08x", ST(0x14a8), ST(0x14ac));
+    }
     r->components = extract32(colour, 8, 4);
     r->rt = (Surface) {
         .addr = { ST(0x1460), ST(0x1464) },

@@ -3,9 +3,9 @@
  *
  * Done: clear, bit blit and stretch blit from memory with ROP2/3/4, colour
  * keys, alpha blending, solid and monochrome patterns; the three filter
- * blits. Linear and 4x4-tiled surfaces. Not done, and logged when asked for:
- * lines, multi source blits, sources in the command stream, rotation,
- * super tiles, colour patterns.
+ * blits. Linear and 4x4-tiled surfaces. A drawing that needs anything else is
+ * logged and not carried out: lines, multi source blits, sources in the
+ * command stream, rotation, mirrored blits, super tiles, colour patterns.
  *
  * Registers: the etnaviv project (rnndb/state_2d.xml, doc/2d.md). All
  * numbers below are the byte addresses used there.
@@ -34,7 +34,8 @@ enum {
     GLOBAL_DST = 0x12cc, MULTIPLY = 0x12d0, TRANSPARENCY = 0x12d4,
     PE_CONTROL = 0x12d8, SRC_KEY_HIGH = 0x12dc, DST_KEY_HIGH = 0x12e0,
     VR_CONFIG_EX = 0x12e4, SRC_EX_CONFIG = 0x1300, FILTER = 0x1800,
-    H_FILTER = 0x2800, V_FILTER = 0x2a00, PALETTE = 0x3400
+    H_FILTER = 0x2800, V_FILTER = 0x2a00, PALETTE = 0x3400,
+    SRC_ROTATION = 0x1208, DST_ROTATION = 0x1230, DITHER = 0x12e8
 };
 
 enum {
@@ -79,6 +80,52 @@ static const struct {
                       { 0x20000000, 31 } } },
     { PE_CONTROL, { { 0x1, 3 }, { 0x10, 7 }, { 0x100, 11 } } },
     { VR_CONFIG_EX, { { 0x3, 3 }, { 0xf0, 8 } } },
+};
+
+/*
+ * The bits of every state that make a difference here, or that make none for
+ * the picture. "Checked" are those that end a drawing with a line in the log.
+ */
+const GcKnown gc2d_known[] = {
+    { SRC_ADDRESS, 1, ~0u }, { SRC_STRIDE, 1, 0x3ffff },
+    { SRC_ROTATION, 1, 0x1ffff },       /* checked */
+    { SRC_CONFIG, 1, 0xff30b1ff },      /* checked; bits 0-5: older chips */
+    { SRC_ORIGIN, 1, ~0u },
+    { 0x1214, 1, ~0u },                 /* source size: the origin and the */
+                                        /* stretch factors say it as well */
+    { SRC_COLOR_BG, 2, ~0u }, { STRETCH_X, 2, 0x7fffffff },
+    { DST_ADDRESS, 1, ~0u }, { DST_STRIDE, 1, 0x3ffff },
+    { DST_ROTATION, 1, 0x1ffff },       /* checked */
+    { DST_CONFIG, 1, 0x0433f11f },      /* checked */
+    { 0x1238, 1, ~0u }, { PAT_CONFIG, 1, 0x007700df },  /* checked */
+    { PAT_LOW, 4, ~0u }, { PAT_BG, 2, ~0u }, { ROP, 1, 0x30ffff },
+    { CLIP_TL, 2, 0x7fff7fff },
+    { 0x1268, 1, ~0u }, { 0x1270, 2, ~0u },     /* clear, in older chips */
+    { CONFIG, 1, 0x31 },                /* checked */
+    { SRC_FRACTION, 1, ~0u },
+    { ALPHA_CONTROL, 1, 0xffff0001 },   /* bits 16-31: older chips */
+    { ALPHA_MODES, 1, 0xff113311 },
+    { U_ADDRESS, 1, ~0u }, { U_STRIDE, 1, 0x3ffff },
+    { V_ADDRESS, 1, ~0u }, { V_STRIDE, 1, 0x3ffff },
+    { VR_CONFIG, 1, 0xb }, { VR_SRC_LOW, 6, ~0u },
+    { PE_CONFIG, 1, 0xb },              /* when to read the destination */
+    { 0x12b4, 2, 0xffff },              /* for rotation */
+    { ROT_ANGLE, 1, ~0u },              /* checked; the driver writes ones */
+                                        /* to the bits without a meaning */
+    { CLEAR_VALUE32, 4, ~0u }, { MULTIPLY, 1, 0x00100311 },
+    { TRANSPARENCY, 1, 0x90001333 },    /* checked */
+    { PE_CONTROL, 1, ~0u },             /* the same; bit 8, conversion to */
+                                        /* RGB, is for YUV destinations */
+    { SRC_KEY_HIGH, 2, ~0u },
+    { VR_CONFIG_EX, 1, 0x1fb },         /* checked */
+    { DITHER, 2, ~0u },                 /* checked */
+    { 0x12f0, 4, ~0u },                 /* the order of the pixels */
+    { SRC_EX_CONFIG, 1, 0x109 },        /* checked */
+    { 0x1304, 1, ~0u }, { 0x1308, 1, 0x70707 },     /* only for these */
+    { FILTER, 77, ~0u }, { H_FILTER, 77, ~0u }, { V_FILTER, 77, ~0u },
+    { PALETTE, 256, ~0u },
+    { 0x3818, 1, ~0u },                 /* samples per pixel, for 3D */
+    { }
 };
 
 /* ---- pixels, always as ARGB 8888 in between ---- */
@@ -177,12 +224,13 @@ static uint32_t pack(const Surface *f, uint32_t c)
     }
 }
 
+/* The formulas and limits are those of the GC320 manual */
 static uint32_t yuv(const Surface *f, int y, int u, int v)
 {
-    int a = 298 * (y - 16) + 128, r, g, b;
+    int a = 298 * (MAX(16, MIN(235, y)) - 16) + 128, r, g, b;
 
-    u -= 128;
-    v -= 128;
+    u = MAX(16, MIN(240, u)) - 128;
+    v = MAX(16, MIN(240, v)) - 128;
     if (f->bt709) {
         r = a + 461 * v;
         g = a - 55 * u - 137 * v;
@@ -487,14 +535,79 @@ static void get_surfaces(Imx6GcState *s, Surface *src, Surface *dst)
         .address = reg(s, DST_ADDRESS), .stride = reg(s, DST_STRIDE) & 0x3ffff,
         .format = d & 31, .swizzle = d >> 16 & 3, .tiled = d >> 8 & 1,
     };
-    if (reg(s, SRC_EX_CONFIG) & 0x109 || d >> 26 & 1) {
-        qemu_log_mask(LOG_UNIMP, "gc2d: super or minor tiles, 0x%x 0x%x\n",
-                      reg(s, SRC_EX_CONFIG), d);
+}
+
+/*
+ * Is all modelled that this drawing asks for? What the states say about
+ * something that it does not use, a pattern for example, does not matter.
+ */
+static bool can_draw(Imx6GcState *s, const Surface *src, const Surface *dst,
+                     bool use_src, bool use_pattern)
+{
+    uint32_t c = reg(s, SRC_CONFIG), d = reg(s, DST_CONFIG);
+    uint32_t key = reg(s, TRANSPARENCY), pattern = reg(s, PAT_CONFIG);
+
+    if (reg(s, ROT_ANGLE) & 0x3303f || reg(s, CONFIG) & 1 ||
+        (reg(s, DST_ROTATION) >> 16 & 1) ||
+        (use_src && (reg(s, SRC_ROTATION) >> 16 & 1))) {
+        return gc_missing(s, "rotation or mirror, 0x%x 0x%x 0x%x 0x%x",
+                          reg(s, ROT_ANGLE), reg(s, CONFIG),
+                          reg(s, SRC_ROTATION), reg(s, DST_ROTATION));
     }
-    if (reg(s, ROT_ANGLE) & 0x3303f || reg(s, CONFIG) & 1) {
-        qemu_log_mask(LOG_UNIMP, "gc2d: rotation 0x%x, mirror 0x%x\n",
-                      reg(s, ROT_ANGLE), reg(s, CONFIG));
+    if ((use_src && (reg(s, SRC_EX_CONFIG) & 0x109)) || d >> 26 & 1) {
+        return gc_missing(s, "multi, super or minor tiles, 0x%x 0x%x",
+                          reg(s, SRC_EX_CONFIG), d);
     }
+    if ((use_src && c >> 30) || (d >> 20 & 3)) {
+        return gc_missing(s, "byte order, 0x%x 0x%x", c, d);
+    }
+    if (dst->format > A8R8G8B8 && dst->format != A8) {
+        return gc_missing(s, "destination format %u", dst->format);
+    }
+    if (use_src && ((c & 0x100) || src->format == MONOCHROME)) {
+        return gc_missing(s, "source in the command stream, 0x%08x", c);
+    }
+    if (use_src && src->format > MONOCHROME &&
+        (src->format < YV12 || src->format > NV16)) {
+        return gc_missing(s, "source format %u", src->format);
+    }
+    if (use_src && src->tiled && src->format >= YV12 &&
+        src->format != A8) {
+        return gc_missing(s, "tiled source of format %u", src->format);
+    }
+    if ((key & 3) == 1 || (key & 0x30) || (key & 0x300) == 0x100) {
+        return gc_missing(s, "transparency by a mask or pattern, 0x%x", key);
+    }
+    if (use_pattern && (pattern & 0x10) && (pattern & 15) != MONOCHROME) {
+        return gc_missing(s, "colour pattern, 0x%x", pattern);
+    }
+    if (dst->format < X8R8G8B8 && use_src &&
+        (reg(s, DITHER) & reg(s, DITHER + 4)) != 0xffffffff &&
+        (reg(s, DITHER) | reg(s, DITHER + 4))) {
+        /* it changes the lowest bit of a colour here and there: go on */
+        gc_missing(s, "dithering, 0x%08x 0x%08x", reg(s, DITHER),
+                   reg(s, DITHER + 4));
+    }
+    return true;
+}
+
+/* What the raster operation looks at, by its code for a visible pixel */
+static bool rop_uses(Imx6GcState *s, bool pattern)
+{
+    uint32_t rop = reg(s, ROP);
+    unsigned type = rop >> 20 & 3;
+    uint8_t codes[2] = { rop, type == 3 ? rop >> 8 : rop };
+
+    if (type < 2) {                     /* pattern or source, 4 bits */
+        return pattern == !type && (rop >> 2 & 3) != (rop & 3);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (pattern ? (codes[i] >> 4) != (codes[i] & 15)
+                    : (codes[i] >> 2 & 0x33) != (codes[i] & 0x33)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool clip(Imx6GcState *s, const Rect *r, Rect *c)
@@ -555,7 +668,7 @@ static void clear(Imx6GcState *s, const Surface *dst, const Rect *r)
         line[i] = reg(s, CLEAR_VALUE32);
     }
     for (int y = r->top; y < r->bottom; y++) {
-        if (!gc_spend(s, 64 + n * 2) ||
+        if (!gc_spend(s, 64 + n * (dst->tiled ? 16 : 2)) ||
             !store_line(s, dst, r->left, y, n, line)) {
             return;
         }
@@ -563,7 +676,7 @@ static void clear(Imx6GcState *s, const Surface *dst, const Rect *r)
 }
 
 static void blit(Imx6GcState *s, const Surface *src, const Surface *dst,
-                 const Rect *whole, const Rect *r, bool stretch)
+                 const Rect *whole, const Rect *r, bool stretch, bool needed)
 {
     uint32_t origin = reg(s, SRC_ORIGIN), config = reg(s, SRC_CONFIG);
     uint32_t frac = stretch ? reg(s, SRC_FRACTION) : 0;
@@ -580,10 +693,6 @@ static void blit(Imx6GcState *s, const Surface *src, const Surface *dst,
     int64_t first = x0 >> 16, last = (x0 + (n - 1) * fx) >> 16;
     g_autofree uint32_t *in = NULL;
     g_autofree uint32_t *line = g_new(uint32_t, n);
-    uint8_t codes = reg(s, ROP);
-    /* does the operation look at the source at all? */
-    bool needed = ((codes >> 2) & 0x33) != (codes & 0x33) ||
-                  (reg(s, TRANSPARENCY) & 3) == 2;
 
     if (needed) {
         if (first < 0 || last > MAX_COORD) {
@@ -596,7 +705,8 @@ static void blit(Imx6GcState *s, const Surface *src, const Surface *dst,
     for (int y = r->top; y < r->bottom; y++) {
         int64_t sy = (y0 + (y - r->top) * fy) >> 16;
 
-        if (!gc_spend(s, 64 + n * 16 + (needed ? last - first : 0) * 4)) {
+        if (!gc_spend(s, 64 + n * (dst->tiled ? 32 : 16) +
+                      (needed ? last - first : 0) * (src->tiled ? 20 : 4))) {
             return;
         }
         if (!needed) {
@@ -617,22 +727,21 @@ void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,
                const uint32_t *data, unsigned ndata)
 {
     unsigned command = reg(s, DST_CONFIG) >> 12 & 15;
+    bool blits = command != CMD_CLEAR;
+    bool use_src = blits && (rop_uses(s, false) ||
+                             (reg(s, TRANSPARENCY) & 3) == 2);
     Surface src, dst;
 
     get_surfaces(s, &src, &dst);
     if (command == CMD_LINE || command > CMD_STRETCH_BLT) {
-        qemu_log_mask(LOG_UNIMP, "gc2d: command %u, %u rectangles\n", command,
-                      nrects);
+        gc_missing(s, "command %u", command);
         return;
     }
-    if (command != CMD_CLEAR &&
-        ((reg(s, SRC_CONFIG) & 0x100) || src.format == MONOCHROME)) {
-        qemu_log_mask(LOG_UNIMP, "gc2d: source config 0x%08x, %u words in the "
-                      "stream\n", reg(s, SRC_CONFIG), ndata);
+    if (ndata) {
+        gc_missing(s, "source in the command stream");
         return;
     }
-    if (dst.format > A8R8G8B8 && dst.format != A8) {
-        qemu_log_mask(LOG_UNIMP, "gc2d: destination format %u\n", dst.format);
+    if (!can_draw(s, &src, &dst, use_src, blits && rop_uses(s, true))) {
         return;
     }
     for (unsigned i = 0; i < nrects; i++) {
@@ -650,7 +759,8 @@ void gc2d_draw(Imx6GcState *s, const uint32_t *rects, unsigned nrects,
         if (command == CMD_CLEAR) {
             clear(s, &dst, &c);
         } else {
-            blit(s, &src, &dst, &r, &c, command == CMD_STRETCH_BLT);
+            blit(s, &src, &dst, &r, &c, command == CMD_STRETCH_BLT,
+                 use_src);
         }
     }
 }
@@ -705,6 +815,13 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
     Surface src, dst;
 
     get_surfaces(s, &src, &dst);
+    if (!can_draw(s, &src, &dst, true, false)) {
+        return;
+    }
+    if ((reg(s, VR_CONFIG_EX) & 0xf0) && (reg(s, VR_CONFIG_EX) & 0xf0) != 0x90) {
+        gc_missing(s, "filter with %u taps", reg(s, VR_CONFIG_EX) >> 4 & 15);
+        return;
+    }
     if (w <= 0 || h <= 0 || n <= 0 || w > 8192 || h > 8192) {
         qemu_log_mask(LOG_GUEST_ERROR, "gc2d: filter blit of %dx%d\n", w, h);
         return;
@@ -720,7 +837,8 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
         return;
     }
     for (int y = 0; y < h; y++) {
-        if (!gc_spend(s, 64 + w * 4) || !load_line(s, &src, img.left, img.top + y, w, in + y * w)) {
+        if (!gc_spend(s, 64 + w * (src.tiled ? 20 : 4)) ||
+            !load_line(s, &src, img.left, img.top + y, w, in + y * w)) {
             return;
         }
     }

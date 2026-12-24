@@ -33,6 +33,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "system/cpu-timers.h"
+#include "system/runstate.h"
 #include "imx6_gc.h"
 
 struct GcIdentity {
@@ -102,6 +103,10 @@ enum {
 #define TURN_WORK           2000000     /* of gc_spend(), between two breaks */
 #define TURN_NS             200000      /* length of the break, guest time */
 #define COMMAND_WORK        256
+#define STATE_WORK          16          /* per word of a LOAD_STATE */
+#define EVENT_WORK          1024
+#define TOLD_LINES          500         /* the most that one core logs */
+#define MAX_MISSING         200
 #define WAIT_NS             20000
 #define WAIT_MAX_NS         500000
 
@@ -251,7 +256,65 @@ static void gc_event(Imx6GcState *s, unsigned id)
     }
 }
 
+/* ---- what is not modelled ---- */
+
+bool gc_missing(Imx6GcState *s, const char *fmt, ...)
+{
+    va_list ap;
+    char *text;
+
+    va_start(ap, fmt);
+    text = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    if (g_hash_table_size(s->seen) == MAX_MISSING ||
+        g_hash_table_contains(s->seen, text)) {
+        g_free(text);
+        return false;
+    }
+    g_hash_table_add(s->seen, text);
+    qemu_log_mask(LOG_UNIMP, "gc%x: not carried out: %s\n", s->model, text);
+    if (g_hash_table_size(s->seen) == MAX_MISSING) {
+        qemu_log_mask(LOG_UNIMP, "gc%x: no more of these are logged\n",
+                      s->model);
+    }
+    return false;
+}
+
 /* ---- front end ---- */
+
+/* States that mean the same for all cores */
+static const GcKnown common_known[] = {
+    { 0x3800, 1, 1 },           /* pipe: a core has only one engine here */
+    { 0x3804, 1, 0x1f7f },      /* event */
+    { 0x3808, 1, 0x30001f1f },  /* semaphore, below: all work is done at once */
+    { 0x380c, 1, 0x7c7f },      /* flush: there are no caches */
+    { 0x3810, 1, 0x1f },        /* flush MMU: not cached beyond an event */
+    { 0x3c00, 1, 0xc0001f1f },
+    { }
+};
+
+static void gc_learn(Imx6GcState *s, const GcKnown *k)
+{
+    for (; k->count; k++) {
+        for (unsigned i = 0; i < k->count; i++) {
+            s->known[k->address / 4 + i] |= k->bits;
+            s->initial[k->address / 4 + i] = k->reset;
+        }
+    }
+}
+
+static void gc_check_state(Imx6GcState *s, unsigned state)
+{
+    uint32_t bits = s->state[state] & ~s->known[state] & ~s->told[state];
+
+    if (bits && s->state[state] != s->initial[state] && s->told_lines < TOLD_LINES) {
+        s->told[state] |= bits;
+        s->told_lines++;
+        qemu_log_mask(LOG_UNIMP, "gc%x: state 0x%04x = 0x%08x: bits 0x%08x "
+                      "have no effect here\n", s->model, state * 4,
+                      s->state[state], bits);
+    }
+}
 
 static void gc_load_state(Imx6GcState *s, unsigned state, uint32_t value)
 {
@@ -263,8 +326,12 @@ static void gc_load_state(Imx6GcState *s, unsigned state, uint32_t value)
     } else {
         s->state[state] = value;
     }
+    if (s->known) {
+        gc_check_state(s, state);
+    }
     if (state == STATE_GL_EVENT) {
         /* everything before it is already done, so the source is no matter */
+        gc_charge(s, EVENT_WORK);
         gc_event(s, value & 31);
     }
 }
@@ -290,8 +357,23 @@ static void gc_fe_stop(Imx6GcState *s, const char *why)
  * the guest likes, but leave to the main loop after every TURN_WORK. Counted
  * is work and not time, so that a run with -icount stays reproducible.
  */
+static void gc_wait_while_stopped(Imx6GcState *s)
+{
+    gc_release(s);
+    QEMU_LOCK_GUARD(&s->lock);
+    s->held = true;
+    qemu_cond_broadcast(&s->cond);
+    while (s->hold && !s->abort) {
+        qemu_cond_wait(&s->cond, &s->lock);
+    }
+    s->held = false;
+}
+
 bool gc_spend(Imx6GcState *s, unsigned work)
 {
+    if (s->threaded && qatomic_read(&s->hold)) {
+        gc_wait_while_stopped(s);
+    }
     if (qatomic_read(&s->abort)) {
         return false;
     }
@@ -340,7 +422,8 @@ static void gc_fe_run(Imx6GcState *s)
                 return;
             }
             s->fe_addr = at + ROUND_UP(4 + count * 4, 8);
-            for (unsigned i = 0; i < count && !s->abort; i++) {
+            gc_charge(s, count * STATE_WORK);
+            for (unsigned i = 0; i < count && !qatomic_read(&s->abort); i++) {
                 uint32_t v = le32_to_cpu(buf[i]);
 
                 gc_load_state(s, state + i,
@@ -547,13 +630,27 @@ static void gc_fe_turn(void *opaque)
     qemu_coroutine_enter(s->co);
 }
 
+/* A stopped VM does not change its memory, so the thread stops with it */
+static void gc_vm_state(void *opaque, bool running, RunState state)
+{
+    Imx6GcState *s = opaque;
+
+    QEMU_LOCK_GUARD(&s->lock);
+    qatomic_set(&s->hold, !running);
+    qemu_cond_broadcast(&s->cond);
+    while (!running && s->turns && !s->held) {
+        qemu_cond_wait(&s->cond, &s->lock);
+    }
+}
+
 /* Stop from outside: work that is under way is given up */
 static void gc_fe_halt(Imx6GcState *s)
 {
     if (s->threaded) {
         /* not for longer than the work of one gc_spend() */
-        qatomic_set(&s->abort, true);
         WITH_QEMU_LOCK_GUARD(&s->lock) {
+            qatomic_set(&s->abort, true);
+            qemu_cond_broadcast(&s->cond);      /* it may be held */
             while (s->turns) {
                 qemu_cond_wait(&s->cond, &s->lock);
             }
@@ -586,7 +683,11 @@ static void gc_core_reset(Imx6GcState *s)
     gc_fe_halt(s);
     s->fe_addr = s->wait_addr = s->wait_count = s->call_return = 0;
     memset(s->hi, 0, sizeof(s->hi));
-    memset(s->state, 0, sizeof(s->state));
+    if (s->initial) {
+        memcpy(s->state, s->initial, sizeof(s->state));
+    } else {
+        memset(s->state, 0, sizeof(s->state));
+    }
     s->hi[HI_CLOCK_CONTROL] = 0x900;
     s->pending = 0;
     gc_update_irq(s);
@@ -747,12 +848,22 @@ static void gc_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     s->fe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gc_fe_turn, s);
+    s->seen = g_hash_table_new(g_str_hash, g_str_equal);
+    if (s->model != 0x355) {            /* this one has no engine at all */
+        s->known = g_new0(uint32_t, ARRAY_SIZE(s->state));
+        s->told = g_new0(uint32_t, ARRAY_SIZE(s->state));
+        s->initial = g_new0(uint32_t, ARRAY_SIZE(s->state));
+        gc_learn(s, common_known);
+        gc_learn(s, s->model == 0x320 ? gc2d_known : gc3d_known);
+    }
     if (s->threaded) {
         g_autofree char *name = g_strdup_printf("gc%x", s->model);
 
         s->irq_bh = qemu_bh_new(gc_update_irq, s);
         qemu_mutex_init(&s->lock);
         qemu_cond_init(&s->cond);
+        s->hold = !runstate_is_running();
+        qemu_add_vm_change_state_handler(gc_vm_state, s);
         qemu_thread_create(&s->thread, name, gc_thread, s,
                            QEMU_THREAD_DETACHED);
     }
