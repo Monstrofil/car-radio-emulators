@@ -239,7 +239,7 @@ static void sdma_run(void *opaque)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t until = get_clock() + SDMA_HOST_NS;
     int budget = SDMA_BUDGET, first = s->next;
-    bool again = false;
+    bool again = false, pause = false;
 
     if (now >= s->resume) {
         for (int n = 0; n < SDMA_CHANNELS; n++) {
@@ -266,10 +266,7 @@ static void sdma_run(void *opaque)
                 if (s->next == (n + 1) % SDMA_CHANNELS) {
                     c->cut = true;
                 }
-                if (now >= s->resume) {
-                    s->resume = now + SDMA_PAUSE_NS;
-                }
-                again = true;
+                again = pause = true;
                 break;
             }
             if (sdma_type(c) == TYPE_RESERVED) {
@@ -298,15 +295,16 @@ static void sdma_run(void *opaque)
 
                     sdma_start(next);
                     CH(next, C_CCR) |= CCR_ENABLE;
-                    if (now >= s->resume) {
-                        s->resume = now + SDMA_PAUSE_NS;
-                    }
-                    again = true;
+                    again = pause = true;
                 }
             }
         }
     }
     sdma_update(s);
+    if (pause && now >= s->resume) {
+        /* from here: the run itself may have taken longer than the pause */
+        s->resume = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SDMA_PAUSE_NS;
+    }
     if (again) {
         timer_mod(s->timer, s->resume);
     }
