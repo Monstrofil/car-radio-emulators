@@ -1507,6 +1507,430 @@ def test_reboot_reads_boot_area():
                      lambda: m.read(entry) == 0x40000100)
 
 
+# ------------------------------------------------- USB: the telephone and its hub
+
+class Ring:
+    """TRBs in guest memory, for commands or one endpoint"""
+    SIZE = 64
+
+    def __init__(self, xhci, address):
+        self.xhci, self.address = xhci, address
+        self.next, self.cycle = 0, 1
+        xhci.m.commands("memset 0x%x 0x%x 0" % (address, 16 * self.SIZE))
+
+    def add(self, address, status, control):
+        at = self.address + 16 * self.next
+        self.xhci.m.store(at, struct.pack("<QII", address, status,
+                                          control | self.cycle))
+        self.next += 1
+        if self.next == self.SIZE - 1:      # link to the start
+            self.xhci.m.store(self.address + 16 * self.next, struct.pack(
+                "<QII", self.address, 0, 6 << 10 | 2 | self.cycle))
+            self.next, self.cycle = 0, self.cycle ^ 1
+        return at
+
+
+class Xhci:
+    """As much of a driver as one device at the first USB port needs."""
+    BASE, AREA = 0x48890000, 0x90000000
+    BUFFER = AREA + 0x100000
+    SUCCESS, STALL, SHORT = 1, 6, 13
+    OUT, IN = 2, 3                          # endpoint 1 in both directions
+
+    def __init__(self, m):
+        self.m = m
+        self.op = self.BASE + (m.read(self.BASE) & 0xff)
+        self.doorbell = self.BASE + m.read(self.BASE + 0x14)
+        self.interrupter = self.BASE + m.read(self.BASE + 0x18) + 0x20
+        self.pending = []
+        self.start()
+
+    def write64(self, register, value):
+        self.m.write(register, value)
+        self.m.write(register + 4, 0)       # the model acts on this half
+
+    def start(self):
+        m, area = self.m, self.AREA
+        m.write(self.op, 2)
+        wait_for("the controller's reset", lambda: not m.read(self.op) & 2)
+        m.commands("memset 0x%x 0x10000 0" % area)
+        self.ring = Ring(self, area + 0x1000)
+        self.events, self.taken, self.cycle = area + 0x3000, 0, 1
+        m.store(area + 0x2000, struct.pack("<QII", self.events, 256, 0))
+        m.write(self.op + 0x38, 8)                      # slots
+        self.write64(self.op + 0x30, area)
+        self.write64(self.op + 0x18, self.ring.address | 1)
+        m.write(self.interrupter + 8, 1)
+        self.write64(self.interrupter + 0x18, self.events)
+        self.write64(self.interrupter + 0x10, area + 0x2000)
+        m.write(self.op, 1)
+        self.pending.clear()
+
+    def event(self, kind, address=None, seconds=10):
+        """Take the completion of one TRB: its code and what was left over"""
+        def look():
+            while True:
+                at = self.events + 16 * self.taken
+                where, status, control = struct.unpack("<QII", self.m.load(at, 16))
+                if control & 1 != self.cycle:
+                    break
+                self.pending.append((control >> 10 & 63, where, status, control))
+                self.taken = (self.taken + 1) % 256
+                self.cycle ^= not self.taken
+                self.write64(self.interrupter + 0x18,
+                             self.events + 16 * self.taken | 8)
+            for entry in self.pending:
+                if entry[0] == kind and address in (None, entry[1]):
+                    return entry
+        wait_for("event %d" % kind, look, seconds)
+        found = look()
+        self.pending.remove(found)
+        return found[2] >> 24, found[2] & 0xffffff, found[3] >> 24
+
+    def command(self, kind, address=0, slot=0):
+        at = self.ring.add(address, 0, kind << 10 | slot << 24)
+        self.m.write(self.doorbell, 0)
+        code, _, slot = self.event(33, at)
+        equal("command %d" % kind, code, self.SUCCESS)
+        return slot
+
+    def port(self):
+        return self.m.read(self.op + 0x400)
+
+    def plugged(self):
+        return bool(self.port() & 1)
+
+    def wait_plugged(self, wanted):
+        for _ in range(100):
+            if self.plugged() == wanted:
+                return
+            self.m.step(10000000)
+            time.sleep(0.005)
+        raise AssertionError("the telephone is %splugged in"
+                             % ("not " if wanted else "still "))
+
+    def reset_port(self):
+        self.m.write(self.op + 0x400, 1 << 4 | 1 << 9)
+        self.m.step()
+
+    def context(self, *endpoints):
+        """The input context: the slot and (number, type, ring) of endpoints"""
+        speed = self.port() >> 10 & 15
+        data = bytearray(0x420)
+        last = max(number for number, _, _ in endpoints)
+        struct.pack_into("<II", data, 0, 0, 1 | sum(1 << number for number, _, _
+                                                    in endpoints))
+        struct.pack_into("<II", data, 0x20, speed << 20 | last << 27, 1 << 16)
+        for number, kind, ring in endpoints:
+            size = 64 if number == 1 else 512
+            struct.pack_into("<IIQI", data, 0x20 * (number + 1), 0,
+                             3 << 1 | kind << 3 | size << 16, ring.address | 1,
+                             size)
+        self.m.store(self.AREA + 0x4000, bytes(data))
+        return self.AREA + 0x4000
+
+    def enumerate(self):
+        """Give the device an address; return maker, product"""
+        self.reset_port()
+        self.slot = self.command(9)
+        self.m.store(self.AREA + 8 * self.slot,
+                     struct.pack("<Q", self.AREA + 0x5000))
+        self.control_ring = Ring(self, self.AREA + 0x6000)
+        self.command(11, self.context((1, 4, self.control_ring)), self.slot)
+        _, data = self.control(0x80, 6, 0x100, 0, 18)
+        return struct.unpack("<HH", data[8:12])
+
+    def forget(self):
+        self.command(10, slot=self.slot)
+
+    def control(self, kind, request, value, index, length, data=b""):
+        m, ring, into = self.m, self.control_ring, kind & 0x80
+        m.store(self.BUFFER, data.ljust(length, b"\0") or b"\0")
+        transfer = (3 if into else 2) if length else 0
+        ring.add(int.from_bytes(struct.pack("<BBHHH", kind, request, value,
+                                            index, length), "little"),
+                 8, 2 << 10 | 1 << 6 | transfer << 16)
+        if length:
+            ring.add(self.BUFFER, length, 3 << 10 | bool(into) << 16)
+        ring.add(0, 0, 4 << 10 | 1 << 5 | (not into) << 16)
+        m.write(self.doorbell + 4 * self.slot, 1)
+        code, _, _ = self.event(32)         # a refusal ends it at an earlier TRB
+        if code != self.SUCCESS:
+            return code, b""
+        return code, m.load(self.BUFFER, length) if length else b""
+
+    def open_pipes(self):
+        self.pipes = {self.OUT: Ring(self, self.AREA + 0x8000),
+                      self.IN: Ring(self, self.AREA + 0x9000)}
+        equal("set configuration", self.control(0, 9, 1, 0, 0)[0], self.SUCCESS)
+        self.command(12, self.context((2, 2, self.pipes[2]),
+                                      (3, 6, self.pipes[3])), self.slot)
+
+    def submit(self, pipe, address, length):
+        """One transfer, of TRBs of 64 KiB at most; return its last TRB"""
+        ring = self.pipes[pipe]
+        while length > 0x10000:
+            ring.add(address, 0x10000, 1 << 10 | 1 << 4 | 1 << 2)
+            address, length = address + 0x10000, length - 0x10000
+        at = ring.add(address, length, 1 << 10 | 1 << 5 | 1 << 2)
+        self.m.write(self.doorbell + 4 * self.slot, pipe)
+        return at
+
+    def send(self, data):
+        self.m.store(self.BUFFER, data or b"\0")
+        return self.event(32, self.submit(self.OUT, self.BUFFER, len(data)))[0]
+
+    def receive(self, length=16384):
+        """What comes in one transfer, if it is less than 64 KiB"""
+        self.submit(self.IN, self.BUFFER, length)
+        _, left, _ = self.event(32)         # of the TRB where the data ends
+        return self.m.load(self.BUFFER, min(length, 0x10000) - left)
+
+
+class Phone:
+    """The machine, the driver, and the program in the place of the app"""
+
+    def __init__(self, *options):
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = self.directory.name + "/app"
+        self.m = self.machine(*options)
+        self.car = Xhci(self.m)
+
+    def machine(self, *options):
+        return Machine("vp4r", "-chardev", "socket,id=app,server=on,wait=off,"
+                       "path=" + self.path, "-device", "accessory-phone,"
+                       "bus=usb-bus.0,port=1,vendorid=0x18d1,chardev=app",
+                       *options)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.m.close()
+
+    def connect(self):
+        self.app = socket.socket(socket.AF_UNIX)
+        self.app.settimeout(5)
+        self.app.connect(self.path)
+        self.car.wait_plugged(True)
+
+    def begin(self):
+        """What a car does until the two pipes are there"""
+        car = self.car
+        equal("a telephone that charges", car.enumerate()[1], 1)
+        equal("the protocol", car.control(0xc0, 51, 0, 0, 2)[1][0], 2)
+        for index, text in enumerate((b"Maker\0", b"Model\0")):
+            car.control(0x40, 52, 0, index, len(text), text)
+        equal("start", car.control(0x40, 53, 0, 0, 0)[0], car.SUCCESS)
+        car.wait_plugged(False)
+        car.forget()
+        car.wait_plugged(True)
+        assert car.enumerate() == (0x18d1, 0x2d00), "not an accessory"
+        car.open_pipes()
+
+    def app_reads(self, length):
+        data = b""
+        while len(data) < length:
+            more = self.app.recv(length - len(data))
+            assert more, "the program was disconnected"
+            data += more
+        return data
+
+    def app_is_gone(self):
+        self.app.settimeout(5)
+        try:
+            while self.app.recv(65536):
+                pass
+        except ConnectionError:
+            pass
+
+
+def test_phone_session():
+    """The way of a telephone: plugged in with the program, accessory after the
+    car's requests, two pipes, and unplugged when the program ends"""
+    with Phone() as phone:
+        phone.m.step(2000000000)
+        assert not phone.car.plugged(), "plugged in without a program"
+        phone.connect()
+        phone.begin()
+        equal("sending", phone.car.send(b"version?"), Xhci.SUCCESS)
+        assert phone.app_reads(8) == b"version?"
+        phone.app.sendall(b"one")
+        assert phone.car.receive() == b"one"
+        at = phone.car.submit(Xhci.IN, Xhci.BUFFER, 512)    # it waits
+        assert "return" in phone.m.qmp("query-status")
+        phone.app.sendall(b"later")
+        code, left, _ = phone.car.event(32, at)
+        assert (code, left) == (Xhci.SHORT, 512 - 5), (code, left)
+        data = random.randbytes(300000)
+        writer = threading.Thread(target=phone.app.sendall, args=(data,))
+        writer.start()
+        got = b""
+        while len(got) < len(data):
+            got += phone.car.receive()
+        writer.join()
+        assert got == data, "bytes to the car are wrong"
+        phone.app.close()
+        phone.car.wait_plugged(False)
+        phone.car.forget()
+        phone.connect()
+        assert phone.car.enumerate() == (0x18d1, 1), "it still is an accessory"
+
+
+def test_phone_slow_app():
+    """A program that does not read makes the car wait, not the emulator, and
+    nothing gets lost"""
+    with Phone() as phone:
+        phone.connect()
+        phone.begin()
+        car, size, sent = phone.car, 0x10000, b""
+        while True:
+            chunk = random.randbytes(size)
+            address = Xhci.BUFFER + len(sent)
+            phone.m.store(address, chunk)
+            sent += chunk
+            at = car.submit(Xhci.OUT, address, size)
+            try:
+                equal("sending", car.event(32, at, 0.5)[0], Xhci.SUCCESS)
+            except AssertionError as error:
+                assert "does not come" in str(error), error
+                break
+            assert len(sent) < 8 * MIB, "it takes everything"
+        assert "return" in phone.m.qmp("query-status")
+        got = b""
+        while len(got) < len(sent) - size:
+            got += phone.app_reads(size)
+
+        def rest():
+            phone.m.step()                  # the guest's clock lets the car go on
+            phone.app.setblocking(False)
+            nonlocal got
+            try:
+                got += phone.app.recv(size)
+            except BlockingIOError:
+                pass
+            return len(got) == len(sent)
+        wait_for("the rest", rest)
+        assert got == sent, "bytes from the car are wrong"
+        equal("the last transfer", car.event(32, at)[0], Xhci.SUCCESS)
+
+
+def test_phone_unplugged():
+    """The program ends while transfers in both directions wait."""
+    with Phone() as phone:
+        for _ in range(3):
+            phone.connect()
+            phone.begin()
+            car = phone.car
+            car.submit(Xhci.IN, Xhci.BUFFER, 16384)
+            for _ in range(24):             # more than fits
+                car.submit(Xhci.OUT, Xhci.BUFFER, 0x10000)
+            phone.app.close()
+            car.wait_plugged(False)
+            car.forget()
+            car.start()
+        assert phone.m.memory() < 1000
+
+
+def test_phone_bad_requests():
+    """Lengths and requests that no car sends"""
+    with Phone() as phone:
+        phone.connect()
+        car = phone.car
+        car.enumerate()
+        for request in ((0x40, 53, 0, 0, 0),            # start without a name
+                        (0x40, 52, 0, 6, 4, b"abc\0"),  # there are six strings
+                        (0x40, 52, 0, 0xffff, 4, b"abc\0"),
+                        (0x40, 58, 1, 0, 0), (0x40, 99, 0, 0, 0)):
+            car.forget()
+            car.enumerate()
+            equal("request %d" % request[1], car.control(*request)[0], Xhci.STALL)
+        car.forget()
+        car.enumerate()
+        equal("a string without an end",
+              car.control(0x40, 52, 0, 2, 4096, b"%s" * 2048)[0], Xhci.SUCCESS)
+        assert phone.m.qmp("query-status")
+        car.forget()
+        phone.begin()
+        equal("nothing", car.send(b""), Xhci.SUCCESS)
+        equal("one byte", car.send(b"x"), Xhci.SUCCESS)
+        assert phone.app_reads(1) == b"x"
+        phone.app.sendall(b"y")
+        assert car.receive(MIB) == b"y"
+        # more than the device ever keeps: refused, or the pipe would wait forever
+        car.submit(Xhci.OUT, Xhci.BUFFER, 2 * MIB)
+        equal("two MiB in one transfer", car.event(32)[0], Xhci.STALL)
+
+
+def test_phone_reset():
+    """A reset of the machine or of the bus ends the session: the program hears
+    of it, and the telephone only charges again."""
+    for reset in ("machine", "port"):
+        with Phone() as phone:
+            phone.connect()
+            phone.begin()
+            phone.car.send(b"hello")
+            phone.app_reads(5)
+            phone.app.sendall(b"not read by the car")
+            time.sleep(0.2)
+            if reset == "machine":
+                phone.m.reset()
+            else:
+                phone.car.reset_port()
+            phone.app_is_gone()
+            phone.car.start()
+            phone.car.wait_plugged(False)
+            phone.connect()
+            assert phone.car.enumerate() == (0x18d1, 1), "still an accessory"
+    with Phone() as phone:                  # nothing said yet: no reason to end
+        phone.connect()
+        phone.m.reset()
+        phone.car.start()
+        phone.car.wait_plugged(True)
+        phone.begin()
+
+
+def test_phone_snapshot():
+    """Loaded without a session it goes on; a session ends, because the program
+    is not part of the snapshot."""
+    for talked in (False, True):
+        with Phone() as phone:
+            state = "file:%s/state" % phone.directory.name
+            phone.connect()
+            phone.begin()
+            if talked:
+                phone.car.send(b"hello")
+            phone.m.qmp("migrate", uri=state)
+            wait_for("the snapshot", lambda: phone.m.qmp("query-migrate")["return"]
+                     .get("status") == "completed", 60)
+            phone.m.close()
+            phone.app.close()
+            phone.m = phone.car.m = phone.machine("-incoming", "defer")
+            phone.app = socket.socket(socket.AF_UNIX)
+            phone.app.settimeout(5)
+            phone.app.connect(phone.path)
+            time.sleep(0.2)
+            assert "return" in phone.m.qmp("migrate-incoming", uri=state)
+            wait_for("the start", lambda: phone.m.qmp("query-status")["return"]
+                     ["status"] not in ("inmigrate", "prelaunch"), 60)
+            if talked:
+                phone.car.wait_plugged(False)
+                phone.car.forget()
+                phone.car.wait_plugged(True)
+                assert phone.car.enumerate() == (0x18d1, 1), "still an accessory"
+            else:
+                equal("sending", phone.car.send(b"again"), Xhci.SUCCESS)
+                assert phone.app_reads(5) == b"again"
+
+
+def test_media_hub():
+    """The hub of the car is one that the firmware knows, at port 1."""
+    with Machine("vp4r", "-device", "vp4r-media-hub,bus=usb-bus.0,port=1") as m:
+        car = Xhci(m)
+        car.wait_plugged(True)
+        assert car.enumerate() == (0x2996, 0x0116)
+
+
 def main():
     tests = {name[5:]: function for name, function in globals().items()
              if name.startswith("test_")}
