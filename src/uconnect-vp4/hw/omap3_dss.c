@@ -24,6 +24,7 @@ struct Omap3Dss {
     QemuConsole *con;
     DeviceState *prcm;                  /* property: where the pixel clock comes from */
     QEMUTimer *vsync;
+    QEMUTimer *line;                    /* the line of DISPC_LINE_NUMBER */
     int64_t frame;                      /* start of the vertical synchronisation */
     qemu_irq irq;
     uint32_t regs[0x1000 / 4];
@@ -58,6 +59,38 @@ static uint32_t dss_line(Omap3Dss *s)
     return !(R(0x40) & 1) ? 0x7ff : at < before ? lines - 1 : MIN(at - before, lines - 1);
 }
 
+/* The time from the start of a frame to the start of the line that DISPC_LINE_NUMBER names, or -1 if there is none */
+static int64_t dss_line_time(Omap3Dss *s)
+{
+    uint32_t v = s->live[0x68 / 4], lines = extract32(s->live[0x7c / 4], 16, 11) + 1;
+    uint32_t before = (v & 0xff) + 1 + (v >> 20), n = s->live[0x60 / 4] & 0x7ff;
+
+    return n < lines ? muldiv64(before + n, dss_period(s), before + lines + extract32(v, 8, 12)) : -1;
+}
+
+static void dss_line_reached(void *opaque)
+{
+    Omap3Dss *s = opaque;
+
+    if (R(0x40) & 1) {
+        R(0x18) |= 1 << 5;                      /* PROGRAMMEDLINENUMBER */
+        dss_irq(s);
+    }
+}
+
+/* A frame begins: the time of its end, and of the line that somebody may wait for */
+static void dss_frame(Omap3Dss *s)
+{
+    int64_t line = dss_line_time(s);
+
+    timer_mod(s->vsync, s->frame + dss_period(s));
+    if ((R(0x40) & 1) && line >= 0) {
+        timer_mod(s->line, s->frame + line);
+    } else {
+        timer_del(s->line);
+    }
+}
+
 static void dss_vsync(void *opaque)
 {
     Omap3Dss *s = opaque;
@@ -72,7 +105,7 @@ static void dss_vsync(void *opaque)
         }
         dss_irq(s);
     }
-    timer_mod(s->vsync, s->frame + period);
+    dss_frame(s);
 }
 
 static uint64_t dss_read(void *opaque, hwaddr a, unsigned size)
@@ -104,8 +137,9 @@ static void dss_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         if ((v & 1) && !(R(0x40) & 1)) {         /* enabled: the shadow registers take effect at once */
             v &= ~(1 << 5);
             memcpy(s->live, &R(0), sizeof(s->live));
+            s->regs[a / 4] = v;
             s->frame = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-            timer_mod(s->vsync, s->frame + dss_period(s));
+            dss_frame(s);
         }
         s->regs[a / 4] = v;
         break;
@@ -267,6 +301,7 @@ static void dss_reset(DeviceState *dev)
     memset(s->live, 0, sizeof(s->live));
     s->frame = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     timer_mod(s->vsync, s->frame + NANOSECONDS_PER_SECOND / 60);
+    timer_del(s->line);
 }
 
 static void dss_realize(DeviceState *dev, Error **errp)
@@ -282,6 +317,7 @@ static void dss_realize(DeviceState *dev, Error **errp)
     dpy_cursor_define(s->con, cursor_builtin_left_ptr());
     dpy_mouse_set(s->con, 0, 0, true);
     s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, dss_vsync, s);
+    s->line = timer_new_ns(QEMU_CLOCK_VIRTUAL, dss_line_reached, s);
 }
 
 static void dss_init(Object *obj)
