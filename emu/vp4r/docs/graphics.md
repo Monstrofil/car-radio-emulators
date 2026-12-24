@@ -7,7 +7,7 @@ unmodified image.
 |---|---|
 | 1. DISPC scanout, console, VNC | done: test picture (`vp4r-vm test`), VNC handshake, and the splash below |
 | 2. SGX init, `screen` stays up | done |
-| 3. 3D rendering | the guest's shaders run on the host with Vulkan, see [gpu-renderer.md](gpu-renderer.md); checked with captures, **not yet in the running VM**. The pictures described below are from the stand-in that knows programs by their hash |
+| 3. 3D rendering | the guest's shaders run on the host with Vulkan, see [gpu-renderer.md](gpu-renderer.md) |
 | 4. Touch | done: the HMI reacts to taps |
 
 **What is on the screen.** About a minute into `vp4r-vm run` (idle host) the
@@ -138,14 +138,12 @@ Sync object, 24 bytes: `{read pending, read complete address, write pending,
 write complete address, read2 pending, read2 complete address}` (S). Completion
 writes pending+1 to the complete address.
 
-## How a picture is made without Vulkan
+## What the commands point at
 
-The renderer proper is described in [gpu-renderer.md](gpu-renderer.md), which also
-has what is known by now of the state words. This section is about the stand-in,
-`machine/vp4r_sgx_draw.c`, used with `VP4R_GPU=old` or without a Vulkan driver. It
-runs no SGX program; it reads what the programs were given. All of this is from captures (C) of this build; names follow the DDK
-where one exists. "Assumed" marks what is inferred and only checked by the
-picture.
+The renderer is described in [gpu-renderer.md](gpu-renderer.md), with the state
+words. This is what a machine or a tool needs to find its way in a capture. All of
+it is from captures (C) of this build; names follow the DDK where one exists.
+"Assumed" marks what is inferred and only checked by the picture.
 
 **Common.** A 24-bit PDS reference `x` points at `0xf0000000 + (x << 4)`. Every
 render, transfers included, has a pixel event program. Its PDS data starts with
@@ -171,22 +169,13 @@ and the display shows them as ARGB8888 (attributes 0x8e0008b9). A texture that i
 rendered into has 0x04010000, like an upload: no swap. Not known: the order of the
 packed colour in clears; only black and transparent were seen.
 
-**Texture words.** Control word 1: type in bits 31:29 (0: twiddled, seen with one
-32x32 texture; 4: rows padded to 32
-texels; 6: stride texture), format in 28:24 (0x00 U8, 0x0c 8888), width-1 in
-23:12, height-1 in 11:0. A stride texture's row length in bytes is
-`(((c0 >> 16) & 0xff) * 4 + ((c0 >> 9) & 7) + 1) * 4` (assumed from five sizes). In renders a
-fourth word follows the address; its bits 31:29 are 0 for 8888 and 7 for U8
-textures (assumed: how a texel fills the register). Others are logged.
-
-**Transfers.** The first command word had 0x8400 or 0x2400 for a fill, 0x02008100
-for a copy and 0x04002400 for a composite of two layers (mask 0x06000000 =
-"has sources", assumed). Sources are in a PDS data block in the first 64 KiB of
-`0xf0000000` with `0x0a` as its second word, `{address, 0, control 0,
-control 1}` at +0x18 and +0x28. The block is found by scanning, not through the
-ISP state: assumed unique. Copies are unscaled; the second layer is blended
-premultiplied over the first (**order not recovered**; 8-bit sources are copied
-as they are).
+**Transfers.** The low half of the first command word times 16 is the place of the
+command's control stream in the MiB that +0x18 points to: the driver has a ring of
+them, 0x80 bytes each, and starts again at its first entry when nothing is queued.
+A model that answers at once sees only that entry, one that takes time sees others.
+Bits above are not needed: 0x02000000 with one source, 0x04000000 with two.
++0x30 and +0x34 are the first and the last tile, `x << 16 | y`, of 32 pixels. The
+stream has the PDS words of one object, its texture coordinates and its corners.
 
 **Renders.** The TA command's
 +0x4d0 is the VDM control stream (ends with 0xc0000000). It is in a ring buffer: a
@@ -208,48 +197,13 @@ kick; it holds the target's size in tiles and is skipped.
   forbid, with 0x02000000 they allow the pixels they cover. The driver forbids the
   whole screen, then allows a rectangle; ISP A 0x07e00000, without a word C, over
   the whole screen ends the scissor. The mask holds for the later kicks of the
-  scene. The model keeps one rectangle and logs what does not fit.
+  scene.
 - ISP A bit 21: no colour is written. Seen between layers of the HMI with a
-  triangle around the whole screen (a depth clear, assumed); depth is not modelled.
+  triangle around the whole screen: a depth clear.
 - Vertex fetch data: `{stream, ?, stride, ...}`, then the DOUTU word of the
   vertex program (USE code base 0xfe000000).
 - Fragment programs: USE code base 0xf9000000; a textured one has
   `{control 0, control 1, address}` at +0x10 of the primary PDS data.
-
-A program is identified by the FNV-1a hash of its first three instructions and
-replaced by an operation in C. What each does is **inferred** from its inputs and
-the picture, never decoded from its instructions.
-
-| Hash | Stage | Taken to be | Seen in |
-|---|---|---|---|
-| 0xc23f61be | fragment | vertex colour (clear) | splash, HMI |
-| 0x852b1689 | fragment | constant colour, 4 floats at word 10 | HMI |
-| 0x59b803c4 | fragment | texture copy, no blending | HMI |
-| 0x480819a7 | fragment | texture, source alpha over; opaque pixels checked against files | splash, HMI |
-| 0x6836087e | fragment | 8-bit coverage times the vertex colour; checked against the theme's colour | splash, HMI |
-| 0x27ce6741 | fragment | vertex colour, source alpha over | disclaimer's buttons |
-| 0x475d46e9 | fragment | vertex colour, opaque; covered by a later draw where seen, so **not checked** | Controls, Phone |
-| 0xd8aff790 | vertex | `{x, y, z, colour}` in pixels | splash, HMI (clear) |
-| 0x245c854d | vertex | `{x, y}` in pixels | mask draws |
-| 0x2c55c83b | vertex | `{x, y}` times a matrix (scale words 14, 11; offset 18, 19) | HMI |
-| 0xbc659826 | vertex | `{x, y, u, v}`, then the viewport | HMI |
-
-Seen but not drawn: vertex program 0x3e21e14b (stride 8, once, in the render
-context with the offscreen texture).
-
-The vertex program of the splash and the HMI (0x256af8ae) is recognised by its data: stride 0x4c,
-constants word 2 = 2/255, translation in words 56 and 57, mapping
-`((x + tx) * 3/2, (y + ty) * 2)`. **Assumed**: that matrix layout is not
-recovered; with it all rectangles are as large as their textures.
-
-Unknown programs, texture types and formats are logged (`-d unimp`) and not
-drawn.
-
-**Known to be wrong here:** layout 1 of the back end and layout 4 of textures are
-tiles of 32x32 pixels, not rows. As both are taken for rows, the pictures are right
-as long as only the GPU touches such a surface. Depth, blending and filtering are not
-modelled. The HMI's Apps ring and the arrows of Nav are orange, which the image
-program does with its vertex colour; the stand-in shows them grey and white.
 
 ## Capturing command streams
 
@@ -317,30 +271,9 @@ decoder matches the SGX544 code here is unchecked.
 
 ## Open
 
-- A composite of `screen` (first word 0x04002404) had no recognised source, once; not
-  in four other logged runs. Its target was not on the display.
-- The driver's seat symbol on the Controls page has a doubled row of pixels. The
-  HMI draws `Control/HEAT_OFF_LeftBig.png`, 92x99, into 92x100 pixels; with the
-  nearest texel one row must appear twice, and all 9200 pixels are as expected. The
-  stretching is the firmware's, the hard edge is ours: texture word 0 (0x07fe1490)
-  most likely asks for linear filtering (bits 10-13; the layout is that of the
-  SGX543 as published by Vita3K, not measured here).
+- Next to nothing: what the renderer does not know is in
+  [gpu-renderer.md](gpu-renderer.md#not-supported-and-reported).
 
 Not a fault: the icons without a name on the Apps page in the first minutes are
 the firmware's placeholder `Applications/defaultIcon.png` (identical). The app
 manager fills in the real ones later ("Backup Cam" and "Media").
-
-## Programs the navigation needs
-
-Vertex programs that are logged as not recognised with the Nav page open, with the
-stride of their vertices, most frequent first: ca82fd4a (10), 93ce2e09 (22),
-a310c420 (22), 2f5c2495 (6), a2bb1ebd (18), 14132639 (10), 61c1a1b7 (10), 5580efc0
-(22), ae61e39f (22), a0a62598 (16), 69b81d77 (16), and once per boot 3e21e14b (8), in
-another render context. Lines with e2ba14a5 and strides 18, 28 and 36 are draws
-whose program was not found: that is the hash of 24 zero bytes. Fragment programs
-are not listed, a draw stops at its vertex program. Beside them there are transfers
-from a source that is not recognised and a twiddled one of 256x64.
-
-## Next steps
-
-1. Run it on a GPU again; since the limits it has run on lavapipe only.

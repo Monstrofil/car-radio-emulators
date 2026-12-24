@@ -40,7 +40,7 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
                                       snapshots; refused while this VM runs
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
-(for now what auto is), or on a GPU. Only gpu gives the VM access to a device,
+(what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
 to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
 Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
 USAGE
