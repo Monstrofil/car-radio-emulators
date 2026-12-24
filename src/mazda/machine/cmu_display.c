@@ -22,11 +22,12 @@
  *  - that the display unit starts in sleep mode;
  *  - the status byte of a touch, except 0x20 for a release;
  *  - that line 0 of the touch panel is at the top;
- *  - the period of the touch interrupt, 500 ms, each time with a new edge.
- *    That the unit repeats it without a touch while it is on follows from
- *    lvds_service: without an interrupt for one second it switches the
- *    display on again, in sleep mode it takes the silence as confirmation,
- *    and it drops a touch message that is equal to the one before.
+ *  - the period of the touch interrupt, 50 ms, each time with a new edge.
+ *    That the unit repeats it without a touch while it is on, and in less
+ *    than 100 ms, follows from lvds_service: after 5 polls of 20 ms without
+ *    an interrupt it switches the display on again, in sleep mode it takes
+ *    the silence as confirmation, and it drops a touch message that is equal
+ *    to the one before.
  *
  * Not answered, but logged: version requests.
  *
@@ -71,7 +72,7 @@ typedef struct CmuDisplayChardev {
     CmuDisplayState *unit;
 } CmuDisplayChardev;
 
-#define BEAT_MS     500
+#define BEAT_MS     50
 
 #define TYPE_CMU_DISPLAY_CHARDEV "chardev-cmu-display"
 DECLARE_INSTANCE_CHECKER(CmuDisplayChardev, CMU_DISPLAY_CHARDEV,
