@@ -271,6 +271,7 @@ struct Omap5GpioState {
     uint32_t driven, external;      /* input lines in use and their levels */
     uint32_t oe, out, status[2], enable[2];
     uint32_t regs[0x200 / 4];
+    qemu_irq pin[32];               /* output lines */
 };
 
 static uint32_t gpio_levels(Omap5GpioState *s)
@@ -292,6 +293,14 @@ static void gpio_update(Omap5GpioState *s)
     }
 }
 
+/* Pins that are outputs now; a floating pin counts as low. */
+static void gpio_drive(Omap5GpioState *s)
+{
+    for (int i = 0; i < 32; i++) {
+        qemu_set_irq(s->pin[i], (s->out & ~s->oe) >> i & 1);
+    }
+}
+
 /* An input line moved: latch the edges the guest asked for. */
 static void gpio_input(void *opaque, int pin, int level)
 {
@@ -309,10 +318,8 @@ static void gpio_input(void *opaque, int pin, int level)
     gpio_update(s);
 }
 
-static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t gpio_register(Omap5GpioState *s, hwaddr offset)
 {
-    Omap5GpioState *s = opaque;
-
     switch (offset) {
     case 0x000:
         return 0x50600801;                      /* revision */
@@ -337,11 +344,33 @@ static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
+{
+    return extract32(gpio_register(opaque, offset & ~3), (offset & 3) * 8,
+                     size * 8);
+}
+
 static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
     Omap5GpioState *s = opaque;
 
+    if (size < 4) {
+        /* AudioDriver writes byte by byte; the other bytes stay as they are */
+        unsigned shift = (offset & 3) * 8;
+        uint32_t mask = MAKE_64BIT_MASK(shift, size * 8);
+
+        offset &= ~3;
+        value = (value << shift) & mask;
+        if (offset == 0x134) {
+            value |= s->oe & ~mask;
+        } else if (offset == 0x13c) {
+            value |= s->out & ~mask;
+        } else if (!(offset >= 0x24 && offset <= 0x40) && offset != 0x190 &&
+                   offset != 0x194) {
+            value |= s->regs[offset / 4] & ~mask;
+        }
+    }
     switch (offset) {
     case 0x024: case 0x028:
         s->status[(offset - 0x24) / 4] |= value;
@@ -371,6 +400,7 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
         s->regs[offset / 4] = value;
         break;
     }
+    gpio_drive(s);
     gpio_update(s);
 }
 
@@ -379,7 +409,7 @@ static const MemoryRegionOps gpio_ops = {
     .write = gpio_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static const VMStateDescription gpio_vmstate = {
@@ -418,6 +448,7 @@ static void gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
     qdev_init_gpio_in(DEVICE(obj), gpio_input, 32);
+    qdev_init_gpio_out(DEVICE(obj), s->pin, 32);
 }
 
 static const Property gpio_properties[] = {

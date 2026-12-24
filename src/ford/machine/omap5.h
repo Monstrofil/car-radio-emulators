@@ -23,6 +23,8 @@
 #define TYPE_SYNC3_VMCU   "chardev-sync3-vmcu"
 #define TYPE_SYNC3_BLUETOOTH "chardev-sync3-bluetooth"
 #define TYPE_SYNC3_WLAN   "sync3-wlan"
+#define TYPE_OMAP5_MCBSP  "omap5-mcbsp"
+#define TYPE_SYNC3_CODEC  "sync3-codec"
 
 #define OMAP5_REGS_BASE   0x40000000u
 #define OMAP5_REGS_SIZE   0x20000000u
@@ -52,5 +54,8 @@ typedef struct Omap5SdioOps {
 void omap5_mmchs_set_sdio(DeviceState *mmchs, const Omap5SdioOps *ops,
                           void *opaque);
 void sync3_wlan_attach(DeviceState *dev, DeviceState *mmchs);
+
+/* A serial port whose clock pins are driven by another one. */
+void omap5_mcbsp_set_clock(DeviceState *mcbsp, DeviceState *clock);
 
 #endif

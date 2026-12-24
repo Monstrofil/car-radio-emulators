@@ -9,6 +9,7 @@
 #   DISPLAY_MODE  sdl or none (default: sdl when DISPLAY is set)
 #   VEHICLE   the car: configuration and CAN frames, default vehicles/us.conf
 #   VARIANT   board variant straps (see README), default 3
+#   AUDIO     path prefix of WAV files with what the sound links send
 #   TRACE=1   log each unmodelled register once to $LOGS/registers.log
 #   GDB=1     wait for a debugger on 127.0.0.1:$GDB_PORT (1234)
 #
@@ -43,7 +44,7 @@ if [ -n "$STATE" ]; then
 fi
 
 args=(
-    -M "sync3,variant=${VARIANT:-3},vehicle=${VEHICLE:-$here/vehicles/us.conf}"
+    -M "sync3,variant=${VARIANT:-3},vehicle=${VEHICLE:-$here/vehicles/us.conf}${AUDIO:+,audio-capture=$AUDIO}"
     -drive "$drive"
     -display "$display"
     -serial "file:$LOGS/console.log"        # UART3: loader and boot messages

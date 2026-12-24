@@ -60,7 +60,7 @@ struct Sync3MachineState {
     MemoryRegion bootrom, sram;
     BlockBackend *emmc;
     uint8_t variant, revision;
-    char *vehicle;
+    char *vehicle, *audio_capture;
 };
 
 static const struct { hwaddr base; int spi; } sync3_uart[] = {
@@ -90,6 +90,13 @@ static const struct { hwaddr base; int spi, tx, rx; } sync3_mmc[] = {
 #define SYNC3_EMMC 1
 #define SYNC3_SDIO 2                    /* MMC3, where the WLAN driver looks */
 #define SYNC3_WLAN_IRQ 15               /* on GPIO1: its option irq_gpio=15 */
+
+/* Sound links (omap5-l4-abe.dtsi); the names go into the capture files */
+static const struct { const char *name; hwaddr base; int spi, tx, rx; }
+sync3_mcbsp[] = {
+    { "mcbsp1", 0x49022000, 17, 33, 34 }, { "mcbsp2", 0x49024000, 22, 17, 18 },
+    { "mcbsp3", 0x49026000, 23, 19, 20 },
+};
 
 /*
  * Board identification: MLO reads GPIO2 pins 3, 4, 6, 7 and 29 as variant bits
@@ -223,6 +230,38 @@ static DeviceState *sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
     qdev_connect_gpio_out_named(touch, "chg", 0,
                                 qdev_get_gpio_in_named(display, "touch-chg", 0));
     return cpld;
+}
+
+/*
+ * Port 2 waits for a clock from outside, port 3 makes one of the same rate and
+ * format, and the codec is set up as slave with two data inputs. So port 3 is
+ * taken here to drive the clock pins of all three (inferred, not seen on a
+ * board).
+ */
+static void sync3_create_sound(Sync3MachineState *s, DeviceState *mp,
+                               DeviceState *sdma, DeviceState **i2c,
+                               DeviceState *gpio8)
+{
+    DeviceState *codec = sync3_i2c_slave(i2c[3], TYPE_SYNC3_CODEC, 0x13);
+    DeviceState *port[ARRAY_SIZE(sync3_mcbsp)];
+
+    qdev_connect_gpio_out(gpio8, 1, qdev_get_gpio_in_named(codec, "reset", 0));
+    for (int i = 0; i < ARRAY_SIZE(sync3_mcbsp); i++) {
+        port[i] = qdev_new(TYPE_OMAP5_MCBSP);
+        qdev_prop_set_string(port[i], "name", sync3_mcbsp[i].name);
+        if (s->audio_capture) {
+            qdev_prop_set_string(port[i], "capture", s->audio_capture);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(port[i]), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(port[i]), 0, sync3_mcbsp[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(port[i]), 0,
+                           qdev_get_gpio_in(mp, sync3_mcbsp[i].spi));
+        qdev_connect_gpio_out_named(port[i], "dma-tx", 0,
+                                    qdev_get_gpio_in(sdma, sync3_mcbsp[i].tx));
+        qdev_connect_gpio_out_named(port[i], "dma-rx", 0,
+                                    qdev_get_gpio_in(sdma, sync3_mcbsp[i].rx));
+    }
+    omap5_mcbsp_set_clock(port[1], port[2]);
 }
 
 static void sync3_init(MachineState *machine)
@@ -370,6 +409,7 @@ static void sync3_init(MachineState *machine)
             sync3_wlan_attach(wlan, dev);
         }
     }
+    sync3_create_sound(s, mp, sdma, i2c, gpio[7]);
     cpld = sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
     qdev_connect_gpio_out_named(cpld, "wlan-power", 0,
                                 qdev_get_gpio_in_named(wlan, "power", 0));
@@ -406,6 +446,19 @@ static void sync3_set_vehicle(Object *obj, const char *value, Error **errp)
 
     g_free(s->vehicle);
     s->vehicle = g_strdup(value);
+}
+
+static char *sync3_get_capture(Object *obj, Error **errp)
+{
+    return g_strdup(SYNC3_MACHINE(obj)->audio_capture);
+}
+
+static void sync3_set_capture(Object *obj, const char *value, Error **errp)
+{
+    Sync3MachineState *s = SYNC3_MACHINE(obj);
+
+    g_free(s->audio_capture);
+    s->audio_capture = g_strdup(value);
 }
 
 static void sync3_instance_init(Object *obj)
@@ -449,6 +502,10 @@ static void sync3_class_init(ObjectClass *oc, void *data)
                                   sync3_set_vehicle);
     object_class_property_set_description(oc, "vehicle",
         "file with the car's configuration and CAN frames");
+    object_class_property_add_str(oc, "audio-capture", sync3_get_capture,
+                                  sync3_set_capture);
+    object_class_property_set_description(oc, "audio-capture",
+        "path prefix of WAV files with what the sound links send");
 }
 
 static const TypeInfo sync3_machine = {
