@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -402,6 +403,11 @@ static const Property asix_properties[] = {
     DEFINE_NIC_PROPERTIES(UsbAsixState, conf),
 };
 
+static const VMStateDescription asix_vmstate = {
+    .name = TYPE_USB_ASIX,
+    .unmigratable = 1,
+};
+
 static void asix_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -417,6 +423,7 @@ static void asix_class_init(ObjectClass *klass, void *data)
     uc->handle_data    = asix_handle_data;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     device_class_set_props(dc, asix_properties);
+    dc->vmsd = &asix_vmstate;
 }
 
 static const TypeInfo asix_type_info = {

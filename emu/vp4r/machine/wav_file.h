@@ -11,6 +11,9 @@
 #include "qemu/units.h"
 
 #define WAV_FILE_LIMIT  (1 * GiB)
+/* Of all files together: the guest decides when a new one begins */
+#define WAV_TOTAL_LIMIT (4ull * GiB)
+#define WAV_FILES_LIMIT 200
 
 typedef struct WavFile {
     FILE *f;                    /* NULL: not open, nothing is written */

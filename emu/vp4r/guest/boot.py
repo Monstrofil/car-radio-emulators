@@ -11,6 +11,7 @@ use, and again when QEMU, the machine, the options or the dump change.
 import argparse
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ DUMP_ID = "/disks/dump.id"
 SNAPSHOTS = "/disks/snapshot"       # plus "-shell": one of each kind
 SHELL_IFS = "/tmp/shell.ifs"
 UNIT_IDENTITY = "/unit/die-id"
+FUSES = "/tmp/fuses"
 SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
@@ -141,8 +143,11 @@ def qemu_command(args, disk=STATE, discard=False):
         machine += ",boot-mode=%d" % args.boot_mode
     machine += ",secure-key=" + secure_key()
     fuses = unit_fuses()
-    if fuses:
-        machine += ",fuses=" + fuses
+    if fuses:                       # a file: others see the command line in ps
+        with open(os.open(FUSES, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                  "w") as f:
+            f.write(fuses)
+        machine += ",fuses=" + FUSES
     if args.audio:
         os.makedirs("/work/audio", exist_ok=True)
         machine += ",audio=/work/audio"
@@ -268,17 +273,19 @@ class Qmp:
                 sys.exit("vp4r-vm: %s: %s" % (command, reply["error"]["desc"]))
 
 
-def snapshot_key(command):
+def snapshot_key(command, *options):
     """Changes with everything a saved machine state depends on."""
     digest = hashlib.sha256()
     files = [shutil.which(command[0]), __file__]
+    files += sorted(glob.glob(os.path.dirname(__file__) + "/*.py"))
+    files += [path for path in (FUSES, UNIT_IDENTITY) if os.path.exists(path)]
     if "-kernel" in command:
         files.append(SHELL_IFS)
     for path in files:
         with open(path, "rb") as f:
             while chunk := f.read(1 << 20):
                 digest.update(chunk)
-    digest.update(repr((command, dump_identity())).encode())
+    digest.update(repr((command, options, dump_identity())).encode())
     return digest.hexdigest()
 
 
@@ -336,7 +343,7 @@ def resume_command(args):
     directory = snapshot_directory(args)
     disk = directory + "/disk.qcow2"
     command = qemu_command(args, disk=disk)
-    key = snapshot_key(command)
+    key = snapshot_key(command, args.rh850, args.settle)
     try:
         with open(directory + "/key") as f:
             current = f.read() == key

@@ -34,7 +34,7 @@ class Machine:
     `patience` seconds counts as a hang."""
     patience = 10
 
-    def __init__(self, name, *options, program=None):
+    def __init__(self, name, *options, program=None, kernel=True):
         """With a program (for the vp4r's first Cortex-A15) the CPUs run."""
         self.directory = tempfile.TemporaryDirectory()
         path = self.directory.name
@@ -49,7 +49,9 @@ class Machine:
                 f.write((struct.pack("<3I", 0xea00003e, 0, 0x00ff7eeb)
                          .ljust(0x100, b"\0") + (program or b""))
                         .ljust(0x1000, b"\0"))
-            options += ("-kernel", path + "/ifs", "-machine", "rh850=spi",
+            if kernel:
+                options += ("-kernel", path + "/ifs")
+            options += ("-machine", "rh850=spi",
                         "-chardev", "socket,id=spi,path=%s/rh850" % path)
         self.log = open(path + "/log", "w+")
         self.process = subprocess.Popen(
@@ -1078,6 +1080,96 @@ def test_ipu2():
         m.store(memory + 0x1000, bytes(8))
         time.sleep(0.1)
         equal("core 0 after a system reset", m.read(memory + 0x1000), 0)
+
+
+def test_ipu2_fast_reset():
+    """The reset of a core goes on and off again within a few instructions."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    with Machine("vp4r", program=STORES_PROGRAM) as m:
+        m.store(memory, struct.pack("<2I", 0x8000, 0x201).ljust(0x200, b"\0")
+                + M4_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 2)
+
+        def started():
+            return m.read(memory + 0x1000) == 0x100
+        wait_for("core 0", started)
+        for turn in range(50):
+            m.write(memory + 0x1000, 0)
+            guest_stores(m, (reset, 3), (reset, 2))
+            wait_for("core 0, time %d" % turn, started, 5)
+
+
+def test_wav_files_limit():
+    """The guest changes the format again and again."""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        for offset, value in ((0xa4, 0xffffffff), (0xa8, 0x80f0), (0xac, 0x1000),
+                              (0x1000, 1 << 16 | 32 << 8 | 1), (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        for turn in range(450):
+            m.write(MCASP3 + 0xa0, 0)
+            m.write(MCASP3 + 0xb8, 3 if turn & 1 else 15)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(1000000)
+        assert 100 < len(os.listdir(path)) <= 200, len(os.listdir(path))
+
+
+def test_slow_picture():
+    """Four layers of the largest size: one picture may be slow, but then the
+    next ones have to wait for their turn."""
+    dispc = 0x58001000
+    pipes = ((0x080, 0x08c, 0x0a0, 0x0ac, 0x0b0, 0),
+             (0x0bc, 0x0c8, 0x0cc, 0x0d8, 0x0dc, 0x0e4),
+             (0x14c, 0x158, 0x15c, 0x168, 0x16c, 0x174),
+             (0x308, 0x3a8, 0x370, 0x3a4, 0x398, 0x394))
+    with Machine("vp4r") as m:
+        for source in (RAM + 0x100000, 0x4a002000):
+            m.write(dispc + 0x834, 2047 << 16 | 2047)
+            m.write(dispc + 0x848, 1)
+            for base, size, attributes, row, pixel, picture in pipes:
+                m.write(dispc + base, source)
+                m.write(dispc + size, 2047 << 16 | 2047)
+                if picture:
+                    m.write(dispc + picture, 2047 << 16 | 2047)
+                m.write(dispc + row, 1)
+                m.write(dispc + pixel, 5)
+                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1)
+            start = time.monotonic()
+            for _ in range(10):
+                m.qmp("screendump", filename=m.directory.name + "/screen")
+            taken = time.monotonic() - start
+            assert taken < 4, "%.1f s for ten pictures" % taken
+
+
+def test_reboot_reads_boot_area():
+    """The guest switches to the other boot image; its restart starts that."""
+    nvm, areas = 0x1700000, (0xa00000, 0x1100000)
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/emmc", "wb") as f:
+            f.truncate(4 << 30)
+            for number, area in enumerate(areas):
+                f.seek(area)
+                f.write(struct.pack("<4I", 0xea00003e, 0, 0x00ff7eeb, number))
+            f.seek(nvm + 0x2b * 4)
+            f.write(struct.pack("<I", 1))
+        drive = "if=sd,format=raw,file=" + path + "/emmc"
+        with Machine("vp4r", "-drive", drive, kernel=False) as m:
+            word = 0x80100000 + 12
+            equal("first start", m.read(word), 0)
+            m.write(word, 0x55)
+            m.qmp("system_reset")
+            wait_for("the same image", lambda: m.read(word) == 0)
+            # what the guest does through the card
+            m.qmp("human-monitor-command", **{
+                "command-line": 'qemu-io sd0 "write -P 2 %d 1"' % (nvm + 0xac)})
+            m.qmp("system_reset")
+            wait_for("the other image", lambda: m.read(word) == 1)
 
 
 def main():

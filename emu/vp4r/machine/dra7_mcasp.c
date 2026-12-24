@@ -94,6 +94,7 @@ struct Dra7McaspState {
 
     WavFile file;
     int files;
+    uint64_t holds;             /* how often the clock waited for the CPU */
     McaspListener *listener;
     void *listener_opaque;
     uint32_t sent;              /* words of this frame */
@@ -118,7 +119,13 @@ static const uint32_t mcasp_data[DRA7_MCASPS] = {
 
 static void file_exit(Notifier *notifier, void *data)
 {
-    wav_file_close(&container_of(notifier, Dra7McaspState, exit)->file);
+    Dra7McaspState *s = container_of(notifier, Dra7McaspState, exit);
+
+    wav_file_close(&s->file);
+    if (s->holds) {
+        info_report("mcasp%u: its clock waited %" PRIu64 " times for the guest",
+                    s->number + 1, s->holds);
+    }
 }
 
 /*
@@ -209,11 +216,12 @@ static bool held(Dra7McaspState *s, Stream *t)
     if (!dra7_edma_unserved(s->edma, mcasp_event[s->number][t->sends], &ends)) {
         t->held = 0;
     }
-    if (!ends) {
+    if (!ends || !s->directory) {       /* without a recording: a real clock */
         return false;
     }
     if (!t->held) {
         t->held = now;
+        s->holds++;
     }
     return now - t->held < HOLD_NS;     /* only once if nobody handles them */
 }
