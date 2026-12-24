@@ -160,6 +160,10 @@ typedef struct {
                              * first instruction, or -1; set by usse_load */
     int target;             /* K_BRANCH: index; set by usse_load */
     bool leader;            /* a block begins here; set by usse_load */
+    bool alone;             /* behind a branch: the neighbouring pixels may be
+                             * elsewhere; set by usse_find_alone */
+    bool ahead;             /* alone, but a derivative of attributes that are
+                             * as they were at the beginning */
     int32_t jump;           /* K_BRANCH, in instructions */
     bool link, ret;
     uint8_t emit;           /* K_EMIT: target */
@@ -178,6 +182,9 @@ bool usse_decode(uint32_t address, uint64_t code, Insn *insn, char reason[160]);
  * and the translator?
  */
 bool usse_supported(const Insn *insn, char reason[160]);
+
+/* Does it need the neighbouring pixels in a fragment program? */
+bool usse_derives(const Insn *insn);
 
 /* The registers added to an operand in iteration i */
 int usse_step(const Insn *insn, const Operand *o, unsigned i);
@@ -203,6 +210,9 @@ void usse_unload(Program *program);
 /* Where the program can go on after an instruction: up to two places */
 unsigned usse_successors(const Program *program, int at, int to[2]);
 
+/* Sets "alone" and "ahead" of a program with branches; a part of usse_load */
+void usse_find_alone(Program *program);
+
 /*
  * The constants of the special bank: raw words of channel x and y. As F16 the
  * channels are the halves of x, then those of y.
@@ -223,9 +233,9 @@ struct Cpu {
     int emitted;            /* target of the last EMIT, or -1 */
     uint32_t emit[6], emit_flags;
     /* texture whose state is at secondary attribute "state"; lod: 0 none,
-     * 1 bias, 2 level */
+     * 1 bias, 2 level, 3 derivatives: of both in x, then in y direction */
     bool (*sample)(Cpu *cpu, int state, const float at[2], int lod,
-                   float level, float texel[4]);
+                   const float level[4], float texel[4]);
     void *opaque;
     unsigned turns;         /* 0: USSE_TURNS */
     unsigned *steps;        /* or NULL */

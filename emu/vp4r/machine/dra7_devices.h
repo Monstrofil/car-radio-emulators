@@ -13,6 +13,7 @@
 #define TYPE_DRA7_REGFILE "dra7-regfile"
 #define TYPE_DRA7_UART    "dra7-uart"
 #define TYPE_DRA7_GPIO    "dra7-gpio"
+#define DRA7_GPIO_PINS    "pins"         /* its outputs, one per pin */
 #define TYPE_DRA7_I2C     "dra7-i2c"
 #define TYPE_DRA7_HSMMC   "dra7-hsmmc"
 #define TYPE_DRA7_TIMER   "dra7-timer"

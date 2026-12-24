@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Subaru Starlink Gen 3.0 High head unit in QEMU. See README.md.
+
+usage: subaru-vm run [options] [-- QEMU ARGS]
+
+QEMU is the build of ../vp4r (machine "subaru-gen3"). It runs in a bubblewrap
+sandbox that shows it the disks, the logs and its libraries, nothing else.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
+TREE = os.path.join(HOME, "cache/build/subaru")
+SYSROOT = os.environ.get("VP4R_VM_SYSROOT", os.path.join(HOME, "cache/sysroot"))
+LIBS = os.path.join(SYSROOT, "usr/lib/x86_64-linux-gnu")
+SOCKETS = ("console", "ioc", "tuner0", "tuner1", "tuner2", "qmp", "hmp")
+EMMC_SIZE = "32G"           # with both boot partitions; QEMU needs a power of two
+
+
+def sandbox(vm, logs, media, command):
+    return [os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all", "--share-net",
+            "--die-with-parent", "--tmpfs", "/", "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+            "--ro-bind", SYSROOT, SYSROOT, "--ro-bind", TREE, "/src",
+            "--bind", vm, "/vm", "--bind", logs, "/work", "--ro-bind", media, "/media",
+            "--setenv", "LD_LIBRARY_PATH", LIBS, "--setenv", "TMPDIR", "/vm",
+            "--setenv", "HOME", "/vm",
+            # Vulkan on the CPU; the sandbox has no device of a GPU
+            "--setenv", "VP4R_GPU", "cpu",
+            "--setenv", "VP4R_GPU_SERVER", "/src/build/hw/arm/vp4r/gpu/sgx-vulkan",
+            "--setenv", "VP4R_GPU_CACHE", "/vm/gpu-pipelines", "--chdir", "/work", "--"] + command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["run", "reset"])
+    parser.add_argument("--name", default="main", help="eMMC and logs of this name")
+    parser.add_argument("--sd", metavar="IMAGE", help="SD card image of the media folder")
+    parser.add_argument("--uart-boot", metavar="MLO",
+                        help="boot loader (media folder) sent over the UART if the eMMC is blank")
+    parser.add_argument("--usb", metavar="IMAGE", help="USB stick image of the media folder")
+    parser.add_argument("--monitor", action="store_true", help="QMP and HMP sockets")
+    parser.add_argument("--host-time", action="store_true",
+                        help="guest time is host time: two threads, faster, but a busy "
+                             "host makes drivers of the guest time out")
+    parser.add_argument("--snapshot", action="store_true", help="discard all writes")
+    parser.add_argument("--seconds", type=float, help="stop after this time")
+    parser.add_argument("qemu_args", nargs="*")
+    args = parser.parse_args()
+
+    vm = os.path.join(HOME, "vm", args.name)
+    logs = os.path.join(HOME, "scratch", "run-" + args.name)
+    media = os.path.join(HOME, "media")
+    disk = os.path.join(vm, "emmc.qcow2")
+    if args.command == "reset":
+        for path in (disk, os.path.join(vm, "emmc.nv")):
+            if os.path.exists(path):
+                os.remove(path)
+        return
+    for path in (vm, logs):
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    if not os.path.exists(disk):
+        subprocess.check_call(["qemu-img", "create", "-q", "-f", "qcow2", disk, EMMC_SIZE])
+
+    command = ["/src/build/qemu-system-arm", "-M", "subaru-gen3,emmc-nv=/vm/emmc.nv",
+               "-display", "none", "-L", "/src/pc-bios",
+               "-drive", "if=sd,index=0,format=qcow2,file=/vm/emmc.qcow2",
+               "-chardev", "socket,id=console,path=/vm/console,server=on,wait=off,"
+                           "logfile=/work/console.log",
+               "-serial", "chardev:console",
+               "-chardev", "socket,id=ioc,path=/vm/ioc,server=on,wait=off",
+               "-chardev", "socket,id=tuner0,path=/vm/tuner0,server=on,wait=off",
+               "-chardev", "socket,id=tuner1,path=/vm/tuner1,server=on,wait=off",
+               "-chardev", "socket,id=tuner2,path=/vm/tuner2,server=on,wait=off",
+               "-d", "unimp,guest_errors", "-D", "/work/devices.log"]
+    if not args.host_time:
+        # The guest's time follows what its processor has done. Its drivers
+        # have limits of 1 ms, which a busy host would exceed.
+        command += ["-icount", "shift=1"]
+    if args.uart_boot:
+        command[2] += ",uart-boot=/media/" + args.uart_boot
+    if args.sd:
+        command += ["-drive", "if=sd,index=1,format=raw,snapshot=on,file=/media/" + args.sd]
+    if args.usb:
+        command += ["-drive", "if=none,id=stick,format=raw,snapshot=on,file=/media/" + args.usb,
+                    "-device", "usb-storage,bus=usb-bus.0,drive=stick,removable=on"]
+    if args.monitor:
+        command += ["-qmp", "unix:/vm/qmp,server=on,wait=off",
+                    "-monitor", "unix:/vm/hmp,server=on,wait=off"]
+    else:
+        command += ["-monitor", "none"]
+    if args.snapshot:
+        command += ["-snapshot"]
+    command += args.qemu_args
+    for name in SOCKETS:       # left by a killed run
+        if os.path.exists(os.path.join(vm, name)):
+            os.remove(os.path.join(vm, name))
+    if args.seconds:
+        command = ["/usr/bin/timeout", str(args.seconds)] + command
+    sys.exit(subprocess.call(sandbox(vm, logs, media, ["/usr/bin/nice", "-n", "10"] + command)))
+
+
+if __name__ == "__main__":
+    main()

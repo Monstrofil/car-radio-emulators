@@ -10,10 +10,8 @@
 #include "chardev/char.h"
 #include "hw/sysbus.h"
 
-#define TYPE_DRA7_EDMA        "dra7-edma"
 #define TYPE_DRA7_MCSPI_SLAVE "dra7-mcspi-slave"
 
-#define DRA7_EDMA_BASE        0x43300000
 #define DRA7_MCSPI1_BASE      0x48098000
 
 /*

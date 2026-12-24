@@ -16,8 +16,8 @@ packages="bubblewrap ninja-build flex bison m4 libfl-dev libfl2 python3-tomli
 # VP4R_VM_NAME keeps parallel work apart: own QEMU build, disks and logs
 name=${VP4R_VM_NAME:-default}
 home=${VP4R_VM_HOME:-$HOME/.cache/vp4r-vm}      # on ext4: the Windows drive is slow
-root=$home/sysroot
-base=$home/base                                 # plain QEMU, shared by all names
+root=${VP4R_VM_SYSROOT:-$home/sysroot}          # another VM's, only read
+base=${VP4R_VM_BASE:-$home/base}                # plain QEMU, shared by all names
 source=$home/build/$name
 bt=$home/bt                                     # Python venv with Bumble
 

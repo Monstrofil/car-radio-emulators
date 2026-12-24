@@ -71,6 +71,23 @@ static const uint32_t mailbox[] = {
 #define MAILBOX_SYSCONFIG 0x10
 #define MCSPI_SYSCONFIG_RESET 0x15
 
+/* Command bits that the hardware clears when it has done the job: at once. */
+static const struct { uint32_t addr, bits; } self_clearing[] = {
+    { 0x4844a00c, 0x3 },        /* IODELAY CFG_REG_0: calibrate, read ROM */
+};
+
+/*
+ * RM_x_RSTCTRL of the cores beside the MPU, RM_x_RSTST is the next word. A core
+ * that is let out of reset reports so in RSTST, where a written 1 clears it. The
+ * loader of their firmware waits for that. The cores are not modelled.
+ */
+static const struct { uint32_t addr, resets; } core_reset[] = {
+    { 0x4ae06410, 0x3 },        /* DSP1 */
+    { 0x4ae07b10, 0x3 },        /* DSP2 */
+    { 0x4ae06510, 0x7 },        /* IPU1 */
+    { 0x4ae06910, 0x7 },        /* IPU2 */
+};
+
 static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
 {
     void *v;
@@ -159,6 +176,23 @@ static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
             word &= ~1;
         }
     }
+    for (int i = 0; i < ARRAY_SIZE(self_clearing); i++) {
+        if (addr == self_clearing[i].addr) {
+            word &= ~self_clearing[i].bits;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(core_reset); i++) {
+        uint32_t status = core_reset[i].addr + 4;
+
+        if (addr == core_reset[i].addr) {
+            g_hash_table_insert(s->values, GUINT_TO_POINTER(status),
+                                GUINT_TO_POINTER(regfile_get(s, status) |
+                                                 (regfile_get(s, addr) &
+                                                  ~word & core_reset[i].resets)));
+        } else if (addr == status) {
+            word = regfile_get(s, addr) & ~word;
+        }
+    }
     g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),
                         GUINT_TO_POINTER(word));
 }
@@ -235,6 +269,10 @@ static void regfile_init(Object *obj)
     s->values = g_hash_table_new(NULL, NULL);
     s->presets = g_hash_table_new(NULL, NULL);
     s->seen = g_hash_table_new(NULL, NULL);
+    for (int i = 0; i < ARRAY_SIZE(core_reset); i++) {  /* held in reset */
+        g_hash_table_insert(s->presets, GUINT_TO_POINTER(core_reset[i].addr),
+                            GUINT_TO_POINTER(core_reset[i].resets));
+    }
     memory_region_init_io(&s->iomem, obj, &regfile_ops, s, TYPE_DRA7_REGFILE,
                           DRA7_REGFILE_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
@@ -492,6 +530,8 @@ struct Dra7GpioState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq[2];
+    qemu_irq pins[32];
+    uint32_t pin_levels;            /* as given to "pins" */
     uint32_t straps;
     uint32_t driven, external;      /* input lines in use and their levels */
     uint32_t oe, out, status[2], enable[2];
@@ -503,6 +543,19 @@ static uint32_t gpio_levels(Dra7GpioState *s)
     uint32_t in = (s->straps & ~s->driven) | s->external;
 
     return (in & s->oe) | (s->out & ~s->oe);
+}
+
+/* What the pins show to the board; one that is an input counts as pulled up. */
+static void gpio_drive(Dra7GpioState *s)
+{
+    uint32_t levels = s->out | s->oe, changed = levels ^ s->pin_levels;
+
+    s->pin_levels = levels;
+    for (int pin = 0; changed; pin++, changed >>= 1) {
+        if (changed & 1) {
+            qemu_set_irq(s->pins[pin], (levels >> pin) & 1);
+        }
+    }
 }
 
 static void gpio_update(Dra7GpioState *s)
@@ -596,6 +649,7 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
         s->regs[offset / 4] = value;
         break;
     }
+    gpio_drive(s);
     gpio_update(s);
 }
 
@@ -609,11 +663,12 @@ static const MemoryRegionOps gpio_ops = {
 
 static const VMStateDescription gpio_vmstate = {
     .name = TYPE_DRA7_GPIO,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(driven, Dra7GpioState),
         VMSTATE_UINT32(external, Dra7GpioState),
+        VMSTATE_UINT32(pin_levels, Dra7GpioState),
         VMSTATE_UINT32(oe, Dra7GpioState),
         VMSTATE_UINT32(out, Dra7GpioState),
         VMSTATE_UINT32_ARRAY(status, Dra7GpioState, 2),
@@ -627,7 +682,7 @@ static void gpio_reset(DeviceState *dev)
 {
     Dra7GpioState *s = DRA7_GPIO(dev);
 
-    s->oe = 0xffffffff;
+    s->oe = s->pin_levels = 0xffffffff;
     s->out = 0;
     memset(s->status, 0, sizeof(s->status));
     memset(s->enable, 0, sizeof(s->enable));
@@ -643,6 +698,7 @@ static void gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
     qdev_init_gpio_in(DEVICE(obj), gpio_input, 32);
+    qdev_init_gpio_out_named(DEVICE(obj), s->pins, DRA7_GPIO_PINS, 32);
 }
 
 static const Property gpio_properties[] = {

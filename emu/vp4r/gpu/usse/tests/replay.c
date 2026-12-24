@@ -90,7 +90,7 @@ static unsigned input_words(const UsseInput *in)
 }
 
 static bool sample(Cpu *cpu, int texture, const float at[2], int lod,
-                   float level, float texel[4])
+                   const float level[4], float texel[4])
 {
     (void)texture;
     (void)level;
@@ -125,7 +125,7 @@ static bool pds_program(const Capture *c, const CaptureProgram *cp,
     SgxHost host = { (void *)c, read_front, NULL, front_message };
     uint32_t base[SGX_CODE_BASES];
     static uint64_t said[FRONT_MAX_SAID];
-    Front front = { &host, base, said, 0, false };
+    Front front = { &host, base, said, 0 };
 
     for (int n = 0; n < SGX_CODE_BASES; n++) {
         base[n] = cp->base >> 6;
