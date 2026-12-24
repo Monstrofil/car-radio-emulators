@@ -318,8 +318,9 @@ decoder matches the SGX544 code here is unchecked.
 - The driver's seat symbol on the Controls page has a doubled row of pixels. The
   HMI draws `Control/HEAT_OFF_LeftBig.png`, 92x99, into 92x100 pixels; with the
   nearest texel one row must appear twice, and all 9200 pixels are as expected. The
-  stretching is the firmware's, the hard edge is ours if the texture asks for
-  linear filtering: that field is not decoded.
+  stretching is the firmware's, the hard edge is ours: texture word 0 (0x07fe1490)
+  most likely asks for linear filtering (bits 10-13; the layout is that of the
+  SGX543 as published by Vita3K, not measured here).
 
 Not a fault: the icons without a name on the Apps page in the first minutes are
 the firmware's placeholder `Applications/defaultIcon.png` (identical). The app

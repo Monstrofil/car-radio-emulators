@@ -420,6 +420,11 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
     mc->desc = "Panasonic/Uconnect VP4R head unit (TI DRA74x)";
     mc->init = vp4r_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a15");
+    /*
+     * The guest's page size. Without this QEMU works with 1 KiB pages: every
+     * guest page is then a "large" one, whose invalidation flushes the TLB.
+     */
+    mc->minimum_page_bits = 12;
     mc->max_cpus = VP4R_CPUS;
     mc->default_cpus = VP4R_CPUS;
     mc->default_ram_size = 2 * GiB;
