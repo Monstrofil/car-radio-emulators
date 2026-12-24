@@ -71,6 +71,11 @@ static const uint32_t mailbox[] = {
 #define MAILBOX_SYSCONFIG 0x10
 #define MCSPI_SYSCONFIG_RESET 0x15
 
+/* Command bits that the hardware clears when it has done the job: at once. */
+static const struct { uint32_t addr, bits; } self_clearing[] = {
+    { 0x4844a00c, 0x3 },        /* IODELAY CFG_REG_0: calibrate, read ROM */
+};
+
 static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
 {
     void *v;
@@ -157,6 +162,11 @@ static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
     for (int i = 0; i < ARRAY_SIZE(mailbox); i++) {
         if (addr == mailbox[i] + MAILBOX_SYSCONFIG) {
             word &= ~1;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(self_clearing); i++) {
+        if (addr == self_clearing[i].addr) {
+            word &= ~self_clearing[i].bits;
         }
     }
     g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),

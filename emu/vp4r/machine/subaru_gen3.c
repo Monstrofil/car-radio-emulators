@@ -1,0 +1,240 @@
+/*
+ * Harman/Subaru Starlink Gen 3.0 "High" head unit: TI DRA74x, 2 GiB RAM, eMMC.
+ *
+ * Only the boot ROM is replaced. At every reset it looks for a boot image with
+ * a configuration header (the package's "mlo"), copies it to the on-chip RAM
+ * and starts it with the boot parameter block that names the boot device. The
+ * boot loader, the QNX image it loads and everything after are the firmware's.
+ *
+ * -drive if=sd,index=0   eMMC: boot partition 1, boot partition 2, user area
+ * -drive if=sd,index=1   SD card
+ * uart-boot=FILE         a boot image that the ROM receives over UART3 while
+ *                        the eMMC is blank: the way in of a service bench
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "exec/address-spaces.h"
+#include "hw/i2c/i2c.h"
+#include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/system.h"
+#include "dra7_devices.h"
+#include "dra7_pmic.h"
+#include "dra7_soc.h"
+
+#define TYPE_SUBARU_GEN3_MACHINE MACHINE_TYPE_NAME("subaru-gen3")
+OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
+
+#define EMMC_BOOT_SIZE  (4 * MiB)       /* guess: the chip type is not known */
+
+/* What the boot ROM hands over: r0 points to this block */
+#define ROM_PARAMS      0x4037e000
+#define ROM_DEV_SD      5               /* MMC1 */
+#define ROM_DEV_EMMC_BT 6               /* MMC2, boot partition */
+#define ROM_DEV_UART    0x43            /* UART3 */
+/* A boot image: configuration header, then size and load address, then code */
+#define CH_SIZE         0x200
+#define CH_MAGIC_OFFSET 0x14
+#define CH_MAGIC        "CHSETTINGS"
+#define MLO_MAX         (512 * KiB)
+
+struct SubaruGen3MachineState {
+    MachineState parent_obj;
+    Dra7Soc soc;
+    BlockBackend *emmc, *sd;
+    DeviceState *emmc_card;
+    char *emmc_nv;              /* file with the eMMC's non-volatile EXT_CSD */
+    char *uart_boot;
+};
+
+/* Check a boot image and copy it to where its header says. */
+static bool rom_load(const uint8_t *image, size_t length, uint32_t *entry)
+{
+    uint32_t size, load;
+
+    if (length < CH_SIZE + 8 ||
+        memcmp(image + CH_MAGIC_OFFSET, CH_MAGIC, strlen(CH_MAGIC))) {
+        return false;
+    }
+    size = ldl_le_p(image + CH_SIZE);
+    load = ldl_le_p(image + CH_SIZE + 4);
+    if (!size || size > length - CH_SIZE - 8 || load < DRA7_OCMC_BASE ||
+        load >= ROM_PARAMS || size > ROM_PARAMS - load) {
+        warn_report("boot ROM: header with size 0x%x, address 0x%x refused",
+                    size, load);
+        return false;
+    }
+    address_space_write(&address_space_memory, load, MEMTXATTRS_UNSPECIFIED,
+                        image + CH_SIZE + 8, size);
+    *entry = load;
+    return true;
+}
+
+static bool rom_load_block(BlockBackend *blk, int64_t offset, uint32_t *entry)
+{
+    g_autofree uint8_t *image = g_malloc(MLO_MAX);
+
+    return blk_pread(blk, offset, MLO_MAX, image, 0) >= 0 &&
+           rom_load(image, MLO_MAX, entry);
+}
+
+/*
+ * Guess: the order of devices. The real one is set by the SYSBOOT pins, which
+ * are not known; "eMMC boot area first" is what the boot loader reports on
+ * units of this family.
+ */
+static void rom_boot(SubaruGen3MachineState *s)
+{
+    uint32_t entry = 0, words[3] = { 0 };
+    uint8_t device = 0;
+
+    if (s->emmc) {
+        unsigned config = object_property_get_uint(OBJECT(s->emmc_card),
+                                                   "boot-config", &error_abort);
+        unsigned enabled = extract32(config, 3, 3);     /* 1, 2: boot area */
+
+        if ((enabled == 1 || enabled == 2) &&
+            rom_load_block(s->emmc, (enabled - 1) * EMMC_BOOT_SIZE, &entry)) {
+            device = ROM_DEV_EMMC_BT;
+        }
+    }
+    /* raw mode of the ROM: one of four places on the card */
+    for (int i = 0; s->sd && !device && i < 4; i++) {
+        if (rom_load_block(s->sd, i * 128 * KiB, &entry)) {
+            device = ROM_DEV_SD;
+        }
+    }
+    if (!device && s->uart_boot) {
+        g_autofree char *image = NULL;
+        g_autoptr(GError) err = NULL;
+        gsize length;
+
+        if (!g_file_get_contents(s->uart_boot, &image, &length, &err)) {
+            warn_report("boot ROM: %s", err->message);
+        } else if (rom_load((uint8_t *)image, length, &entry)) {
+            device = ROM_DEV_UART;
+        }
+    }
+    if (device) {
+        info_report("boot ROM: image found, boot device %u", device);
+        words[2] = cpu_to_le32(device);
+        address_space_write(&address_space_memory, ROM_PARAMS,
+                            MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
+    } else {
+        warn_report("boot ROM: no boot image found");
+    }
+    dra7_soc_set_boot(entry, ROM_PARAMS);
+}
+
+static void subaru_reset(MachineState *machine, ResetType type)
+{
+    qemu_devices_reset(type);
+    rom_boot(SUBARU_GEN3_MACHINE(machine));
+}
+
+static DeviceState *subaru_card(Dra7Soc *soc, int slot, const char *type,
+                                BlockBackend *blk, const char *nv)
+{
+    DeviceState *card = qdev_new(type);
+
+    qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
+    if (!strcmp(type, TYPE_EMMC)) {
+        qdev_prop_set_uint64(card, "boot-partition-size", EMMC_BOOT_SIZE);
+        if (nv) {
+            qdev_prop_set_string(card, "nv-file", nv);
+        }
+    }
+    qdev_realize_and_unref(card, qdev_get_child_bus(soc->mmc[slot], "sd-bus"),
+                           &error_fatal);
+    return card;
+}
+
+static void subaru_init(MachineState *machine)
+{
+    SubaruGen3MachineState *s = SUBARU_GEN3_MACHINE(machine);
+    Dra7Soc *soc = &s->soc;
+    Dra7SocConfig config = { 0 };
+    DriveInfo *emmc = drive_get(IF_SD, 0, 0), *sd = drive_get(IF_SD, 0, 1);
+
+    if (machine->ram_size != 2 * GiB) {
+        error_report("the boot loader of this unit expects 2 GiB of RAM");
+        exit(1);
+    }
+    for (int i = 0; i < DRA7_UARTS; i++) {
+        config.uart[i] = serial_hd(i);
+    }
+    dra7_soc_init(soc, machine, &config);
+    dra7_pmic_create(I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C1], "i2c")));
+    if (emmc) {
+        s->emmc = blk_by_legacy_dinfo(emmc);
+        s->emmc_card = subaru_card(soc, DRA7_MMC2, TYPE_EMMC, s->emmc,
+                                   s->emmc_nv);
+    }
+    if (sd) {
+        s->sd = blk_by_legacy_dinfo(sd);
+        subaru_card(soc, DRA7_MMC1, TYPE_SD_CARD, s->sd, NULL);
+    }
+    dra7_soc_create_display(soc);
+}
+
+static char *subaru_get_emmc_nv(Object *obj, Error **errp)
+{
+    return g_strdup(SUBARU_GEN3_MACHINE(obj)->emmc_nv);
+}
+
+static void subaru_set_emmc_nv(Object *obj, const char *value, Error **errp)
+{
+    SUBARU_GEN3_MACHINE(obj)->emmc_nv = g_strdup(value);
+}
+
+static char *subaru_get_uart_boot(Object *obj, Error **errp)
+{
+    return g_strdup(SUBARU_GEN3_MACHINE(obj)->uart_boot);
+}
+
+static void subaru_set_uart_boot(Object *obj, const char *value, Error **errp)
+{
+    SUBARU_GEN3_MACHINE(obj)->uart_boot = g_strdup(value);
+}
+
+static void subaru_class_init(ObjectClass *oc, void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Harman/Subaru Starlink Gen 3.0 High head unit (TI DRA74x)";
+    mc->init = subaru_init;
+    mc->reset = subaru_reset;
+    dra7_soc_machine_class_init(mc);
+    mc->default_ram_size = 2 * GiB;
+    mc->default_ram_id = "subaru.ram";
+    object_class_property_add_str(oc, "emmc-nv", subaru_get_emmc_nv,
+                                  subaru_set_emmc_nv);
+    object_class_property_set_description(oc, "emmc-nv",
+        "file that keeps the eMMC's boot partition setting between runs");
+    object_class_property_add_str(oc, "uart-boot", subaru_get_uart_boot,
+                                  subaru_set_uart_boot);
+    object_class_property_set_description(oc, "uart-boot",
+        "boot image that arrives over UART3 when no medium has one");
+}
+
+static const TypeInfo subaru_machine_type = {
+    .name = TYPE_SUBARU_GEN3_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(SubaruGen3MachineState),
+    .class_init = subaru_class_init,
+};
+
+static void subaru_register_types(void)
+{
+    type_register_static(&subaru_machine_type);
+}
+
+type_init(subaru_register_types)
