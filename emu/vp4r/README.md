@@ -30,6 +30,9 @@ throws away this run's writes. Logs go to `scratch/qemu-vm/<dump>-<name>/`: `con
 The VM shows the chip identity of the dumped unit (DIE_ID and MAC fuses) if
 `firmware/<dump>/die-id` exists.
 
+The guest's graphics are drawn with Vulkan on the host's CPU, with lavapipe (package
+`mesa-vulkan-drivers`), or with `VP4R_GPU=gpu` on its GPU: `docs/gpu-renderer.md`.
+
 `VP4R_VM_NAME=foo` gives a separate QEMU build, disks and log folder, so several
 copies can be developed and run side by side. `VP4R_VM_JOBS` limits the compiler
 jobs (default 4). `./vp4r-vm exec COMMAND` runs a command beside a running VM: it
@@ -56,25 +59,23 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - Bluetooth: a virtual controller and phone, see below;
 - a display controller with a QEMU console, and TILER page remapping (checked
   with a test picture);
-- `screen` and its PowerVR driver run against a stand-in for the GPU's
-  microkernel, which draws the splash and the HMI;
+- `screen` and its PowerVR driver run against a stand-in for the GPU's microkernel;
+  the guest's own shaders are translated and run with Vulkan on the host. Seen
+  right in the running VM: the disclaimer and the pages Apps, Climate, Controls,
+  Media, Phone, Settings and Nav, and the navigation map;
 - the HMI (`GtfStatic`) on the unmodified image: the disclaimer about a minute
   after the start, then the home screen; it reacts to touches.
 
 ## What does not
 
-- **The GPU stand-in draws what the HMI has shown so far, not everything it
-  could.** It recognises shader programs instead of running them. Unknown ones are
-  logged and left out; the navigation map will need more. See
-  [docs/graphics.md](docs/graphics.md).
+- **The GPU leaves out what it does not know**, and logs it, once each: see
+  [the list](docs/gpu-renderer.md#not-supported-and-reported). Nothing was left out
+  on the pages above.
 - **Data a radio encrypted stays unreadable.** The secure world is a stand-in with
   keys of the VM, so most services replace their key files. `vs_can` and
   `nw_phone_book` never do and log an error on every boot; that is how the
   firmware is written. See
   [docs/secure-storage.md](docs/secure-storage.md).
-- **The navigation map stays black.** The navigation starts and draws, but with
-  shader programs that the GPU stand-in does not know, see
-  [the list](docs/graphics.md#programs-the-navigation-needs).
 - **An "App Update Failed" window appears** some minutes into the boot and can come
   back; Cancel closes it. The app manager reports an internal error for two of
   the apps it installs on every start; not looked into.
@@ -126,6 +127,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
+| `gpu/vk/`, `gpu/usse/` | the GPU's drawing with Vulkan, and the translator for the guest's shaders: `docs/gpu-renderer.md`, `docs/usse.md` |
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |

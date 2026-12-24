@@ -42,6 +42,9 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
 --net: USB Ethernet adapter; the guest's port 22 on 127.0.0.1:\${VP4R_VM_SSH_PORT:-2222}
 --air: the stations that the radio receives, like guest/air-us.ini (default) and
 guest/air-eu.ini; the running radio notices changes of the file
+VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
+(what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
+to one: VP4R_GPU_NODE, or the first of /dev/nvidia0 and /dev/dri/renderD*.
 Console: Ctrl-A X quits, Ctrl-A C toggles the QEMU monitor.
 USAGE
     exit "${1:-2}"
@@ -64,6 +67,9 @@ sandbox() {
         --setenv PATH "/src/build:$root/usr/bin:/usr/bin:/bin" "$@"
 }
 
+# the process that draws, see docs/gpu-renderer.md
+gpu_server=hw/arm/vp4r/gpu/sgx-vulkan
+
 prepare_tools() {
     [ -f "$root/.complete" ] && return
     rm -rf "$root" "$home/debs"; mkdir -p "$home/debs" "$root"
@@ -75,6 +81,16 @@ prepare_tools() {
     sed -i "s#^prefix=/usr#prefix=$root/usr#; s#=/usr/#=$root/usr/#" \
         "$root"/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc
     touch "$root/.complete"
+}
+
+# The Vulkan loader and its headers, also for a sysroot from before they were
+# needed. The drivers are those of the host.
+prepare_vulkan() {
+    [ -f "$root/.vulkan" ] && return
+    mkdir -p "$home/debs"
+    (cd "$home/debs" && apt-get download libvulkan-dev libvulkan1)
+    for deb in "$home"/debs/libvulkan*.deb; do dpkg -x "$deb" "$root"; done
+    touch "$root/.vulkan"
 }
 
 prepare_base() {
@@ -104,6 +120,7 @@ prepare_bt() {
 
 build() {
     prepare_tools
+    prepare_vulkan
     prepare_bt
     prepare_base
     # changed patches need a fresh copy of plain QEMU, machine/ is incremental
@@ -115,16 +132,19 @@ build() {
         echo "$patches" > "$source/.patches"
     fi
     mkdir -p "$source/hw/arm/vp4r"
-    rsync -rc --delete "$here/machine/" "$source/hw/arm/vp4r/"
+    rsync -rc --delete --exclude=/gpu "$here/machine/" "$source/hw/arm/vp4r/"
+    rsync -rc --delete --delete-excluded --exclude=build --exclude=tests \
+        --exclude=tools "$here/gpu/" "$source/hw/arm/vp4r/gpu/"
     files=$(cd "$here/machine" && printf "'vp4r/%s', " *.c)
     { cat "$base/hw/arm/Kconfig" "$here/machine/Kconfig"; } > "$source/Kconfig.new"
-    sed "/^hw_arch += {'arm': arm_ss}/i arm_ss.add(when: 'CONFIG_VP4R', if_true: files($files))" \
+    sed "/^hw_arch += {'arm': arm_ss}/i subdir('vp4r/gpu')\narm_ss.add(when: 'CONFIG_VP4R', if_true: [files($files), vp4r_gpu])" \
         "$base/hw/arm/meson.build" > "$source/meson.new"
     for pair in Kconfig.new:Kconfig meson.new:meson.build; do
         cmp -s "$source/${pair%:*}" "$source/hw/arm/${pair#*:}" \
             || cp "$source/${pair%:*}" "$source/hw/arm/${pair#*:}"
     done
-    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" qemu-system-arm
+    sandbox "$source" --chdir /src/build -- ninja -j "${VP4R_VM_JOBS:-4}" "$@" \
+        qemu-system-arm $gpu_server
 }
 
 command=${1:-}; [ $# -gt 0 ] && shift
@@ -171,7 +191,22 @@ enter() {
         set -- --ro-bind-try /tmp/.X11-unix /tmp/.X11-unix \
             --ro-bind-try "$cookie" /xauthority --setenv XAUTHORITY /xauthority "$@"
     fi
+    # The GPU, only for a VM and if asked for: one device and nothing else of the
+    # host's /dev. The Vulkan drivers and what names them are in /usr and /etc.
+    case "$command:${VP4R_GPU:-auto}" in
+        run:gpu|test:gpu)
+            for node in ${VP4R_GPU_NODE:-/dev/nvidia0 /dev/dri/renderD*}; do
+                [ ! -c "$node" ] || break
+            done
+            [ -c "$node" ] || { echo "vp4r-vm: no GPU: $node" >&2; exit 1; }
+            set -- --dev-bind "$node" "$node" "$@"
+            case "$node" in         # its driver's second node, for all cards
+                /dev/nvidia*) set -- --dev-bind /dev/nvidiactl /dev/nvidiactl "$@" ;;
+            esac ;;
+    esac
     sandbox "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
+        --setenv VP4R_GPU_SERVER /src/build/$gpu_server \
+        --setenv VP4R_GPU_CACHE "${VP4R_GPU_CACHE-/disks/gpu-pipelines}" \
         --ro-bind "$bt" /opt/bt \
         --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
         ${air:+--ro-bind "$(dirname "$air")" /air} \
