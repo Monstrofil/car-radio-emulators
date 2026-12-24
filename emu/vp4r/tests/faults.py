@@ -876,6 +876,328 @@ def test_rh850_queue():
     assert len(r.queue) <= 4096, "%d answers wait" % len(r.queue)
 
 
+# ------------------------------------------------------ the front panel
+
+I2C5, TOUCH = 0x4807c000, 0x4a
+
+
+class Panel(Machine):
+    """The machine with ourselves as the car behind its front panel"""
+    def __init__(self, *options, **more):
+        self.sockets = tempfile.TemporaryDirectory()
+        path = self.sockets.name + "/panel"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(60)
+            super().__init__("vp4r", "-chardev", "socket,id=car,path=" + path,
+                             "-machine", "panel=car", *options, **more)
+            self.car = listener.accept()[0]
+        self.car.settimeout(0.3)
+        lines = self.qmp("qom-get", path="/machine/peripheral/panel",
+                         property="controls")["return"].splitlines()
+        self.places = {name: (int(x), int(y))
+                       for name, x, y in map(str.split, lines)}
+        self.size = self.places.pop("size")
+
+    def heard(self):
+        """What the car has heard: [(control, value)]"""
+        data = b""
+        try:
+            while part := self.car.recv(4096):
+                data += part
+        except TimeoutError:
+            pass
+        assert len(data) % 2 == 0, "half a message: " + data.hex()
+        return list(struct.iter_unpack("<Bb", data))
+
+    def pointer(self, x, y, down=None, wheel=None):
+        """The button comes first, as in SDL's events."""
+        events = []
+        if down is not None:
+            events.append({"type": "btn", "data": {"button": "left",
+                                                   "down": down}})
+        if wheel:
+            events.append({"type": "btn", "data": {"button": "wheel-" + wheel,
+                                                   "down": True}})
+        for axis, pixel, length in zip("xy", (x, y), self.size):
+            events.append({"type": "abs", "data": {
+                "axis": axis, "value": round((pixel + 0.5) * 32767 / length)}})
+        reply = self.qmp("input-send-event", device="panel", events=events)
+        assert "return" in reply, reply
+
+    def click(self, name):
+        self.pointer(*self.places[name], down=True)
+        self.pointer(*self.places[name], down=False)
+
+    def picture(self, device):
+        """(width, height, pixels) of a console"""
+        path = self.directory.name + "/picture"
+        self.qmp("screendump", filename=path, device=device)
+        with open(path, "rb") as f:
+            _, width, height, _, pixels = f.read().split(maxsplit=4)
+        return int(width), int(height), pixels
+
+    def touches(self):
+        """The messages that wait in the touch controller"""
+        def transfer(count, control, data=()):
+            self.write(I2C5 + 0xac, TOUCH)
+            self.write(I2C5 + 0x98, count)
+            self.write(I2C5 + 0xa4, control)
+            for byte in data:
+                self.write(I2C5 + 0x9c, byte)
+        messages = []
+        while True:
+            transfer(2, 0x8601, (0x01, 0x01))   # the message processor
+            transfer(9, 0x8403)
+            message = bytes(self.read(I2C5 + 0x9c) & 0xff for _ in range(9))
+            if message[0] == 0xff:
+                return messages
+            messages.append(message)
+
+
+def test_panel_buttons():
+    """Each control tells the car its number; a held one is released once."""
+    with Panel() as m:
+        equal("the start is told", (0, 0) in m.heard(), True)
+        numbers = set()
+        for name in m.places:
+            if name in ("volume", "tune", "fan"):
+                continue
+            m.click(name)
+            heard = m.heard()
+            assert len(heard) == 2, "%s: %s" % (name, heard)
+            (number, down), (released, up) = heard
+            assert number == released and (down, up) == (1, 0), (name, heard)
+            numbers.add(number)
+        equal("controls with a number of their own", len(numbers), 16)
+        m.pointer(*m.places["mute"], down=True)
+        m.pointer(*m.places["ac"])              # the hand slips off
+        m.pointer(*m.places["ac"], down=False)
+        heard = m.heard()
+        assert [value for _, value in heard] == [1, 0], heard
+        equal("the same button", heard[0][0], heard[1][0])
+        m.pointer(240, m.places["mute"][1], down=True)      # between them
+        m.pointer(240, m.places["mute"][1], down=False)
+        equal("beside the buttons", len(m.heard()), 0)
+
+
+def test_panel_knobs():
+    """The wheel, a click beside the cap, and dragging round"""
+    with Panel() as m:
+        m.heard()
+        for name in ("volume", "tune", "fan"):
+            x, y = m.places[name]
+            m.pointer(x, y, wheel="up")
+            m.pointer(x, y, wheel="down")
+            (number, right), (_, left) = m.heard()
+            assert (right, left) == (1, -1), name
+            for side in (1, -1):
+                m.pointer(x + side * 70, y, down=True)
+                m.pointer(x + side * 70, y, down=False)
+                assert m.heard() == [(number, side)], (name, side)
+            m.pointer(x + 70, y, down=True)
+            for dx, dy in ((50, 50), (0, 70), (-50, 50), (-70, 0)):
+                m.pointer(x + dx, y + dy)
+            m.pointer(x - 70, y, down=False)
+            turned = m.heard()
+            assert {control for control, _ in turned} == {number}, turned
+            steps = sum(value for _, value in turned)
+            assert 11 <= steps <= 12, "%s: %d steps in half a turn" % (name,
+                                                                       steps)
+        m.pointer(10, m.size[1] - 10, wheel="up")
+        equal("the wheel beside the knobs", len(m.heard()), 0)
+
+
+def test_panel_touch():
+    """The radio's part of the picture is the touch panel, and only that."""
+    with Panel() as m:
+        m.touches()
+        m.heard()
+        m.click("mute")
+        equal("touches by a button", len(m.touches()), 0)
+        m.heard()
+        m.pointer(300, 200, down=True)
+        m.pointer(500, m.places["mute"][1])     # down onto the panel
+        m.pointer(500, m.places["mute"][1], down=False)
+        messages = m.touches()
+        equal("contacts", [t[1] for t in messages] == [0x94, 0x91, 0x15], True)
+        # the radio's picture is in the middle; the sensor has 1024x768 points
+        width, height, _ = m.picture("screen")
+        x, y = struct.unpack_from("<2H", messages[0], 2)
+        x, y = x * width / 1024 + (m.size[0] - width) / 2, y * height / 768
+        assert abs(x - 300) < 3 and abs(y - 200) < 3, "at %d, %d" % (x, y)
+        equal("buttons by a touch", len(m.heard()), 0)
+        # the radio's own console goes on as before
+        events = [{"type": "btn", "data": {"button": "left", "down": True}}]
+        m.qmp("input-send-event", events=events)
+        equal("a touch without the panel", len(m.touches()), 1)
+        equal("and the panel", len(m.heard()), 0)
+
+
+def test_panel_lamps():
+    """The lamps are as the car says; bytes that are no message change nothing"""
+    def lamps(mask):
+        return bytes((0x5a, mask, ~mask & 0xff))
+    with Panel() as m:
+        width, height, dark = m.picture("panel")
+        equal("the radio alone is smaller", m.picture("screen")[1] < height,
+              True)
+
+        def shows(what):
+            wait_for(what, lambda: m.picture("panel")[2] != dark)
+        m.car.sendall(lamps(0x7f))
+        shows("light")
+        m.car.sendall(lamps(0))
+        wait_for("dark", lambda: m.picture("panel")[2] == dark)
+        m.car.sendall(bytes((0x5a, 0x7f, 0x7f)) + b"\0\0" + b"\x5a" * 999)
+        m.car.sendall(bytes(n & 0x55 for n in range(65536)))
+        time.sleep(0.3)
+        equal("still dark", m.picture("panel")[2] == dark, True)
+        m.car.sendall(b"\x5a" + lamps(1))       # and it finds the next one
+        shows("light after rubbish")
+        # nothing changes while the machine stands still
+        lit = m.picture("panel")[2]
+        m.qmp("stop")
+        m.car.sendall(lamps(0))
+        time.sleep(0.3)
+        equal("the same in a stopped machine", m.picture("panel")[2] == lit,
+              True)
+        m.qmp("cont")
+        wait_for("dark", lambda: m.picture("panel")[2] == dark)
+
+
+def test_panel_reset():
+    with Panel() as m:
+        dark = m.picture("panel")[2]
+        m.car.sendall(b"\x5a\x7f\x80")
+        wait_for("light", lambda: m.picture("panel")[2] != dark)
+        m.pointer(*m.places["driver-warmer"], down=True)
+        m.heard()
+        m.reset()
+        equal("the car is told", m.heard()[-1] == (0, 0), True)
+        equal("dark, nothing pressed", m.picture("panel")[2] == dark, True)
+        m.pointer(*m.places["driver-warmer"], down=False)
+        equal("a release of what is not pressed", len(m.heard()), 0)
+        m.click("driver-warmer")
+        equal("pressed again", len(m.heard()), 2)
+
+
+def test_panel_stopped():
+    """QEMU drops what the pointer does while the machine stands still, so the
+    release of a button may get lost: it is let go when the machine goes on."""
+    with Panel() as m:
+        m.heard()
+        m.pointer(*m.places["ac"], down=True)
+        m.qmp("stop")
+        equal("while it stands still", len(m.heard()), 1)
+        m.qmp("cont")
+        heard = m.heard()
+        assert len(heard) == 1 and heard[0][1] == 0, heard
+
+
+def test_panel_snapshot():
+    """A button held and lamps lit: they stay lit, and the button is let go."""
+    with tempfile.TemporaryDirectory() as directory:
+        state = "file:%s/state" % directory
+        with Panel() as m:
+            m.car.sendall(b"\x5a\x08\xf7")
+            m.pointer(*m.places["passenger-cooler"], down=True)
+            number = m.heard()[-1][0]
+            held = m.picture("panel")[2]
+            m.qmp("migrate", uri=state)
+            wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
+                     .get("status") == "completed", 60)
+        with Panel("-incoming", state) as m:
+            wait_for("the start", lambda: m.qmp("query-status")["return"]
+                     ["status"] not in ("inmigrate", "prelaunch"), 60)
+            m.qmp("cont")
+            equal("released", (number, 0) in m.heard(), True)
+            lit = m.picture("panel")[2]
+            equal("not held any more", lit != held, True)
+            m.car.sendall(b"\x5a\x00\xff")
+            wait_for("dark", lambda: m.picture("panel")[2] != lit)
+
+
+def test_panel_nobody_reads():
+    """The car's program has stopped, and then it ends."""
+    with Panel() as m:
+        for _ in range(20000 // 20):
+            events = [{"type": "btn", "data": {"button": "left", "down": down}}
+                      for down in (True, False)]
+            for event in events * 10:
+                m.lines.write(json.dumps({
+                    "execute": "input-send-event", "arguments": {
+                        "device": "panel", "events": [event]}}) + "\n")
+            m.lines.flush()
+            for _ in range(20):
+                m.lines.readline()
+        m.pointer(*m.places["mute"], down=True)
+        m.pointer(*m.places["mute"], down=False)
+        before = m.memory()
+        for _ in range(2000):
+            m.click("mute")
+        assert m.memory() - before < 16, "the emulator grows"
+        assert "return" in m.qmp("query-status")
+        m.car.close()
+        for _ in range(100):
+            m.click("mute")
+        equal("the picture", m.picture("panel")[0], m.size[0])
+
+
+def test_car():
+    """The climate unit: any press and request leaves it in a state that the
+    radio's message can carry, and that message has exactly its 36 bytes."""
+    import car
+    import rh850
+    r = rh850.Rh850(lambda text, show=False: None, 5.0)
+    here, r.panel_socket = socket.socketpair(socket.AF_UNIX)
+    here.settimeout(1)
+    r.message(6, 0x43, b"")
+    module, message, info = r.queue.pop()
+    equal("the climate is told", (module, message, len(info)) == (6, 0x41, 36),
+          True)
+    r.control(car.DRIVER_WARMER, 1)
+    equal("half a degree more", r.queue.pop()[2][3], info[3] + 1)
+    r.periodic(time.monotonic() + 1)
+    equal("held", r.queue.pop()[2][3], info[3] + 2)
+    r.control(car.DRIVER_WARMER, 0)
+    r.periodic(time.monotonic() + 9)
+    equal("released", r.car.climate.driver, info[3] + 2)
+    r.control(car.REAR_DEFROST, 1)
+    lamps = here.recv(4096)[-3:]
+    equal("its lamp", lamps[1] >> car.LAMP_REAR_DEFROST & 1, 1)
+    equal("the check byte", lamps[1] ^ lamps[2], 0xff)
+    r.queue.clear()
+    r.control(car.ESC_OFF, 1)
+    equal("the lamp of ESC OFF", here.recv(4096)[1] >> car.LAMP_ESC_OFF & 1, 1)
+    equal("the radio is not told", len(r.queue), 0)
+    r.car.climate.sync = True
+    r.message(6, 0x42, b"\x18\x20\0\0")
+    equal("both zones", r.car.climate.passenger, 0x20)
+    here.setblocking(False)
+    for step in range(20000):
+        if step & 1:
+            r.panel_receive(os.urandom(random.randrange(5)))
+        else:
+            r.message(6, 0x42, bytes((random.randrange(256),
+                                      random.randrange(256))) + bytes(2))
+        r.queue.clear()
+        info = r.car.climate.info()
+        assert len(info) == 36 and info[10] <= 7 and info[11] in range(1, 6)
+        assert 15 <= info[3] <= 41 and 15 <= info[5] <= 41, info.hex()
+        try:
+            here.recv(4096)
+        except BlockingIOError:
+            pass
+    state = json.loads(json.dumps(r.car.save()))
+    copy = car.Car()
+    copy.load(state)
+    equal("saved and loaded", copy.save() == r.car.save(), True)
+
+
+# ------------------------------------------------------ Bluetooth
+
 def test_bluetooth_vendor_commands():
     """the Qualcomm commands in all short lengths"""
     from bt_qca import OP_EDL, OP_SET_BAUD, SOC_VERSIONS, QcaVendor

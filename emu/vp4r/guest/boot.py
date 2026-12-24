@@ -39,8 +39,10 @@ SECURE_KEY = "/disks/secure.key"   # the VM's own, kept with its disks
 CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
-RH850_KNOBS = "/tmp/rh850-knobs"  # for knob.py
-INPUT_QMP = "/tmp/input-qmp"      # for tap.py, while `run` is running
+RH850_PANEL = "/tmp/rh850-panel"
+# the devices with a console: the radio's screen, and that with the front panel
+SCREEN, PANEL = "screen", "panel"
+INPUT_QMP = "/tmp/input-qmp"      # for tap.py and panel.py, while `run` runs
 DISK_SIZE = "32G"           # the emulated eMMC needs a power of two
 TEST_TIMEOUT = 420
 # --net: a USB Ethernet adapter on the first controller, behind QEMU user
@@ -181,13 +183,17 @@ def qemu_command(args, disk=STATE, discard=False):
     if args.gdb:
         command += ["-gdb", "tcp:127.0.0.1:1234"]
     if args.sdl:
-        command[command.index("-display") + 1] = "sdl"
+        # a touch screen has no pointer of its own to show
+        command[command.index("-display") + 1] = (
+            "sdl,show-cursor=on,device=" + (SCREEN if args.no_panel else PANEL))
+        os.environ.setdefault("SDL_RENDER_SCALE_QUALITY", "linear")
     if args.vnc:
         # the network is the host's: the display stays on this machine
         port = int(os.environ.get("VP4R_VM_VNC_PORT", "5900"))
         # -L: the VNC server reads its keymap from the QEMU source tree
         command += ["-L", "/src/pc-bios",
-                    "-vnc", "127.0.0.1:%d" % (port - 5900)]
+                    "-vnc", "127.0.0.1:%d%s" % (port - 5900, ",display=" + PANEL
+                                                if args.panel else "")]
     if os.environ.get("VP4R_SGX_CAPTURE") == "1":
         # keep the GPU's command streams for study; they hold firmware content
         os.makedirs("/work/sgx-capture", exist_ok=True)
@@ -214,14 +220,15 @@ def start_companions(rh850_options):
     rh850 = subprocess.Popen(
         [sys.executable, os.path.join(os.path.dirname(__file__), "rh850.py"),
          "--uart", RH850_UART, "--spi", RH850_SPI, "--log", "/work/rh850.log",
-         "--knobs", RH850_KNOBS] + rh850_options,
+         "--panel", RH850_PANEL] + rh850_options,
         stdout=subprocess.PIPE, text=True)
     if rh850.stdout.readline().strip() != "ready":
         sys.exit("the virtual RH850 did not start")
     return bt_boot.start() + [
-        "-machine", "rh850=rh850spi",
+        "-machine", "rh850=rh850spi,panel=rh850panel",
         "-chardev", "socket,id=rh850spi,path=" + RH850_SPI,
         "-chardev", "socket,id=rh850uart,path=" + RH850_UART,
+        "-chardev", "socket,id=rh850panel,path=" + RH850_PANEL,
         "-serial", "null", "-serial", "null", "-serial", "chardev:rh850uart"]
 
 
@@ -565,6 +572,10 @@ def main():
                              "snapshot is taken")
     parser.add_argument("--vnc", action="store_true")
     parser.add_argument("--sdl", action="store_true")
+    parser.add_argument("--panel", action="store_true",
+                        help="with --vnc: also the front panel")
+    parser.add_argument("--no-panel", action="store_true",
+                        help="with --sdl: only the radio's screen")
     parser.add_argument("--board-info")
     parser.add_argument("--air", default="/vm/guest/air-us.ini",
                         help="the stations that the radio receives")
