@@ -1439,6 +1439,121 @@ def t_ipu_formats(vm):
     assert 0 < vm.logged('ipu: pixel format') <= 256
 
 
+def ipu_plane(vm, ch, base, width, height, stride, bpp, fmt):
+    """A channel's parameters; BPP is the code, 0 for 32 bits, 3 for 16."""
+    v = [0, 0]
+    for word, bit, value in (
+            (0, 125, width - 1), (0, 138, height - 1), (0, 107, bpp),
+            (1, 102, stride - 1), (1, 85, fmt), (1, 0, base >> 3),
+            (1, 116, 0o7777), (1, 128, 8 | 16 << 5 | 24 << 10 | 0 << 15)):
+        v[word] |= value << bit
+    for word in 0, 1:
+        for i in range(5):
+            vm.w(IPU + 0x100000 + ch * 64 + word * 32 + i * 4,
+                 v[word] >> 32 * i)
+
+
+def picture(vm):
+    vm.qmp('screendump', filename=vm.dir + '/pic')
+    with open(vm.dir + '/pic', 'rb') as f:
+        magic, size, _, data = f.read().split(b'\n', 3)
+    assert magic == b'P6'
+    w, h = map(int, size.split())
+    return w, h, [tuple(data[i:i + 3]) for i in range(0, w * h * 3, 3)]
+
+
+def csc_words(a, b, codes):
+    a = [x & 0x3ff for x in a]
+    b = [x & 0x3fff for x in b]
+    return [a[0] | a[1] << 16, a[2] | a[3] << 16, a[4] | a[5] << 16,
+            a[6] | a[7] << 16, a[8] | b[0] << 16 | codes[0] << 30,
+            b[1] | codes[1] << 14 | b[2] << 16 | codes[2] << 30]
+
+
+def csc(pixel, a, b, codes):
+    """Reference manual of the i.MX6, "Color Space Conversion unit"."""
+    out = []
+    for i in range(3):
+        e = 2 - codes[i]
+        total = ((sum(a[3 * i + j] * pixel[j] for j in range(3)) >> 4) +
+                 (b[i] << 2) + (1 << (3 - e)))
+        out.append(max(0, min(255, total >> (4 - e))))
+    return tuple(out)
+
+
+def t_ipu_csc(vm):
+    """The display processor converts colours with the coefficients that are
+    loaded, the plane that is named, and leaves the memory alone."""
+    rnd = random.Random(8)
+    w, h, fw, fh, fx, fy = 32, 16, 16, 8, 8, 4
+    bg, fg = RAM + 0x100000, RAM + 0x200000
+    below, above = rnd.randbytes(w * h * 4), rnd.randbytes(fw * fh * 2)
+    vm.put(bg, below)
+    vm.put(fg, above)
+    ipu_plane(vm, 23, bg, w, h, w * 4, 0, 7)
+    ipu_plane(vm, 27, fg, fw, fh, fw * 2, 3, 10)        # UYVY
+    ipu_on(vm)
+    dp = IPU + 0x140000
+    vm.w(dp + 4, 0x80 << 24)
+    vm.w(dp + 8, fx << 16 | fy)
+
+    def pixel(plane, x, y):
+        if plane == 'bg':
+            q = below[(y * w + x) * 4:][:4]
+            return q[2], q[1], q[0]
+        q = above[(y * fw + (x & ~1)) * 2:][:4]
+        return q[1 + 2 * (x & 1)], q[0], q[2]
+
+    # what the stock kernel loads for YUV to RGB, and what it has for the
+    # other direction; then anything
+    to_rgb = ((0x95, 0, 0xcc, 0x95, -50, -104, 0x95, 0xff, 0),
+              (-446, 266, -554), (1, 1, 1))
+    to_yuv = ((0x4d, 0x96, 0x1d, -0x2b, -0x55, 0x80, 0x80, -0x6b, -0x15),
+              (0, 512, 512), (2, 2, 2))
+    assert csc((16, 128, 128), *to_rgb) == (0, 0, 0)
+    # by hand from that formula: these coefficients do not give a pure white
+    assert csc((235, 128, 128), *to_rgb) == (255, 253, 252)
+    some = [(tuple(rnd.randrange(-512, 512) for _ in range(9)),
+             tuple(rnd.randrange(-2048, 2048) for _ in range(3)),
+             tuple(rnd.randrange(4) for _ in range(3))) for _ in range(6)]
+    for alpha in 255, 0, 90:
+        vm.w(dp + 4, alpha << 24)
+        for i, c in enumerate([to_rgb, to_yuv, *some]):
+            for j, v in enumerate(csc_words(*c)):
+                vm.w(dp + 0x44 + 4 * j, v)
+            for mode in 3, 2, 1, 0:             # foreground, background, both
+                vm.w(dp, 1 | 2 | 4 | mode << 8)
+                gw, gh, got = picture(vm)
+                assert (gw, gh) == (w, h), (gw, gh, got[:3])
+                for y in range(h):
+                    for x in range(w):
+                        want = pixel('bg', x, y)
+                        if mode == 2:
+                            want = csc(want, *c)
+                        if fx <= x < fx + fw and fy <= y < fy + fh:
+                            f = pixel('fg', x - fx, y - fy)
+                            if mode == 3:
+                                f = csc(f, *c)
+                            a = alpha + (alpha >> 7)
+                            want = tuple((p * a + q * (256 - a)) >> 8
+                                         for p, q in zip(f, want))
+                        if mode == 1:
+                            want = csc(want, *c)
+                        assert got[y * w + x] == want, (
+                            f'table {i}, mode {mode}, alpha {alpha}, {x},{y}: '
+                            f'{got[y * w + x]}, not {want}')
+    # without a second plane the first one is converted just the same
+    vm.w(dp, 0x100)
+    c = some[-1]
+    assert picture(vm)[2] == [csc(pixel('bg', x, y), *c)
+                              for y in range(h) for x in range(w)]
+    vm.w(dp, 0)
+    assert picture(vm)[2] == [pixel('bg', x, y)
+                              for y in range(h) for x in range(w)]
+    assert vm.get(bg, len(below)) == below and vm.get(fg, len(above)) == above
+    assert not vm.logged('DP_COM_CONF')
+
+
 # ---- sound
 
 # mcu_2_ssish is known by its checksum; this has the same and does nothing
@@ -1589,10 +1704,10 @@ def t_said_when_ignored(vm):
     vm.w(IPU + 0x140000, 1)
     assert not vm.logged('DP_COM_CONF')
     for _ in range(3):
-        vm.w(IPU + 0x140000, 0x301)
+        vm.w(IPU + 0x140000, 0xc01)
         vm.w(IPU + 0x140000, 0x1001)
         vm.w(IPU + 0x140000, 1)
-    assert vm.logged('ipu: colour conversion of the display processor') == 1
+    assert vm.logged('ipu: gamut mapping or narrow YUV range') == 1
     assert vm.logged('ipu: gamma correction') == 1
     sound_on(vm)
     sound_go(vm)
@@ -1667,6 +1782,37 @@ def t_vip_frames(vm):
         spi_bytes(vm, f + bytes([sum(f) & 255]))
     vm.run(100, 10)
     assert vm.logged('queue full'), 'the frames did not arrive'
+
+
+def vip_talk(vm, frame, turns=12):
+    """Send a frame to the VIP and collect what it sends; acknowledge it."""
+    got = []
+    ack = struct.pack('<H', 0x3c1) + bytes(17)
+    for i in range(turns):
+        f = frame + bytes(19 - len(frame)) if i == 0 else ack
+        back = b''
+        vm.w(ECSPI2 + 8, 0x700019)
+        for b in f + bytes([sum(f) & 255]):
+            vm.w(ECSPI2 + 4, b)
+            back += bytes([vm.r(ECSPI2) & 255])
+        assert sum(back[:19]) & 255 == back[19], back.hex()
+        if any(back[:2]):
+            got.append((back[0] | back[1] << 8, back[3:3 + back[2]]))
+        vm.run(10, 2)
+    return got
+
+
+def t_vip_day(vm):
+    """After the host's hello the VIP says whether it is day or night."""
+    vm.w(0x020a0000 + 4, 1 << 26)
+    vm.w(0x020a0000, 1 << 26)
+    vm.w(0x020a0000, 0)
+    got = vip_talk(vm, struct.pack('<HB', 2, 0))
+    assert (2, b'') in got, got
+    assert [d for m, d in got if m == 0xe0] == [b'\x01'], got
+
+
+t_vip_day.unit = True
 
 
 def t_display_messages(vm):
@@ -1912,6 +2058,9 @@ def main():
         if hasattr(test, 'wav'):
             wav = tempfile.NamedTemporaryFile(dir=opts.work)
             extra += ['-global', f'tlv320aic310x.capture={wav.name}']
+        if hasattr(test, 'unit'):
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            extra += ['-global', f'cmu-vip.unit={here}/unit-us.ini']
         vm = VM(opts, *extra)
         vm.nand = chip.name if hasattr(test, 'nand') else None
         vm.wav = wav.name if hasattr(test, 'wav') else None

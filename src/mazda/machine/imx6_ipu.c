@@ -6,11 +6,14 @@
  * The timing generators (DI), the DC microcode and the DMFC are only stored.
  * A frame takes 1/60 s whatever their registers say. The image converter,
  * the rotator, the de-interlacer and the camera inputs are not there; when
- * one is switched on, the log says so. It also does for two functions of the
- * display processor: gamma, and colour conversion with its own coefficients.
- * YUV planes are converted all the same, by the usual formula.
+ * one is switched on, the log says so. It also does for three functions of the
+ * display processor: gamut mapping, the narrow output range of YUV, and gamma,
+ * for which Freescale's manuals contradict each other, see README.md.
  *
- * Register offsets and bits: Freescale's GPL driver, drivers/mxc/ipu3.
+ * Register offsets and bits: Freescale's GPL driver, drivers/mxc/ipu3. Colour
+ * conversion: "Color Space Conversion unit" in the chapters on the IPU of the
+ * reference manuals of i.MX51, i.MX53 and i.MX6; the driver's own
+ * _rgb_to_yuv() calculates the same.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -63,12 +66,17 @@ enum {
 enum { IDMAC_CHA_EN = 1, IDMAC_CHA_BUSY = 0x100 / 4 };
 
 /* display processor, synchronous flow, by index */
-enum { DP_COM_CONF = 0, DP_WIND_CTRL = 1, DP_FG_POS = 2 };
+enum { DP_COM_CONF = 0, DP_WIND_CTRL = 1, DP_FG_POS = 2, DP_CSC_A = 0x44 / 4 };
 #define DP_FG_EN    0x1
 #define DP_GWSEL    0x2         /* the graphics plane: 1 foreground */
 #define DP_GWAM     0x4         /* alpha: 1 global, 0 from the pixels */
 #define DP_GWCKE    0x8         /* colour key */
-#define DP_CSC      0x300       /* colour conversion, of which planes */
+#define DP_CSC      0x300       /* colour conversion: */
+#define DP_CSC_BOTH 0x100       /* of the combined picture */
+#define DP_CSC_BG   0x200
+#define DP_CSC_FG   0x300
+#define DP_GAMUT    0x400
+#define DP_YUV_SAT  0x800
 #define DP_GAMMA    0x3000
 
 /* interrupts, numbered through the 15 status registers */
@@ -89,6 +97,7 @@ typedef struct {
     Plane bg, fg;
     bool overlay;
     uint32_t conf, ctrl;        /* of the display processor */
+    uint32_t csc[6];            /* its colour conversion, if it is on */
     unsigned fx, fy, width, height;
 } Picture;
 
@@ -279,15 +288,10 @@ static bool get_plane(Imx6IpuState *s, unsigned ch, Plane *p)
     return p->base && p->width > 1 && p->height > 1;
 }
 
-static uint32_t yuv(int y, int u, int v)
+/* YUV pixels go through the display processor as Y, U, V in place of R, G, B */
+static uint32_t yuv(uint8_t y, uint8_t u, uint8_t v)
 {
-    int c = 298 * (y - 16) + 128, r, g, b;
-
-    r = (c + 409 * (v - 128)) >> 8;
-    g = (c - 100 * (u - 128) - 208 * (v - 128)) >> 8;
-    b = (c + 516 * (u - 128)) >> 8;
-    return 0xff000000 | (r < 0 ? 0 : MIN(r, 255)) << 16 |
-           (g < 0 ? 0 : MIN(g, 255)) << 8 | (b < 0 ? 0 : MIN(b, 255));
+    return 0xff000000 | y << 16 | u << 8 | v;
 }
 
 #define MAX_WIDTH   4096
@@ -342,7 +346,7 @@ static void line_read(const Plane *p, unsigned y, uint8_t *raw)
     }
 }
 
-/* The same line as ARGB 8888 */
+/* The same line as ARGB 8888, or AYUV: nothing is converted here */
 static void line_convert(const Plane *p, const uint8_t *raw, uint32_t *out)
 {
     static const uint8_t argb_off[4] = { 8, 16, 24, 0 };
@@ -411,6 +415,41 @@ bool imx6_ipu_size(Imx6IpuState *s, unsigned di, int *width, int *height)
     return true;
 }
 
+/*
+ * Colour conversion of a line. For each result: three weights, signed, 8 bits
+ * behind the point; an offset, signed, 2 bits behind it; an exponent.
+ */
+static void line_csc(const uint32_t *csc, uint32_t *line, unsigned width)
+{
+    int a[9], b[3], shift[3];
+
+    for (unsigned i = 0; i < 9; i++) {
+        a[i] = sextract32(csc[i / 2], i % 2 * 16, 10);
+    }
+    b[0] = sextract32(csc[4], 16, 14);
+    b[1] = sextract32(csc[5], 0, 14);
+    b[2] = sextract32(csc[5], 16, 14);
+    /* codes 0 to 3 are the exponents 2, 1, 0 and -1 */
+    shift[0] = 2 + extract32(csc[4], 30, 2);
+    shift[1] = 2 + extract32(csc[5], 14, 2);
+    shift[2] = 2 + extract32(csc[5], 30, 2);
+    for (unsigned x = 0; x < width; x++) {
+        int c0 = line[x] >> 16 & 0xff, c1 = line[x] >> 8 & 0xff;
+        int c2 = line[x] & 0xff;
+        uint32_t pixel = line[x] & 0xff000000;
+
+        for (unsigned i = 0; i < 3; i++) {
+            const int *w = a + i * 3;
+            int sum = ((w[0] * c0 + w[1] * c1 + w[2] * c2) >> 4) + b[i] * 4 +
+                      (1 << (shift[i] - 1));
+
+            sum >>= shift[i];
+            pixel |= (uint32_t)MAX(0, MIN(sum, 255)) << (16 - 8 * i);
+        }
+        line[x] = pixel;
+    }
+}
+
 /* Lay the foreground over a line of the background */
 static void line_combine(const Picture *k, const uint32_t *fg, uint32_t *bg)
 {
@@ -439,6 +478,7 @@ bool imx6_ipu_render(Imx6IpuState *s, unsigned di, DisplaySurface *surface,
 {
     const uint32_t *dp = block(s, SRM);
     unsigned ch = source(s, di), bg_size, size;
+    uint32_t csc;
     uint32_t fg_line[MAX_WIDTH], bg_line[MAX_WIDTH];
     uint8_t raw[2 * MAX_RAW];
     Picture k;
@@ -454,6 +494,11 @@ bool imx6_ipu_render(Imx6IpuState *s, unsigned di, DisplaySurface *surface,
         k.ctrl = dp[DP_WIND_CTRL];
         k.fx = dp[DP_FG_POS] >> 16 & 0x7ff;
         k.fy = dp[DP_FG_POS] & 0x7ff;
+    }
+    csc = ch == CH_BG ? dp[DP_COM_CONF] & DP_CSC : 0;
+    if (csc) {
+        k.conf |= csc;
+        memcpy(k.csc, dp + DP_CSC_A, sizeof(k.csc));
     }
     k.width = MIN(surface_width(surface), plane_width(&k.bg));
     k.height = MIN(surface_height(surface), k.bg.height);
@@ -488,9 +533,18 @@ bool imx6_ipu_render(Imx6IpuState *s, unsigned di, DisplaySurface *surface,
             memcpy(old, raw, n);
         }
         line_convert(&k.bg, raw, bg_line);
+        if (csc == DP_CSC_BG) {
+            line_csc(k.csc, bg_line, k.width);
+        }
         if (both) {
             line_convert(&k.fg, raw + bg_size, fg_line);
+            if (csc == DP_CSC_FG) {
+                line_csc(k.csc, fg_line, plane_width(&k.fg));
+            }
             line_combine(&k, fg_line, bg_line);
+        }
+        if (csc == DP_CSC_BOTH) {
+            line_csc(k.csc, bg_line, k.width);
         }
         memcpy(surface_data(surface) + y * surface_stride(surface), bg_line,
                k.width * 4);
@@ -561,13 +615,12 @@ static void cm_write(Imx6IpuState *s, unsigned r, uint32_t value)
 
 static void dp_check(Imx6IpuState *s, uint32_t conf)
 {
-    uint32_t bits = conf & (DP_CSC | DP_GAMMA) & ~s->told;
+    uint32_t bits = conf & (DP_GAMUT | DP_YUV_SAT | DP_GAMMA) & ~s->told;
 
     s->told |= bits;
-    if (bits & DP_CSC) {
-        qemu_log_mask(LOG_UNIMP, "ipu: colour conversion of the display "
-                      "processor, DP_COM_CONF 0x%08x: its coefficients are not "
-                      "used\n", conf);
+    if (bits & (DP_GAMUT | DP_YUV_SAT)) {
+        qemu_log_mask(LOG_UNIMP, "ipu: gamut mapping or narrow YUV range, "
+                      "DP_COM_CONF 0x%08x: not carried out\n", conf);
     }
     if (bits & DP_GAMMA) {
         qemu_log_mask(LOG_UNIMP, "ipu: gamma correction, DP_COM_CONF 0x%08x: "
