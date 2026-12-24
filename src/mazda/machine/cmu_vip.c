@@ -37,6 +37,10 @@
  *    Flags 0x0f, then four 16 bit values; above 40000 is taken as invalid.
  *    [NOT FROM THE FIRMWARE: 0.01 km/h with 10000 for standstill, as the
  *    public opendbc description of this bus has it.]
+ *  - Day or night, 0x0e0: 1 is day. The VIP takes it from two bits of a message
+ *    of the vehicle (0xe6fe6) and starts with day. After the host's 0x002 it
+ *    repeats what it knows, and nothing if the vehicle has not said anything
+ *    (0xc9ba4). The host's display service has a contrast for each.
  *  - It keeps the last audio sources: 0x240 sets them, 0x241 asks for them,
  *    0x242 is the answer (0xf642e).
  *  - The tuner and amplifier unit is behind the VIP, see cmu_tau.c.
@@ -81,6 +85,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(CmuVipState, CMU_VIP)
 #define MSG_HELLO       0x002
 #define MSG_BEAT        0x030
 #define MSG_BEAT_REQ    0x031
+#define MSG_DAY         0x0e0
 #define MSG_SPEED       0x100
 #define MSG_VBS_READY   0x144
 #define MSG_SOURCES_SET 0x240
@@ -109,6 +114,7 @@ struct CmuVipState {
 
     char *unit, *air;           /* properties: file names */
     bool vehicle;               /* there is a vehicle bus with wheel speeds */
+    uint8_t day;
     uint16_t speed;
     uint8_t sources[3];         /* last used, the one before, last broadcast */
     QEMUTimer *speed_timer;
@@ -178,6 +184,9 @@ static void vip_message(CmuVipState *s)
     switch (id) {
     case MSG_HELLO:
         vip_send(s, MSG_HELLO, NULL, 0);
+        if (s->vehicle) {
+            vip_send(s, MSG_DAY, &s->day, 1);
+        }
         s->quiet = s->requests = 0;
         timer_mod(s->beat,
                   qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + BEAT_START_MS);
@@ -341,6 +350,7 @@ static bool vip_unit(CmuVipState *s, GKeyFile *k, Error **errp)
         return false;
     }
     s->speed = SPEED_ZERO + lrint(kmh * 100);
+    s->day = !g_key_file_get_boolean(k, "vehicle", "night", NULL);
     sources = g_key_file_get_integer_list(k, "vehicle", "sources", &n, NULL);
     for (int i = 0; i < MIN(n, 3); i++) {
         s->sources[i] = sources[i];
