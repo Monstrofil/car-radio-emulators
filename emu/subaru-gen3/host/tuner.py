@@ -35,7 +35,8 @@ it; 13 and 14 set and read a property (number and value 16 bits); 30 tunes FM (t
 second half is the frequency in 10 kHz), 40 AM (kHz), 70 weather band; 32, 42 signal
 of FM and AM (40 and 32 bytes, all 0 here: nothing received; bit 0 of the argument
 clears status bit 01); 34 RDS (8 bytes, 0: nothing); 37, 47 more measurements of
-FM and AM (20 and 16 bytes, 0 as well, meaning not known). CONFIGURE lists commands
+FM and AM (20 and 16 bytes) and 17 the gain control (12 bytes), 0 as well, meaning
+not known in detail. CONFIGURE lists commands
 that return only the status and whose effect is not known in detail.
 What only sets something is taken without effect. What asks for something gets an
 error.
@@ -117,8 +118,8 @@ class Tuner:
             if message[1] & 1:
                 self.done = 0
             self.reply(bytes(40 if code == 0x32 else 32))
-        elif code in (0x34, 0x37, 0x47):
-            self.reply(bytes({0x34: 8, 0x37: 20, 0x47: 16}[code]))
+        elif code in (0x17, 0x34, 0x37, 0x47):
+            self.reply(bytes({0x17: 12, 0x34: 8, 0x37: 20, 0x47: 16}[code]))
         else:
             return False
         return True

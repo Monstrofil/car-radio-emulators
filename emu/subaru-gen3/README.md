@@ -23,7 +23,8 @@ the package does not have:
 | `subaru-vm` | starts QEMU in a sandbox; eMMC and logs per `--name` |
 | `host/bench.py` | sends a boot image through the boot loader's UART menu |
 | `host/factory-ifs.py` | makes the factory bench image |
-| `host/ioc.py` | the RH850: KWP on channel 4, logs all other messages |
+| `host/ioc.py` | the RH850: update protocol, identity, car state, CAN frames with the market; logs all messages |
+| `host/tuner.py` | one Si479xx tuner chip: start-up, tuning, audio set-up; receives nothing |
 
 `SUBARU_HOME` (default `/srv/subaru-build`) holds `cache` (build), `vm`,
 `scratch` (logs) and `media` with, all from the package:
@@ -45,10 +46,39 @@ the package's files in `update/KaliSWDL/`.
     host/bench.py ... --send-ifs ifs-dra74x-subaru.bin
 
     # later: cold boot from the eMMC
-    ./subaru-vm run
+    ./subaru-vm run --host-time --monitor &
+    host/ioc.py $SUBARU_HOME/vm/main/ioc ioc.log ioc.json [MARKET] &
+    for n in 0 1 2; do host/tuner.py $SUBARU_HOME/vm/main/tuner$n tuner$n.log & done
 
 Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
+Install without `--host-time`: the updater's drivers have limits of 1 ms.
+
+The picture and the touch panel are those of any QEMU display (`-display` after
+`--`, or screendump and input-send-event on the QMP socket). Drawing is done by
+the renderer of `../vp4r/docs/gpu-renderer.md`, on the CPU.
+
+MARKET is what the instrument cluster says the car was built for: 2 United States
+(default), 3 Canada, 4 Europe, 1 Japan ...; the list is in `ioc.py`.
+
+## FM: what the market changes
+
+The firmware is one for all markets. Until the cluster has named a market on the
+CAN bus the tuner application does nothing. Measured on the tuners' SPI bus:
+
+| | United States (2) | Europe (4) |
+|---|---|---|
+| FM scan | 87.7 to 107.9 MHz, 200 kHz steps | 87.5 to 108.0 MHz, 100 kHz steps |
+| AM scan | from 530 kHz, 10 kHz steps | from 522 kHz, 9 kHz steps |
+| Chip property 2400, `DemodDeemphasis` | 0 | 1 |
+| Chip property 2600, `HdChannelFilter` | 1 | 0 |
+| Radio page | HD Radio, Scan | AF, TA, Station List, Autostore |
+
+Band and step are in `sys1/etc/tuner/tuner.json`, the chip's settings in
+`dev-tuner-amfm_<vehicle>_settings.xml`. That 0 is 75 us and 1 is 50 us follows
+from the regions that use them; no file says it. If the cluster sends market 0,
+the unit takes the name in `/fs/data/dest` instead (read in the firmware, not
+tried).
 
 ## Known from the firmware (F), measured in the VM (M), guessed (G)
 
@@ -64,3 +94,15 @@ Before step 2 the IOC has to be in its boot loader, as the car's own
 | KWP requests of installer and `changeIOC` | F, M |
 | Block size of the RH850's download, and that a flashed application runs at once | G |
 | PVR driver is DDK build 1.9@2291151, as in VP4R, plus active power management | F, M |
+| Cluster's frame 282, byte 6 bits 7-4: market (BC7 cars); 390, byte 2 bits 6-3 (HR3) | F; first one M |
+| How often the frame comes, and zero for its other signals | G |
+| Vehicle BC7; the values of the car state and when it is sent | G |
+| Tuners on McSPI1: main CS0, phase diversity CS1, background CS3, with reset pins | F; main and background M |
+| Tuner commands and lengths of the replies | F, M |
+| Part number, power-up state; a tuner without reception answers zeros | G |
+| EDMA interrupt 49 for McSPI1 | G, works |
+| Touch panel: 1024 columns, 780 rows (640 with `/fs/data/flags/touch_h640`) | F |
+
+Not modelled: the camera's video decoder (I2C 0x45), Wi-Fi and Bluetooth, the
+satellite radio, the processors of the DSP and IPU. The unit logs their absence and
+goes on. The second tuner (phase diversity) is never started; why is not known.
