@@ -64,6 +64,7 @@ def main():
                "-chardev", "socket,id=console,path=/vm/console,server=on,wait=off,"
                            "logfile=/work/console.log",
                "-serial", "chardev:console",
+               "-chardev", "socket,id=ioc,path=/vm/ioc,server=on,wait=off",
                "-d", "unimp,guest_errors", "-D", "/work/devices.log"]
     if args.uart_boot:
         command[2] += ",uart-boot=/media/" + args.uart_boot
@@ -80,6 +81,9 @@ def main():
     if args.snapshot:
         command += ["-snapshot"]
     command += args.qemu_args
+    for name in ("console", "ioc", "qmp", "hmp"):       # left by a killed run
+        if os.path.exists(os.path.join(vm, name)):
+            os.remove(os.path.join(vm, name))
     if args.seconds:
         command = ["/usr/bin/timeout", str(args.seconds)] + command
     sys.exit(subprocess.call(sandbox(vm, logs, media, ["/usr/bin/nice", "-n", "10"] + command)))

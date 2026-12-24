@@ -74,9 +74,9 @@ static void cpu_reset_to_bootrom(void *opaque)
     cpu_set_pc(CPU(cpu), DRA7_BOOTROM_BASE);
 }
 
-void dra7_soc_create_display(Dra7Soc *soc)
+void dra7_soc_create_display(Dra7Soc *soc, bool gpu_power_management)
 {
-    DeviceState *dmm = dra7_soc_create(TYPE_VP4R_DMM, VP4R_DMM_REGS_BASE, NULL);
+    DeviceState *sgx, *dmm = dra7_soc_create(TYPE_VP4R_DMM, VP4R_DMM_REGS_BASE, NULL);
 
     memory_region_add_subregion_overlap(get_system_memory(),
         VP4R_TILER_PAGE_BASE,
@@ -84,8 +84,12 @@ void dra7_soc_create_display(Dra7Soc *soc)
         1);
     dra7_soc_create(TYPE_VP4R_DISPC, VP4R_DISPC_BASE,
                 qdev_get_gpio_in(soc->gic, VP4R_DISPC_SPI));
-    dra7_soc_create(TYPE_VP4R_SGX, VP4R_SGX_BASE,
-                qdev_get_gpio_in(soc->gic, VP4R_SGX_SPI));
+    sgx = qdev_new(TYPE_VP4R_SGX);
+    qdev_prop_set_bit(sgx, "power-management", gpu_power_management);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sgx), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(sgx), 0, VP4R_SGX_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sgx), 0,
+                       qdev_get_gpio_in(soc->gic, VP4R_SGX_SPI));
 }
 
 static void create_cpus(MachineState *machine)

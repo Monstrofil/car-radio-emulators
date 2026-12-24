@@ -51,8 +51,12 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
  * new values of boot_entry and boot_argument. Entry 0 leaves CPU0 in the ROM.
  */
 void dra7_soc_set_boot(uint32_t entry, uint32_t argument);
-/* TILER, display controller and GPU; "machine" needs its console */
-void dra7_soc_create_display(Dra7Soc *soc);
+/*
+ * TILER, display controller and GPU. gpu_power_management: the firmware's PVR
+ * driver was built with SUPPORT_ACTIVE_POWER_MANAGEMENT and wants to see the
+ * same option in the microkernel's.
+ */
+void dra7_soc_create_display(Dra7Soc *soc, bool gpu_power_management);
 /* A sysbus device at "base" with its first interrupt connected */
 DeviceState *dra7_soc_create(const char *type, hwaddr base, qemu_irq irq);
 /* Common part of a board's MachineClass */

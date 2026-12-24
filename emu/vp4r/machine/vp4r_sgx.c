@@ -16,6 +16,7 @@
 #include "exec/address-spaces.h"
 #include "system/cpu-timers.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "qom/object.h"
 #include "vp4r_sgx.h"
 #include "migration/vmstate.h"
@@ -44,6 +45,9 @@
 #define TA3D_CCB_CTL          0x08
 #define TA3D_CCB              0x68
 #define HOST_CTL_INIT_STATUS  0x00
+#define HOST_CTL_POWER        0x04
+#define POWER_IDLE_COMPLETE   (1u << 2)
+#define POWER_OFF_COMPLETE    (1u << 3)
 #define HOST_CTL_CLEANUP      0x08
 #define CLEANUP_COMPLETE      (1u << 0)
 #define CLEANUP_DONE          (1u << 2)
@@ -58,8 +62,12 @@
 #define KICK_GETMISCINFO      0x27f
 #define KICK_TRANSFER         0x101
 #define KICK_TA               0x11b
+#define KICK_POWER            0x0da     /* data: -, 1 off, 2 idle, 3 resume */
 #define KICK_CLEANUP          0x138     /* data: type, hardware data address */
 #define KICK_PROCESS_QUEUES   0x24e     /* nothing is ever left pending here */
+
+/* SUPPORT_ACTIVE_POWER_MANAGEMENT in the build options */
+#define OPTION_POWER_MANAGEMENT (1u << 15)
 
 /* hardware render and transfer contexts */
 #define CONTEXT_PD            0x08      /* physical */
@@ -111,6 +119,7 @@ struct Vp4rSgxState {
     MemoryRegion iomem;
     qemu_irq irq;
     QEMUBH *ukernel;
+    bool power_management;      /* the driver build has this option */
     uint32_t regs[SGX_SIZE / 4];
     uint32_t pd, host_ctl, ccb, ccb_ctl, edm_tasks, captures;
     uint32_t client_pd;                 /* of the command being run */
@@ -285,11 +294,11 @@ static void sgx_misc_info(Vp4rSgxState *s, uint32_t out)
      * PVRSRV_SGX_MISCINFO_INFO: flags, features, structure sizes. The values
      * are those of this DDK build (pvrsrvinit.so), which the driver compares.
      */
-    static const uint32_t reply[] = {
+    const uint32_t reply[] = {
         0x00010105, 0x01190000,         /* core revision and ID */
         0x00010913, 2291151,            /* DDK version and build */
         0, 0,                           /* software core ID, revision: skip */
-        0x10062418,                     /* build options */
+        0x10062418 | (s->power_management ? OPTION_POWER_MANAGEMENT : 0),
         0x510, 0x468, 0x518, 0x124, 0xf8, 0x3c, 0x40, 0x488, 0x58, 0x70,
         0xfc, 0x8c, 0x20,               /* sizeof of the shared structures */
     };
@@ -645,6 +654,13 @@ static void sgx_command(Vp4rSgxState *s, const uint32_t cmd[8], bool *worked)
         break;
     case KICK_PROCESS_QUEUES:
         break;
+    case KICK_POWER:
+        if (cmd[3] == 1 || cmd[3] == 2) {
+            sgx_stl(s, s->host_ctl + HOST_CTL_POWER,
+                    sgx_ldl(s, s->host_ctl + HOST_CTL_POWER) |
+                    (cmd[3] == 1 ? POWER_OFF_COMPLETE : POWER_IDLE_COMPLETE));
+        }
+        break;
     default:
         qemu_log_mask(LOG_UNIMP, "sgx: command %08x not implemented\n",
                       cmd[0]);
@@ -799,6 +815,10 @@ static void sgx_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
+static const Property sgx_properties[] = {
+    DEFINE_PROP_BOOL("power-management", Vp4rSgxState, power_management, false),
+};
+
 static void sgx_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -806,6 +826,7 @@ static void sgx_class_init(ObjectClass *klass, void *data)
     dc->realize = sgx_realize;
     device_class_set_legacy_reset(dc, sgx_reset);
     dc->vmsd = &sgx_vmstate;
+    device_class_set_props(dc, sgx_properties);
 }
 
 static const TypeInfo sgx_type = {

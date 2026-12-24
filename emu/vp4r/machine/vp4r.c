@@ -184,7 +184,7 @@ static void vp4r_init(MachineState *machine)
     } else {
         vp4r_load_ifs(s, NULL);
     }
-    dra7_soc_create_display(soc);
+    dra7_soc_create_display(soc, false);
     vp4r_secure_create(s->secure_key);
     if (s->rh850_spi) {
         Chardev *master = qemu_chr_find(s->rh850_spi);

@@ -26,14 +26,24 @@
 #include "system/blockdev.h"
 #include "system/reset.h"
 #include "system/system.h"
+#include "chardev/char.h"
+#include "hw/ssi/ssi.h"
 #include "dra7_devices.h"
+#include "dra7_mcspi.h"
 #include "dra7_pmic.h"
 #include "dra7_soc.h"
+#include "subaru_ioc.h"
 
 #define TYPE_SUBARU_GEN3_MACHINE MACHINE_TYPE_NAME("subaru-gen3")
 OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
 
 #define EMMC_BOOT_SIZE  (4 * MiB)       /* guess: the chip type is not known */
+
+/* From the command lines of spi-master and dev-ipc in the boot image */
+#define MCSPI2_BASE     0x4809a000
+#define MCSPI2_SPI      66              /* irq=98 */
+#define IPC_REQ_GPIO    159             /* -I1159,1128 */
+#define IPC_ACK_GPIO    128
 
 /* What the boot ROM hands over: r0 points to this block */
 #define ROM_PARAMS      0x4037e000
@@ -157,6 +167,32 @@ static DeviceState *subaru_card(Dra7Soc *soc, int slot, const char *type,
     return card;
 }
 
+static qemu_irq subaru_gpio(Dra7Soc *soc, unsigned number)
+{
+    return qdev_get_gpio_in(soc->gpio[number / 32], number % 32);
+}
+
+/* The RH850 is an SPI slave of McSPI2; -chardev ...,id=ioc is its program. */
+static void subaru_create_ioc(Dra7Soc *soc)
+{
+    DeviceState *spi = dra7_soc_create(TYPE_DRA7_MCSPI, MCSPI2_BASE,
+                                       qdev_get_gpio_in(soc->gic, MCSPI2_SPI));
+    SSIBus *bus = (SSIBus *)qdev_get_child_bus(spi, "spi");
+    DeviceState *ioc = qdev_new(TYPE_SUBARU_IOC);
+    Chardev *chr = qemu_chr_find("ioc");
+
+    if (chr) {
+        qdev_prop_set_chr(ioc, "chardev", chr);
+    }
+    ssi_realize_and_unref(ioc, bus, &error_fatal);
+    qdev_connect_gpio_out(spi, 0,
+                          qdev_get_gpio_in_named(ioc, SSI_GPIO_CS, 0));
+    qdev_connect_gpio_out_named(ioc, SUBARU_IOC_REQ, 0,
+                                subaru_gpio(soc, IPC_REQ_GPIO));
+    qdev_connect_gpio_out_named(ioc, SUBARU_IOC_ACK, 0,
+                                subaru_gpio(soc, IPC_ACK_GPIO));
+}
+
 static void subaru_init(MachineState *machine)
 {
     SubaruGen3MachineState *s = SUBARU_GEN3_MACHINE(machine);
@@ -182,7 +218,8 @@ static void subaru_init(MachineState *machine)
         s->sd = blk_by_legacy_dinfo(sd);
         subaru_card(soc, DRA7_MMC1, TYPE_SD_CARD, s->sd, NULL);
     }
-    dra7_soc_create_display(soc);
+    subaru_create_ioc(soc);
+    dra7_soc_create_display(soc, true);
 }
 
 static char *subaru_get_emmc_nv(Object *obj, Error **errp)

@@ -6,4 +6,5 @@ config VP4R
     select A15MPCORE
     select I2C
     select SDHCI
+    select SSI
     select USB_XHCI_SYSBUS
