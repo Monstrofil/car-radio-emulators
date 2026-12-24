@@ -51,6 +51,7 @@ struct SubaruIocState {
     uint8_t state;
     uint8_t in[256], out[256];
     uint32_t in_length, out_length, position;
+    uint32_t announced;         /* by the host for the message it sends next */
     Fifo8 queue;                /* messages for the host: n, then n bytes */
 };
 
@@ -95,6 +96,13 @@ static void ioc_end_of_transfer(SubaruIocState *s)
     s->out_length = 0;
     switch (s->state) {
     case IOC_WRITE_BODY:
+        if (s->in_length != s->announced) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ioc: message of %u bytes, %u announced, "
+                          "%02x %02x %02x .. %02x %02x\n",
+                          s->in_length, s->announced, s->in[0], s->in[1],
+                          s->in[2], s->in[253], s->in[254]);
+        }
         length = s->in_length;
         qemu_chr_fe_write_all(&s->chr, &length, 1);
         qemu_chr_fe_write_all(&s->chr, s->in, length);
@@ -117,6 +125,7 @@ static void ioc_end_of_transfer(SubaruIocState *s)
         break;
     default:
         if (s->in_length == 2 && s->in[0] == CMD_WRITE) {
+            s->announced = s->in[1];
             s->state = IOC_WRITE_BODY;
         } else if (s->in_length == 2 && s->in[0] == CMD_READ) {
             s->out[0] = CMD_READ;
@@ -129,6 +138,9 @@ static void ioc_end_of_transfer(SubaruIocState *s)
         }
         break;
     }
+    /* a new pulse, even if the host was faster than the last one */
+    s->ack_low = false;
+    qemu_set_irq(s->ack, 1);
     timer_mod(s->ack_timer,
               qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + ACK_DELAY_US);
 }
@@ -149,8 +161,9 @@ static uint32_t ioc_transfer(SSIPeripheral *dev, uint32_t value)
     SubaruIocState *s = SUBARU_IOC(dev);
 
     if (s->in_length < sizeof(s->in)) {
-        s->in[s->in_length++] = value;
+        s->in[s->in_length] = value;
     }
+    s->in_length++;
     return s->position < s->out_length ? s->out[s->position++] : 0;
 }
 
@@ -195,7 +208,7 @@ static void ioc_reset(DeviceState *dev)
     timer_del(s->req_timer);
     s->ack_low = s->req_low = false;
     s->state = IOC_IDLE;
-    s->in_length = s->out_length = s->position = 0;
+    s->in_length = s->out_length = s->position = s->announced = 0;
     qemu_set_irq(s->ack, 1);
     qemu_set_irq(s->req, 1);
     ioc_schedule_req(s, REQ_REPEAT_US);
