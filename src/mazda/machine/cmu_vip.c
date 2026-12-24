@@ -24,7 +24,8 @@
  *    it. After three such requests the VIP takes measures against the host;
  *    that is only logged here.
  *
- * GUESSED: that the 45 s start with the first 0x002 of the host, and time between two offered transfers (SLOT_MS).
+ * GUESSED: that the 45 s start with the first 0x002 of the host, and the
+ * time between two offered transfers (SLOT_MS).
  *
  * Every other message is acknowledged, as the link layer does, and logged as
  * having no answer. No vehicle data is made up: for the host this is a VIP

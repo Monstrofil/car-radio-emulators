@@ -33,6 +33,7 @@
 #include "imx6_iomuxc.h"
 #include "imx6_ipu.h"
 #include "cmu_panel.h"
+#include "cmu_display.h"
 #include "cmu_vip.h"
 #include "nand_onfi.h"
 
@@ -254,6 +255,7 @@ static void mazda_cmu_init(MachineState *machine)
 {
     MazdaCmuState *m = MAZDA_CMU(machine);
     MemoryRegion *sys = get_system_memory();
+    DeviceState *unit;
 
     if (machine->ram_size != 1 * GiB) {
         error_report("the CMU has 1 GiB of RAM");
@@ -261,6 +263,11 @@ static void mazda_cmu_init(MachineState *machine)
     }
     m->soc = FSL_IMX6(object_new(TYPE_FSL_IMX6));
     object_property_add_child(OBJECT(machine), "soc", OBJECT(m->soc));
+    /* the display unit is on UART1 */
+    unit = qdev_new(TYPE_CMU_DISPLAY);
+    qdev_prop_set_chr(DEVICE(&m->soc->uart[0]), "chardev",
+                      cmu_display_chardev(unit));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(unit), &error_fatal);
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     memory_region_add_subregion(sys, FSL_IMX6_MMDC_ADDR, machine->ram);
 
@@ -281,6 +288,11 @@ static void mazda_cmu_init(MachineState *machine)
     create_nor(m);
     create_vip(m);
     create_display(m);
+    /* power-down of the serializer: GPIO5_20; touch interrupt: GPIO6_5 */
+    qdev_connect_gpio_out(DEVICE(&m->soc->gpio[4]), 20,
+                          qdev_get_gpio_in(unit, 0));
+    qdev_connect_gpio_out(unit, 0,
+                          qdev_get_gpio_in(DEVICE(&m->soc->gpio[5]), 5));
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
 }
