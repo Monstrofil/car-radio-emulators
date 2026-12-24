@@ -80,12 +80,24 @@ The APIM's own table (firmware, `HMI_AL`):
 - De-emphasis (75 or 50 µs) belongs to the ACM too.
 - That the ACM has a tuner region setting of its own comes from a public [CyanLabs post](https://community.cyanlabs.net/t/installation-of-row-nng-maps-on-na-32gb-sync-3-apim/3817), which is about maps. It does not mention FM, and what the setting does to reception was not found anywhere.
 - Installing European APIM software would not change the radio, as it has no part for the ACM.
+- The sound of the radio stays in the ACM. Measured: while FM plays, the APIM starts none of its sound links. So the APIM cannot correct de-emphasis either.
 
 Changing a car's configuration can have legal and safety effects. This page describes how the software works and is not a guide to do so.
 
 ## Android Auto: USB only
 
-Evidence from the unmodified firmware, 3.4 build 26057, by reading its programs. What a phone does with it was not tried.
+Evidence from the unmodified firmware, 3.4 build 26057. No real phone was used.
+
+### Observed (firmware running in the emulator, with virtual phones)
+
+| Test | Result |
+|------|--------|
+| A paired Bluetooth phone lists all services of the radio | Hands-free, audio sink, remote control (three classes) and message notification. No other |
+| The phone asks for the wireless Android Auto service by its UUID | None: the radio returns an empty list |
+| Services that the radio looks for in the phone | Hands-free, music, remote control, contacts, messages, serial port, object push, network access, device ID. None for Android Auto |
+| A phone with accessory mode (AOA 2) on USB | The radio starts accessory mode by itself, sets up video at 800x480 and sound, opens the USB pipes and sends its first packet. The virtual phone has no Android Auto, so the test ends there |
+
+### Found by reading the programs
 
 | Looked for | Found |
 |------------|-------|
