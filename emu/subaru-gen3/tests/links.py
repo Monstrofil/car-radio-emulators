@@ -8,6 +8,7 @@ register accesses. Made-up data only, no firmware.
 """
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -173,6 +174,29 @@ def program_does_not_read(m):
     assert 0 < count < 1500 and got == whole * count, "%d messages" % count
 
 
+def program_shuts_its_ear(m):
+    """It may still send, so the link stays, but every write to it fails (EPIPE)."""
+    program = m.connect("ioc")
+    program.shutdown(socket.SHUT_RD)
+    m.transfer(bytes([0xa2, 2]))
+    m.transfer(b"\4\1")
+    pid = struct.unpack("3i", m.test.getsockopt(socket.SOL_SOCKET,
+                                                socket.SO_PEERCRED, 12))[0]
+
+    def cpu_time():
+        with open("/proc/%d/stat" % pid) as stat:
+            return sum(map(int, stat.read().rsplit(")", 1)[1].split()[11:13]))
+
+    before = cpu_time()
+    time.sleep(2)
+    used = (cpu_time() - before) / os.sysconf("SC_CLK_TCK")
+    assert used < 0.5, "%.1f s of 2 s spent on trying again" % used
+    program.sendall(bytes([2, 4, 1]))
+    time.sleep(0.3)
+    m.transfer(b"\xa1\x00")
+    assert m.transfer(bytes(2)) == b"\xa1\x02"
+
+
 def run(cases):
     """Each case on a machine of its own; case.options are QEMU's."""
     program = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../subaru-vm")
@@ -198,4 +222,4 @@ def run(cases):
 
 if __name__ == "__main__":
     run((whole_message, part_of_a_message, program_goes, empty_message,
-         endless_dma, reset_lets_go, program_does_not_read))
+         endless_dma, reset_lets_go, program_does_not_read, program_shuts_its_ear))
