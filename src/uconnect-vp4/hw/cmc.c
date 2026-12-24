@@ -79,8 +79,13 @@ static void poke(hwaddr a, uint32_t v)
     address_space_stl(&address_space_memory, a, v, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
+static DeviceState *prcm, *sync32k;
+
 static void cmc_reset(MachineState *m, ResetType type)
 {
+    if (!omap3_prcm_software_reset(prcm)) {     /* else the supply stays on */
+        omap3_sync_power_up(sync32k);
+    }
     qemu_devices_reset(type);
     cpu_reset(first_cpu);
     cpu_set_pc(first_cpu, ROM_BASE + 0x40);
@@ -196,7 +201,7 @@ static void cmc_init(MachineState *m)
     MemoryRegion *sys = get_system_memory();
     MemoryRegion *sram = g_new(MemoryRegion, 1), *romr = g_new(MemoryRegion, 1);
     MemoryRegion *ram_bus, *usb_bus, *dma_bus;
-    DeviceState *prcm, *sdma, *gpmc, *d, *dsp, *mcbsp2 = NULL, *mmc[3], *i2c[3], *spi[4], *gpio[6];
+    DeviceState *sdma, *gpmc, *d, *dsp, *mcbsp2 = NULL, *mmc[3], *i2c[3], *spi[4], *gpio[6];
     BlockBackend *blk;
     DriveInfo *di;
     AddressSpace *usb_as;
@@ -219,7 +224,7 @@ static void cmc_init(MachineState *m)
     /* Anything not modelled below: registers that keep what is written. */
     stub("l4-core", 0x48000000, 0x300000, ~0u, false);
     stub("l4-wkup", 0x48300000, 0x100000, ~0u, false);
-    add(TYPE_OMAP3_SYNC, 0x48320000, -1);
+    sync32k = add(TYPE_OMAP3_SYNC, 0x48320000, -1);
     stub("l4-per", 0x49000000, 0x100000, ~0u, false);
     stub("iva2", 0x5c000000, 0x2000000, ~0u, false);
     stub("l3", 0x68000000, 0x1000000, ~0u, true);

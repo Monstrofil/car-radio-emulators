@@ -207,6 +207,11 @@ struct Omap3Prcm {
     uint32_t cause;             /* of the next reset, for PRM_RSTST */
 };
 
+bool omap3_prcm_software_reset(DeviceState *dev)
+{
+    return OMAP3_PRCM(dev)->cause;
+}
+
 uint32_t omap3_prcm_timer_clk(DeviceState *dev, int t)
 {
     Omap3Prcm *s = OMAP3_PRCM(dev);
@@ -375,9 +380,12 @@ OMAP3_REG_OPS(sync);
 
 static void sync_reset(DeviceState *dev)
 {
-    Omap3Sync *s = OMAP3_SYNC(dev);
-    s->start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    s->sysconfig = 0;
+    OMAP3_SYNC(dev)->sysconfig = 0;
+}
+
+void omap3_sync_power_up(DeviceState *dev)
+{
+    OMAP3_SYNC(dev)->start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
 static void sync_init(Object *obj)
@@ -607,8 +615,10 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     case 0x24: {
         bool ran = s->tclr & 1;
         s->tclr = v;
+        if ((v & 3) != 3) {
+            timer_drop_late(s);                 /* a single shot has no late ones, and owes none of before */
+        }
         if (!(v & 1)) {
-            timer_drop_late(s);
             s->base = now;
         } else if (!ran || timer_rate(s) != s->rate) {
             timer_load(s, now);
@@ -749,6 +759,10 @@ static void uart_transmit(Omap3Uart *s)
             fifo8_drop(&s->tx, written);
             continue;
         }
+        if (written < 0 && errno != EAGAIN) {   /* the reader has gone: the line is still there, nobody hears it */
+            fifo8_reset(&s->tx);
+            break;
+        }
         if (!s->watch) {
             s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, uart_room, s);
         }
@@ -768,10 +782,6 @@ static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque
     uart_transmit(s);
     uart_update(s);
     return G_SOURCE_REMOVE;
-        if (written < 0 && errno != EAGAIN) {   /* the reader has gone: the line is still there, nobody hears it */
-            fifo8_reset(&s->tx);
-            break;
-        }
 }
 
 static void uart_clear_tx(Omap3Uart *s)

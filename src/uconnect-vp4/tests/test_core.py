@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Interrupt controller, timers, UART and the link to the companion controller"""
-import re, shutil, socket, tempfile, time, unittest
+import os, re, shutil, socket, tempfile, time, unittest
 from cmc import *
 
 US, MS = 1000, 1000000
@@ -130,7 +130,7 @@ class Timer(Test):
 
     def test_late_overflows_dropped(self):
         """... and only while the guest still waits for them"""
-        for how, register, value, left in (("disabled", TIER, 0, 6), ("stopped", TCLR, 2, 1),
+        for how, register, value, left in (("disabled", TIER, 0, 6), ("stopped", TCLR, 2, 1), ("a single shot", TCLR, 1, 2),
                                            ("loaded", TCRR, -13000, 5), ("triggered", TTGR, 0, 5)):
             m = self.start()
             m.step(3500 * US)
@@ -196,29 +196,6 @@ class SlowReader(Test):
         self.assertEqual(got, bytes(0x41 + i % 26 for i in range(sent)))
         self.assertEqual(m.read(UART3 + 0x14) & 0x60, 0x60)
 
-    def test_companion(self):
-        m, c = self.connected("-chardev", "socket,id=ioc,path=SOCKET,server=on,wait=off")
-        m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
-        m.write(SPI3 + 0x34, 1)
-        for n in range(500):
-            for b in [0xA2, 254, 12, n & 255] + [0x55] * 252:
-                m.write(SPI3 + 0x38, b)
-        got = b""
-        while True:
-            try:
-                got += c.recv(65536)
-            except TimeoutError:
-                break
-        lines = got.decode().split("\n")
-        self.assertEqual(lines.pop(), "")           # whole messages only, the first ones, in order
-        self.assertGreater(len(lines), 60)
-        for n, line in enumerate(lines):
-            self.assertEqual(line, "> 12 %02x" % (n & 255) + "55" * 252)
-        self.assertIn("dropped", m.logged())
-
-
-if __name__ == "__main__":
-    unittest.main()
     def test_reader_gone(self):
         """A pipe without a reader takes no more bytes: they are lost, and the machine has nothing to do for them"""
         for device in "console", "companion":
@@ -245,3 +222,26 @@ if __name__ == "__main__":
         with open("/proc/%d/stat" % m.process.pid) as f:
             return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
 
+    def test_companion(self):
+        m, c = self.connected("-chardev", "socket,id=ioc,path=SOCKET,server=on,wait=off")
+        m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
+        m.write(SPI3 + 0x34, 1)
+        for n in range(500):
+            for b in [0xA2, 254, 12, n & 255] + [0x55] * 252:
+                m.write(SPI3 + 0x38, b)
+        got = b""
+        while True:
+            try:
+                got += c.recv(65536)
+            except TimeoutError:
+                break
+        lines = got.decode().split("\n")
+        self.assertEqual(lines.pop(), "")           # whole messages only, the first ones, in order
+        self.assertGreater(len(lines), 60)
+        for n, line in enumerate(lines):
+            self.assertEqual(line, "> 12 %02x" % (n & 255) + "55" * 252)
+        self.assertIn("dropped", m.logged())
+
+
+if __name__ == "__main__":
+    unittest.main()

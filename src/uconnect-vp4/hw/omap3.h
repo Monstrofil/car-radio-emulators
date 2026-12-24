@@ -106,6 +106,10 @@ static inline void omap3_reg_write(Omap3RegRead *read, Omap3RegWrite *write, Oma
         .valid = { .min_access_size = 1, .max_access_size = 4 }, \
     }
 
+/* The reset that comes is one that the software asked for (PRM_RSTCTRL). Until the reset of this device */
+bool omap3_prcm_software_reset(DeviceState *prcm);
+/* sys_nrespwron, the only reset of the 32 kHz counter (TRM 16.6.1) */
+void omap3_sync_power_up(DeviceState *sync);
 /* Clock of a general purpose timer, from the PRCM clock selectors. */
 uint32_t omap3_prcm_timer_clk(DeviceState *prcm, int timer);
 /* Hz of DSS1_ALWON_FCLK, 0 if it is not set up */
