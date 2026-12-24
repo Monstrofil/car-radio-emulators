@@ -74,7 +74,8 @@ args=(
     -nic none                               # no way to the host's network
 )
 if [ -n "${ICOUNT:-}" ]; then
-    args+=(-icount "shift=$ICOUNT")
+    # the car's clock, too, goes with the guest's time, not with the host's
+    args+=(-icount "shift=$ICOUNT" -rtc clock=vm)
 fi
 # console: UART3, loader and boot messages; console2: UART2, /dev/console later
 # on; uart1 and uart5 stay empty: the microcontroller and Bluetooth are there
