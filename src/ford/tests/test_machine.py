@@ -4,7 +4,8 @@
     WORK=... python3 -I tests/test_machine.py [-v] [Class.test ...]
 
 No firmware is needed: the tests write to the registers themselves (QEMU's
-"qtest" accelerator) and use an empty eMMC image with just a boot header.
+"qtest" accelerator) and use an empty eMMC image with just a boot header and a
+loop. Where the CPU has to run (accelerator "tcg"), it runs that.
 
     QEMU     the emulator, default $WORK/qemu/build/qemu-system-arm
     SYSROOT  its libraries, default $WORK/sysroot if there is one
@@ -15,6 +16,7 @@ No firmware is needed: the tests write to the registers themselves (QEMU's
 A build of "SANITIZE=1 ./build_qemu.sh" finds more: each report of ASan and
 UBSan on the machine's own files fails the test that caused it.
 """
+import fcntl
 import glob
 import json
 import os
@@ -53,8 +55,10 @@ class Gone(Exception):
 
 
 class Machine:
-    def __init__(self, directory, *arguments, options='', log=False):
+    def __init__(self, directory, *arguments, options='', log=False,
+                 accel='qtest'):
         self.directory = directory
+        self.accel = accel
         self.log = os.path.join(directory, 'log')
         paths = [os.path.join(directory, n) for n in ('qtest', 'qmp')]
         listeners = []
@@ -70,7 +74,7 @@ class Machine:
             environment['LD_LIBRARY_PATH'] = LIBS
         self.errors = open(os.path.join(directory, 'stderr'), 'w+')
         command = [
-            QEMU, '-accel', 'qtest', '-qtest-log', 'none',
+            QEMU, '-accel', accel, '-qtest-log', 'none',
             '-display', 'none', '-nic', 'none',
             '-M', 'sync3,vehicle=%s%s' % (
                 os.path.join(HERE, '../vehicles/us.conf').replace(',', ',,'),
@@ -183,7 +187,10 @@ class Machine:
                      devices[number])
 
     def step(self, ns):
-        self.command('clock_step %d' % ns)
+        if self.accel == 'qtest':
+            self.command('clock_step %d' % ns)
+        else:
+            time.sleep(min(ns / 1e9, 0.1))      # its clock runs by itself
 
     # ---- the process ----
 
@@ -236,7 +243,7 @@ def image(directory, name, key):
     path = os.path.join(directory, name)
     header = bytearray(1024)
     header[0x14:0x1e] = b'CHSETTINGS'
-    struct.pack_into('<II', header, 512, 64, 0x40300000)
+    struct.pack_into('<III', header, 512, 64, 0x40300000, 0xeafffffe)   # b .
     with open(path, 'wb') as f:
         f.write(header)
         f.seek(PATTERN)
@@ -518,6 +525,78 @@ class Adma(Case):
         self.assertLess(m.seconds() - used, 0.5)
 
 
+class Masters(Adma, Sdma):
+    """A read of the GIC by another than a CPU ended the emulator: it asks which
+    CPU it is. Only with a CPU that runs, not with qtest"""
+    GIC = 0x48212000
+
+    def run_all(self, *names):
+        for name in names:
+            with self.subTest(name):
+                m = self.machine(accel='tcg')
+                getattr(self, name)(m)
+                m.step(100000000)
+                self.assertEqual(m.qmp('query-status')['return']['status'],
+                                 'running')
+
+    def sdma_read(self, m):
+        self.channel(m, 2, 4, 1, self.GIC, RAM + 0x2000, 1 << 14 | 1 << 12)
+
+    def sdma_write(self, m):
+        self.channel(m, 2, 4, 1, 0, self.GIC, 1 << 14 | 1 << 16)
+
+    def adma_table(self, m):
+        self.card(m)
+        self.table(m, 65536)
+        m.write(EMMC + 0x258, self.GIC)
+        self.start(m, EMMC, 18, PATTERN, self.READ)
+
+    def adma_data(self, m):
+        self.card(m)
+        self.table(m, 65536)
+        m.store(RAM + 0x1000, struct.pack('<HHI', 0x23, 512, self.GIC))
+        self.start(m, EMMC, 18, PATTERN, self.READ)
+
+    def picture(self, m):
+        for offset, value in ((0x7c, 479 << 16 | 799), (0x80, self.GIC),
+                              (0x8c, 63 << 16 | 63), (0xa0, 8 << 1 | 1),
+                              (0xac, 1), (0xb0, 1), (0x40, 1), (0x40, 0x21)):
+            m.write(DISPC + offset, value)
+        m.step(100000000)
+        m.qmp('screendump', filename=os.path.join(m.directory, 'screen.ppm'))
+
+    def dmm_table(self, m):
+        m.write(DMM + 0x500, self.GIC)
+        self.assertIn('return', m.qmp('query-status'))
+        m.write(DMM + 0x504, 0xffff0000)
+        m.write(DMM + 0x50c, self.GIC)
+        m.write(DMM + 0x508, 1)
+
+    def dmm_view(self, m):
+        m.write(RAM + 0x1000, self.GIC)
+        m.write(DMM + 0x504, RAM + 0x8000)
+        m.write(DMM + 0x50c, RAM + 0x1000)
+        m.write(DMM + 0x508, 1)
+        self.channel(m, 2, 4, 1, PAGE_VIEW, RAM + 0x2000, 1 << 14 | 1 << 12)
+
+    def usb(self, m):
+        operational, interrupter = 0x4a030040, 0x4a0304a0
+        for register, value in (
+                (operational + 0x30, self.GIC), (operational + 0x38, 1),
+                (operational + 0x18, self.GIC | 1), (interrupter + 8, 1),
+                (interrupter + 0x18, self.GIC), (interrupter + 0x10, self.GIC),
+                (operational, 1), (0x4a030500, 0)):
+            m.write(register, value)
+
+    def test_gic(self):
+        self.run_all('sdma_read', 'sdma_write', 'adma_table', 'adma_data',
+                     'picture', 'dmm_table', 'dmm_view', 'usb')
+
+    # those of the classes above are not wanted twice
+    locals().update({name: None for base in (Adma, Sdma)
+                     for name in vars(base) if name.startswith('test_')})
+
+
 class Dmm(Case):
     def test_page_view_to_itself(self):
         m = self.machine()
@@ -597,6 +676,30 @@ class Limits(Case):
                 m.write(UART5, byte, 'b')
         self.assertEqual(len(m.limits()), 1)
         self.assertRegex(m.limits()[0], 'Bluetooth')
+
+    def test_reader_that_stops(self):
+        """a pipe that nobody read stopped the emulator with its main lock"""
+        directory = tempfile.mkdtemp(prefix='sync3-test-')
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, 'pipe')
+        os.mkfifo(path)
+        pipe = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, pipe)
+        fcntl.fcntl(pipe, fcntl.F_SETPIPE_SZ, 4096)
+        m = self.machine('-serial', 'file:' + path)
+        sent = bytes(i * 7 & 0xff for i in range(6000))
+        for byte in sent:
+            m.write(UART3, byte, 'b')
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(pipe, 65536)
+            except BlockingIOError:
+                time.sleep(0.02)
+            if len(got) >= len(sent):
+                break
+        self.assertEqual(got, sent)
+        self.assertEqual(m.limits(), [])
 
     def test_nothing_said(self):
         """about limits, when none was met"""

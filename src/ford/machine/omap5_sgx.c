@@ -174,8 +174,9 @@ static void sgx_capture_space(FILE *f, uint32_t pd)
             if (pte & 1) {
                 bool zero;
 
+                memset(page, 0, 4096);
                 address_space_read(&address_space_memory, pte & ~0xfffu,
-                                   MEMTXATTRS_UNSPECIFIED, page, 4096);
+                                   ram_only, page, 4096);
                 zero = buffer_is_zero(page, 4096);
                 head[0] |= zero;        /* most pages are: no bytes follow */
                 fwrite(head, 4, 2, f);

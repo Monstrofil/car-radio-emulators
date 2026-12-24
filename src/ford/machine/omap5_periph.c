@@ -13,6 +13,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "chardev/char-fe.h"
 #include "hw/i2c/i2c.h"
 #include "hw/irq.h"
@@ -23,11 +24,13 @@
 
 /* ------------------------------------------------------------------------
  * UART: 16550 register set with the OMAP banked registers. Transmission is
- * instantaneous.
+ * instantaneous. A real line does not wait for its reader, so what the reader
+ * (a pipe) does not take yet waits here, not in the guest's FIFO.
  */
 OBJECT_DECLARE_SIMPLE_TYPE(Omap5UartState, OMAP5_UART)
 
 #define UART_FIFO_SIZE 64
+#define UART_WAITING   MiB
 #define UART_LCR_CONFIG_MODE_B 0xbf
 #define UART_IER_RX  0x01
 #define UART_IER_THR 0x02
@@ -38,6 +41,8 @@ struct Omap5UartState {
     CharBackend chr;
     qemu_irq irq;
     Fifo8 rx;
+    GByteArray *waiting;                /* sent, but not taken by the reader */
+    guint watch;
     bool thr_pending;
     uint8_t ier, lcr, mcr, efr, spr, tcr, tlr, dll, dlh;
     uint32_t regs[0x100 / 4];
@@ -55,6 +60,45 @@ static bool uart_tcr_tlr(Omap5UartState *s)
 }
 
 static void uart_reset(DeviceState *dev);
+
+static gboolean uart_flush(void *unused, GIOCondition condition, void *opaque)
+{
+    Omap5UartState *s = opaque;
+    int n = 1;
+
+    while (s->waiting->len && n > 0) {
+        n = qemu_chr_fe_write(&s->chr, s->waiting->data, s->waiting->len);
+        if (n > 0) {
+            g_byte_array_remove_range(s->waiting, 0, n);
+        }
+    }
+    if (s->waiting->len && n < 0 && errno == EAGAIN) {
+        if (!s->watch) {
+            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
+                                             uart_flush, s);
+        }
+        if (s->watch) {
+            return G_SOURCE_CONTINUE;
+        }
+    }
+    g_byte_array_set_size(s->waiting, 0);       /* no reader any more */
+    s->watch = 0;
+    return G_SOURCE_REMOVE;
+}
+
+/* Never waits: the caller has the emulator's main lock. */
+static void uart_send(Omap5UartState *s, uint8_t ch)
+{
+    if (s->waiting->len >= UART_WAITING) {
+        OMAP5_LIMIT("nobody reads a serial port, its output is lost after %d "
+                    "bytes", (int)UART_WAITING);
+        return;
+    }
+    g_byte_array_append(s->waiting, &ch, 1);
+    if (!s->watch) {
+        uart_flush(NULL, 0, s);
+    }
+}
 
 /* The registers are bytes, each in a word of its own. */
 static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
@@ -132,7 +176,7 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
             s->dll = ch;
             return;
         }
-        qemu_chr_fe_write_all(&s->chr, &ch, 1);
+        uart_send(s, ch);
         s->thr_pending = true;
         break;
     case 0x04:
@@ -245,6 +289,7 @@ static void uart_realize(DeviceState *dev, Error **errp)
     Omap5UartState *s = OMAP5_UART(dev);
 
     fifo8_create(&s->rx, UART_FIFO_SIZE);
+    s->waiting = g_byte_array_new();
     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive, NULL,
                              NULL, s, NULL, true);
 }
