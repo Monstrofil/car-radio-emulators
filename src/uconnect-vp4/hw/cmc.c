@@ -270,7 +270,7 @@ static void cmc_init(MachineState *m)
     qdev_connect_gpio_out_named(spi[2], "cs", 1, qdev_get_gpio_in_named(d, SSI_GPIO_CS, 0));
     qdev_connect_gpio_out(gpio[2], 28, qdev_get_gpio_in_named(d, "reset", 0));
     qdev_connect_gpio_out_named(d, "mp", 0, qdev_get_gpio_in(gpio[1], 9));      /* GPIO 41 */
-    omap3_mcbsp_set_peer(mcbsp2, adau144x_push, d);
+    adau144x_set_source(d, 1, omap3_mcbsp_pull, mcbsp2, true);
 
     for (i = 0; i < ARRAY_SIZE(mmcs); i++) {
         mmc[i] = qdev_new(TYPE_OMAP3_HSMMC);
@@ -317,7 +317,7 @@ static void cmc_init(MachineState *m)
                                         &error_fatal);
             tuner_reset[n_tuners++] = qdev_get_gpio_in_named(d, "reset", 0);
             if (chips[i].addr == 0x62) {
-                adau144x_set_source(dsp, 2, si476x_i2s, d);
+                adau144x_set_source(dsp, 2, si476x_i2s, d, false);
             }
         }
     }

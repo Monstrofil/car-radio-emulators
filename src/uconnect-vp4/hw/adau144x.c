@@ -31,7 +31,7 @@
 
 #define RATE            48000
 #define PERIOD_NS       (2 * SCALE_MS)
-#define MAX_LAG         3                       /* periods made up after a stall of the host, see omap3_mcbsp.c */
+#define MAX_LAG         2                       /* periods made up after a stall of the host, see omap3_mcbsp.c */
 #define QUEUE           4096                    /* frames, a power of two */
 #define PREFILL         (RATE * 40 / 1000)      /* absorbs the jitter of a busy host */
 #define BATCH           48
@@ -42,11 +42,9 @@ enum { R_IN = 0x000, R_OUT = 0x040, R_SEL = 0x090, R_MP = 0x204, R_NONMODULO = 0
        R_PEAK = 0x229, R_CLOCKS = 0x280, N_REGS = 0x300 };
 
 typedef struct Port {
-    Adau144xSource *source;                     /* asked for samples: a slave to the DSP's clock */
+    Adau144xSource *source;
     void *opaque;
-    int32_t (*fifo)[8];                         /* or filled by adau144x_push() */
-    uint32_t head, tail;
-    bool primed;
+    bool drives_clock;
 } Port;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Adau144x, ADAU144X)
@@ -404,37 +402,21 @@ static void *core_thread(void *opaque)
 
 /* --------------------------------------------------------- serial ports */
 
-void adau144x_set_source(DeviceState *d, int port, Adau144xSource *fn, void *opaque)
+void adau144x_set_source(DeviceState *d, int port, Adau144xSource *fn, void *opaque, bool drives_clock)
 {
     Port *p = &ADAU144X(d)->port[port];
     p->source = fn;
     p->opaque = opaque;
+    p->drives_clock = drives_clock;
 }
 
-void adau144x_push(void *opaque, const int32_t slots[8])
-{
-    Port *p = &ADAU144X(opaque)->port[1];
-
-    if (!p->fifo) {
-        p->fifo = g_malloc0_n(QUEUE, sizeof(p->fifo[0]));
-    }
-    memcpy(p->fifo[p->head++ % QUEUE], slots, sizeof(p->fifo[0]));
-    if (p->head - p->tail > QUEUE) {
-        p->tail++;
-    }
-}
-
-/*
- * Samples of one period, by the clock of the emulated machine. A sender that pushes has a timer of its own, so it
- * is given two periods of slack.
- */
+/* Samples of one period, by the clock of the emulated machine */
 static void dsp_timer(void *opaque)
 {
     Adau144x *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t n = muldiv64(now - s->t, RATE, NANOSECONDS_PER_SECOND);
     uint32_t max = MAX_LAG * (RATE / (NANOSECONDS_PER_SECOND / PERIOD_NS));
-    uint32_t slack = RATE / (NANOSECONDS_PER_SECOND / (2 * PERIOD_NS));
     g_autofree int32_t (*in)[24] = NULL;
 
     if (n > max) {
@@ -449,25 +431,20 @@ static void dsp_timer(void *opaque)
         return;
     }
     in = g_malloc0_n(n, sizeof(in[0]));
-    if (running(s)) {
-        for (int i = 0; i < PORTS; i++) {
-            Port *p = &s->port[i];
-            int first = s->in_first[i], slots = s->in_first[i + 1] - first;
-            if (p->source) {
-                /* the DSP is the clock master here: bits 15 and [13:10] = 1001, 48 kHz */
-                if ((s->reg[R_IN + i] & 0xbc07) == 0xa400 && slots == 2) {
-                    p->source(p->opaque, in, first, n);
-                }
-            } else if (p->fifo) {
-                p->primed |= p->head - p->tail >= slack;
-                for (uint32_t f = 0; p->primed && f < n; f++) {
-                    if (p->head == p->tail) {
-                        p->primed = false;
-                        break;
-                    }
-                    memcpy(&in[f][first], p->fifo[p->tail++ % QUEUE], MIN(slots, 8) * sizeof(int32_t));
-                }
-            }
+    for (int i = 0; i < PORTS; i++) {
+        Port *p = &s->port[i];
+        int first = s->in_first[i], slots = s->in_first[i + 1] - first;
+        uint16_t mode = s->reg[R_IN + i];
+        if (!p->source) {
+            continue;
+        }
+        /* the DSP drives the clock with bit 15 set; bits [13:10] = 1001 are 48 kHz */
+        if (running(s) && (p->drives_clock ? !(mode & 0x8000) && slots == 8
+                                           : (mode & 0xbc07) == 0xa400 && slots == 2)) {
+            p->source(p->opaque, in, first, n);
+        } else if (p->drives_clock) {               /* goes on without a listener */
+            g_autofree int32_t (*lost)[24] = g_malloc0_n(n, sizeof(in[0]));
+            p->source(p->opaque, lost, 0, n);
         }
     }
     QEMU_LOCK_GUARD(&s->q_lock);

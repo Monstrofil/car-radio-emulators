@@ -29,9 +29,8 @@
 #define TYPE_OMAP3_USB    "omap3-usb"
 #define TYPE_OMAP3_SGX    "omap3-sgx"
 #define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
-/* Who gets the frames a serial port sends: eight slots of 24 bits */
-typedef void Omap3McbspPeer(void *opaque, const int32_t slots[8]);
-void omap3_mcbsp_set_peer(DeviceState *mcbsp, Omap3McbspPeer *fn, void *opaque);
+/* The next frames of the transmitter at 48 kHz, eight slots of 24 bits from channel "first" on */
+void omap3_mcbsp_pull(void *mcbsp, int32_t (*in)[24], int first, int frames);
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
@@ -43,9 +42,9 @@ void si476x_i2s(void *opaque, int32_t (*out)[24], int first, int frames);
 
 /* Analog Devices audio DSP on SPI3 */
 #define TYPE_ADAU144X "adau144x"
+/* What is wired to a serial input. The DSP ticks for all of them, whoever drives the clock on the board */
 typedef void Adau144xSource(void *opaque, int32_t (*in)[24], int first, int frames);
-void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *opaque);
-void adau144x_push(void *dsp, const int32_t slots[8]);     /* serial input 1 */
+void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *opaque, bool drives_clock);
 
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"

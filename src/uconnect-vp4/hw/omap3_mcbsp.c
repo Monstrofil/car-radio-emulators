@@ -1,7 +1,7 @@
 /*
  * OMAP3730 McBSP serial ports: registers, FIFOs, DMA requests and interrupt as the QNX drivers
  * deva-ctrl-omap35xx-dsp/-bt use them. Words leave the transmit FIFO at the programmed frame
- * rate; a port with a peer (McBSP2: the audio DSP) hands it each frame. The receiver delivers silence.
+ * rate; McBSP2 is asked for its frames by the audio DSP. The receiver delivers silence.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -72,8 +72,7 @@ struct Omap3Mcbsp {
     int64_t tx_t, rx_t;                         /* time up to which frames were moved */
     uint64_t frames, underruns, late;
 
-    Omap3McbspPeer *peer;
-    void *peer_opaque;
+    bool pulled;                                /* omap3_mcbsp_pull() is the clock of the transmitter */
     bool layout_reported;
 };
 
@@ -103,15 +102,14 @@ static uint32_t mcbsp_tx_words(const Omap3Mcbsp *s)
 }
 
 /*
- * One frame as the peer sees it on the wire: eight slots of 32 bits, 24 of them used. The n-th word of the DMA
+ * One frame as the DSP sees it on the wire: eight slots of 32 bits, 24 of them used. The n-th word of the DMA
  * belongs to the n-th enabled channel, and a channel is as wide as the word.
  */
-static void mcbsp_send(Omap3Mcbsp *s, const uint32_t *w, uint32_t words)
+static void mcbsp_slots(Omap3Mcbsp *s, const uint32_t *w, uint32_t words, int32_t slot[8])
 {
     static const uint8_t bits_of[8] = { 8, 12, 16, 20, 24, 32, 16, 16 };
     int bits = bits_of[extract32(R(s, XCR1), 5, 3)];
     uint32_t enabled = R(s, MCR2) & 3 ? (R(s, XCERA) & 0xffff) | R(s, XCERB) << 16 : ~0u;
-    int32_t slot[8] = { 0 };
 
     for (uint32_t i = 0; i < words && enabled; i++) {
         int bit = ctz32(enabled) * bits;
@@ -122,16 +120,9 @@ static void mcbsp_send(Omap3Mcbsp *s, const uint32_t *w, uint32_t words)
         } else if (!s->layout_reported) {
             s->layout_reported = true;
             qemu_log("omap3-mcbsp %08x: a word of %d bits at bit %d of the frame does not start a slot of the "
-                     "peer, dropped\n", (unsigned)s->mmio.addr, bits, bit);
+                     "DSP, dropped\n", (unsigned)s->mmio.addr, bits, bit);
         }
     }
-    s->peer(s->peer_opaque, slot);
-}
-
-void omap3_mcbsp_set_peer(DeviceState *d, Omap3McbspPeer *fn, void *opaque)
-{
-    OMAP3_MCBSP(d)->peer = fn;
-    OMAP3_MCBSP(d)->peer_opaque = opaque;
 }
 
 /* -------------------------------------------------------------- guest side */
@@ -175,29 +166,55 @@ static uint32_t mcbsp_due(Omap3Mcbsp *s, int64_t *t, int64_t now)
     return n;
 }
 
+/* Send one frame; the DMA refills the FIFO meanwhile */
+static void mcbsp_tx_frame(Omap3Mcbsp *s, int32_t slot[8])
+{
+    uint32_t w[32] = { 0 }, words = MIN(mcbsp_tx_words(s), 32);
+
+    if (s->tx_n >= words) {
+        for (uint32_t i = 0; i < words; i++) {
+            w[i] = s->tx[s->tx_rd];
+            s->tx_rd = (s->tx_rd + 1) % MCBSP_MAX_FIFO;
+        }
+        s->tx_n -= words;
+        s->frames++;
+        mcbsp_drq(s);
+    } else {
+        s->underruns++;
+        R(s, IRQSTATUS) |= IRQ_XUNDFL;
+    }
+    mcbsp_slots(s, w, words, slot);
+}
+
+/*
+ * The next frames, for a receiver that ticks for both ends. The port drives the clock of the wire, but that and the
+ * receiver's own come from one oscillator: with a timer each, a stall of the host would put them out of step.
+ */
+void omap3_mcbsp_pull(void *opaque, int32_t (*in)[24], int first, int frames)
+{
+    Omap3Mcbsp *s = opaque;
+
+    s->pulled = true;
+    if (!s->tx_on || mcbsp_rate(s) != 48000) {
+        return;
+    }
+    s->busy = true;
+    for (int f = 0; f < frames; f++) {
+        mcbsp_tx_frame(s, &in[f][first]);
+    }
+    s->busy = false;
+    s->tx_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    mcbsp_irq(s);
+}
+
 static void mcbsp_run(Omap3Mcbsp *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (s->tx_on) {
-        uint32_t words = MIN(mcbsp_tx_words(s), 32);
+    if (s->tx_on && !(s->pulled && mcbsp_rate(s) == 48000)) {
         for (uint32_t n = mcbsp_due(s, &s->tx_t, now); n; n--) {
-            uint32_t w[32] = { 0 };
-            if (s->tx_n >= words) {
-                for (uint32_t i = 0; i < words; i++) {
-                    w[i] = s->tx[s->tx_rd];
-                    s->tx_rd = (s->tx_rd + 1) % MCBSP_MAX_FIFO;
-                }
-                s->tx_n -= words;
-                s->frames++;
-                mcbsp_drq(s);
-            } else {
-                s->underruns++;
-                R(s, IRQSTATUS) |= IRQ_XUNDFL;
-            }
-            if (s->peer) {
-                mcbsp_send(s, w, words);
-            }
+            int32_t unused[8];
+            mcbsp_tx_frame(s, unused);
         }
     }
     if (s->rx_on) {
