@@ -1,7 +1,8 @@
 /*
- * The SGX544's drawing on the host: opens the renderer of sgx/, whose thread
+ * The SGX544's drawing on the host: opens the renderer of gpu/vk, whose thread
  * lets the main loop and with it the guest's devices go on, and gives it the
- * guest's memory. From the VP4R machine: see sgx/README.md.
+ * guest's memory. From the VP4R machine; it draws with Vulkan on the host's CPU
+ * and never asks for a GPU.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -130,6 +131,7 @@ SgxWorker *omap5_sgx_gpu_worker(Omap5SgxGpu *g)
 
 static Omap5SgxGpu *opened;
 
+/* Compiled pipelines are kept for the next run, in SYNC3_SGX_CACHE */
 static void gpu_exit(Notifier *n, void *data)
 {
     sgx_worker_free(opened->worker);
@@ -148,10 +150,16 @@ Omap5SgxGpu *omap5_sgx_gpu_open(QEMUBH *done)
         .end = thread_ends,
     };
 
+    SgxOptions options = {
+        .device = SGX_DEVICE_CPU,
+        .cache_file = getenv("SYNC3_SGX_CACHE"),
+    };
+
     g->done = done;
-    g->worker = sgx_worker_new(&host, &(SgxOptions) { 0 }, &hooks);
+    g->worker = sgx_worker_new(&host, &options, &hooks);
     if (!g->worker) {
-        warn_report("sgx: no renderer: nothing will be drawn");
+        warn_report("sgx: NOTHING WILL BE DRAWN: no usable Vulkan device, see "
+                    "above. Mesa's lavapipe draws on the CPU");
         g_free(g);
         return NULL;
     }

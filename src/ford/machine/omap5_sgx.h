@@ -7,7 +7,7 @@
 #ifndef HW_ARM_OMAP5_SGX_H
 #define HW_ARM_OMAP5_SGX_H
 
-#include "sgx/worker.h"
+#include "../sync3-gpu/vk/worker.h"
 
 /*
  * Physical address of a device virtual address in the page directory pd. Needs
@@ -16,7 +16,7 @@
 bool omap5_sgx_translate(uint32_t pd, uint32_t va, uint32_t *pa);
 
 /*
- * The renderer that runs the guest's shaders, in a thread: see sgx/worker.h.
+ * The renderer that runs the guest's shaders, in a thread: see gpu/vk/worker.h.
  * When a command is over, guest memory is as it leaves it, and "done" is
  * scheduled.
  */

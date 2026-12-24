@@ -2,12 +2,12 @@
  * PowerVR SGX544: registers, MMU and a stand-in for the microkernel.
  *
  * The microcode the driver loads is not executed. A kick runs the kernel
- * command queue here, on the main loop. The renderer in sgx/ draws in a
+ * command queue here, on the main loop. The renderer in gpu/ draws in a
  * thread, one command at a time, and only when that is over does the main loop
  * tell the guest: status words, sync objects, the queue's read offset, and then
  * the interrupt. So all that the command reads and writes is the guest's again
  * at that point and not before, as with the hardware. (From the VP4R
- * machine: see sgx/README.md.)
+ * machine, emu/vp4r/machine/vp4r_sgx.c.)
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -473,7 +473,15 @@ static uint32_t sgx_render_done(Omap5SgxState *s, uint32_t cmd)
     uint32_t flags = sgx_ldl(s, cmd + CMDTA_FLAGS);
 
     sgx_write_status(s, shared + CMDTA_TA_STATUS, sgx_ldl(s, shared + 4), 32);
-    sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8), 4);
+    if (flags & CMDTA_LAST_KICK) {
+        /*
+         * Every kick has them, with the same values in a scene (seen): they say
+         * that its 3D phase is over. The driver frees textures by them, which
+         * kicks still in the queue can need.
+         */
+        sgx_write_status(s, shared + CMDTA_3D_STATUS, sgx_ldl(s, shared + 8),
+                         4);
+    }
     sgx_sync_queue_done(s, shared + CMDTA_TATQ_SYNCS);
     sgx_sync_queue_done(s, shared + CMDTA_3DTQ_SYNCS);
     sgx_sync_write_done(s, shared + CMDTA_TA3D_SYNC);

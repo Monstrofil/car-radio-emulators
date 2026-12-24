@@ -29,16 +29,15 @@ fi
 
 # Machine sources. The base tree may carry the VP4R machine: take it out.
 arm=$BUILD_TREE/hw/arm
-mkdir -p "$arm/sync3/sgx"
-for f in "$here"/machine/*.[ch] "$here"/machine/sgx/*.[ch]; do
-    to=$arm/sync3/${f#"$here"/machine/}
-    cmp -s "$f" "$to" || cp "$f" "$to"
-done
-sources=$(cd "$here/machine" && ls ./*.c ./sgx/*.c | sed "s|^\./\(.*\)|'sync3/\1'|" | paste -sd, -)
-line="arm_ss.add(when: 'CONFIG_SYNC3', if_true: files($sources))"
+mkdir -p "$arm/sync3"
+rsync -rc --delete --include='*.[ch]' --exclude='*' "$here/machine/" "$arm/sync3/"
+rsync -rc --delete --exclude=build --exclude=tests --exclude=tools \
+    "$here/gpu/" "$arm/sync3-gpu/"
+sources=$(cd "$here/machine" && ls ./*.c | sed "s|^\./\(.*\)|'sync3/\1'|" | paste -sd, -)
+line="arm_ss.add(when: 'CONFIG_SYNC3', if_true: [files($sources), vp4r_gpu])"
 if ! grep -qxF "$line" "$arm/meson.build"; then
-    sed -i "/CONFIG_SYNC3\|CONFIG_VP4R/d" "$arm/meson.build"
-    sed -i "/^hw_arch += {'arm': arm_ss}/i $line" "$arm/meson.build"
+    sed -i "/CONFIG_SYNC3\|CONFIG_VP4R\|^subdir('sync3-gpu')/d" "$arm/meson.build"
+    sed -i "/^hw_arch += {'arm': arm_ss}/i subdir('sync3-gpu')\n$line" "$arm/meson.build"
 fi
 if ! grep -q '^config SYNC3' "$arm/Kconfig"; then
     cat "$here/machine/Kconfig" >> "$arm/Kconfig"
@@ -53,6 +52,8 @@ nice "$SYSROOT/usr/bin/bwrap" \
     --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
     --setenv PATH "$SYSROOT/usr/bin:$SYSROOT/usr/lib/ccache:/usr/bin:/bin" \
     --chdir /src/build \
-    -- ninja -j"${JOBS:-4}" qemu-system-arm
+    -- ninja -j"${JOBS:-4}" qemu-system-arm hw/arm/sync3-gpu/sgx-vulkan
 
+# the process that draws: looked for beside QEMU
+cp -u "$BUILD_TREE/build/hw/arm/sync3-gpu/sgx-vulkan" "$BUILD_TREE/build/"
 echo "Built: $BUILD_TREE/build/qemu-system-arm"
