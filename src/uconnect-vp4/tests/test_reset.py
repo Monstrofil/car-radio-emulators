@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """What a reset of the machine or of a module reaches"""
-import time, unittest
+import struct, time, unittest
 from cmc import *
 
 BANK, DSP_PIN, TUNER_PIN = GPIO[2], 1 << 28, 1 << 27          # GPIO 92 and 91
@@ -69,29 +69,38 @@ class Reset(Test):
         self.release(m, TUNER_PIN)
         self.assertTrue(answers(m))
 
+    def exchange(self, m, *data):
+        """With the companion"""
+        got = []
+        for b in data:
+            m.write(SPI3 + 0x38, b)
+            got.append(m.read(SPI3 + 0x3C))
+        return got
+
+    def send(self, m, *message):
+        self.exchange(m, 0xA2, len(message), *message)
+
+    def link(self, m):
+        m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
+        m.write(SPI3 + 0x34, 1)
+        self.exchange(m, 0x5E)
+
+    def message(self, m, channel):
+        """The next one on a channel, without the channel; None if there is none"""
+        while True:
+            self.exchange(m, 0xA1, 0)
+            size = self.exchange(m, 0, 0)[1]
+            data = self.exchange(m, *[0] * size)
+            if not data or data[0] == channel:
+                return data[1:] if data else None
+
     def test_companion(self):
         """What the radio asks of the V850 on channel 4: a reset, which reaches the board, and what it runs"""
-        def exchange(m, *data):
-            got = []
-            for b in data:
-                m.write(SPI3 + 0x38, b)
-                got.append(m.read(SPI3 + 0x3C))
-            return got
-
-        def send(m, *message):
-            exchange(m, 0xA2, len(message), *message)
-
         def mode(m):
-            m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
-            m.write(SPI3 + 0x34, 1)
-            exchange(m, 0x5E)
-            send(m, 0, 1, 5, *[0x81] * 5)                       # flow control: the link is up
-            send(m, 4, 0x21, 0xFE)
-            for _ in range(10):
-                exchange(m, 0xA1, 0)
-                data = exchange(m, *[0] * exchange(m, 0, 0)[1])
-                if data and data[0] == 4:
-                    return data[1:]
+            self.link(m)
+            self.send(m, 0, 1, 5, *[0x81] * 5)                  # flow control: the link is up
+            self.send(m, 4, 0x21, 0xFE)
+            return self.message(m, 4)
 
         def marker(m):
             return m.read(0x48002270) == 0x5555
@@ -100,19 +109,43 @@ class Reset(Test):
         self.assertEqual(mode(m), [0x61, 0xFE, 2])
         for request, after in ([0x21, 0xFD], 1), ([0x11], 2):
             m.write(0x48002270, 0x5555)
-            send(m, 4, *request)
+            self.send(m, 4, *request)
             time.sleep(.3)
             self.assertFalse(marker(m))
             self.assertEqual(mode(m), [0x61, 0xFE, after])
         m.write(0x48002270, 0x5555)
         for other in [0x12], [0x21, 0xFC], [0x11, 0], []:
-            send(m, 4, *other)
+            self.send(m, 4, *other)
         time.sleep(.3)
         self.assertTrue(marker(m))
         self.assertTrue(m.qmp("query-status")["running"])
-        send(m, 4, 0x13)
+        self.send(m, 4, 0x13)
         time.sleep(.3)
         self.assertEqual(m.qmp("query-status")["status"], "shutdown")
+
+    def test_companion_clock(self):
+        """Channel 9: the V850 tells the time to who opens it, takes a new one, and keeps it over a reset"""
+        def opened(m):
+            self.link(m)
+            for clients in 0x80, 0x81, 0x81, 0x80:
+                self.send(m, 0, 1, 12, *[0x81] * 9, clients, 0x81, 0x81)
+            first = self.message(m, 9)
+            self.assertIsNone(self.message(m, 9))               # only once
+            return first
+
+        def form(seconds):
+            t = time.gmtime(seconds)
+            return [*struct.pack("<IH", seconds, t.tm_year), *t[1:6]]
+
+        m = self.machine("-rtc", "base=2024-02-29T23:59:30,clock=vm")
+        start = 1709251170
+        self.assertEqual(opened(m), form(start))
+        m.step(40 * 10**9)
+        self.assertEqual(opened(m), form(start + 40))
+        self.send(m, 9, *form(1500000000))
+        m.step(5 * 10**9)
+        m.reset()
+        self.assertEqual(opened(m), form(1500000005))
 
     def test_gpio_module(self):
         """SYSCONFIG bit 1, and all registers"""

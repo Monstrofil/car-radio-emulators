@@ -49,7 +49,9 @@ only for these:
 | 0, 1 | flow control, watchdog | Tested |
 | 2 | ignition, power mode, anti-theft state, shutdown request | Tested (`key-on`, `key-off`, `shutdown`) |
 | 3 | touch | Tested |
-| 4 boot mode and reset, 5 GPS and dead reckoning, 6 CAN (only the volume knob can be sent, `cmc-vm volume`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+| 4 | reset, which software the V850 runs, power off | Tested; its boot loader, which an update uses, has no model |
+| 9 | the clock, which the V850 keeps while the radio is off | Tested. It starts with the PC's local time; what is set on the radio is lost when QEMU ends |
+| 5 GPS and dead reckoning, 6 CAN (only the volume knob can be sent, `cmc-vm volume`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
@@ -76,10 +78,9 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 | SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
 | USB OTG port, device mode | Stub | always shows an empty port |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
-| Date and time after power off | Missing | the clock starts at 12:00 at each start |
 | OMAP watchdog | Stub | a hung system is not reset |
-| Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead |
-| Reset by the V850, deep sleep | Missing | after `reset` the radio stops its services and then waits for ever. `./cmc-vm monitor system_reset` starts it anew |
+| Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead, which works |
+| Deep sleep | Missing | |
 
 ## What this means for modifications
 

@@ -91,7 +91,7 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | FRAM | works; `mkfram.py` writes an invented product id, serial and part number, and the sockets of the car |
 | Display, SGX530 2D | works, but no shader is executed: the model recognises the driver's 2D programs and replaces them. 3D is not emulated |
 | Touch | works (mouse, `cmc-vm touch`) |
-| V850 | ignition (key-off can take more than 15 s to blank the screen), power mode, touch. Everything else through `cmc-vm ipc 'CHANNEL HEX'`; the radio's messages are in `ioc.log` |
+| V850 | ignition (key-off can take more than 15 s to blank the screen), power mode, touch, clock, reset. Everything else through `cmc-vm ipc 'CHANNEL HEX'`; the radio's messages are in `ioc.log` |
 | USB host | works: stick mounted and indexed by the media engine |
 | Serial console | works both ways |
 | CAN / vehicle data | none: temperatures show `--`, climate is off. `mkfram.py --ports` sets the USB, SD and AUX sockets; the rest of the vehicle configuration has the firmware's defaults |

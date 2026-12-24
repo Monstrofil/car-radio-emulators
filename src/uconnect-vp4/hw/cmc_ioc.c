@@ -34,6 +34,12 @@
  * How the V850 resets the board is not known (it owns the power supply); here it is a power-on reset.
  * The boot loader has no model: only the answer to 21 fe is different until the next 11.
  *
+ * Channel 9 is the clock, which the V850 keeps while the unit is off (platform/clock/clock.lua): the time
+ * on the display as seconds since 1970 (32 bit), year (16 bit), month, day, hour, minute, second. The radio
+ * asks for nothing, it opens the channel, waits up to 2 s for this message and sets its clock by it; so it
+ * is sent when the channel is opened. A message of the radio in the same form sets the V850's clock. All
+ * ff would be a clock that was never set. Here the clock starts as QEMU's (-rtc) and a setting is lost with QEMU.
+ *
  * chardev: text, one message per line, "<channel> <hex bytes>". Lines starting with ">" are what
  * the radio sent; a line without it, written by the host, is delivered to the radio.
  *
@@ -41,6 +47,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -51,6 +58,7 @@
 #include "hw/ssi/ssi.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "system/rtc.h"
 #include "system/runstate.h"
 #include "chr_queue.h"
 #include "omap3.h"
@@ -85,6 +93,8 @@ struct CmcIoc {
     bool down, sent_down;
     bool boot_loader;                                   /* not the application */
     uint8_t clients;                                    /* flow control byte of channel 2 */
+    uint8_t clock_clients;                              /* the same of channel 9 */
+    time_t clock_offset;                                /* against QEMU's clock */
 };
 
 static const uint8_t power_on[12] = { 2, 2, 1, 0, 3, 0, 0, 3, 0, 0, 0, 4 };
@@ -149,15 +159,45 @@ static void ioc_software(CmcIoc *s, const uint8_t *d, int len)
     }
 }
 
+/* Channel 9 */
+static void ioc_send_clock(CmcIoc *s)
+{
+    uint8_t m[12] = { 9 };
+    struct tm t;
+
+    qemu_get_timedate(&t, s->clock_offset);
+    stl_le_p(m + 1, mktimegm(&t));
+    stw_le_p(m + 5, t.tm_year + 1900);
+    m[7] = t.tm_mon + 1;
+    m[8] = t.tm_mday;
+    m[9] = t.tm_hour;
+    m[10] = t.tm_min;
+    m[11] = t.tm_sec;
+    ioc_send(s, m, sizeof(m));
+}
+
+static void ioc_set_clock(CmcIoc *s, const uint8_t *d, int len)
+{
+    struct tm t;
+
+    if (len != 11) {
+        qemu_log_mask(LOG_UNIMP, "cmc-ioc: message on channel 9 not known\n");
+        return;
+    }
+    qemu_get_timedate(&t, 0);                   /* qemu_timedate_diff() ignores "-rtc clock=vm" */
+    s->clock_offset = (uint32_t)ldl_le_p(d) - mktimegm(&t);
+}
+
 static void ioc_message(CmcIoc *s)
 {
     g_autoptr(GString) t = g_string_new(NULL);
-    uint8_t clients;
+    uint8_t clients, clock_clients;
 
     switch (s->buf[0]) {
     case 0:
         /* flow control: same channels, everything may be sent, one client each */
         clients = s->need > 5 ? s->buf[5] : 0;
+        clock_clients = s->need > 12 ? s->buf[12] & 0x7f : 0;
         for (int i = 3; i < s->need; i++) {
             s->buf[i] = 0x81;
         }
@@ -168,6 +208,10 @@ static void ioc_message(CmcIoc *s)
             qemu_log_mask(LOG_UNIMP, "ioc channel 2 flow control %02x\n", s->clients);
             ioc_send(s, s->power, sizeof(s->power));
         }
+        if (clock_clients > s->clock_clients) {
+            ioc_send_clock(s);
+        }
+        s->clock_clients = clock_clients;
         return;
     case 1:
         ioc_send(s, s->buf, 1);
@@ -188,6 +232,8 @@ static void ioc_message(CmcIoc *s)
     chr_queue_send(&s->out, NULL, 0, t->str, t->len);
     if (s->buf[0] == 4) {
         ioc_software(s, s->buf + 1, s->need - 1);
+    } else if (s->buf[0] == 9) {
+        ioc_set_clock(s, s->buf + 1, s->need - 1);
     }
 }
 
@@ -365,10 +411,10 @@ static void ioc_reset(DeviceState *dev)
     s->state = IDLE;
     s->up = false;
     s->head = s->tail = 0;
-    s->clients = 0;
+    s->clients = s->clock_clients = 0;
     s->last_len = 0;
     s->down = s->sent_down = false;
-    timer_del(s->ack_timer);                /* the ignition stays as the car has it, the V850 in its mode */
+    timer_del(s->ack_timer);                /* the ignition stays as the car has it, the V850 its mode and its clock */
     timer_del(s->req_timer);
 }
 

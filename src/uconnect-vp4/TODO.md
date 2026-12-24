@@ -93,7 +93,9 @@ side by side on a busy PC).
 - The cost of the window itself (SDL through WSLg) was never measured.
 - The timers do not lose ticks any more, up to 5 s of them. The guest's clock therefore keeps the time of the PC, and every
   timeout in the firmware lasts as long as on the radio. Before, on a busy PC, the guest's clock ran at a third of that
-  speed, which hid how slow the CPU was: a PC that is too slow shows it in timeouts now.
+  speed, which hid how slow the CPU was: a PC that is too slow shows it in timeouts now. Measured over a boot on a busy
+  server: 160284 ticks raised, 160284 taken, none lost, at most 3.2 s behind for a moment. A `date` that seems to lose
+  time in the boot does not: the clock service sets it, from the V850's clock.
 - The test pair is `tools/ab.sh` and `abstat.sh` (paths in them need adapting).
 
 ## Not started
@@ -104,6 +106,6 @@ side by side on a busy PC).
 - 3D graphics (OpenGL ES), needed for maps. The 2D part is a replacement too: a model of the SGX530 would execute the
   driver's shaders instead of recognising them.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.
-- Date and time across power off; reset by the V850.
+- The boot loader of the V850 (`reset` into it, version), which an update uses.
 - Snapshots: no device describes its state (`cmc_no_vmstate`).
 - Never tried: SD card slot, installing an update over USB, other firmware versions.
