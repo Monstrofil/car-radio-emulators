@@ -759,6 +759,10 @@ static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque
     uart_transmit(s);
     uart_update(s);
     return G_SOURCE_REMOVE;
+        if (written < 0 && errno != EAGAIN) {   /* the reader has gone: the line is still there, nobody hears it */
+            fifo8_reset(&s->tx);
+            break;
+        }
 }
 
 static void uart_clear_tx(Omap3Uart *s)

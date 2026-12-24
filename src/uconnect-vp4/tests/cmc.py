@@ -18,7 +18,7 @@ DISPC, SGX, SCM, GPMC = 0x48050400, 0x50000000, 0x48002000, 0x6E000000
 
 
 class Machine:
-    def __init__(self, *args, code=None, options="", timeout=60, log="guest_errors"):
+    def __init__(self, *args, code=None, options="", timeout=60, log="guest_errors", stdout=None):
         self.dir = tempfile.mkdtemp(prefix="cmc-test-")         # mode 0700
         self.timeout, self.monitor, self.errors = timeout, None, os.path.join(self.dir, "stderr")
         self.sockets = []
@@ -38,7 +38,7 @@ class Machine:
             command += ["-accel", "qtest", "-qtest", "unix:" + self.path("qtest"), "-qtest-log", "/dev/null"]
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="print_stacktrace=1")
         with open(self.errors, "wb") as err:
-            self.process = subprocess.Popen(command + list(args), stdin=subprocess.DEVNULL, stderr=err, env=env)
+            self.process = subprocess.Popen(command + list(args), stdin=subprocess.DEVNULL, stdout=stdout, stderr=err, env=env)
         if code[0] == 0xEAFFFFFE:
             server.settimeout(60)
             try:

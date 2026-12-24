@@ -180,3 +180,29 @@ class SlowReader(Test):
 
 if __name__ == "__main__":
     unittest.main()
+    def test_reader_gone(self):
+        """A pipe without a reader takes no more bytes: they are lost, and the machine has nothing to do for them"""
+        for device in "console", "companion":
+            r, w = os.pipe()
+            m = self.machine(*(("-serial", "stdio") if device == "console" else ("-chardev", "stdio,id=ioc")), stdout=w)
+            os.close(w)
+            m.qmp("query-status")
+            os.close(r)
+            if device == "console":
+                m.write(UART3 + 0x20, 0)
+                for i in range(80):
+                    m.write(UART3, 0x41)
+                self.assertEqual((m.read(UART3 + 0x68), m.read(UART3 + 0x14) & 0x60), (0, 0x60))
+            else:
+                m.write(SPI3 + 0x2C, 7 << 7 | 1 << 20)
+                m.write(SPI3 + 0x34, 1)
+                for b in [0xA2, 254, 12, 0] + [0x55] * 252:
+                    m.write(SPI3 + 0x38, b)
+            used = self.cpu(m)
+            time.sleep(1)
+            self.assertLess(self.cpu(m) - used, .3, device)
+
+    def cpu(self, m):
+        with open("/proc/%d/stat" % m.process.pid) as f:
+            return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
