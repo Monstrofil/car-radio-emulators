@@ -194,6 +194,12 @@ kick while nothing waits for it, but drawing alone takes longer (map: 5.8 agains
 of 64, 1024 and 2048 pixels end after 0.1, 2.0 and 4.1 s. While the process hangs,
 stopping or resetting the VM takes 1 s.
 
+**An NVIDIA RTX 4000 SFF Ada**, 306 captured commands of the seven pages and the map:
+complete as on lavapipe, no draw left out; of 118 pictures 112 are the same byte for
+byte, the others differ by 1 or 2 of 255 in at most 151 pixels. The longest submission
+took 3.6 ms, the most video memory was 59 MiB. **Not tried there yet:** the whole start
+of the navigation, endless programs, a killed process, the VM itself.
+
 ## Using it in another machine
 
 `gpu/` knows the SGX and the driver's command formats, not the board. A machine has

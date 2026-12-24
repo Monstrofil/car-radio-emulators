@@ -148,7 +148,20 @@ and VTSTMSK, which Vita3K has as reserved, is taken as "nosched": it is that in 
 other formats, and a program of the navigation sets it in VTSTMSK, beside others that
 have it set. Bit 50 and the low 28 bits of KILL are set by the driver of the
 SGX544MP2 (seen with "discard"). The bits of EMIT that are not known are not set in
-the vertex programs.
+the vertex programs. "mode" of PHAS (bit 52) and bit 55 of NOP are set in one program
+of the SGX544MP2, the only one in all captures with branches; NOP is there where the
+two ways meet, and has the bit where BR has "syncend". Nothing in the program tells
+what they do.
+
+That program also shows what the driver makes of a texture lookup behind a branch: it
+takes the derivatives of the coordinates itself (`dsx` to the first two registers of
+source 2, `dsy` to the next two) and samples with them, SMP with LOD mode 3. This is
+also Vita3K's order. In Vulkan a derivative is undefined where the four pixels of a
+square do not all get to it, and really wrong if one of them has written the register
+on its other way. So behind a branch that depends on the pixel the derivative of
+primary attributes that are not written before is taken at the beginning
+(`Insn.ahead`). Every other need for the neighbouring pixels there is refused: a
+derivative of something else, and SMP that finds its level by itself.
 
 An index register that points beyond the secondary attributes reads the last one, in
 the interpreter as in the module. What the chip does is not known. Refused, since

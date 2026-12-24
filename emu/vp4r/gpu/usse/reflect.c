@@ -162,7 +162,7 @@ static void scan(Scan *s, unsigned i)
                 break;
             case K_SAMPLE:
                 which = k == 0 ? channels(o, 3) : k == 1 ? 0xffff
-                        : in->smp.lod ? channels(o, 1) : 0;
+                        : channels(o, in->smp.lod == 3 ? 15 : in->smp.lod != 0);
                 break;
             case K_EMIT:
                 which = in->emit == 0 ? 0xff : 0;
@@ -282,6 +282,102 @@ bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
     return true;
 }
 
+/* ---- neighbouring pixels ---- */
+
+bool usse_derives(const Insn *in)
+{
+    for (unsigned n = 0; n < in->parts; n++) {
+        if (in->part[n].op == OP_DSX || in->part[n].op == OP_DSY) {
+            return true;
+        }
+    }
+    return in->kind == K_SAMPLE && in->smp.lod < 2;
+}
+
+/*
+ * The primary attributes that an instruction reads and writes. False: it reads
+ * other registers too, or it is not known what.
+ */
+static bool attributes(const Insn *in, uint64_t read[2], uint64_t written[2])
+{
+    UsseReflection r = { 0 };
+    Scan s = { .r = &r, .in = in, .branches = true };
+    bool only = true;
+
+    for (unsigned i = 0; i < in->count; i++) {
+        scan(&s, i);
+    }
+    for (unsigned n = 0; n < in->parts; n++) {
+        for (unsigned k = 0; k < in->part[n].nsrc; k++) {
+            only &= in->part[n].src[k].bank == USSE_PRIMARY;
+        }
+    }
+    memcpy(read, r.primary, sizeof(r.primary));
+    memcpy(written, s.written, sizeof(s.written));
+    return only && !s.bad;
+}
+
+/*
+ * A derivative is the difference to the neighbouring pixels, so all four of a
+ * square have to be at it. After a branch that depends on the pixel they need
+ * not be: another may have gone the other way and may have written the register.
+ * The attributes as they were loaded are still known, though: their derivatives
+ * can be taken at the beginning.
+ */
+void usse_find_alone(Program *p)
+{
+    static const uint8_t split = 1, seen = 2;
+    struct {
+        uint64_t writes[2];         /* the instruction itself */
+        uint64_t written[2];        /* on any way that leads here */
+        uint8_t flags;
+        bool waiting;
+    } state[USSE_MAX_CODE] = { 0 };
+    int work[USSE_MAX_CODE], to[2];
+    unsigned waiting = 0;
+    uint64_t read[2], own[2];
+
+    for (unsigned i = 0; i < p->count; i++) {
+        attributes(&p->insn[i], read, state[i].writes);
+    }
+    work[waiting++] = p->entry;
+    state[p->entry].flags = seen;
+    while (waiting) {               /* until nothing is added any more */
+        int at = work[--waiting];
+        const Insn *in = &p->insn[at];
+        uint8_t flags = state[at].flags;
+
+        state[at].waiting = false;
+        if (in->kind == K_BRANCH && in->pred != P_ALWAYS) {
+            flags |= split;
+        }
+        for (unsigned n = usse_successors(p, at, to); n--; ) {
+            bool more = flags & ~state[to[n]].flags;
+
+            for (int k = 0; k < 2; k++) {
+                uint64_t w = state[at].written[k] | state[at].writes[k];
+
+                more |= (w & ~state[to[n]].written[k]) != 0;
+                state[to[n]].written[k] |= w;
+            }
+            state[to[n]].flags |= flags;
+            if (more && !state[to[n]].waiting) {
+                state[to[n]].waiting = true;
+                work[waiting++] = to[n];
+            }
+        }
+    }
+    for (unsigned i = 0; i < p->count; i++) {
+        Insn *in = &p->insn[i];
+
+        in->alone = state[i].flags & split;
+        in->ahead = in->alone && in->kind == K_FLOAT && usse_derives(in) &&
+                    attributes(in, read, own) &&
+                    !(read[0] & state[i].written[0]) &&
+                    !(read[1] & state[i].written[1]);
+    }
+}
+
 static bool misfit(const Insn *in, UsseError *error, const char *why)
 {
     error->address = in->address;
@@ -328,9 +424,12 @@ bool usse_fits(const Program *p, const UsseReflection *r, UsseStage stage,
 
     for (unsigned i = 0; i < p->count; i++) {
         in = &p->insn[i];
-        if (vertex && in->kind == K_FLOAT &&
-            (in->part[0].op == OP_DSX || in->part[0].op == OP_DSY)) {
+        if (vertex && in->kind != K_SAMPLE && usse_derives(in)) {
             return misfit(in, error, "derivative in a vertex program");
+        }
+        if (!vertex && usse_derives(in) && in->alone && !in->ahead) {
+            return misfit(in, error, "needs the neighbouring pixels, which may "
+                          "have taken another branch");
         }
         if ((vertex && in->kind == K_KILL) ||
             (in->kind == K_EMIT && (!vertex || in->emit != 5))) {

@@ -247,6 +247,9 @@ bool usse_load(uint32_t address, uint32_t code_base, UsseRead read,
     if (ok) {
         p->loops = circle(p, l.work);
         find_blocks(p);
+        if (p->branches) {
+            usse_find_alone(p);
+        }
         if (p->loops && !p->branches) {
             ok = stop(&l, address, 0, "phases go round in a circle");
         }

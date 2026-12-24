@@ -199,7 +199,7 @@ static uint32_t expect[STATES][STATE_WORDS];
 static bool at_edge[STATES];
 
 static bool sample(Cpu *cpu, int texture, const float at[2], int lod,
-                   float level, float texel[4])
+                   const float level[4], float texel[4])
 {
     (void)texture;                      /* all are the same, with one level */
     (void)lod;
