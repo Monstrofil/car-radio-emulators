@@ -31,8 +31,15 @@ middle and **not reviewed**. They were copied while the speed changes were being
   happen by chance in 13 % of cases). The CPU is still full for about 1.4 s after the touch. A host profile of that time: looking up translated
   code 30 %, running it 23 %, devices and the rest of QEMU 21 %, address translation 15 %, translating new code 7 %; a later play in
   the same boot looks the same. So no single cost to remove.
-- QEMU's buffer for translated code (`tb-size=256`) is about 90 % full at the first play. When it is full QEMU drops all of it.
-  Provoked in the middle of a first play (3 boots, `tb-size=232`) this could not be heard, so the size was left.
+- **A full buffer for translated code goes with a repeated piece of sound.** QEMU then drops all its translated code. With `tb-size=256`
+  that came in 5 of 6 boots within 32 s after the first play, and in these 5 the player repeated or skipped 0.67 s (the DMA ring)
+  once, 19 to 32 s into the track; the sixth had neither. The size is now 512: 4 boots, no drop, no jump. The moment of the drop
+  was not recorded, so the cause is likely, not proven. An earlier test (3 boots, `tb-size=232`) had heard nothing.
+  The buffer is 60 % full after the first track and grows with each new function used, so in long use this can come back.
+- `tlb-jump-cache.patch` (upstream c885271538b4) and 4 KiB pages: without them QEMU could run the code of a library that is no longer
+  mapped. This machine did run with 1 KiB pages; no crash from it was ever seen here. Three boots each with and without:
+  CPU time in the 3 s after the first touch 2.1-2.2 s against 2.0-2.7 s, after the first play 1.9-2.6 s against 1.8-2.2 s. No
+  difference to be seen, and the first seconds of all these plays were clean.
 - Seen once with the 16 ms version: 26 ms of silence with 1254 `underruns` while a track was repeated. Not explained, not seen again.
 - Left: live playback (PulseAudio, SDL, ALSA) was never heard; Bluetooth McBSP4/5; the microphone records silence.
 - Tools: `drafts/audio/test/an.py` (frequency, level, gaps of a WAV), `drafts/audio/test/tones.c` (tone per voice, in the radio).
@@ -80,7 +87,7 @@ side by side on a busy PC).
   25-30 % after. That state comes about 200 s after the start; until then the firmware still starts services.
 - What is left at rest: about 1750 interrupts and 3900 system calls a second. The programs in
   the radio use about 3 % of the time. Booting is limited by the emulation of the CPU, 80-100 % for the first 40 s.
-- Memory is about 630 MB. The firmware's start code also accepts 256 MB and 128 MB of RAM; the model would have to report that
+- Memory was about 630 MB with `tb-size=256`. With 512 it was 550 MB 2 minutes after the start and grows with the translated code, by up to 512 MB in all. The firmware's start code also accepts 256 MB and 128 MB of RAM; the model would have to report that
   in its SDRC registers, not only pass `-m`. How much the real radio has is not recovered. A smaller `tb-size`
   (128) saved about 235 MB in one test; its cost in speed is unknown.
 - The cost of the window itself (SDL through WSLg) was never measured.

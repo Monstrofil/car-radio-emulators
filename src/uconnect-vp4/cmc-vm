@@ -108,7 +108,7 @@ run)
         -name "Uconnect VP4" -display "$CMC_DISPLAY" -serial mon:stdio -parallel none \
         -monitor unix:"$sock.mon",server=on,wait=off \
         -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
-        -accel tcg,tb-size=256 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
+        -accel tcg,tb-size=512 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
         ${audio:+-audiodev "$audio"} "$@" ;;
 shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
 touch)

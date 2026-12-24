@@ -87,7 +87,7 @@ Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other 
 Emulation of the CPU sets the pace; other work on the PC slows it down directly. `qemu.log` holds only errors by
 default: `CMC_LOG=unimp,guest_errors` is for work on `hw/` and slows the radio. `apply.sh` also patches QEMU's
 SD card (`sd-read-ahead.patch`): 64 KiB host reads instead of 512 bytes, and makes the CPU sleep in the QNX
-kernel's idle loop (`idle-branch.patch`), which otherwise keeps a host CPU at 100 %. Older images
+kernel's idle loop (`idle-branch.patch`), which otherwise keeps a host CPU at 100 %. `tlb-jump-cache.patch` is an upstream fix. Older images
 have a card of 16 GiB (`qemu-img info`), larger than the real one; the firmware's `antiReadDisturbService` then reads
 it without a pause. Make them again with `cmc-vm create`. Under WSL keep the images on a Linux drive,
 not on a Windows one.

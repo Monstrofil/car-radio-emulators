@@ -404,6 +404,7 @@ static void cmc_machine_init(MachineClass *mc)
     mc->default_ram_id = "cmc.ram";
     mc->block_default_type = IF_SD;
     mc->max_cpus = 1;
+    mc->minimum_page_bits = 12;     /* else QEMU takes 1 KiB, and every page of the guest for a large one */
     machine_add_audiodev_property(mc);
     object_class_property_add_str(OBJECT_CLASS(mc), "tuners", get_tuners, set_tuners);
 }

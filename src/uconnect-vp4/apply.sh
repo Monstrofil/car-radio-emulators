@@ -25,3 +25,5 @@ grep -q SD_READ_AHEAD "$1/hw/sd/sd.c" || patch -d "$1" -p1 < "$here/sd-read-ahea
 grep -q SD_ANY_SIZE "$1/hw/sd/sd.c" || patch -d "$1" -p1 < "$here/sd-any-size.patch"
 # sleep in the QNX kernel's idle loop, which has no WFI, instead of using a whole host CPU
 grep -q IDLE_BRANCH "$1/target/arm/tcg/translate.c" || patch -d "$1" -p1 < "$here/idle-branch.patch"
+# after a large page flush QEMU could still run the code of a library that is no longer mapped there
+grep -q "flush_all |= tlb_flush_page_locked" "$1/accel/tcg/cputlb.c" || patch -d "$1" -p1 < "$here/tlb-jump-cache.patch"
