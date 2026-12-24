@@ -1,0 +1,18 @@
+sd: an eMMC that sleeps can be woken
+
+JESD84: in the sleep state the card takes CMD0 and CMD5. The check before the
+commands' own handlers let only CMD0 through, so that the handler of CMD5 for
+this state was never reached. The driver of the SYNC 3 lets the card sleep when
+it is idle; it got no answer when it woke it, and set the card up from the start.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2239,7 +2239,7 @@
+         req->cmd &= 0x3f;
+     }
+ 
+-    if (sd->state == sd_sleep_state && req->cmd) {
++    if (sd->state == sd_sleep_state && req->cmd && req->cmd != 5) {
+         qemu_log_mask(LOG_GUEST_ERROR, "SD: Card is sleeping\n");
+         rtype = sd_r0;
+         goto send_response;

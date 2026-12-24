@@ -503,6 +503,19 @@ class Adma(Case):
         self.start(m, EMMC, 18, PATTERN, self.READ)
         self.assertEqual(m.read(EMMC + 0x230) & 0x2000002, 0x2000000)
 
+    def test_sleep(self):
+        """the driver lets an idle card sleep; it did not wake up"""
+        m = self.machine()
+        self.card(m)
+        self.start(m, EMMC, 7, 0, 0, 0)         # not selected
+        for argument in 1 << 16 | 1 << 15, 1 << 16:
+            self.start(m, EMMC, 5, argument, 0, 3)
+            self.assertEqual(m.read(EMMC + 0x230) & 0x10001, 1, 'an answer')
+        self.start(m, EMMC, 7, 1 << 16, 0)
+        self.assertEqual(m.read(EMMC + 0x230) & 0x10001, 1)
+        self.start(m, EMMC, 13, 1 << 16, 0)
+        self.assertEqual(m.read(EMMC + 0x210) >> 9 & 15, 4, 'ready')
+
     def test_medium_change(self):
         """what was read ahead belongs to the medium before"""
         m = self.machine()
