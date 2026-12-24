@@ -214,6 +214,7 @@ class SlowReader(Test):
                 m.write(SPI3 + 0x34, 1)
                 for b in [0xA2, 254, 12, 0] + [0x55] * 252:
                     m.write(SPI3 + 0x38, b)
+            m.step(1 * MS)                          # else the main loop waits for a timer in a clock that stands
             used = self.cpu(m)
             time.sleep(1)
             self.assertLess(self.cpu(m) - used, .3, device)
