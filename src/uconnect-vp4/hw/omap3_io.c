@@ -26,7 +26,7 @@
  * inside the register access that starts them.
  */
 #define SDMA_BUDGET   (64 * KiB)
-#define SDMA_PAUSE_MS 1         /* for the guest and the monitor, before the rest */
+#define SDMA_PAUSE_MS 1         /* for the guest and the monitor, before the rest. Of virtual time: none passes in a stopped machine */
 
 typedef struct SdmaChan {
     uint32_t ccr, clnk, cicr, csr, csdp, cen, cfn, cssa, cdsa;
@@ -44,7 +44,7 @@ struct Omap3Sdma {
     qemu_irq irq[4];
     MemoryRegion *memory;       /* property: what the DMA reaches */
     AddressSpace as;
-    QEMUTimer *resume;          /* of the host's clock: the rest of a pass that ran out of budget */
+    QEMUTimer *resume;          /* the rest of a pass that ran out of budget */
     uint32_t irqstatus[4], irqenable[4], sysconfig, gcr;
     SdmaChan ch[SDMA_CHANNELS];
     bool drq[OMAP3_NUM_DREQ];
@@ -352,7 +352,7 @@ static void sdma_kick(Omap3Sdma *s)
     }
     if (!s->budget) {
         s->continued++;
-        timer_mod(s->resume, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + SDMA_PAUSE_MS);
+        timer_mod(s->resume, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + SDMA_PAUSE_MS);
     }
     s->running = false;
 }
@@ -507,7 +507,7 @@ static void sdma_init(Object *obj)
     }
     qdev_init_gpio_in(DEVICE(obj), sdma_request, OMAP3_NUM_DREQ);
     object_property_add_uint64_ptr(obj, "continued", &s->continued, OBJ_PROP_FLAG_READ);
-    s->resume = timer_new_ms(QEMU_CLOCK_REALTIME, sdma_resume, s);
+    s->resume = timer_new_ms(QEMU_CLOCK_VIRTUAL, sdma_resume, s);
 }
 
 static void sdma_realize(DeviceState *dev, Error **errp)

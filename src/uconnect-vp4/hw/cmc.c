@@ -172,7 +172,7 @@ static void cmc_init(MachineState *m)
     static const Window dma_windows[] = {
         MEMORIES, GPMC_SPACE,
         { 0x48000000, 0x200000 }, { 0x48300000, 0x100000 }, { 0x49000000, 0x100000 },   /* L4 core, wake-up, peripheral */
-        { 0x54000000, 0x800000 }, { 0x5c000000, 0x3000000 },                            /* L4 emulation, IVA2.2 */
+        { 0x50000000, 0x10000 }, { 0x54000000, 0x800000 }, { 0x5c000000, 0x3000000 },   /* SGX, L4 emulation, IVA2.2 */
         { 0x6c000000, 0x3000000 },                              /* registers of the SMS, SDRC and GPMC */
     };
     uint32_t rom[] = {

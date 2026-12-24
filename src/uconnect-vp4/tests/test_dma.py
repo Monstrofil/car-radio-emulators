@@ -36,10 +36,10 @@ class Dma(Test):
         self.set(n, CCR=ccr)
 
     def test_reach(self):
-        """Table 9-14: memories and peripherals, but not the interrupt controller of the CPU nor the boot ROM"""
+        """Table 9-14: memories and peripherals, the GPU too, but not the interrupt controller of the CPU nor the boot ROM"""
         self.m.words(A, 0xFC, 0x12345678)
         for target, reached in ((SRAM + 0x8000, True), (SCM + 0x270, True), (INTC + 0x100 + 4 * 30, False),
-                                (0x40000100, False), (SGX + 0xAC4, False)):
+                                (0x40000100, False), (SGX + 0xAC4, True)):
             self.set(CSR=0xFFFF)
             before = self.m.read(target)
             self.copy(A, target, 1)
@@ -60,6 +60,7 @@ class Dma(Test):
         for _ in range(20):
             start = time.monotonic()
             self.m.read(INTC)
+            self.m.step(1000000)
             worst = max(worst, time.monotonic() - start)
         self.assertLess(worst, 1)
         start = time.monotonic()
@@ -68,9 +69,22 @@ class Dma(Test):
         self.copy(A, B, 16)
         end = time.monotonic() + 20
         while self.get("CCR") & ENABLE and time.monotonic() < end:
-            time.sleep(.05)
+            self.m.step(1000000)
         self.assertEqual(self.m.load(B, 64), self.data)
         self.assertGreater(int(self.m.hmp("qom-get %s continued" % self.path())), 0)
+
+    def test_stopped(self):
+        """After the monitor's stop no memory changes, and cont goes on with the rest"""
+        self.set(CSDP=2, CEN=0xFFFFFF, CFN=2, CSSA=DISPC, CDSA=B, CLNK=1 << 15)
+        self.set(CCR=ENABLE)
+        self.m.qmp("stop")
+        place = self.m.read(SDMA + 0x80 + 0x3C)
+        self.assertGreater(place, 0)
+        time.sleep(.3)
+        self.assertEqual(self.m.read(SDMA + 0x80 + 0x3C), place)
+        self.m.qmp("cont")
+        self.m.step(1000000)
+        self.assertGreater(self.m.read(SDMA + 0x80 + 0x3C), place)
 
     def path(self):
         tree = self.m.hmp("info qom-tree").split()
