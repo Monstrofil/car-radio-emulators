@@ -26,6 +26,7 @@ Usage: aa_phone.py SOCKET [--log FILE] [--once]
 import argparse
 import datetime
 import os
+import re
 import socket
 import ssl
 import struct
@@ -99,15 +100,17 @@ def handshake_messages(records):
 
 
 def certificate_dates(body):
-    """Of the first certificate in a TLS certificate message. Nothing else of
-    it is anybody's business: it names the maker's radio."""
-    size = int.from_bytes(body[3:6], "big")
-    try:
-        certificate = x509.load_der_x509_certificate(body[6:6 + size])
-    except ValueError:
-        return "not readable"
-    return "valid from %s to %s" % (certificate.not_valid_before_utc.date(),
-                                    certificate.not_valid_after_utc.date())
+    """Of the first certificate in a TLS certificate message. Only the two times
+    are looked for: nothing else of it is anybody's business, and a strict
+    reader refuses the one of the VP4R."""
+    # UTCTime with two digits of the year, GeneralizedTime with four
+    found = re.findall(rb"(?:\x17.(\d\d)|\x18.(\d{4}))(\d\d)(\d\d)\d{4,6}[Z+-]",
+                       body, re.DOTALL)
+    if len(found) < 2:
+        return "without dates"
+    return "valid from %s to %s" % tuple(
+        "-".join(part.decode() for part in (long or b"20" + short, month, day))
+        for short, long, month, day in found[:2])
 
 
 class Session:
