@@ -103,10 +103,12 @@ fi
 
 arm=$tree/hw/arm
 mkdir -p "$arm/sync3"
-rsync -rc --delete --include='*.[ch]' --exclude='*' "$here/machine/" "$arm/sync3/"
+# tests/ has a device that only a SANITIZE=1 build compiles to something
+rsync -rc --delete --include='*.[ch]' --exclude='*' \
+    "$here/machine/" "$here/tests/" "$arm/sync3/"
 rsync -rc --delete --exclude=build --exclude=tests --exclude=tools \
     "$here/gpu/" "$arm/sync3-gpu/"
-files=$(cd "$here/machine" && printf "'sync3/%s', " *.c)
+files=$(cd "$arm/sync3" && printf "'sync3/%s', " *.c)
 sed "/^hw_arch += {'arm': arm_ss}/i subdir('sync3-gpu')\narm_ss.add(when: 'CONFIG_SYNC3', if_true: [files($files), vp4r_gpu])" \
     "$arm/meson.plain" > "$arm/meson.new"
 cat "$arm/Kconfig.plain" "$here/machine/Kconfig" > "$arm/Kconfig.new"

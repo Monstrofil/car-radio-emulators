@@ -6,8 +6,9 @@ with the hard-coded 1 no command ever completes.
 The stages of a control transfer may be queued one at a time: the driver rings
 the doorbell after the Setup Stage TD and waits for its event.
 
-A Status Stage is not acknowledged before an asynchronous Data Stage has ended,
-and what was seen of a transfer is part of the slot's migration state.
+While a device has not answered a control transfer, what follows stays on the
+ring: no stage is acknowledged before the end of the one before it. What was seen
+of a transfer is part of the slot's migration state.
 
 --- a/hw/usb/hcd-xhci.c
 +++ b/hw/usb/hcd-xhci.c
@@ -65,7 +66,7 @@ and what was seen of a transfer is part of the slot's migration state.
      }
  
      xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
-@@ -1605,6 +1608,79 @@
+@@ -1605,6 +1608,80 @@
      }
  }
  
@@ -75,8 +76,6 @@ and what was seen of a transfer is part of the slot's migration state.
 + * device model needs request and data in one packet: acknowledge the Setup
 + * Stage, run the request when the next stage arrives, and acknowledge a Status
 + * Stage that follows a Data Stage. Returns false for a transfer that came whole.
-+ * While the device is still busy with one stage, the next is left on the ring:
-+ * see xhci_ctl_busy().
 + */
 +static bool xhci_split_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
 +{
@@ -126,13 +125,16 @@ and what was seen of a transfer is part of the slot's migration state.
 +    return true;
 +}
 +
-+/* A stage of a split control transfer that the device has not answered yet */
-+static bool xhci_ctl_busy(XHCIState *xhci, XHCIEPContext *epctx)
++/*
++ * A control transfer, or a stage of one, that the device has not answered yet.
++ * The next is left on the ring meanwhile: its Setup Stage alone would be
++ * acknowledged at once, before the end of this one.
++ */
++static bool xhci_ctl_busy(XHCIEPContext *epctx)
 +{
 +    XHCITransfer *xfer;
 +
-+    if (epctx->epid == 1 &&
-+        xhci->slots[epctx->slotid - 1].ctl_stage != CTL_WHOLE) {
++    if (epctx->epid == 1) {
 +        QTAILQ_FOREACH(xfer, &epctx->transfers, next) {
 +            if (xfer->running_async) {
 +                return true;
@@ -145,17 +147,17 @@ and what was seen of a transfer is part of the slot's migration state.
  static void xhci_stall_ep(XHCITransfer *xfer)
  {
      XHCIEPContext *epctx = xfer->epctx;
-@@ -1988,6 +2064,9 @@
+@@ -1988,6 +2065,9 @@
  
      epctx->kick_active++;
      while (1) {
-+        if (xhci_ctl_busy(xhci, epctx)) {
++        if (xhci_ctl_busy(epctx)) {
 +            break;                      /* xhci_complete() comes back here */
 +        }
          length = xhci_ring_chain_length(xhci, ring);
          if (length <= 0) {
              if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
-@@ -2020,7 +2099,9 @@
+@@ -2020,7 +2100,9 @@
          xfer->streamid = streamid;
  
          if (epctx->epid == 1) {
@@ -166,7 +168,7 @@ and what was seen of a transfer is part of the slot's migration state.
          } else {
              xhci_fire_transfer(xhci, xfer, epctx);
          }
-@@ -3034,6 +3115,8 @@
+@@ -3034,6 +3116,8 @@
          } else {
              dma_addr_t base = xhci_addr64(xhci->crcr_low & ~0x3f, val);
              xhci_ring_init(xhci, &xhci->cmd_ring, base);
@@ -175,7 +177,7 @@ and what was seen of a transfer is part of the slot's migration state.
          }
          xhci->crcr_low &= ~(CRCR_CA | CRCR_CS);
          break;
-@@ -3602,6 +3685,27 @@
+@@ -3602,6 +3686,27 @@
      }
  };
  
@@ -203,7 +205,7 @@ and what was seen of a transfer is part of the slot's migration state.
  static const VMStateDescription vmstate_xhci_slot = {
      .name = "xhci-slot",
      .version_id = 1,
-@@ -3609,6 +3713,10 @@
+@@ -3609,6 +3714,10 @@
          VMSTATE_BOOL(enabled,   XHCISlot),
          VMSTATE_BOOL(addressed, XHCISlot),
          VMSTATE_END_OF_LIST()
