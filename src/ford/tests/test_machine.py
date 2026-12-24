@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""What a guest must not be able to do to the emulator, and what a reset does.
+
+    WORK=... python3 -I tests/test_machine.py [-v] [Class.test ...]
+
+No firmware is needed: the tests write to the registers themselves (QEMU's
+"qtest" accelerator) and use an empty eMMC image with just a boot header.
+
+    QEMU     the emulator, default $WORK/qemu/build/qemu-system-arm
+    SYSROOT  its libraries, default $WORK/sysroot if there is one
+    SLOW     factor for the time limits, default 1, and 10 for build-asan
+    ACCESSES how many the random tests make, default 20000
+    SEED     the first of their four seeds, default 0
+
+A build of "SANITIZE=1 ./build_qemu.sh" finds more: each report of ASan and
+UBSan on the machine's own files fails the test that caused it.
+"""
+import glob
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = os.environ.get('WORK') or os.path.join(
+    os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'),
+    'sync3-qemu')
+QEMU = os.environ.get('QEMU') or WORK + '/qemu/build/qemu-system-arm'
+LIBS = (os.environ.get('SYSROOT') or
+        WORK + '/sysroot') + '/usr/lib/x86_64-linux-gnu'
+SLOW = float(os.environ.get('SLOW') or (10 if 'asan' in QEMU else 1))
+OWN_FILES = re.compile(r'(sync3|omap5)[/_]\S*\.[ch]|hw/sd/sd\.c|hcd-xhci')
+
+SDMA, DMM, PAGE_VIEW = 0x4a056000, 0x4e000000, 0x78000000
+EMMC, SDIO = 0x480b4000, 0x480ad000
+I2C1, I2C4 = 0x48070000, 0x4807a000
+UART1, UART3, UART5 = 0x4806a000, 0x48020000, 0x48066000
+TIMER, GPIO, DISPC = 0x48032000, 0x4805d000, 0x58001000
+MCBSP3 = 0x49026000
+RSTCTRL, RSTST = 0x4ae07c00, 0x4ae07c04
+RAM = 0x80000000
+
+
+class Gone(Exception):
+    """The emulator ended or does not answer."""
+
+
+class Machine:
+    def __init__(self, directory, *arguments, options='', log=False):
+        self.directory = directory
+        self.log = os.path.join(directory, 'log')
+        paths = [os.path.join(directory, n) for n in ('qtest', 'qmp')]
+        listeners = []
+        for path in paths:
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(path)
+            listener.listen(1)
+            listener.settimeout(30 * SLOW)
+            listeners.append(listener)
+        environment = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:'
+                           'quarantine_size_mb=16', UBSAN_OPTIONS='')
+        if os.path.isdir(LIBS):
+            environment['LD_LIBRARY_PATH'] = LIBS
+        self.errors = open(os.path.join(directory, 'stderr'), 'w+')
+        command = [
+            QEMU, '-accel', 'qtest', '-display', 'none', '-nic', 'none',
+            '-M', 'sync3,vehicle=%s%s' % (
+                os.path.join(HERE, '../vehicles/us.conf').replace(',', ',,'),
+                options),
+            '-drive', 'if=sd,format=raw,snapshot=on,file=' +
+            image(directory, 'emmc.img', 1),
+            '-qtest', 'unix:' + paths[0], '-qmp', 'unix:' + paths[1]]
+        if log:
+            command += ['-d', 'unimp,guest_errors', '-D', self.log]
+        self.process = subprocess.Popen(
+            command + list(arguments), env=environment, stdout=self.errors,
+            stderr=self.errors, stdin=subprocess.DEVNULL)
+        try:
+            self.qtest = listeners[0].accept()[0]
+            self.monitor = listeners[1].accept()[0]
+        except socket.timeout:
+            self.end()
+            raise Gone(self.report()) from None
+        finally:
+            for listener, path in zip(listeners, paths):
+                listener.close()
+                os.unlink(path)
+        self.lines = self.monitor.makefile('r')
+        self.monitor.settimeout(30 * SLOW)
+        self.events = []
+        self.line = None                        # the last change of an interrupt
+        self.lines.readline()
+        self.qmp('qmp_capabilities')
+
+    # ---- QMP ----
+
+    def message(self):
+        try:
+            line = self.lines.readline()
+        except socket.timeout:
+            line = ''
+        if not line:
+            raise Gone('no answer on QMP\n' + self.report())
+        return json.loads(line)
+
+    def qmp(self, command, **arguments):
+        try:
+            self.monitor.sendall(json.dumps(
+                {'execute': command, 'arguments': arguments}).encode() + b'\n')
+        except OSError:
+            raise Gone(self.report()) from None
+        while True:
+            message = self.message()
+            if 'event' in message:
+                self.events.append(message['event'])
+            else:
+                return message
+
+    def event(self, name):
+        while name not in self.events:
+            message = self.message()
+            if 'event' in message:
+                self.events.append(message['event'])
+        self.events.remove(name)
+
+    def reset(self):
+        self.qmp('system_reset')
+        self.event('RESET')
+
+    # ---- memory and registers ----
+
+    def command(self, text, timeout=30):
+        self.qtest.settimeout(timeout * SLOW)
+        answer = b''
+        try:
+            self.qtest.sendall(text.encode() + b'\n')
+            while (not answer.endswith(b'\n') or
+                   answer.split(b'\n')[-2].startswith(b'IRQ')):
+                data = self.qtest.recv(1 << 20)
+                if not data:
+                    raise Gone('it ended\n' + self.report())
+                answer += data
+        except socket.timeout:
+            raise Gone('no answer in %d s to: %s' % (timeout * SLOW,
+                                                     text[:80])) from None
+        except OSError:
+            raise Gone('it ended\n' + self.report()) from None
+        *changes, answer = answer.decode().strip().split('\n')
+        for change in changes:
+            self.line = change.split()[1]
+        if not answer.startswith('OK'):
+            raise Gone(answer)
+        return answer[3:]
+
+    def write(self, address, value, size='l'):
+        self.command('write%s %#x %#x' % (size, address, value & 0xffffffff))
+
+    def read(self, address, size='l'):
+        return int(self.command('read%s %#x' % (size, address)), 16)
+
+    def store(self, address, data):
+        self.command('write %#x %#x 0x%s' % (address, len(data), data.hex()))
+
+    def load(self, address, length):
+        return bytes.fromhex(self.command('read %#x %#x' % (address,
+                                                            length))[2:])
+
+    def watch(self, kind, number):
+        """the interrupt of the n-th device of a kind: see "line" """
+        devices = [d['name'] for d in self.qmp(
+            'qom-list', path='/machine/unattached')['return']
+                   if d['type'] == 'child<%s>' % kind]
+        devices.sort(key=lambda name: int(re.sub(r'\D', '', name)))
+        self.command('irq_intercept_out /machine/unattached/%s sysbus-irq' %
+                     devices[number])
+
+    def step(self, ns):
+        self.command('clock_step %d' % ns)
+
+    # ---- the process ----
+
+    def resident(self):
+        """MiB"""
+        with open('/proc/%d/statm' % self.process.pid) as f:
+            return int(f.read().split()[1]) * os.sysconf('SC_PAGE_SIZE') >> 20
+
+    def seconds(self):
+        """of processor time"""
+        with open('/proc/%d/stat' % self.process.pid) as f:
+            fields = f.read().rsplit(')', 1)[1].split()
+        return ((int(fields[11]) + int(fields[12])) /
+                os.sysconf('SC_CLK_TCK') / SLOW)
+
+    def report(self):
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        self.errors.seek(0)
+        return 'exit code %s\n%s' % (self.process.poll(),
+                                     self.errors.read()[:3000])
+
+    def end(self):
+        self.process.kill()
+        self.process.wait()
+        self.errors.flush()
+
+    def logged(self):
+        with open(self.log, errors='replace') as f:
+            return f.read()
+
+
+PATTERN = 2 << 20                       # where the images have content
+PATTERN_SIZE = 6 << 20
+
+
+def pattern(key):
+    return b''.join(struct.pack('<II', i, key) * 64
+                    for i in range(PATTERN_SIZE // 512))
+
+
+def image(directory, name, key):
+    path = os.path.join(directory, name)
+    header = bytearray(1024)
+    header[0x14:0x1e] = b'CHSETTINGS'
+    struct.pack_into('<II', header, 512, 64, 0x40300000)
+    with open(path, 'wb') as f:
+        f.write(header)
+        f.seek(PATTERN)
+        f.write(pattern(key))
+        f.truncate(64 << 20)
+    return path
+
+
+class Case(unittest.TestCase):
+    def machine(self, *arguments, **options):
+        directory = tempfile.mkdtemp(prefix='sync3-test-')
+        self.addCleanup(shutil.rmtree, directory)
+        machine = Machine(directory, *arguments, **options)
+        self.addCleanup(self.finish, machine)
+        return machine
+
+    def finish(self, machine):
+        machine.end()
+        machine.qtest.close()
+        machine.lines.close()
+        machine.monitor.close()
+        machine.errors.seek(0)
+        text = machine.errors.read()
+        machine.errors.close()
+        for block in re.split(r'\n(?=\S+ runtime error:|=+$)', text):
+            if (('runtime error:' in block or 'AddressSanitizer' in block) and
+                    OWN_FILES.search(block)):
+                self.fail(block[:3000])
+
+
+# ---- DMA ----
+
+class Sdma(Case):
+    def channel(self, m, data_type, elements, frames, source, target, control,
+                color=0):
+        base = SDMA + 0x80
+        for register, value in (
+                (0x10, data_type), (0x14, elements), (0x18, frames),
+                (0x1c, source), (0x20, target), (0x44, color),
+                (0x00, control | 1 << 7)):
+            m.write(base + register, value)
+
+    def test_reserved_data_type(self):
+        """8 bytes at a time went through a uint32_t on the stack"""
+        m = self.machine()
+        self.channel(m, 3, 4, 1, 0, RAM + 0x2000, 1 << 14 | 1 << 16, 0x11223344)
+        m.step(1000000)
+        self.assertEqual(m.load(RAM + 0x2000, 32), bytes(32))
+        m.store(RAM + 0x1000, b'A' * 4096)
+        self.channel(m, 3, 16, 1, RAM + 0x1000, RAM + 0x3000, 1 << 14 | 1 << 12)
+        m.step(1000000)
+        self.assertEqual(m.load(RAM + 0x3000, 32), bytes(32))
+        self.assertEqual(m.read(SDMA + 0x80) & 1 << 7, 0, 'the channel ends')
+
+    def test_copy(self):
+        m = self.machine()
+        data = os.urandom(4096)
+        m.store(RAM + 0x1000, data)
+        for data_type, size in ((0, 1), (1, 2), (2, 4)):
+            self.channel(m, data_type, 64, 2, RAM + 0x1000, RAM + 0x4000,
+                         1 << 14 | 1 << 12)
+            m.step(1000000)
+            self.assertEqual(m.load(RAM + 0x4000, 128 * size + 4),
+                             data[:128 * size] + m.load(RAM + 0x4000 +
+                                                        128 * size, 4))
+
+    def test_long_frame(self):
+        """the count has 24 bits, and other things go on meanwhile"""
+        m = self.machine()
+        self.channel(m, 2, 0xffffffff, 0xffffffff, 0, RAM + 0x2000, 1 << 16)
+        for _ in range(20):
+            m.step(300000)
+            self.assertIn('return', m.qmp('query-status'))
+        self.assertLess(m.seconds(), 5)
+        m.reset()                       # and it can be stopped
+        used = m.seconds()
+        m.step(10000000)
+        self.assertLess(m.seconds() - used, 0.05)
+
+
+class Adma(Case):
+    def start(self, m, base, index, argument, flags, response=2):
+        m.write(base + 0x230, 0xffffffff)
+        m.write(base + 0x208, argument)
+        m.write(base + 0x20c, index << 24 | response << 16 | flags)
+
+    def card(self, m):
+        m.write(EMMC + 0x234, 0xffffffff)
+        m.write(EMMC + 0x12c, 1 << 20)
+        self.start(m, EMMC, 0, 0, 0, 0)
+        for _ in range(100):
+            self.start(m, EMMC, 1, 0x40ff8080, 0)
+            if m.read(EMMC + 0x210) >> 31:
+                break
+            m.step(10000000)
+        self.start(m, EMMC, 2, 0, 0, 1)
+        self.start(m, EMMC, 3, 1 << 16, 0)
+        self.start(m, EMMC, 7, 1 << 16, 0)
+
+    def fetch(self, m, address, blocks):
+        chunk = 32768
+        table = b''.join(
+            struct.pack('<HHI', 0x21 | (2 if at + chunk >= blocks * 512 else 0),
+                        min(chunk, blocks * 512 - at), RAM + 0x1000000 + at)
+            for at in range(0, blocks * 512, chunk))
+        m.store(RAM + 0x1000, table)
+        m.write(EMMC + 0x204, 512 | blocks << 16)
+        m.write(EMMC + 0x258, RAM + 0x1000)
+        # a card of up to 2 GiB is addressed by bytes
+        self.start(m, EMMC, 18, address,
+                   1 << 21 | 1 << 5 | 1 << 4 | 1 << 2 | 1 << 1 | 1)
+        for _ in range(100):
+            if m.read(EMMC + 0x230) & 2:
+                break
+            m.step(100000)
+        self.assertEqual(m.read(EMMC + 0x230) & 0xffff0002, 2)
+        return m.load(RAM + 0x1000000, blocks * 512)
+
+    def test_read(self):
+        """a transfer that is longer than one step of the emulator"""
+        m = self.machine()
+        self.card(m)
+        self.assertEqual(self.fetch(m, PATTERN + 1024, 8000),
+                         pattern(1)[1024:1024 + 8000 * 512])
+
+    def test_medium_change(self):
+        """what was read ahead belongs to the medium before"""
+        m = self.machine()
+        self.card(m)
+        self.assertEqual(self.fetch(m, PATTERN, 1), pattern(1)[:512])
+        answer = m.qmp('blockdev-change-medium', device='sd0', format='raw',
+                       filename=image(m.directory, 'other.img', 2))
+        self.assertIn('return', answer)
+        self.card(m)
+        self.assertEqual(self.fetch(m, PATTERN + 512, 1),
+                         pattern(2)[512:1024])
+
+    def test_link_to_itself(self):
+        m = self.machine()
+        m.write(EMMC + 0x234, 0xffffffff)
+        m.store(RAM + 0x1000, struct.pack('<HHI', 0x31, 0, RAM + 0x1000))
+        m.write(EMMC + 0x12c, 1 << 20)
+        m.write(EMMC + 0x204, 512 | 1 << 16)
+        m.write(EMMC + 0x258, RAM + 0x1000)
+        m.write(EMMC + 0x20c, 1 << 21 | 1 << 5 | 1 << 4 | 1 << 1 | 1)
+        for _ in range(5):
+            m.step(1000000)
+            self.assertIn('return', m.qmp('query-status'))
+        m.write(EMMC + 0x22c, 1 << 26)          # reset of the data line
+        used = m.seconds()
+        m.step(1000000000)
+        self.assertLess(m.seconds() - used, 0.5)
+
+
+class Dmm(Case):
+    def test_page_view_to_itself(self):
+        m = self.machine()
+        m.write(RAM + 0x1000, PAGE_VIEW)
+        m.write(DMM + 0x504, RAM + 0x8000)
+        m.write(DMM + 0x50c, RAM + 0x1000)
+        m.write(DMM + 0x508, 1)
+        m.read(PAGE_VIEW)
+        self.assertIn('return', m.qmp('query-status'))
+
+    def test_endless_refill(self):
+        m = self.machine()
+        m.store(RAM + 0x1000, struct.pack('<4I', RAM + 0x1000, 0xffff0000, 0,
+                                          RAM + 0x100000))
+        m.write(DMM + 0x500, RAM + 0x1000)
+        m.write(DMM + 0x504, 0xffff0000)
+        m.write(DMM + 0x50c, RAM + 0x100000)
+        used = m.seconds()
+        m.write(DMM + 0x508, 1)
+        self.assertLess(m.seconds() - used, 0.2)
+
+
+# ---- memory and disk ----
+
+class Limits(Case):
+    def test_register_file(self):
+        m = self.machine()
+        before = m.resident()
+        m.command('memset 0x50000000 0x2000000 0x5a', 120)
+        self.assertLess(m.resident() - before, 64)
+
+    def port(self, m, bits, period=255):
+        m.write(MCBSP3 + 0x10, 0)
+        m.write(MCBSP3 + 0x24, 1 << 8 | bits << 5)
+        m.write(MCBSP3 + 0x48, 1 << 11)
+        m.write(MCBSP3 + 0x2c, 0)
+        m.write(MCBSP3 + 0x28, period)
+        m.write(MCBSP3 + 0x10, 1 | 1 << 6 | 1 << 7)
+
+    def test_sound_files(self):
+        directory = tempfile.mkdtemp(prefix='sync3-test-')
+        self.addCleanup(shutil.rmtree, directory)
+        old = os.path.join(directory, 'a-mcbsp3-0.wav')
+        with open(old, 'w') as f:
+            f.write('a capture from before')
+        m = self.machine(options=',audio-capture=' + directory + '/a')
+        for i in range(150):
+            self.port(m, 2 if i % 2 else 5)
+            m.step(1000000)
+        with open(old, errors='replace') as f:
+            self.assertEqual(f.read(), 'a capture from before')
+        self.assertLessEqual(len(glob.glob(directory + '/*')), 101)
+        self.assertGreater(len(glob.glob(directory + '/*')), 50)
+
+    def test_short_periods(self):
+        m = self.machine()
+        self.port(m, 2, 0)              # frames at 12.288 MHz
+        used = m.seconds()
+        m.step(2000000000)
+        self.assertLess(m.seconds() - used, 0.5, 'McBSP')
+        m.write(MCBSP3 + 0x10, 0)
+        m.write(TIMER + 0x40, 0xffffffff)
+        m.write(TIMER + 0x3c, 0xffffffff)
+        m.write(TIMER + 0x38, 3)
+        used = m.seconds()
+        m.step(1000000000)
+        self.assertLess(m.seconds() - used, 0.5, 'timer')
+
+
+# ---- resets ----
+
+class Reset(Case):
+    def address(self, m, slave, control=0x8601):
+        """Begin to read one byte; returns the status, 2: nobody answers"""
+        m.write(I2C1 + 0xa4, 0x8000)
+        m.write(I2C1 + 0x28, 0xffff)
+        m.write(I2C1 + 0xac, slave)
+        m.write(I2C1 + 0x98, 1)
+        m.write(I2C1 + 0xa4, control)
+        return m.read(I2C1 + 0x24)
+
+    def test_i2c_transfer(self):
+        m = self.machine()
+        self.assertEqual(self.address(m, 0x7a) & 2, 2)
+        self.assertEqual(self.address(m, 0x48) & 2, 0)      # and no stop
+        m.reset()
+        self.assertEqual(self.address(m, 0x7a) & 2, 2)
+
+    def test_soft_resets(self):
+        m = self.machine()
+        for name, register, value, reset, bit in (
+                ('timer', TIMER + 0x38, 1, TIMER + 0x10, 1),
+                ('UART', UART3 + 0x0c, 3, UART3 + 0x54, 2),
+                ('I2C', I2C1 + 0xac, 0x55, I2C1 + 0x10, 2),
+                ('GPIO', GPIO + 0x13c, 0x55, GPIO + 0x10, 2),
+                ('DISPC', DISPC + 0x7c, 0x10001, DISPC + 0x10, 2),
+                ('McBSP', MCBSP3 + 0x48, 0x800, MCBSP3 + 0x8c, 2)):
+            with self.subTest(name):
+                self.assertNotEqual(m.read(register), value)
+                m.write(register, value)
+                self.assertEqual(m.read(register), value)
+                m.write(reset, bit)
+                self.assertNotEqual(m.read(register), value)
+                self.assertEqual(m.read(reset) & bit, 0)
+
+    def test_interrupt_line(self):
+        """a timer's interrupt ends with its reset"""
+        for how in 'soft', 'system':
+            with self.subTest(how):
+                m = self.machine()
+                m.watch('omap5-timer', 1)
+                m.write(TIMER + 0x3c, 0xffffff00)
+                m.write(TIMER + 0x2c, 2)
+                m.write(TIMER + 0x38, 1)
+                m.step(1000000000)
+                self.assertEqual(m.read(TIMER + 0x28) & 2, 2)
+                self.assertEqual(m.line, 'raise')
+                if how == 'soft':
+                    m.write(TIMER + 0x10, 1)
+                else:
+                    m.reset()
+                self.assertEqual(m.read(TIMER + 0x28), 0)
+                self.assertEqual(m.line, 'lower')
+
+    def test_dma_request(self):
+        """nothing may run on the request of a port that was reset"""
+        m = self.machine()
+        m.store(RAM + 0x1000, b'\x11' * 4096)
+        m.write(MCBSP3 + 0x48, 1 << 11)
+        m.write(MCBSP3 + 0x2c, 0)
+        m.write(MCBSP3 + 0x28, 255)
+        m.write(MCBSP3 + 0x10, 1 | 1 << 6 | 1 << 7)
+        m.write(MCBSP3 + 0x8c, 2)
+        for register, value in ((0x10, 2), (0x14, 8), (0x18, 1),
+                                (0x1c, RAM + 0x1000), (0x20, MCBSP3 + 8),
+                                (0x00, 19 | 1 << 12 | 1 << 7)):
+            m.write(SDMA + 0x80 + register, value)
+        m.step(1000000)
+        self.assertEqual(m.read(MCBSP3 + 0xb4), 128, 'free places')
+
+    def test_cause(self):
+        m = self.machine()
+        self.assertEqual(m.read(RSTST), 1)
+        m.write(RSTST, 1)               # ones clear
+        self.assertEqual(m.read(RSTST), 0)
+        m.write(RSTCTRL, 1)
+        m.event('RESET')
+        self.assertEqual(m.read(RSTST), 2)
+        m.reset()
+        self.assertEqual(m.read(RSTST), 1)
+
+    def test_snapshot_is_refused(self):
+        m = self.machine()
+        answer = m.qmp('human-monitor-command',
+                       **{'command-line': 'savevm x'})
+        self.assertIn('Error', answer['return'])
+
+
+# ---- registers ----
+
+class Registers(Case):
+    def test_parts(self):
+        """a write of a byte or of 16 bits leaves the others alone"""
+        m = self.machine()
+        for name, register in (('timer', TIMER + 0x40), ('GPIO', GPIO + 0x13c),
+                               ('I2C', I2C1 + 0x94), ('McBSP', MCBSP3 + 0x90)):
+            with self.subTest(name):
+                m.write(register, 0x1122)
+                m.write(register, 0x33, 'b')
+                self.assertEqual(m.read(register), 0x1133)
+                m.write(register + 1, 0x24, 'b')
+                self.assertEqual(m.read(register), 0x2433)
+                self.assertEqual(m.read(register + 1, 'b'), 0x24)
+                m.write(register, 0x1526, 'w')
+                self.assertEqual(m.read(register), 0x1526)
+
+    def test_mirrored_picture(self):
+        """PIXEL_INC is a signed number of 16 bits"""
+        m = self.machine()
+        width, height = 32, 16
+        pixels = [[(x * 8 << 16 | y * 16 << 8 | 0x7f) for x in range(width)]
+                  for y in range(height)]
+        m.store(RAM + 0x10000, b''.join(struct.pack('<%dI' % width, *line)
+                                        for line in pixels))
+        size = height - 1 << 16 | width - 1
+        for register, value in (
+                (0x7c, size), (0x8c, size), (0x88, 0),
+                (0x80, RAM + 0x10000 + 4 * (width - 1)),
+                (0xb0, 1 - 2 * 4 & 0xffff), (0xac, 1 + 2 * 4 * width),
+                (0xa0, 8 << 1 | 1), (0x40, 1)):
+            m.write(DISPC + register, value)
+        m.step(50000000)
+        path = os.path.join(m.directory, 'screen.ppm')
+        self.assertIn('return', m.qmp('screendump', filename=path))
+        with open(path, 'rb') as f:
+            data = f.read()
+        self.assertTrue(data.startswith(b'P6\n32 16\n255\n'))
+        self.assertEqual(data[-3 * width * height:],
+                         b''.join(struct.pack('>I', p)[1:]
+                                  for line in pixels for p in line[::-1]))
+
+
+# ---- the vehicle microcontroller on UART1 ----
+
+class Vmcu(Case):
+    @staticmethod
+    def encode(message):
+        data = bytes(message) + struct.pack('<H', sum(message) & 0xffff) + b'\0'
+        wire, block = bytearray(1), bytearray()
+        for byte in data:
+            if not byte:
+                wire += bytes([len(block) + 1]) + block
+                block.clear()
+                continue
+            block.append(byte)
+            if len(block) == 0xcf:
+                wire += b'\xd0' + block
+                block.clear()
+        return bytes(wire) + b'\0'
+
+    @staticmethod
+    def decode(wire):
+        """The messages, without their check sums"""
+        messages = []
+        for frame in wire.split(b'\0'):
+            data, at = bytearray(), 0
+            while at < len(frame):
+                code = frame[at]
+                data += frame[at + 1:at + code]
+                if code == 0xd0:
+                    at += 0xd0
+                    continue
+                data.append(0)
+                at += code
+            if data:
+                messages.append(bytes(data[:-3]))
+        return messages
+
+    def send(self, m, *message):
+        for byte in self.encode(message):
+            m.write(UART1, byte, 'b')
+
+    def receive(self, m):
+        data = bytearray()
+        while m.read(UART1 + 0x64):
+            data.append(m.read(UART1) & 0xff)
+        return self.decode(bytes(data))
+
+    def link(self, m):
+        self.send(m, 0, 0, 1, 1, 1, 0, 1, 2, 3, 4)
+        setup = [a for a in self.receive(m) if a[2] == 1 and a[0] < 4]
+        self.send(m, 0, 0, 0x81, setup[0][3], 0, 0, 0, 0, 0, 0)
+        self.receive(m)
+
+    def test_many_objects(self):
+        """200 objects in one request overflowed the answer on the stack"""
+        for count in 4, 100, 200, 600:
+            with self.subTest(count):
+                m = self.machine()
+                self.link(m)
+                self.send(m, 0x26 << 2, 0, 2, 1, *struct.pack('<H', count),
+                          *struct.pack('<HH', 210, 0) * count)
+                answer = [a for a in self.receive(m) if a[0] >> 2 == 0x26 and
+                          a[2] == 0x82]
+                self.assertEqual(len(answer), 1)
+                status, found = struct.unpack_from('<HH', answer[0], 4)
+                self.assertGreater(found, 3)
+                if count == 4:
+                    self.assertEqual((status, found), (0, 4))
+                elif count == 600:
+                    self.assertEqual(status, 9)
+
+    def reboot_source(self, m):
+        self.link(m)
+        self.send(m, 8 << 2, 0, 5, 1)
+        return [a for a in self.receive(m) if a[2] == 0x85][0][7]
+
+    def test_reboot(self):
+        """a guest that restarts itself is not told that it was power"""
+        m = self.machine()
+        self.assertEqual(self.reboot_source(m), 0x40)
+        m.write(RSTCTRL, 1)
+        m.event('RESET')
+        self.assertNotEqual(self.reboot_source(m), 0x40)
+        m.reset()
+        self.assertEqual(self.reboot_source(m), 0x40)
+
+    def test_fifo_clear(self):
+        """what the clear drops must not stop what comes after it"""
+        m = self.machine()
+        self.link(m)
+        self.send(m, 0x26 << 2, 0, 2, 1, 100, 0,
+                  *struct.pack('<HH', 210, 0) * 100)
+        self.assertGreater(m.read(UART1 + 0x64), 0)
+        m.write(UART1 + 0x08, 3)
+        m.step(1000000)
+        self.assertGreater(m.read(UART1 + 0x64), 0)
+
+
+# ---- the telephone behind Bluetooth on UART5 ----
+
+class Phone(Case):
+    def send(self, m, data):
+        for byte in data:
+            m.write(UART5, byte, 'b')
+
+    def receive(self, m):
+        data = bytearray()
+        while m.read(UART5 + 0x64):
+            data.append(m.read(UART5) & 0xff)
+        return bytes(data)
+
+    @staticmethod
+    def acl(channel, data):
+        data = struct.pack('<HH', len(data), channel) + data
+        return b'\x02' + struct.pack('<HH', 0x2001, len(data)) + data
+
+    def rfcomm(self, dlci, control, data=b''):
+        head = bytes([dlci << 2 | 3, control, len(data) << 1 | 1])
+        crc = 0xff
+        for byte in head[:2 if control & 0xef == 0xef else 3]:
+            crc ^= byte
+            for _ in range(8):
+                crc = crc >> 1 ^ 0xe0 if crc & 1 else crc >> 1
+        return self.acl(0x40, head + data + bytes([0xff - crc]))
+
+    def session(self, m, frame_size, credits=True):
+        self.send(m, b'\x01\x05\x04\x0d\x01\x00\x00\x4e\x45\x02' + bytes(7))
+        m.step(1000000000)
+        self.receive(m)
+        self.send(m, self.acl(1, struct.pack('<BBHHH', 2, 1, 4, 3, 0x50)))
+        self.receive(m)
+        self.send(m, self.rfcomm(0, 0x3f))
+        self.receive(m)
+        self.send(m, self.rfcomm(0, 0xef, struct.pack(
+            '<BBBBBBHBB', 0x83, 17, 2, 0xf0 if credits else 0, 0, 0,
+            frame_size, 0, 0)))
+        answer = self.receive(m)
+        self.send(m, self.rfcomm(2, 0x3f))
+        self.receive(m)
+        return answer
+
+    def command(self, m, line):
+        self.send(m, self.rfcomm(2, 0xef, line + b'\r'))
+        return self.receive(m)
+
+    def test_answer(self):
+        m = self.machine()
+        self.session(m, 100, False)
+        self.assertIn(b'\r\nOK\r\n', self.command(m, b'AT+CLCC'))
+
+    def test_frames_of_nothing(self):
+        """answers in pieces of 0 bytes never end"""
+        m = self.machine()
+        self.session(m, 0, False)
+        self.command(m, b'AT+CLCC')
+        self.assertIn('return', m.qmp('query-status'))
+
+    def test_answers_that_wait(self):
+        """fill the buffer to each of its last bytes; ASan sees one too many"""
+        # lengths with line ends: OK 6, ERROR 9, +COPS: 0 and OK 12 + 6
+        for errors in range(3):
+            m = self.machine()
+            self.session(m, 100)
+            for _ in range(errors):
+                self.command(m, b'AT+NONE')
+            for _ in range(180):
+                self.command(m, b'AT+BRSF=1')
+                self.command(m, b'AT+CLCC')
+            self.assertIn('return', m.qmp('query-status'))
+
+
+# ---- the radio chip on SDIO ----
+
+class Wlan(Case):
+    AP, STATION = bytes.fromhex('02454e000002'), bytes.fromhex('025953000002')
+
+    def power(self, m, block=512):
+        for register, value in ((0xa4, 0x8000), (0xac, 0x18), (0x98, 2),
+                                (0xa4, 0x8603), (0x9c, 0x11), (0x9c, 4),
+                                (0x28, 0xffff)):
+            m.write(I2C4 + register, value)
+        m.write(SDIO + 0x234, 0xffffffff)
+        m.write(SDIO + 0x12c, 1 << 20)
+        for register, value in ((0x210, block & 0xff), (0x211, block >> 8)):
+            m.write(SDIO + 0x208, 1 << 31 | register << 9 | value)
+            m.write(SDIO + 0x20c, 52 << 24 | 2 << 16)
+        self.block = block
+
+    def transfer(self, m, address, data=None, length=0, blocks=False):
+        """CMD53 for function 2: writes "data", or reads "length" bytes"""
+        write = data is not None
+        length = len(data) if write else length
+        argument = write << 31 | 2 << 28 | 1 << 26 | address << 9
+        if blocks:
+            argument |= 1 << 27 | length // self.block
+            m.write(SDIO + 0x204, self.block | length // self.block << 16)
+        else:
+            argument |= length & 0x1ff
+            m.write(SDIO + 0x204, length | 1 << 16)
+        m.store(RAM + 0x1000, b''.join(
+            struct.pack('<HHI', 0x21 | (0 if at + 32768 < length else 2),
+                        min(32768, length - at), RAM + 0x100000 + at)
+            for at in range(0, length, 32768)))
+        if data:
+            m.store(RAM + 0x100000, data)
+        m.write(SDIO + 0x208, argument)
+        m.write(SDIO + 0x258, RAM + 0x1000)
+        m.write(SDIO + 0x20c, 53 << 24 | 1 << 21 | 2 << 16 | 1 << 5 | 1 << 1 |
+                1 | (0 if write else 1 << 4))
+        if not write:
+            return m.load(RAM + 0x100000, length)
+
+    def window(self, m, start, size=0x1f000):
+        self.transfer(m, 0x1ffc0, struct.pack('<II', size, start))
+
+    def test_reads_need_no_memory(self):
+        m = self.machine()
+        self.power(m)
+        before = m.resident()
+        for i in range(500):
+            self.window(m, i * 0x1f000)
+            self.transfer(m, 0, length=0x1f000, blocks=True)
+        self.assertLess(m.resident() - before, 40)
+
+    def test_writes_end(self):
+        m = self.machine()
+        self.power(m)
+        before = m.resident()
+        for i in range(500):
+            self.window(m, 0x1000000 + i * 0x1f000)
+            self.transfer(m, 0, b'\x55' * 0x1f000, blocks=True)
+        self.assertLess(m.resident() - before, 40)
+
+    def test_packets_that_nobody_fetches(self):
+        m = self.machine()
+        self.power(m)
+        self.window(m, 0xc00018)
+        packet = bytearray(40)
+        packet[0:4] = 40, 0, 1, 0x80
+        packet[16] = 0x40               # a probe request
+        before = m.resident()
+        for _ in range(100):
+            self.transfer(m, 0, bytes(packet) * 3136, blocks=True)
+        self.assertLess(m.resident() - before, 30)
+
+    def test_short_packet_at_the_end(self):
+        """the log named two bytes behind the transfer"""
+        m = self.machine(log=True)
+        self.power(m, 2048)
+        self.window(m, 0xc00018, 0x40000)
+
+        def packet(size):
+            return struct.pack('<HBB', size, 1, 0x80) + bytes(size - 4)
+        self.transfer(m, 0, packet(64) * 4095 + packet(48) + packet(16),
+                      blocks=True)
+        self.assertIn('return', m.qmp('query-status'))
+
+    def send(self, m, frame):
+        """One frame; returns how many the station has got in all"""
+        size = 16 + len(frame)
+        packet = struct.pack('<HBB12x', size, 1, 0) + frame
+        self.window(m, 0xc00018)
+        self.transfer(m, 0, packet + bytes(-len(packet) % 512), blocks=True)
+        self.window(m, 0xb00404)
+        return self.transfer(m, 0, length=4)[0]
+
+    def join(self, m):
+        for kind, body in ((0xb0, b'\0\0\1\0\0\0'),
+                           (0, b'\1\0\x0a\0\0\x0cVirtual WLAN')):
+            received = self.send(m, bytes([kind, 0, 0, 0]) + self.AP +
+                                 self.STATION + self.AP + bytes(2) + body)
+        return received
+
+    @staticmethod
+    def packet(r, protocol, port):
+        """DHCP, DNS or an echo request, or nearly so"""
+        if port == 67:
+            data = (b'\1\1\6\0' + bytes(232) + b'\x63\x82\x53\x63' +
+                    b'\x35\1' + bytes([r.randrange(1, 9)]) +
+                    b'\x32\4\xc0\0\2\x0a\xff')
+        elif port == 53:
+            data = (b'\0\1\1\0\0\1\0\0\0\0\0\0' +
+                    (b'\x05ab,cd' * r.randrange(1, 60)) + b'\0\0\1\0\1')
+        else:
+            data = r.randbytes(r.choice((0, 1, 56, 1400)))
+        head = struct.pack('>HHHH', port if protocol == 1 else 68, port, 0, 0)
+        return (b'\xaa\xaa\x03\0\0\0\x08\0' + struct.pack(
+            '>BBHHHBBHII', 0x45, 0, 28 + len(data), 0, 0, 64, protocol, 0,
+            r.choice((0, 0xc000020a)), 0xc0000201) + head + data)
+
+    def test_echo(self):
+        """an answer needs somebody to get it"""
+        m = self.machine()
+        self.power(m)
+
+        def echo(source, data):
+            ip = struct.pack('>BBHHHBBHII', 0x45, 0, 28 + len(data), 0, 0, 64,
+                             1, 0, source, 0xc0000201)
+            return (b'\x08\x01\0\0' + self.AP + self.STATION + self.AP +
+                    bytes(2) + b'\xaa\xaa\x03\0\0\0\x08\0' + ip +
+                    b'\x08\0\0\0\0\1\0\1' + data)
+        self.assertEqual(self.join(m), 2)
+        self.assertEqual(self.send(m, echo(0xc000020a, b'0123')), 3)
+        self.assertEqual(self.send(m, echo(0, b'0123')), 3)
+        self.assertEqual(self.send(m, echo(0xc000020a, b'')), 4)
+
+
+# ---- anything at all ----
+
+class Random(Case):
+    """Random accesses to all blocks, and random messages to the chips behind
+    them. ACCESSES and SEED: see above"""
+
+    COUNT = int(os.environ.get('ACCESSES') or 20000)
+    SEEDS = range(int(os.environ.get('SEED') or 0),
+                  int(os.environ.get('SEED') or 0) + 4)
+
+    BLOCKS = (SDMA, SDMA + 0x80, DMM + 0x400, EMMC, EMMC + 0x200, SDIO,
+              SDIO + 0x200, 0x4809c000, I2C1, I2C4, 0x48060000, UART1, UART3,
+              UART5, TIMER, GPIO, DISPC, DISPC + 0x100, DISPC + 0x300, MCBSP3,
+              0x49022000, 0x56000000, 0x56000a00, 0x4ae07c00, 0x4a020000,
+              0x4a030000, 0x4a030400, 0x4a002000, PAGE_VIEW)
+
+    def value(self, r):
+        kind = r.randrange(6)
+        if kind == 0:
+            return r.randrange(16)
+        if kind == 1:
+            return RAM + r.randrange(0x10000) * 4
+        if kind == 2:
+            return r.choice((0xffffffff, 0x7fffffff, 0x80000000, 0xffff, 0xff))
+        if kind == 3:
+            return r.choice(self.BLOCKS) + r.randrange(64) * 4
+        if kind == 4:
+            return 1 << r.randrange(32) | 1 << r.randrange(32)
+        return r.getrandbits(32)
+
+    def test_accesses(self):
+        for seed in self.SEEDS:
+            r = random.Random(seed)
+            m = self.machine('-no-shutdown')
+            m.store(RAM, b''.join(struct.pack('<I', self.value(r))
+                                  for _ in range(0x10000)))
+            blocks = [r.choice(self.BLOCKS) for _ in range(4)]
+            trace = []
+            try:
+                for i in range(self.COUNT // 4):
+                    if not i % 200:
+                        blocks[r.randrange(4)] = r.choice(self.BLOCKS)
+                        m.step(r.choice((1000, 50000, 3000000)))
+                    address = r.choice(blocks) + r.randrange(64) * 4
+                    size = r.choice('lllllwb')
+                    address += {'l': 0, 'w': 2, 'b': 3}[size] & r.getrandbits(2)
+                    if r.randrange(4):
+                        value = self.value(r) & {'l': 0xffffffff, 'w': 0xffff,
+                                                 'b': 0xff}[size]
+                        trace.append('write%s %#x %#x' % (size, address, value))
+                    else:
+                        trace.append('read%s %#x' % (size, address))
+                    m.command(trace[-1])
+                self.assertIn('return', m.qmp('query-status'))
+            except Gone as e:
+                self.fail('seed %d: %s\nlast:\n%s' % (
+                    seed, e, '\n'.join(trace[-30:])))
+
+    def messages(self, count, talk):
+        for seed in self.SEEDS:
+            with self.subTest(seed):
+                r = random.Random(seed)
+                m = self.machine('-no-shutdown', log=True)
+                talk(m, r, max(count, 20))
+                self.assertIn('return', m.qmp('query-status'))
+
+    @staticmethod
+    def damaged(r, data):
+        """a part of it, or some bytes changed, or more behind it"""
+        data = bytearray(data)
+        for _ in range(r.randrange(3)):
+            kind = r.randrange(4)
+            if kind == 0 and data:
+                data[r.randrange(len(data))] = r.choice((0, 1, 0x7f, 0xff,
+                                                         r.randrange(256)))
+            elif kind == 1:
+                del data[r.randrange(len(data) + 1):]
+            elif kind == 2:
+                data += r.randbytes(r.choice((1, 8, 200, 700)))
+        return bytes(data)
+
+    def test_vmcu(self):
+        def talk(m, r, count):
+            v, sequence = Vmcu(), {}
+            v.link(m)
+            for _ in range(count):
+                channel = r.choice((0, 8, 0x1c, 0x1c, 0x26, 0x26,
+                                    r.randrange(64)))
+                number = sequence.get(channel, 0)
+                sequence[channel] = number + 1 & 0x7f
+                body = r.choice((
+                    struct.pack('<BHH', 1, r.choice((1, 3, 300)), 210) +
+                    struct.pack('<HH', 160, r.randrange(200)) * r.randrange(180),
+                    struct.pack('<BHHI', 1, 1, 1, 0x01000000 |
+                                r.randrange(0xa0, 0x100)) + r.randbytes(12),
+                    struct.pack('<BHI', 0, 1, r.getrandbits(32)) + b'\x05',
+                    r.randbytes(r.randrange(24))))
+                message = self.damaged(r, body)[:1000]
+                v.send(m, channel << 2, number << 1, r.choice(
+                    (1, 2, 3, 4, 5, 6, 9, 0x0b, 0x42, 0x81, 0x82,
+                     r.randrange(256))), *message)
+                v.receive(m)
+                if channel == 0 or not r.randrange(40):
+                    m.step(1000000000)
+                    v.link(m)
+                    sequence.clear()
+        self.messages(self.COUNT // 200, talk)
+
+    def test_bluetooth(self):
+        def talk(m, r, count):
+            p = Phone()
+            p.session(m, 100)
+            for _ in range(count):
+                l2cap = struct.pack('<BBH', r.randrange(1, 12), 1, 8) + \
+                    struct.pack('<HHHH', r.choice((1, 3, 0x40, 0x41, 0x50)),
+                                r.choice((0x40, 0x41, 0x50)), 0x0201, 672)
+                sdp = struct.pack('>BHH', r.choice((2, 4, 6)), 1, 20) + \
+                    r.randbytes(20)
+                parameters = struct.pack('<BBBBBBHBB', 0x83, 17, 2, 0xf0, 0, 0,
+                                         r.choice((0, 1, 23, 127, 0xffff)), 0, 7)
+                p.send(m, r.choice((
+                    b'\x01' + struct.pack('<HB', r.choice((
+                        r.randrange(1, 0x40) | 1 << 10,
+                        r.randrange(1, 0x12) | 2 << 10,
+                        r.randrange(1, 0x7f) | 3 << 10,
+                        r.randrange(1, 9) | 5 << 10,
+                        r.getrandbits(16))), 20) +
+                    b'\x01\x00\x00\x4e\x45\x02' + r.randbytes(14),
+                    p.acl(1, self.damaged(r, l2cap)),
+                    p.acl(r.choice((0x40, 0x41)), self.damaged(r, sdp)),
+                    p.rfcomm(0, 0xef, self.damaged(r, parameters)[:127]),
+                    p.rfcomm(r.choice((0, 2, 3)), r.choice((0x3f, 0x53, 0xff,
+                                                            0xef)),
+                             self.damaged(r, b'AT+BRSF=1\rAT+CIND=?\r')[:127]),
+                )))
+                p.receive(m)
+                if not r.randrange(20):
+                    m.step(1000000000)
+                    p.receive(m)
+                if not r.randrange(60):
+                    m.reset()
+                    p.session(m, r.choice((23, 100, 127)))
+        self.messages(self.COUNT // 100, talk)
+
+    def test_wlan(self):
+        def talk(m, r, count):
+            w = Wlan()
+            w.power(m)
+            w.window(m, 0x802000)
+            w.transfer(m, 4, b'\1\0\0\0')               # the firmware runs
+            for i in range(count):
+                if not i % 10:
+                    w.join(m)
+                if i % 2:                               # a command
+                    w.window(m, 0xb007b4, 0x800)
+                    w.transfer(m, 0, struct.pack(
+                        '<HH', r.choice((1, 2, 7, 8, 28, 32, 38, 39,
+                                         r.randrange(64))), 0) +
+                        r.choice((bytes(1020), r.randbytes(1020),
+                                  b'\x20\x0cVirtual WLAN' * 73))[:1020],
+                        blocks=True)
+                    w.window(m, 0x805078)
+                    w.transfer(m, 0, struct.pack('<I', r.choice(
+                        (1 << 28, 1 << 29, 3 << 28))))
+                else:                                   # a frame
+                    frame = bytes([r.choice((0, 0x20, 0x40, 0xb0, 0xc0, 8, 0x88,
+                                             8, r.randrange(256))),
+                                   r.choice((1, 1, 0, 3)), 0, 0]) + \
+                        w.AP + w.STATION + w.AP + bytes(2) + r.choice((
+                            b'\0\0\1\0\0\0', b'\1\0\x0a\0\0\x0cVirtual WLAN',
+                            w.packet(r, 17, 67), w.packet(r, 17, 53),
+                            w.packet(r, 1, 0x800), r.randbytes(60)))
+                    w.send(m, self.damaged(r, frame))
+                w.window(m, r.choice((0xc00018, 0xb00000, 0xb00c00, 0x805000,
+                                      r.getrandbits(32))),
+                         r.choice((0x1f000, 512, 7, 0, 0xffffffff)))
+                length = r.choice((4, 512, 2048, 32768))
+                w.transfer(m, r.choice((0, 0x100, 0x1fe00, 0x1ffc0)),
+                           length=length, blocks=length >= 512)
+                m.step(r.choice((1000, 200000000)))
+        self.messages(self.COUNT // 200, talk)
+
+
+if __name__ == '__main__':
+    if not os.path.exists(QEMU):
+        raise SystemExit('No emulator at %s: run build_qemu.sh' % QEMU)
+    unittest.main()
