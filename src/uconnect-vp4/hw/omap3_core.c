@@ -27,19 +27,20 @@ struct Omap3Intc {
     uint32_t level[3], soft[3], mir[3];
     uint32_t ilr[OMAP3_NUM_IRQ];
     uint32_t threshold, sysconfig, idle;
-    int cur[2];                 /* IRQ, FIQ: number latched by a SIR read, -1 if none */
+    int cur[2];                 /* IRQ, FIQ: number latched by a read of SIR or PRIORITY, -1 if none */
 };
 
 static int intc_best(Omap3Intc *s, bool fiq)
 {
     int best = -1, prio = 0x3f;         /* of equal ones the highest number wins */
+    uint32_t threshold = MAX(s->threshold, 1);          /* never masks priority 0 */
 
     for (int w = 0; w < OMAP3_NUM_IRQ / 32; w++) {
         uint32_t pend = (s->level[w] | s->soft[w]) & ~s->mir[w];
         for (; pend; pend &= pend - 1) {
             int n = w * 32 + ctz32(pend);
             int p = (s->ilr[n] >> 2) & 0x3f;
-            if ((s->ilr[n] & 1) == fiq && (s->threshold == 0xff || p < s->threshold) && p <= prio) {
+            if ((s->ilr[n] & 1) == fiq && (threshold == 0xff || p < threshold) && p <= prio) {
                 prio = p;
                 best = n;
             }
@@ -50,7 +51,7 @@ static int intc_best(Omap3Intc *s, bool fiq)
 
 static void intc_update(Omap3Intc *s)
 {
-    /* After SIR is read the output stays as it is until NEWIRQAGR or NEWFIQAGR. */
+    /* After SIR or PRIORITY is read the output stays as it is until NEWIRQAGR or NEWFIQAGR. */
     if (s->cur[0] < 0) {
         qemu_set_irq(s->irq, intc_best(s, false) >= 0);
     }
@@ -70,10 +71,23 @@ static void intc_set(void *opaque, int n, int level)
     intc_update(s);
 }
 
+/*
+ * The active interrupt, -1 if there is none. The hardware sorts when an interrupt comes and keeps the result until
+ * the new agreement. A handler may read the priority first, write it to THRESHOLD, which would mask this same
+ * interrupt, and read the number then (TRM 12.5.3).
+ */
+static int intc_active(Omap3Intc *s, bool fiq)
+{
+    if (s->cur[fiq] < 0) {
+        s->cur[fiq] = intc_best(s, fiq);
+    }
+    return s->cur[fiq];
+}
+
 static uint64_t intc_read(void *opaque, hwaddr a, unsigned size)
 {
     Omap3Intc *s = opaque;
-    int n, *cur;
+    int n;
 
     if (a >= 0x80 && a < 0xe0) {
         int b = (a - 0x80) / 0x20;
@@ -100,17 +114,12 @@ static uint64_t intc_read(void *opaque, hwaddr a, unsigned size)
     case 0x14: return 1;
     case 0x40:
     case 0x44:
-        cur = &s->cur[a == 0x44];
-        n = *cur >= 0 ? *cur : intc_best(s, a == 0x44);
-        if (n < 0) {
-            return 0xffffff80;          /* spurious */
-        }
-        *cur = n;
-        return n;
+        n = intc_active(s, a == 0x44);
+        return n >= 0 ? n : 0xffffff80;         /* spurious */
     case 0x50: return s->idle;
     case 0x60:
     case 0x64:
-        n = s->cur[a == 0x64];
+        n = intc_active(s, a == 0x64);
         return n >= 0 ? (s->ilr[n] >> 2) & 0x3f : 0xffffffc0;
     case 0x68: return s->threshold;
     }
@@ -166,8 +175,8 @@ static void intc_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 
 static Omap3RegKind intc_kind(hwaddr a)
 {
-    /* not to be read for a write: SIR, which latches. Then set and clear registers, new interrupt agreement */
-    return (a >= 0x40 && a <= 0x48) || (a >= 0x80 && a < 0xe0 && (a & 0x1c) >= 0x08) ? OMAP3_REG_ONES : OMAP3_REG_WORD;
+    /* not to be read for a write: SIR and PRIORITY, which latch. Then set and clear registers, new interrupt agreement */
+    return (a >= 0x40 && a <= 0x48) || a == 0x60 || a == 0x64 || (a >= 0x80 && a < 0xe0 && (a & 0x1c) >= 0x08) ? OMAP3_REG_ONES : OMAP3_REG_WORD;
 }
 
 OMAP3_REG_OPS(intc);

@@ -34,6 +34,45 @@ class Interrupts(Test):
         self.assertEqual(m.read(SIR_IRQ), 10)
 
 
+    def test_preemption(self):
+        """TRM 12.5.3: read the priority, write it to THRESHOLD, read the number, agree to a new one"""
+        m = self.machine()
+        soft(m, 20)
+        m.write(INTC + 0x100 + 4 * 20, 5 << 2)
+        self.assertEqual(m.read(INTC + 0x60), 5)
+        m.write(INTC + 0x68, 5)
+        self.assertEqual(m.read(SIR_IRQ), 20)
+        m.write(CONTROL, 1)
+        m.write(INTC + 0x100 + 4 * 30, 5 << 2)
+        soft(m, 30)
+        self.assertEqual(m.read(SIR_IRQ), 0xFFFFFF80)           # the same priority does not come between
+        self.assertEqual(m.read(INTC + 0x60), 0xFFFFFFC0)
+        m.write(INTC + 0x100 + 4 * 40, 4 << 2)
+        soft(m, 40)
+        self.assertEqual((m.read(INTC + 0x60), m.read(SIR_IRQ)), (4, 40))
+
+    def test_threshold_zero(self):
+        """TRM 12.4.1.2.2: it is as good as 1, for priority 0 is never masked"""
+        m = self.machine()
+        soft(m, 20)
+        m.write(INTC + 0x68, 0)
+        self.assertEqual(m.read(SIR_IRQ), 20)
+
+
+class Sync(Test):
+    def test_power_on_only(self):
+        """TRM 16.6.1: the 32 kHz counter goes on through a reset that the software asks for"""
+        for bits in 2, 4:
+            m = self.machine()
+            m.step(1000 * MS)
+            m.write(PRM + 0x1250, bits)
+            time.sleep(.5)
+            m.step(1000 * MS)
+            self.assertAlmostEqual(m.read(0x48320010), 65536, delta=10)
+            m.reset()
+            self.assertLess(m.read(0x48320010), 10)
+
+
 class Timer(Test):
     def start(self, period=13000, enable=2):
         m = self.machine()
