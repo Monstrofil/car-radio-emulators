@@ -88,6 +88,8 @@ static const struct { hwaddr base; int spi, tx, rx; } sync3_mmc[] = {
     { 0x480d5000, 59, 59, 60 },
 };
 #define SYNC3_EMMC 1
+#define SYNC3_SDIO 2                    /* MMC3, where the WLAN driver looks */
+#define SYNC3_WLAN_IRQ 15               /* on GPIO1: its option irq_gpio=15 */
 
 /*
  * Board identification: MLO reads GPIO2 pins 3, 4, 6, 7 and 29 as variant bits
@@ -199,12 +201,12 @@ static DeviceState *sync3_i2c_slave(DeviceState *controller, const char *type,
 }
 
 /*
- * CPLD on I2C4; serializer, display module and touch controller on I2C3. The serializer's INTB
- * is GPIO8_0: disp_rsrmgr makes it level sensitive, active low, and attaches
- * to interrupt 1224 = 1000 + 7 * 32.
+ * CPLD on I2C4; serializer, display module and touch controller on I2C3. The
+ * serializer's INTB is GPIO8_0: disp_rsrmgr makes it level sensitive, active
+ * low, and attaches to interrupt 1224 = 1000 + 7 * 32.
  */
-static void sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
-                                 DeviceState *dispc)
+static DeviceState *sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
+                                         DeviceState *dispc)
 {
     DeviceState *cpld = sync3_i2c_slave(i2c[3], TYPE_SYNC3_CPLD, 0x18);
     DeviceState *display = sync3_i2c_slave(i2c[2], TYPE_SYNC3_DISPLAY, 0x14);
@@ -220,6 +222,7 @@ static void sync3_create_display(DeviceState **i2c, DeviceState *gpio8,
                                 qdev_get_gpio_in_named(touch, "power", 0));
     qdev_connect_gpio_out_named(touch, "chg", 0,
                                 qdev_get_gpio_in_named(display, "touch-chg", 0));
+    return cpld;
 }
 
 static void sync3_init(MachineState *machine)
@@ -229,7 +232,7 @@ static void sync3_init(MachineState *machine)
     DriveInfo *drive = drive_get(IF_SD, 0, 0);
     Chardev *vmcu, *bluetooth;
     DeviceState *regs, *mp, *sdma, *pmic, *i2c[ARRAY_SIZE(sync3_i2c)];
-    DeviceState *gpio[ARRAY_SIZE(sync3_gpio)];
+    DeviceState *gpio[ARRAY_SIZE(sync3_gpio)], *cpld, *wlan;
 
     if (!drive) {
         error_report("sync3: pass the eMMC image with "
@@ -339,6 +342,11 @@ static void sync3_init(MachineState *machine)
     pmic = sync3_i2c_slave(i2c[0], TYPE_PALMAS, 0x48);
     omap5_regs_set_pmic(regs, pmic);
 
+    wlan = qdev_new(TYPE_SYNC3_WLAN);
+    qdev_realize_and_unref(wlan, NULL, &error_fatal);
+    qdev_connect_gpio_out_named(wlan, "irq", 0,
+                                qdev_get_gpio_in(gpio[0], SYNC3_WLAN_IRQ));
+
     sdma = sync3_create(TYPE_OMAP5_SDMA, 0x4a056000, qdev_get_gpio_in(mp, 12));
     for (int i = 1; i < 4; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(sdma), i,
@@ -358,9 +366,13 @@ static void sync3_init(MachineState *machine)
             qdev_prop_set_drive_err(card, "drive", s->emmc, &error_fatal);
             qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
                                    &error_fatal);
+        } else if (i == SYNC3_SDIO) {
+            sync3_wlan_attach(wlan, dev);
         }
     }
-    sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
+    cpld = sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
+    qdev_connect_gpio_out_named(cpld, "wlan-power", 0,
+                                qdev_get_gpio_in_named(wlan, "power", 0));
 }
 
 static void sync3_get_u8(Object *obj, Visitor *v, const char *name,

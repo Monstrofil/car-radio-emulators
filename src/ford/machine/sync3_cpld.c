@@ -11,7 +11,8 @@
  *   0x12        bit 0 audio codec out of reset
  *   0x13        bit 0 display power
  *   0x14        bits 0..1 video ADC power and reset
- * The switches are stored and read back; only display power has an effect.
+ * The switches are stored and read back; only display power and the WLAN enable
+ * have an effect.
  * The programming interface of the chip (0x40) is not there, so an update of
  * the CPLD fails with an error.
  *
@@ -31,10 +32,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Sync3CpldState, SYNC3_CPLD)
 #define CPLD_VERSION_MINOR 0x01
 #define CPLD_DISPLAY       0x13
 #define DISPLAY_ON         0x01
+#define CPLD_RADIO         0x11
+#define WLAN_ON            0x04
 
 struct Sync3CpldState {
     I2CSlave parent_obj;
-    qemu_irq display_power;
+    qemu_irq display_power, wlan_power;
     uint16_t version;
     uint8_t regs[256];
     uint8_t pointer;
@@ -65,6 +68,8 @@ static int cpld_send(I2CSlave *i2c, uint8_t data)
     }
     if (s->pointer == CPLD_DISPLAY) {
         qemu_set_irq(s->display_power, data & DISPLAY_ON);
+    } else if (s->pointer == CPLD_RADIO) {
+        qemu_set_irq(s->wlan_power, !!(data & WLAN_ON));
     }
     s->pointer++;
     return 0;
@@ -87,6 +92,7 @@ static void cpld_reset(DeviceState *dev)
     s->pointer = 0;
     s->have_pointer = false;
     qemu_set_irq(s->display_power, 0);
+    qemu_set_irq(s->wlan_power, 0);
 }
 
 static const VMStateDescription cpld_vmstate = {
@@ -106,6 +112,8 @@ static void cpld_realize(DeviceState *dev, Error **errp)
 {
     qdev_init_gpio_out_named(dev, &SYNC3_CPLD(dev)->display_power,
                              "display-power", 1);
+    qdev_init_gpio_out_named(dev, &SYNC3_CPLD(dev)->wlan_power,
+                             "wlan-power", 1);
 }
 
 static const Property cpld_properties[] = {

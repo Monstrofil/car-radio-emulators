@@ -72,6 +72,8 @@ struct Omap5MmchsState {
     uint32_t pos, block_size, blocks_left;  /* of the PIO or slave DMA block */
     bool endless;                           /* no block count (CMD.BCE clear) */
     bool active;
+    const Omap5SdioOps *sdio;               /* instead of a card on the bus */
+    void *sdio_opaque;
 };
 
 #define REG(s, r) ((s)->regs[(r) / 4])
@@ -85,6 +87,45 @@ static void mmchs_update(Omap5MmchsState *s)
     qemu_set_irq(s->irq, (stat & REG(s, R_ISE)) != 0);
     qemu_set_irq(s->dma_rx, dma && rx);
     qemu_set_irq(s->dma_tx, dma && !rx);
+}
+
+/* ---- the card: on the SD bus, or an SDIO device ---- */
+
+static size_t mmchs_card_command(Omap5MmchsState *s, SDRequest *request,
+                                 uint8_t *response)
+{
+    if (s->sdio) {
+        return s->sdio->command(s->sdio_opaque, request->cmd, request->arg,
+                                response);
+    }
+    return sdbus_do_command(&s->sdbus, request, response, 16);
+}
+
+static void mmchs_card_read(Omap5MmchsState *s, uint8_t *buf, size_t len)
+{
+    if (s->sdio) {
+        s->sdio->read(s->sdio_opaque, buf, len);
+    } else {
+        sdbus_read_data(&s->sdbus, buf, len);
+    }
+}
+
+static void mmchs_card_write(Omap5MmchsState *s, const uint8_t *buf, size_t len)
+{
+    if (s->sdio) {
+        s->sdio->write(s->sdio_opaque, buf, len);
+    } else {
+        sdbus_write_data(&s->sdbus, buf, len);
+    }
+}
+
+void omap5_mmchs_set_sdio(DeviceState *mmchs, const Omap5SdioOps *ops,
+                          void *opaque)
+{
+    Omap5MmchsState *s = OMAP5_MMCHS(mmchs);
+
+    s->sdio = ops;
+    s->sdio_opaque = opaque;
 }
 
 /* A status bit is only recorded when its bit in IE is set. */
@@ -102,7 +143,7 @@ static void mmchs_stop(Omap5MmchsState *s)
     SDRequest request = { .cmd = 12 };
     uint8_t response[16];
 
-    if (sdbus_do_command(&s->sdbus, &request, response, sizeof(response)) == 4) {
+    if (mmchs_card_command(s, &request, response) == 4) {
         REG(s, R_RSP76) = ldl_be_p(response);
     }
 }
@@ -125,7 +166,7 @@ static void mmchs_next_block(Omap5MmchsState *s)
     }
     s->pos = 0;
     if (REG(s, R_CMD) & CMD_DDIR) {
-        sdbus_read_data(&s->sdbus, s->buffer, s->block_size);
+        mmchs_card_read(s, s->buffer, s->block_size);
         mmchs_raise(s, STAT_BRR);
     } else {
         mmchs_raise(s, STAT_BWR);
@@ -135,7 +176,7 @@ static void mmchs_next_block(Omap5MmchsState *s)
 static void mmchs_block_done(Omap5MmchsState *s)
 {
     if (!(REG(s, R_CMD) & CMD_DDIR)) {
-        sdbus_write_data(&s->sdbus, s->buffer, s->block_size);
+        mmchs_card_write(s, s->buffer, s->block_size);
     }
     if (!s->endless) {
         s->blocks_left--;
@@ -174,13 +215,13 @@ static void mmchs_adma(Omap5MmchsState *s)
         case 0x20:                                      /* transfer */
             len = MIN(len, left);
             if (read) {
-                sdbus_read_data(&s->sdbus, data, len);
+                mmchs_card_read(s, data, len);
                 dma_memory_write(&address_space_memory, addr, data, len,
                                  MEMTXATTRS_UNSPECIFIED);
             } else {
                 dma_memory_read(&address_space_memory, addr, data, len,
                                 MEMTXATTRS_UNSPECIFIED);
-                sdbus_write_data(&s->sdbus, data, len);
+                mmchs_card_write(s, data, len);
             }
             left -= len;
             break;
@@ -211,9 +252,9 @@ static void mmchs_command(Omap5MmchsState *s, uint32_t cmd)
     if ((cmd & CMD_DP) && CMD_ACEN(cmd) == 2) {         /* automatic CMD23 */
         SDRequest count = { .cmd = 23, .arg = REG(s, R_SDMASA) };
 
-        sdbus_do_command(&s->sdbus, &count, response, sizeof(response));
+        mmchs_card_command(s, &count, response);
     }
-    len = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
+    len = mmchs_card_command(s, &request, response);
     if (CMD_RSP(cmd) == 1 && len == 16) {               /* 136 bits, with CRC */
         for (int i = 0; i < 4; i++) {
             REG(s, R_RSP10 + 4 * i) = ldl_be_p(response + 12 - 4 * i);

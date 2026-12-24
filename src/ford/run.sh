@@ -50,7 +50,7 @@ args=(
     -serial "file:$LOGS/uart1.log"
     -serial "file:$LOGS/console2.log"       # UART2: /dev/console later on
     -serial "file:$LOGS/uart4.log"
-    -serial "file:$LOGS/uart5.log"          # Bluetooth HCI
+    -serial "file:$LOGS/uart5.log"          # not used: Bluetooth is there
     -serial "file:$LOGS/uart6.log"
     -monitor "unix:$LOGS/monitor.sock,server=on,wait=off"
 )

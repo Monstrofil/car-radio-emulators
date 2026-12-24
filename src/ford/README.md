@@ -64,7 +64,8 @@ The eMMC layout and where it comes from is described in `mkemmc.py`.
 | Vehicle microcontroller and its clock | `sync3_vmcu.c` | the services that talk to it |
 | The car: configuration, CAN frames | `sync3_vehicle.c`, `vehicles/` | `VS_DiagService`, `VS_CANShadow`, `HMI_AL` |
 | Radio: audio control module on the CAN bus | `sync3_acm.c` | `docs/acm.md` |
-| Bluetooth chip WL18xx, with a virtual telephone | `sync3_bluetooth.c` | its driver and script files, Bluetooth specification |
+| Radio chip WL18xx, Bluetooth, with a virtual telephone | `sync3_bluetooth.c` | its driver and script files, Bluetooth specification |
+| Radio chip WL18xx, WLAN, with a virtual access point | `sync3_wlan.c` | `devnp-ti18xx_omap5.so`, Linux `wlcore` |
 
 The GPU model takes the place of the microkernel, not of the driver: it runs the
 command queues of Imagination's own driver, reads its control streams and
@@ -79,9 +80,12 @@ file.
 The time comes from the microcontroller, which sends its clock once a second
 (`-rtc` sets it). The HMI shows it as UTC until an offset is set in it.
 
-No radio, no host adapter and no network is behind the Bluetooth chip. The
-telephone can be found and has a name; pairing ends with "did not receive
-response", since it accepts no connection.
+No radio, no host adapter and no network is behind the radio chip. The telephone
+can be found and has a name; pairing ends with "did not receive response", since
+it accepts no connection. The access point "Virtual WLAN" appears in the list of
+networks; joining it does not succeed, since the model answers no
+authentication. The chip's own WLAN firmware is loaded but not executed: the
+model takes its place.
 
 `patches/` holds changes to QEMU itself.
 
@@ -94,6 +98,8 @@ response", since it accepts no connection.
 - Touch controller: how many report IDs each object has. The table is one that
   gives the checksum named in the firmware's configuration files.
 - The microcontroller's vehicle state: ignition on, nothing else.
+- Radio chip: addresses, names and signal strength of the virtual peers, the
+  chip's own addresses, place of the event mailbox, number of transmit blocks.
 
 ## What an update package lacks
 
@@ -105,14 +111,14 @@ A dump of a real unit would be needed for:
 - raw blocks between the MBR and the first partition: region, part numbers,
   software variant;
 - SoC fuses: per-chip voltages (they read 0, the firmware takes its defaults);
-- Bluetooth address, module serial numbers, Apple authentication chip;
+- Bluetooth and WLAN address, module serial numbers, Apple authentication chip;
 - the microcontroller's vehicle configuration and CAN signals: those in
   `vehicles/` are chosen;
 - the ACM: its region, tuning step, de-emphasis and presets.
 
 ## Not emulated yet
 
-WLAN (WL18xx on SDIO), sound (McBSP, amplifier, DSP), climate control and the
+Joining a WLAN, sound (McBSP, amplifier, DSP), climate control and the
 other ECUs, GNSS, USB devices, the video codec processor (IPU). The services for
 these run and report errors. The climate page opens and sends its requests, but
 nobody answers them.
