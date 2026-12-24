@@ -34,6 +34,97 @@ class Interrupts(Test):
         self.assertEqual(m.read(SIR_IRQ), 10)
 
 
+class Timer(Test):
+    def start(self, period=13000, enable=2):
+        m = self.machine()
+        m.write(CLKSEL_PER, 1)                      # 13 MHz
+        m.write(TIMER2 + TIER, enable)
+        m.write(TIMER2 + TLDR, -period)
+        m.write(TIMER2 + TCRR, -period)
+        m.write(TIMER2 + TCLR, 3)
+        return m
+
+    def late(self, m):
+        """Acknowledges until the overflow bit stays clear"""
+        for n in range(1000):
+            if not m.read(TIMER2 + TISR) & 2:
+                return n
+            m.write(TIMER2 + TISR, 2)
+
+    def test_never_below_reload_value(self):
+        """The counter goes from its highest value to that of TLDR, also when the host is late with the overflow"""
+        # CM_CLKSEL_PER = 1, TLDR = TCRR = -13000 (1 ms), TCLR = 3; r4 counts how many of 400000 reads of TCRR give
+        # less than -13000; [RAM + 4] = r4, [RAM] = 0x600d
+        m = self.machine(code=[
+            0xE59F104C, 0xE3A00001, 0xE5810000, 0xE59F1044, 0xE59F2044, 0xE581202C, 0xE5812028, 0xE3A00003, 0xE5810024,
+            0xE59F3034, 0xE3A04000, 0xE5910028, 0xE1500002, 0x32844001, 0xE2533001, 0x1AFFFFFA, 0xE3A05102, 0xE5854004,
+            0xE59F0014, 0xE5850000, 0xEAFFFFFE, 0x48005040, 0x49032000, 0xFFFFCD38, 0x00061A80, 0x0000600D])
+        for _ in range(600):
+            time.sleep(.2)
+            done, wrong = (int(x, 16) for x in re.findall(r"0x(\w{8})", m.hmp("xp /2wx 0x80000000")))
+            if done == 0x600D:
+                break
+        self.assertEqual((done, wrong), (0x600D, 0))
+
+    def test_writes_do_not_cost_time(self):
+        """TCLR and TMAR writes leave the counter alone, also the part of a tick that has passed"""
+        m = self.machine()
+        m.write(TIMER2 + TCLR, 1)                   # 32768 Hz: 30.5 us
+        for i in range(500):
+            m.step(20 * US)
+            m.write(TIMER2 + (TMAR if i & 1 else TCLR), 1)
+        self.assertAlmostEqual(m.read(TIMER2 + TCRR), 32768 * 500 * 20 // 1000000, delta=1)
+
+    def test_late_overflows(self):
+        """Overflows that the guest had no time for are delivered one after the other ..."""
+        m = self.start()
+        m.step(3500 * US)
+        self.assertEqual(self.late(m), 3)
+        m.step(200 * MS)
+        self.assertLessEqual(self.late(m), 51)      # ... but not a long stall of the host
+
+    def test_late_overflows_dropped(self):
+        """... and only while the guest still waits for them"""
+        for how, writes in {"disabled": [(TIER, 0)], "stopped": [(TCLR, 2)], "loaded": [(TCRR, -13000)],
+                            "triggered": [(TTGR, 0)]}.items():
+            m = self.start()
+            m.step(3500 * US)
+            for register, value in writes:
+                m.write(TIMER2 + register, value)
+            self.assertEqual(self.late(m), 1, how)
+        m = self.start(enable=0)
+        m.step(3500 * US)
+        self.assertEqual(self.late(m), 1, "never enabled")
+
+    def test_modes(self):
+        """What the timer did right before: one shot, prescaler, match, phase after an overflow"""
+        m = self.start()
+        m.step(1250 * US)
+        self.assertEqual(m.read(TIMER2 + TCRR), (1 << 32) - 13000 + 13 * 250)
+        m.write(TIMER2 + TCLR, 0)
+        m.step(5 * MS)
+        self.assertEqual(m.read(TIMER2 + TCRR), (1 << 32) - 13000 + 13 * 250)
+        m.write(TIMER2 + TISR, 7)
+        m.write(TIMER2 + TIER, 7)
+        m.write(TIMER2 + TMAR, -1300)
+        m.write(TIMER2 + TCRR, -13000)
+        m.write(TIMER2 + TCLR, 0x41 | 0x20)         # one shot, compare, divide by 2
+        m.step(1700 * US)
+        self.assertEqual(m.read(TIMER2 + TISR), 0)
+        m.step(200 * US)
+        self.assertEqual(m.read(TIMER2 + TISR), 1)
+        m.step(200 * US)
+        self.assertEqual((m.read(TIMER2 + TISR), m.read(TIMER2 + TCRR), m.read(TIMER2 + TCLR)), (3, 0, 0x60))
+        m.write(TIMER2 + TISR, 3)
+        m.write(TIMER2 + TLDR, -13000)
+        m.write(TIMER2 + TCRR, -13000)
+        m.write(TIMER2 + TCLR, 0x43)
+        for _ in range(5):                          # a match in every period
+            m.step(1 * MS)
+            self.assertEqual(m.read(TIMER2 + TISR), 3)
+            m.write(TIMER2 + TISR, 3)
+
+
 class SlowReader(Test):
     """A program that connects to a socket and does not read must not stop the machine"""
     def connected(self, *args):

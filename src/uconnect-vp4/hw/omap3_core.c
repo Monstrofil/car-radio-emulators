@@ -298,94 +298,133 @@ struct Omap3Timer {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
     qemu_irq irq;
-    QEMUTimer *ovf, *match;
+    QEMUTimer *event;           /* the next overflow or match */
     DeviceState *prcm;
     uint32_t index;
     uint32_t cfg, isr, ier, wer, tclr, tldr, tmar, tsicr, tpir, tnir, towr;
-    uint32_t base;              /* counter value at base_ns */
-    int64_t base_ns;
+    uint32_t base;              /* counter value at base_tick */
+    uint64_t base_tick, from;   /* from: the first tick that isr does not cover yet */
     uint32_t rate;
+    uint32_t owed;              /* overflows not yet delivered */
 };
+
+#define TIMER_MAX_OWED 50       /* a longer stall of the host: the guest stood still too, do not replay it */
 
 static void timer_irq(Omap3Timer *s)
 {
     qemu_set_irq(s->irq, !!(s->isr & s->ier));
 }
 
-static uint32_t timer_count(Omap3Timer *s, int64_t now)
+/* Edges of the timer's clock so far. The counter follows them, so no register access costs it a part of one. */
+static uint64_t timer_ticks(const Omap3Timer *s)
 {
-    if (!(s->tclr & 1)) {
-        return s->base;
+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->rate, NANOSECONDS_PER_SECOND);
+}
+
+static uint64_t timer_ovf_tick(const Omap3Timer *s)
+{
+    return s->base_tick + (0x100000000ull - s->base);
+}
+
+/* When the comparison succeeds next, UINT64_MAX for never */
+static uint64_t timer_match_tick(const Omap3Timer *s)
+{
+    uint64_t at = s->base_tick + s->tmar - s->base;
+
+    if (!(s->tclr & 0x40)) {
+        return UINT64_MAX;
     }
-    return s->base + muldiv64(now - s->base_ns, s->rate, NANOSECONDS_PER_SECOND);
+    if (s->tmar >= s->base && at >= s->from) {
+        return at;
+    }
+    /* not in this period, but in the next one, if that comes and reaches the value */
+    return (s->tclr & 2) && s->tmar >= s->tldr ? timer_ovf_tick(s) + s->tmar - s->tldr : UINT64_MAX;
 }
 
 static void timer_arm(Omap3Timer *s)
 {
-    uint64_t ticks;
-
-    timer_del(s->ovf);
-    timer_del(s->match);
-    if (!(s->tclr & 1)) {
-        return;
-    }
-    ticks = 0x100000000ull - s->base;
-    timer_mod(s->ovf, s->base_ns +
-              muldiv64_round_up(ticks, NANOSECONDS_PER_SECOND, s->rate));
-    if ((s->tclr & 0x40) && s->tmar >= s->base) {
-        ticks = (uint64_t)s->tmar - s->base;
-        timer_mod(s->match, s->base_ns +
-                  muldiv64_round_up(ticks, NANOSECONDS_PER_SECOND, s->rate));
-    }
-}
-
-static void timer_restart(Omap3Timer *s, uint32_t value)
-{
-    s->rate = omap3_prcm_timer_clk(s->prcm, s->index);
-    if (s->tclr & 0x20) {
-        s->rate >>= ((s->tclr >> 2) & 7) + 1;
-    }
-    s->rate = MAX(s->rate, 1);
-    s->base = value;
-    s->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    timer_arm(s);
-}
-
-static void timer_ovf(void *opaque)
-{
-    Omap3Timer *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-    s->isr |= 2;
-    if (s->tclr & 2) {
-        /* Keep phase: the period starts at the overflow, not at this call. */
-        int64_t at = s->base_ns + muldiv64_round_up(0x100000000ull - s->base,
-                                       NANOSECONDS_PER_SECOND, s->rate);
-        int64_t period = muldiv64_round_up(0x100000000ull - s->tldr,
-                                       NANOSECONDS_PER_SECOND, s->rate);
-        if (now - at > 50 * period) {
-            at = now;           /* host stalled: do not replay */
-        }
-        s->base = s->tldr;
-        s->base_ns = at;
+    if (s->tclr & 1) {
+        uint64_t next = MIN(timer_ovf_tick(s), timer_match_tick(s));
+        timer_mod(s->event, muldiv64_round_up(next, NANOSECONDS_PER_SECOND, s->rate));
     } else {
-        s->tclr &= ~1;
-        s->base = 0;
+        timer_del(s->event);
     }
-    timer_arm(s);
-    timer_irq(s);
 }
 
-static void timer_match(void *opaque)
+/*
+ * Bring the counter and the status up to date. Every register access does this: the callback below may be late,
+ * and the guest must not see a counter behind its overflow. Returns the present value of the counter.
+ */
+static uint32_t timer_sync(Omap3Timer *s)
 {
-    Omap3Timer *s = opaque;
-    s->isr |= 1;
-    timer_irq(s);
+    uint64_t now, ovf;
+    bool match;
+
+    if (!(s->tclr & 1)) {
+        return s->base;
+    }
+    now = timer_ticks(s);
+    match = timer_match_tick(s) <= now;
+    if (match) {
+        s->isr |= 1;
+    }
+    ovf = timer_ovf_tick(s);
+    s->from = now + 1;
+    if (now >= ovf) {
+        if (s->tclr & 2) {
+            uint64_t period = 0x100000000ull - s->tldr, more = (now - ovf) / period;
+
+            /*
+             * The hardware would have interrupted the guest for each of them. It gets the late ones as soon as it
+             * acknowledges the one before, or its clock, which counts them, would lose time whenever the host does.
+             */
+            if (s->ier & 2) {
+                s->owed = MIN(s->owed + more + !!(s->isr & 2), TIMER_MAX_OWED);
+            }
+            s->base = s->tldr;
+            s->base_tick = ovf + more * period;
+        } else {
+            s->tclr &= ~1;
+            s->base = 0;
+        }
+        s->isr |= 2;
+    }
+    if (match || now >= ovf) {
+        timer_arm(s);
+        timer_irq(s);
+    }
+    return s->tclr & 1 ? s->base + (now - s->base_tick) : s->base;
+}
+
+static void timer_event(void *opaque)
+{
+    timer_sync(opaque);
+    timer_arm(opaque);
+}
+
+static uint32_t timer_rate(const Omap3Timer *s)
+{
+    uint32_t rate = omap3_prcm_timer_clk(s->prcm, s->index);
+
+    if (s->tclr & 0x20) {
+        rate >>= ((s->tclr >> 2) & 7) + 1;
+    }
+    return MAX(rate, 1);
+}
+
+static void timer_load(Omap3Timer *s, uint32_t value)
+{
+    s->rate = timer_rate(s);
+    s->base = value;
+    s->base_tick = s->from = timer_ticks(s);
+    timer_arm(s);
 }
 
 static uint64_t timer_read(void *opaque, hwaddr a, unsigned size)
 {
     Omap3Timer *s = opaque;
+    uint32_t now = timer_sync(s);
+
     switch (a) {
     case 0x00: return 0x13;
     case 0x10: return s->cfg;
@@ -394,7 +433,7 @@ static uint64_t timer_read(void *opaque, hwaddr a, unsigned size)
     case 0x1c: return s->ier;
     case 0x20: return s->wer;
     case 0x24: return s->tclr;
-    case 0x28: return timer_count(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    case 0x28: return now;
     case 0x2c: return s->tldr;
     case 0x30: return 0xffffffff;
     case 0x34: return 0;        /* no posted write pending */
@@ -410,7 +449,7 @@ static uint64_t timer_read(void *opaque, hwaddr a, unsigned size)
 static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
     Omap3Timer *s = opaque;
-    uint32_t now = timer_count(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    uint32_t now = timer_sync(s);
 
     switch (a) {
     case 0x10:
@@ -419,19 +458,55 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
             device_cold_reset(DEVICE(s));
         }
         break;
-    case 0x18: s->isr &= ~v; timer_irq(s); break;
-    case 0x1c: s->ier = v & 7; timer_irq(s); break;
+    case 0x18:
+        s->isr &= ~v;
+        if ((v & 2) && s->owed) {
+            s->owed--;
+            s->isr |= 2;
+        }
+        break;
+    case 0x1c:
+        s->ier = v & 7;
+        if (!(v & 2)) {
+            s->owed = 0;
+        }
+        break;
     case 0x20: s->wer = v; break;
-    case 0x24: s->tclr = v; timer_restart(s, now); break;
-    case 0x28: timer_restart(s, v); break;
-    case 0x2c: s->tldr = v; break;
-    case 0x30: timer_restart(s, s->tldr); break;
-    case 0x38: s->tmar = v; timer_restart(s, now); break;
+    case 0x24: {
+        bool ran = s->tclr & 1;
+        s->tclr = v;
+        if (!(v & 1)) {
+            s->owed = 0;
+            s->base = now;
+        } else if (!ran || timer_rate(s) != s->rate) {
+            timer_load(s, now);
+        }
+        timer_arm(s);
+        break;
+    }
+    case 0x28:
+        s->owed = 0;
+        timer_load(s, v);
+        break;
+    case 0x2c:
+        s->tldr = v;
+        timer_arm(s);
+        break;
+    case 0x30:
+        s->owed = 0;
+        timer_load(s, s->tldr);
+        break;
+    case 0x38:
+        s->tmar = v;
+        s->from = timer_ticks(s);       /* the present value may be the new one */
+        timer_arm(s);
+        break;
     case 0x40: s->tsicr = v & 4; break;
     case 0x48: s->tpir = v; break;
     case 0x4c: s->tnir = v; break;
     case 0x58: s->towr = v; break;
     }
+    timer_irq(s);
 }
 
 static const MemoryRegionOps timer_ops = {
@@ -443,10 +518,9 @@ static void timer_reset(DeviceState *dev)
 {
     Omap3Timer *s = OMAP3_TIMER(dev);
     s->cfg = s->isr = s->ier = s->wer = s->tclr = s->tldr = s->tmar = 0;
-    s->tsicr = s->tpir = s->tnir = s->towr = s->base = 0;
+    s->tsicr = s->tpir = s->tnir = s->towr = s->base = s->owed = s->base_tick = s->from = 0;
     s->rate = OMAP3_32K_CLK;
-    timer_del(s->ovf);
-    timer_del(s->match);
+    timer_del(s->event);
     timer_irq(s);
 }
 
@@ -456,8 +530,7 @@ static void timer_init_obj(Object *obj)
     memory_region_init_io(&s->mmio, obj, &timer_ops, s, TYPE_OMAP3_TIMER, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
-    s->ovf = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_ovf, s);
-    s->match = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_match, s);
+    s->event = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_event, s);
 }
 
 static const Property timer_props[] = {
@@ -519,6 +592,51 @@ static int uart_iir(Omap3Uart *s)
 static void uart_update(Omap3Uart *s)
 {
     qemu_set_irq(s->irq, uart_iir(s) != 1);
+}
+
+static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque);
+
+/*
+ * There is no bit rate: a byte leaves as soon as the program at the other end takes it. If that does
+ * not read, the FIFO stays full, as with a peer that holds CTS back. Never waits: this runs under the
+ * main lock, which the reader may need.
+ */
+static void uart_transmit(Omap3Uart *s)
+{
+    while (!fifo8_is_empty(&s->tx)) {
+        uint32_t length;
+        const uint8_t *data = fifo8_peek_bufptr(&s->tx, fifo8_num_used(&s->tx), &length);
+        int written = qemu_chr_fe_write(&s->chr, data, length);
+
+        if (written > 0) {
+            fifo8_drop(&s->tx, written);
+            continue;
+        }
+        if (!s->watch) {
+            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, uart_room, s);
+        }
+        if (s->watch) {
+            return;
+        }
+        fifo8_reset(&s->tx);                    /* nothing is connected */
+    }
+    s->thr_irq = true;
+}
+
+static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque)
+{
+    Omap3Uart *s = opaque;
+
+    s->watch = 0;
+    uart_transmit(s);
+    uart_update(s);
+    return G_SOURCE_REMOVE;
+}
+
+static void uart_clear_tx(Omap3Uart *s)
+{
+    fifo8_reset(&s->tx);
+    g_clear_handle_id(&s->watch, g_source_remove);
 }
 
 static void uart_rx_timeout(void *opaque)
@@ -594,51 +712,6 @@ static uint64_t uart_read(void *opaque, hwaddr a, unsigned size)
     case 0x64: return fifo8_num_used(&s->rx);   /* RXFIFO_LVL */
     case 0x68: return fifo8_num_used(&s->tx);   /* TXFIFO_LVL */
     }
-static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque);
-
-/*
- * There is no bit rate: a byte leaves as soon as the program at the other end takes it. If that does
- * not read, the FIFO stays full, as with a peer that holds CTS back. Never waits: this runs under the
- * main lock, which the reader may need.
- */
-static void uart_transmit(Omap3Uart *s)
-{
-    while (!fifo8_is_empty(&s->tx)) {
-        uint32_t length;
-        const uint8_t *data = fifo8_peek_bufptr(&s->tx, fifo8_num_used(&s->tx), &length);
-        int written = qemu_chr_fe_write(&s->chr, data, length);
-
-        if (written > 0) {
-            fifo8_drop(&s->tx, written);
-            continue;
-        }
-        if (!s->watch) {
-            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, uart_room, s);
-        }
-        if (s->watch) {
-            return;
-        }
-        fifo8_reset(&s->tx);                    /* nothing is connected */
-    }
-    s->thr_irq = true;
-}
-
-static gboolean uart_room(void *do_not_use, GIOCondition condition, void *opaque)
-{
-    Omap3Uart *s = opaque;
-
-    s->watch = 0;
-    uart_transmit(s);
-    uart_update(s);
-    return G_SOURCE_REMOVE;
-}
-
-static void uart_clear_tx(Omap3Uart *s)
-{
-    fifo8_reset(&s->tx);
-    g_clear_handle_id(&s->watch, g_source_remove);
-}
-
     return 0;
 }
 
@@ -651,6 +724,7 @@ static void uart_reset(DeviceState *dev)
     s->wer = 0xff;
     s->thr_irq = s->timed_out = false;
     fifo8_reset(&s->rx);
+    uart_clear_tx(s);
     uart_update(s);
 }
 
@@ -695,6 +769,10 @@ static void uart_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         if (c & 2) {
             fifo8_reset(&s->rx);
         }
+        if ((c & 4) && !fifo8_is_empty(&s->tx)) {
+            uart_clear_tx(s);
+            s->thr_irq = true;
+        }
         break;
     case 0x0c: s->lcr = c; break;
     case 0x10: *(cfg_b ? &s->xon[0] : &s->mcr) = c; break;
@@ -731,7 +809,6 @@ static void uart_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
     uart_update(s);
 }
 
-    uart_clear_tx(s);
 static const MemoryRegionOps uart_ops = {
     .read = uart_read, .write = uart_write, .endianness = DEVICE_LITTLE_ENDIAN,
 };
@@ -740,6 +817,7 @@ static void uart_realize(DeviceState *dev, Error **errp)
 {
     Omap3Uart *s = OMAP3_UART(dev);
     fifo8_create(&s->rx, 64);
+    fifo8_create(&s->tx, 64);
     s->rx_tmo = timer_new_ns(QEMU_CLOCK_VIRTUAL, uart_rx_timeout, s);
     qemu_chr_fe_set_handlers(&s->chr, uart_can_rx, uart_rx, NULL, NULL, s, NULL, true);
 }
@@ -769,10 +847,6 @@ static void uart_class_init(ObjectClass *oc, void *data)
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Gpio, OMAP3_GPIO)
 struct Omap3Gpio {
     SysBusDevice parent_obj;
-        if ((c & 4) && !fifo8_is_empty(&s->tx)) {
-            uart_clear_tx(s);
-            s->thr_irq = true;
-        }
     MemoryRegion mmio;
     qemu_irq irq[2], out[32];
     uint32_t in, oe, dataout, isr[2], ier[2], lvl0, lvl1, rise, fall;
@@ -817,7 +891,6 @@ static void gpio_in(void *opaque, int n, int level)
 
 static uint64_t gpio_read(void *opaque, hwaddr a, unsigned size)
 {
-    fifo8_create(&s->tx, 64);
     Omap3Gpio *s = opaque;
     switch (a) {
     case 0x00: return 0x25;
