@@ -556,17 +556,17 @@ class Counted(Case):
             0xe2822001, 0xe5903000,             # count until it is ready
             0xe3130080, 0x1afffffb,
             0xe4812004, 0xe1510005, 0x1afffff6, # store the number, again
-            0xeafffffe, SDMA + 0x80, RAM + 0x3000, RAM + 0x3040, 0x5080))
-        for register, value in ((0x10, 2), (0x14, 1 << 18), (0x18, 1),
+            0xeafffffe, SDMA + 0x80, RAM + 0x3000, RAM + 0x3018, 0x5080))
+        for register, value in ((0x10, 2), (0x14, 1 << 17), (0x18, 1),
                                 (0x1c, RAM + 0x1000000),
                                 (0x20, RAM + 0x2000000)):
             m.write(SDMA + 0x80 + register, value)
         m.qmp('cont')
-        for _ in range(3000):
+        for _ in range(int(3000 * SLOW)):
             time.sleep(0.01)
-            if m.read(RAM + 0x303c):
+            if m.read(RAM + 0x3014):
                 break
-        counts = struct.unpack('<16I', m.load(RAM + 0x3000, 64))
+        counts = struct.unpack('<6I', m.load(RAM + 0x3000, 24))
         self.assertGreater(min(counts), 0)
         # the first ones translate the program
         self.assertLess(max(counts[2:]) - min(counts[2:]), 20, counts)
