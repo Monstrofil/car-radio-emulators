@@ -854,7 +854,7 @@ struct Omap5TimerState {
     uint32_t freq;
     uint32_t tclr, tldr, count, status, enable;
     int64_t epoch;                              /* when "count" was valid */
-    uint32_t owed;                              /* overflows not yet delivered */
+    uint32_t owed;          /* interrupts that the guest is still to get */
     uint32_t regs[0x100 / 4];
 };
 
@@ -863,13 +863,20 @@ static uint32_t timer_rate(Omap5TimerState *s)
     return s->tclr & 0x20 ? s->freq >> (((s->tclr >> 2) & 7) + 1) : s->freq;
 }
 
-static uint32_t timer_count(Omap5TimerState *s)
+/* Since "count" was valid, without a look at an overflow */
+static uint64_t timer_ticks(Omap5TimerState *s)
 {
     if (!(s->tclr & 1)) {
-        return s->count;
+        return 0;
     }
-    return s->count + muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
-                               timer_rate(s), NANOSECONDS_PER_SECOND);
+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
+                    timer_rate(s), NANOSECONDS_PER_SECOND);
+}
+
+/* Only after timer_catch_up() */
+static uint32_t timer_count(Omap5TimerState *s)
+{
+    return s->count + timer_ticks(s);
 }
 
 /* A period that is too short for the emulator: the overflows are counted. */
@@ -907,7 +914,9 @@ static void timer_overflow(void *opaque)
     if (s->tclr & 2) {
         /*
          * Keep the period exact when this callback runs late, and queue the
-         * overflows the guest has not acknowledged, so its clock stays right.
+         * interrupts the guest has not acknowledged, so its clock stays right.
+         * The chip has one bit for them; that is all there is, too, if the
+         * guest does not want the interrupt.
          */
         int64_t period = muldiv64(0x100000000ull - s->tldr,
                                   NANOSECONDS_PER_SECOND, timer_rate(s));
@@ -916,17 +925,20 @@ static void timer_overflow(void *opaque)
                                             timer_rate(s));
         int64_t missed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - start) /
                          period;
+        int64_t wanted = s->owed + missed +
+                                !!(s->status & TIMER_ST_OVF);
 
         if (period < OMAP5_TIMER_MIN_NS) {
             OMAP5_LIMIT("a timer with a period of %" PRId64 " ns interrupts "
                         "every %d ns", period, OMAP5_TIMER_MIN_NS);
         }
-        if (s->owed + missed >= TIMER_MAX_OWED) {
+        if (!(s->enable & TIMER_ST_OVF)) {
+            wanted = 0;
+        } else if (wanted >= TIMER_MAX_OWED) {
             OMAP5_LIMIT("more than %d interrupts of a timer wait for the "
                         "guest, others are lost", TIMER_MAX_OWED);
         }
-        s->owed = MIN(s->owed + missed + !!(s->status & TIMER_ST_OVF),
-                      TIMER_MAX_OWED);
+        s->owed = MIN(wanted, TIMER_MAX_OWED);
         s->status |= TIMER_ST_OVF;
         s->count = s->tldr;
         s->epoch = start + missed * period;
@@ -937,6 +949,14 @@ static void timer_overflow(void *opaque)
         s->tclr &= ~1;
     }
     timer_update(s);
+}
+
+/* The guest looks: an overflow whose callback is still to come has happened. */
+static void timer_catch_up(Omap5TimerState *s)
+{
+    if (timer_ticks(s) >= 0x100000000ull - s->count) {
+        timer_overflow(s);
+    }
 }
 
 static uint32_t timer_register(Omap5TimerState *s, hwaddr offset)
@@ -965,6 +985,7 @@ static uint32_t timer_register(Omap5TimerState *s, hwaddr offset)
 
 static uint64_t timer_read(void *opaque, hwaddr offset, unsigned size)
 {
+    timer_catch_up(opaque);
     return omap5_part(timer_register(opaque, offset & ~3), offset, size);
 }
 
@@ -984,6 +1005,7 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
     Omap5TimerState *s = opaque;
     uint32_t now, kept;
 
+    timer_catch_up(s);
     /* the registers from 0x24 to 0x30 and 0x44 do something with ones */
     kept = (offset & ~3) >= 0x24 && (offset & ~3) <= 0x30 ? 0
            : timer_register(s, offset & ~3);
@@ -1011,19 +1033,27 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 0x30:
         s->enable &= ~value;
+        if (value & TIMER_ST_OVF) {
+            s->owed = 0;
+        }
         break;
     case 0x38:
         now = timer_count(s);
         s->tclr = value;
+        if ((value & 3) != 3) {                 /* stopped, or a single shot */
+            s->owed = 0;
+        }
         timer_load(s, now);
         break;
     case 0x3c:
+        s->owed = 0;
         timer_load(s, value);
         break;
     case 0x40:
         s->tldr = value;
         break;
     case 0x44:                                  /* TTGR: reload now */
+        s->owed = 0;
         timer_load(s, s->tldr);
         break;
     default:
