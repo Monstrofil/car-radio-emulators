@@ -4,7 +4,7 @@
 # emu/uconnect-vp4/vm/qemu). Repeat it after changing hw/; only the changed files are compiled.
 #
 # Ubuntu packages: build-essential ninja-build pkg-config python3-venv python3-tomli
-#   libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev zlib1g-dev libpng-dev libsdl2-dev
+#   libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev zlib1g-dev libpng-dev libsdl2-dev; bubblewrap to run it
 # The window needs WSLg or a Linux desktop.
 set -e
 for tool in ninja pkg-config curl; do

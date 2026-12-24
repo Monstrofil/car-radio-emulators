@@ -16,19 +16,40 @@
 # CMC_VM       folder of the images     (emu/uconnect-vp4/vm)
 # CMC_QEMU     qemu-system-arm          (what build.sh made, else emu/uconnect-vp4/vm/native/qemu)
 # QNX_SDK, QNX_LIBS   for create: QNX SDK and 32-bit libraries for its mkqnx6fsimg
-# CMC_DISPLAY  QEMU display             (a window; without a desktop vnc=127.0.0.1:5, port 5905)
-# CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else IMAGES/audio.wav, with run -n nothing)
-#              e.g. pa; sdl; wav,path=/tmp/radio.wav
+# CMC_DISPLAY  QEMU display             (a window; without a desktop VNC on a UNIX socket, which run names)
+# CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else none)
+#              e.g. pa; sdl; wav,path=radio.wav, which grows by 11 MB a minute as long as the radio runs
 # CMC_TUNERS   us or eu: tuner chips on the board (us). For a European radio make the FRAM too, see mkfram.py
 # CMC_AIR      file with the stations to receive, or none   (air-us.ini or air-eu.ini, made-up stations)
+#              The sandbox contains its folder, read-only: give it one of its own
 # CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
+# CMC_FILES    more files or folders for the radio to read and write, with : between them, e.g. the image of a USB stick
+# CMC_MEMORY   memory limit             (3G; needs systemd)
+# CMC_SANDBOX  no: run QEMU without bubblewrap. Whatever takes the radio over can then do what you can
+#
+# QEMU runs in a sandbox: no network, no capabilities, and of your files only the images and CMC_FILES. In the folder
+# of the images are qemu.log and ioc.log, the messages of the V850. At 16 MB they start again, with the old one in *.old.
 set -e
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd)
 vm=${CMC_VM:-$root/emu/uconnect-vp4/vm}
 qemu=$root/emu/uconnect-vp4/vm/qemu/build/qemu-system-arm
 [ -x "$qemu" ] || qemu=$root/emu/uconnect-vp4/vm/native/qemu
 qemu=${CMC_QEMU:-$qemu}
-sock=${XDG_RUNTIME_DIR:-/tmp}/cmc-vm        # sockets do not work on a Windows drive
+
+# The sockets of one VM, for its owner only. Whoever reaches the monitor can read and write that person's files.
+# Not in the folder of the images: sockets do not work on a Windows drive.
+if [ -d "$XDG_RUNTIME_DIR" ]; then base=$XDG_RUNTIME_DIR; else base=/tmp/cmc-vm-$(id -u); fi
+run=$base/cmc-$(realpath -m "$vm" | sha256sum | cut -c1-12)
+private() {
+    for d; do
+        mkdir -m 700 "$d" 2>/dev/null || true
+        [ ! -L "$d" ] && [ "$(stat -c %u:%a "$d")" = "$(id -u):700" ] ||
+            { echo "$d must be a folder of yours with mode 700" >&2; exit 1; }
+    done
+}
+[ "$base" = "$XDG_RUNTIME_DIR" ] || private "$base"
+private "$run" "$run/s"
+sock=$run/s/vm          # run/s is all of it that the sandbox contains
 
 talk() {        # talk SOCKET LINE [prompt]
     python3 -I - "$@" <<'P'
@@ -65,14 +86,89 @@ pick_audio() {  # sets audio, empty for no sound
         audio=; return 0
     fi
     if [ "$audio" = auto ]; then
-        if pulse_works; then audio=pa
-        elif [ -z "$snap" ]; then audio=wav,path=$vm/audio.wav
-        else audio=; return 0           # run -n leaves nothing behind
-        fi
+        if pulse_works; then audio=pa; else audio=; return 0; fi
     fi
     case $audio in wav*path=*) ;; wav*) audio=$audio,path=$vm/audio.wav ;; esac
     case $audio in wav*out.frequency*) ;; wav*) audio=$audio,out.frequency=48000 ;; esac
+    case $audio in wav*)
+        wav=${audio#*path=}; wav=${wav%%,*}; full=$(realpath "$wav"); : >"$full"
+        audio=${audio/path=$wav/path=$full}; wav=$full ;;
+    esac
     audio=$audio,id=snd
+}
+
+# log FILE: write standard input to it, but never more than twice 16 MB
+log() {
+    python3 -I -c '
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+name, limit, size, out = sys.argv[1], int(sys.argv[2]), 0, open(sys.argv[1], "wb", 0)
+while data := os.read(0, 65536):
+    if size + len(data) > limit:
+        out.close(); os.replace(name, name + ".old"); out, size = open(name, "wb", 0), 0
+    out.write(data); size += len(data)
+' "$1" "${CMC_LOG_LIMIT:-16000000}"
+}
+
+# cage [BWRAP ARGS] -- COMMAND. If QEMU is taken over by what it runs, it finds no network, no capabilities, nobody
+# else's files, of /etc only what the libraries read and of the environment only what is named here.
+cage() {
+    if [ "$CMC_SANDBOX" = no ]; then
+        while [ "$1" != -- ]; do shift; done
+        shift; TMPDIR=$vm/tmp "$@"; return
+    fi
+    for f in ld.so.cache alternatives fonts localtime drirc glvnd vulkan; do
+        set -- --ro-bind-try "/etc/$f" "/etc/$f" "$@"
+    done
+    for v in DISPLAY WAYLAND_DISPLAY LANG LC_ALL TERM TZ $(compgen -e SDL_); do
+        [ -z "${!v}" ] || set -- --setenv "$v" "${!v}" "$@"
+    done
+    for d in bin sbin lib lib64; do
+        if [ -L /$d ]; then set -- --symlink "$(readlink /$d)" /$d "$@"; else set -- --ro-bind-try /$d /$d "$@"; fi
+    done
+    set -- "$bwrap" --unshare-all --die-with-parent --new-session --cap-drop ALL --uid 1000 --gid 1000 \
+        --hostname radio --clearenv --tmpfs / --ro-bind /usr /usr --proc /proc --dev /dev --tmpfs /tmp \
+        --setenv HOME /tmp --setenv PATH /usr/bin:/bin "$@"
+    if [ -n "$limit" ]; then
+        set -- systemd-run $limit --quiet --scope --collect -p MemoryMax="${CMC_MEMORY:-3G}" -p MemorySwapMax=0 \
+            -p TasksMax=500 -- "$@"
+    fi
+    "$@"
+}
+
+# What QEMU needs of the desktop: the sockets of the X server, of Wayland and of PulseAudio
+desktop() {
+    case $CMC_DISPLAY in sdl*|gtk*)
+        cookie=${XAUTHORITY:-$HOME/.Xauthority}
+        view+=(--ro-bind-try /tmp/.X11-unix /tmp/.X11-unix)
+        [ ! -f "$cookie" ] || view+=(--ro-bind "$cookie" /xauthority --setenv XAUTHORITY /xauthority)
+        case $DISPLAY in
+            :*|"") ;;
+            *)  echo "DISPLAY=$DISPLAY needs the network: the sandbox leaves it open" >&2
+                view+=(--share-net --ro-bind-try /etc/resolv.conf /etc/resolv.conf --ro-bind-try /etc/hosts /etc/hosts) ;;
+        esac
+        if [ -n "$WAYLAND_DISPLAY" ]; then
+            w=$WAYLAND_DISPLAY; [ "${w#/}" != "$w" ] || w=$XDG_RUNTIME_DIR/$w
+            view+=(--ro-bind-try "$w" "$w" --setenv XDG_RUNTIME_DIR "$XDG_RUNTIME_DIR")
+        fi ;;
+    esac
+    case $audio in pa,*)
+        p=${PULSE_SERVER#unix:}; p=${p:-${PULSE_RUNTIME_PATH:-$XDG_RUNTIME_DIR/pulse}/native}
+        [ -S "$p" ] || { echo "PULSE_SERVER=$PULSE_SERVER is no local socket: no sound in the sandbox" >&2; audio=; return 0; }
+        view+=(--ro-bind "$p" "$p" --setenv PULSE_SERVER "unix:$p"
+               --ro-bind-try "${PULSE_COOKIE:-$HOME/.config/pulse/cookie}" /pulse-cookie --setenv PULSE_COOKIE /pulse-cookie) ;;
+    esac
+}
+
+check_sandbox() {       # sets bwrap and limit
+    limit=
+    [ "$CMC_SANDBOX" != no ] || { echo "no sandbox" >&2; return 0; }
+    bwrap=${CMC_BWRAP:-$(command -v bwrap)} || { echo "missing: bwrap (package bubblewrap), see CMC_SANDBOX in $0" >&2; exit 1; }
+    "$bwrap" --unshare-all --ro-bind / / true || { echo "$bwrap does not work here, see CMC_SANDBOX in $0" >&2; exit 1; }
+    for l in "$([ "$(id -u)" = 0 ] || echo --user) --slice-inherit"; do
+        if systemd-run $l --quiet --scope --collect true 2>/dev/null; then limit=$l; fi
+    done
+    [ -n "$limit" ] || echo "no memory limit: systemd-run does not work here" >&2
 }
 
 cmd=${1:-help}; shift || true
@@ -88,30 +184,53 @@ create)
     [ -f "$vm/fram.img" ] || python3 "$here/mkfram.py" "$vm/fram.img"
     ls -la "$vm"/*.img "$vm"/*.qcow2 ;;
 run)
-    snap=; [ "$1" = -n ] && { snap=,snapshot=on; shift; }
+    snap=; bind=--bind; [ "$1" = -n ] && { snap=,snapshot=on; bind=--ro-bind; shift; }
+    exec 9>"$run/lock"
+    flock -n 9 || { echo "the radio in $vm runs already" >&2; exit 1; }
+    rm -f "$sock".*
     if [ -z "$CMC_DISPLAY" ]; then
-        CMC_DISPLAY=vnc=127.0.0.1:5
+        CMC_DISPLAY=vnc=unix:$sock.vnc
         [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && "$qemu" -display help | grep -qx sdl && CMC_DISPLAY=sdl,show-cursor=on
     fi
+    case $CMC_DISPLAY in
+        vnc=unix:*|none|sdl*|gtk*) ;;
+        *) echo "CMC_DISPLAY=$CMC_DISPLAY: use a window, none, or vnc=unix:$sock.vnc" >&2; exit 1 ;;
+    esac
     if ! "$qemu" -M harman-cmc,help | grep -q '^ *tuners='; then
         echo "$qemu is older than hw/ here and may refuse the images: run build.sh, or set CMC_QEMU" >&2
         exit 1
     fi
+    check_sandbox
     tuners=${CMC_TUNERS:-us}
     air=$(realpath "${CMC_AIR:-$here/air-$tuners.ini}")
     [ "$CMC_AIR" != none ] || air=
-    pick_audio
+    wav=; pick_audio
+    mkdir -p "$vm/tmp"          # for the changes that run -n discards
+    program=$(realpath "$qemu"); tree=$(dirname "$program")
+    view=(--ro-bind "$tree" "$tree" --bind "$run/s" "$run/s" --bind "$vm/tmp" /var/tmp --setenv TMPDIR /var/tmp
+          --ro-bind "$vm/ipl.bin" "$vm/ipl.bin" ${wav:+--bind "$wav" "$wav"})
+    # the whole folder: editors replace a file, and the stations can name WAV files beside it
+    [ -z "$air" ] || view+=(--ro-bind "${air%/*}/" "${air%/*}/")
+    [ ! -d "$tree/../pc-bios" ] || view+=(--ro-bind "$tree/../pc-bios" "$tree/../pc-bios")
+    for f in nand.img fram.img emmc.qcow2; do view+=($bind "$vm/$f" "$vm/$f"); done
+    IFS=: read -ra files <<<"$CMC_FILES"
+    for f in "${files[@]}"; do f=$(realpath -e "$f"); view+=(--bind "$f" "$f"); done
+    desktop
     echo "screen: $CMC_DISPLAY   audio: ${audio:-none}   console: this terminal, Ctrl-A X quits" >&2
-    exec "$qemu" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd} ${air:+-global "si476x.air=$air"} -bios "$vm/ipl.bin" \
+    exec 7> >(log "$vm/ioc.log" 9>&-) 8> >(log "$vm/qemu.log" 9>&-)
+    cage "${view[@]}" -- "$program" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd} \
+        ${air:+-global "si476x.air=$air"} -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
         -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
         -name "Uconnect VP4" -display "$CMC_DISPLAY" -serial mon:stdio -parallel none \
         -monitor unix:"$sock.mon",server=on,wait=off \
-        -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile="$vm/ioc.log" \
-        -accel tcg,tb-size=512 -d "${CMC_LOG:-guest_errors}" -D "$vm/qemu.log" \
-        -nic none ${audio:+-audiodev "$audio"} "$@" ;;
-shot) f=$(realpath "$1"); case $f in *.png) monitor "screendump $f -f png" ;; *) monitor "screendump $f" ;; esac ;;
+        -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile=/dev/fd/7 \
+        -accel tcg,tb-size=512 -d "${CMC_LOG:-guest_errors}" -D /dev/fd/8 \
+        -nic none ${audio:+-audiodev "$audio"} "$@" 9>&- ;;
+shot)           # the sandbox has a folder for it. Take a file from there, not a link
+    case $1 in *.png) monitor "screendump $sock.shot -f png" ;; *) monitor "screendump $sock.shot" ;; esac
+    [ -f "$sock.shot" ] && [ ! -L "$sock.shot" ] && cat "$sock.shot" >"$1" ;;
 touch)
     python3 -I - "$sock.ioc" "$1" "$2" "${3:-0.15}" <<'P'
 import socket, struct, sys, time

@@ -11,7 +11,8 @@ cd src/uconnect-vp4
 ```
 
 The radio's screen opens in a window (WSLg or a Linux desktop; it may be resized). The mouse is the finger.
-Closing the window switches the radio off hard. For VNC instead, set `CMC_DISPLAY=vnc=127.0.0.1:5` (port 5905).
+Closing the window switches the radio off hard. Without a desktop the screen is a VNC server on a UNIX socket that
+`run` names, never a network port: `vncviewer SOCKET` there, or `ssh -L 5905:SOCKET host` from elsewhere.
 The splash comes after half a minute, the HMI in about two minutes on a busy PC.
 `./cmc-vm shutdown` switches the radio off as the car does, and only that keeps everything: some services, the
 tuner with its last station for example, save their state only then. `run -n` throws all changes away. From another terminal:
@@ -23,6 +24,14 @@ tuner with its last station for example, save their state only then. `run -n` th
 ./cmc-vm monitor 'drive_add 0 if=none,id=stick,format=raw,file=/path/usb.img'
 ./cmc-vm monitor 'device_add usb-storage,id=u1,drive=stick'      # USB stick: /fs/usb0
 ```
+
+QEMU runs in a sandbox made with bubblewrap (package `bubblewrap`): no network, no capabilities, limited memory, and of
+your files only the images. Name others when you start it: `CMC_FILES=/path/usb.img ./cmc-vm run`. The sockets are in a
+folder of the VM that only you can open, and a VM that already runs does not start again. `qemu.log` and `ioc.log`
+in the folder of the images start again at 16 MB, with the previous part in `*.old`.
+
+Snapshots (`savevm`) and migration are refused: the state of the devices is not described. `run -n` is the way to try
+something and forget it.
 
 The images (`nand.img`, `emmc.qcow2`, `fram.img`), QEMU and everything else made from the firmware are in
 `emu/uconnect-vp4/`, outside git: this repository holds no firmware. You need your own update package,
@@ -58,6 +67,14 @@ An overlay cannot change them: rebuild the IFS and pass it to `mknand.py --ifs`.
 
 A change that works here is not proof that it is safe on the car's radio. Nothing here tests the
 update package signature, the V850 or the real NAND.
+
+## Tests
+
+```
+for t in tests/test_*.py; do python3 $t; done       # CMC_QEMU=... for another QEMU than that of build.sh
+```
+
+They need no firmware: made-up register accesses and a few ARM instructions, through QEMU's qtest protocol.
 
 ## What is emulated
 
