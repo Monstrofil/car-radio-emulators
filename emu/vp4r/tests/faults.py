@@ -621,10 +621,14 @@ def test_mcasp():
         m.write(EDMA + 0x1034, 1 << 27)
         m.write(MCASP3 + 0xa0, 0xc00)
         m.write(MCASP3 + 0x60, 0x0c)
+        completed = 0
         for _ in range(64):
             m.step(1000000)
-        equal("completion interrupt", m.interrupt(EDMA_SPI), 1)
-        equal("both completed", m.read(EDMA + 0x106c), 3 << 26)
+            pending = m.read(EDMA + 0x106c)
+            equal("completion interrupt", m.interrupt(EDMA_SPI), pending != 0)
+            m.write(EDMA + 0x1074, pending)
+            completed |= pending
+        equal("both completed", completed, 3 << 26)
         assert m.load(RAM + 0x20000, 2048) == bytes(2048), "received no silence"
         equal("no underrun", m.read(MCASP3 + 0xc0) & 1, 0)
         m.write(EDMA + 0x102c, 1 << 26)         # stop: let it run dry
@@ -654,6 +658,7 @@ def test_mcasp_real_time():
         m.store(RAM + 0x10000, data)
         ring(m, 58, 133, 1 << 2 | 1 << 20 | 58 << 12, RAM + 0x10000, True)
         set_frame_steps(m, 58, 64, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
         m.write(EDMA + 0x1034, 1 << 26)         # first the event, then the port
         for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
                               (0xb8, 3), (0x1000, 1 << 16 | 32 << 8 | 1),
@@ -665,11 +670,13 @@ def test_mcasp_real_time():
         for _ in range(3):
             for _ in range(300):
                 m.write(MCASP3 + 0xc0, 0x1)
+                m.write(EDMA + 0x1074, 1 << 26)
             m.process.send_signal(signal.SIGSTOP)
             time.sleep(0.3)
             m.process.send_signal(signal.SIGCONT)
         for _ in range(300):
             m.write(MCASP3 + 0xc0, 0x1)
+            m.write(EDMA + 0x1074, 1 << 26)
         m.write(MCASP3 + 0xa0, 0)
         most = (time.monotonic() - start) * 192000 + 2048
         m.qmp("quit")
@@ -681,6 +688,120 @@ def test_mcasp_real_time():
             piece = sent[i:i + 2048]
             assert piece == data[:len(piece)], "differs at %d of %d" % (
                 i, len(sent))
+
+
+def test_mcasp_slow_cpu():
+    """a second block never ends before the CPU has handled the end of the first;
+    without any handling the port goes on after a while"""
+    def sent():
+        return os.path.getsize(path + "/mcasp3-1.wav") - 44
+
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        ring(m, 58, 133, 1 << 2 | 1 << 20 | 58 << 12, RAM + 0x10000, True)
+        set_frame_steps(m, 58, 64, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
+        m.write(EDMA + 0x1034, 1 << 26)
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x1000, 1 << 16 | 32 << 8 | 1),
+                              (0x180, 1), (0xa0, 0x400), (0xa0, 0xc00)):
+            m.write(MCASP3 + offset, value)
+        m.step(6000000)                         # a block takes 5.3 ms
+        equal("first block done", m.read(EDMA + 0x106c), 1 << 26)
+        for mask in (False, True):
+            if mask:                            # pending no more, but masked
+                m.write(EDMA + 0x105c, 1 << 26)
+                m.write(EDMA + 0x1074, 1 << 26)
+            m.step(100000000)
+            equal("arrays left", m.read(EDMA + 0x4000 + 32 * 58 + 28), 1)
+            equal("no underrun", m.read(MCASP3 + 0xc0) & 1, 0)
+        m.write(EDMA + 0x1064, 1 << 26)
+        m.step(1000000)
+        equal("second block done", m.read(EDMA + 0x106c), 1 << 26)
+        for _ in range(500):                    # no more handling
+            m.step(1000000)
+        m.write(MCASP3 + 0xa0, 0)
+        m.qmp("quit")
+        m.process.wait()
+        assert 0.2 * 192000 < sent() < 0.3 * 192000, "%d bytes" % sent()
+
+
+def test_mcasp_restart():
+    """stopped in the middle of a frame: the next start begins with a frame"""
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        data = b"".join(struct.pack("<H", n + 1) for n in range(1024))
+        m.store(RAM + 0x10000, data)
+        for offset, value in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x110),
+                              (0xb8, 3), (0x180, 1)):
+            m.write(MCASP3 + offset, value)
+        for turn in range(6):
+            ring(m, 58, 133, 1 << 2 | 58 << 12, RAM + 0x10000, True)
+            set_frame_steps(m, 58, 64, 0)
+            m.write(MCASP3 + 0x1000, 1 << 16 | 32 << 8 | 1)
+            m.write(EDMA + 0x1034, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0x400)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(1000000 + turn * 10417)      # one slot more each time
+            m.write(EDMA + 0x102c, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0)
+            m.write(MCASP3 + 0x1000, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/mcasp3-1.wav")
+        starts = [i for i in range(0, len(sent), 2) if sent[i:i + 2] == data[:2]]
+        equal("starts", len(starts), 6)
+        assert not any(i % 4 for i in starts), "starts at %r" % starts
+        pieces = [sent[i:j] for i, j in zip(starts, starts[1:] + [None])]
+        odd = 0
+        for piece in pieces:
+            whole = piece.rstrip(b"\0")
+            whole += b"\0" * (len(whole) % 2)
+            equal("sent samples", whole, data[:len(whole)])
+            assert len(piece) - len(whole) in (0, 2), "wrong filling"
+            odd += len(whole) % 4 == 2
+        assert odd, "no stop within a frame: nothing tested"
+
+
+def tuner_write(m, *data):
+    m.write(I2C4 + 0xac, DIRANA3)
+    m.write(I2C4 + 0x98, len(data))
+    m.write(I2C4 + 0xa4, 0x8603)
+    for byte in data:
+        m.write(I2C4 + 0x9c, byte)
+    m.write(I2C4 + 0x28, 0xffff)
+
+
+def test_speakers():
+    """input, volume, balance and fader reach the approximated speakers"""
+    port, port_data = 0x48478000, 0x48450000
+    with tempfile.TemporaryDirectory() as path, \
+         Machine("vp4r", "-machine", "audio=" + path) as m:
+        for address, *cells in ((0xf4406d, 0x400), (0xf44084, 0x7ff, 0x200),
+                                (0xf44065, 0x400, 0x200),
+                                (0xf44067, 0x400, 0x100)):
+            tuner_write(m, *address.to_bytes(3, "big"),
+                        *b"".join(c.to_bytes(2, "big") for c in cells))
+        for offset, value in ((0xa4, 0xffffffff), (0xa8, 0x80f0), (0xac, 0x400),
+                              (0xb8, 0xff), (0x180, 1),
+                              (0x1000, 1 << 16 | 8 << 8 | 1)):
+            m.write(port + offset, value)
+        for source in (0x0d, 0x02):             # what plays, and a station
+            tuner_write(m, 0x20, source)
+            for word in [0x40000000, 0xc0000000] + [0x7fffffff] * 6:
+                m.write(port_data, word)
+            m.write(port + 0xa0, 0xc00)
+            m.step(30000)
+            m.write(port + 0xa0, 0)
+        m.qmp("quit")
+        m.process.wait()
+        sent = samples(path + "/speakers-approximation.wav")
+        frames = list(struct.iter_unpack("<4i", sent))
+        volume = 0x400 / 2048 * 0x7ff / 2048 * 0x200 / 2048 * 0x400 / 2048
+        left, right = 0x40000000 * volume * 0.5, -0x40000000 * volume * 0.125
+        equal("music", frames[0], (int(left), int(right),
+                                   int(left / 2), int(right / 2)))
+        assert len(frames) > 1 and not any(map(any, frames[1:])), "%r" % frames
 
 
 def test_mcasp_odd_settings():

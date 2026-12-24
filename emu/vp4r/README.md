@@ -103,7 +103,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   consecutive `test` boots completed it).
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
-- No Wi-Fi, sound ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter
+- No Wi-Fi, sound of the radio stations ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter
   and what QEMU itself offers; device (gadget) mode is not modelled. The tuner is
   the only device on the I2C buses besides the touch controller; `devices.log`
   names the addresses that nothing answers.
@@ -125,16 +125,16 @@ pictures, nothing else of them.
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
 | Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
-| Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound (see [docs/sound.md](docs/sound.md)), HD Radio, DAB, traffic messages |
+| Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound of the stations, HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
+| Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
 | IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
 | Others | - | Wi-Fi, DSP1, NOR flash, dumps other than these two |
 
 Suggested order:
 
-1. Sound: the SoC's serial audio ports first, see [docs/sound.md](docs/sound.md).
-2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
+1. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
 
 How secure storage works: `docs/secure-storage.md`.
 
@@ -151,16 +151,18 @@ How secure storage works: `docs/secure-storage.md`.
 | `gpu/vk/`, `gpu/usse/` | the GPU's drawing with Vulkan, and the translator for the guest's shaders: `docs/gpu-renderer.md`, `docs/usse.md` |
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
-| `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md` |
+| `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md`; its approximated sound |
+| `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
 | `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
-| `machine/rh850_spi.c` | EDMA3 and McSPI1 as SPI slave, the RH850 is the master |
+| `machine/dra7_edma.c` | the EDMA3 |
+| `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
 | `guest/rh850.py` | the virtual RH850: its two protocols and what it answers |
 | `guest/boot.py` | runs in the sandbox: disks, QEMU command line, smoke test |
 | `machine/vp4r_touch.c` | the touch panel controller, fed by QEMU's pointer |
-| `guest/tap.py` | `vp4r-vm tap` |
+| `guest/tap.py`, `knob.py` | `vp4r-vm tap` and `knob` |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word

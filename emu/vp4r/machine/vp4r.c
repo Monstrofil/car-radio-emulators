@@ -75,6 +75,12 @@ static const uint32_t vp4r_mcasp_rate[DRA7_MCASPS] = {
 };
 
 /*
+ * McASP7 is wired to the Dirana3's input TDM1: the audio service selects that
+ * input when the player starts to send there
+ */
+#define MEDIA_MCASP     6
+
+/*
  * GPIO1_2, GPIO1_3 and GPIO6_8 from the GPIO table of rs_radio, GPIO3_14 from
  * libpasi2cabs
  */
@@ -198,9 +204,12 @@ static void vp4r_init(MachineState *machine)
 
     vp4r_touch_create(I2C_BUS(qdev_get_child_bus(soc->i2c[TOUCH_I2C], "i2c")),
                       qdev_get_gpio_in(soc->gpio[TOUCH_GPIO], TOUCH_PIN));
-    dirana3 = DEVICE(i2c_slave_create_simple(
-        I2C_BUS(qdev_get_child_bus(soc->i2c[DIRANA3_I2C], "i2c")), TYPE_DIRANA3,
-        DIRANA3_ADDRESS));
+    dirana3 = DEVICE(i2c_slave_new(TYPE_DIRANA3, DIRANA3_ADDRESS));
+    if (s->audio) {
+        qdev_prop_set_string(dirana3, "directory", s->audio);
+    }
+    i2c_slave_realize_and_unref(I2C_SLAVE(dirana3),
+        I2C_BUS(qdev_get_child_bus(soc->i2c[DIRANA3_I2C], "i2c")), &error_fatal);
     for (int i = 0; i < DIRANA3_NUM_LINES; i++) {
         qdev_connect_gpio_out_named(dirana3, DIRANA3_LINES, i,
             qdev_get_gpio_in(soc->gpio[vp4r_dirana3_line[i].gpio],
@@ -223,7 +232,12 @@ static void vp4r_init(MachineState *machine)
     vp4r_secure_create(s->secure_key);
     edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_IRQ));
     for (int i = 0; i < DRA7_MCASPS; i++) {
-        dra7_mcasp_create(i, edma, soc->xbar, vp4r_mcasp_rate[i], s->audio);
+        DeviceState *mcasp = dra7_mcasp_create(i, edma, soc->xbar,
+                                               vp4r_mcasp_rate[i], s->audio);
+
+        if (i == MEDIA_MCASP) {
+            dra7_mcasp_listen(mcasp, dirana3_tdm1, dirana3);
+        }
     }
     if (s->rh850_spi) {
         Chardev *master = qemu_chr_find(s->rh850_spi);

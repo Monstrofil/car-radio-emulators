@@ -190,6 +190,23 @@ void dra7_edma_request(DeviceState *dev, unsigned source)
     }
 }
 
+bool dra7_edma_unserved(DeviceState *dev, unsigned source, bool *ends)
+{
+    Dra7EdmaState *s = DRA7_EDMA(dev);
+
+    for (int ch = 0; ch < EDMA_CHANNELS; ch++) {
+        struct PaRam *p = edma_param(s, ch);
+
+        if (s->source[ch] == source && p->opt & EDMA_OPT_TCINTEN &&
+            (s->int_pending | ~s->int_enabled) >> ((p->opt >> 12) & 0x3f) & 1) {
+            *ends = p->ccnt <= 1 &&
+                    (p->opt & EDMA_OPT_SYNCDIM || p->a_b_cnt >> 16 <= 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool dra7_edma_busy(DeviceState *dev)
 {
     return DRA7_EDMA(dev)->running || DRA7_EDMA(dev)->waiting;

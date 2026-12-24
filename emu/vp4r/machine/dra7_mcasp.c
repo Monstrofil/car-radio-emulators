@@ -7,7 +7,9 @@
  * Bit clock and frame sync come from outside: the port runs as soon as software
  * lets it, at the rate that the board gives. If the emulator falls behind, the
  * clock waits for it instead of losing samples, so the files are complete but
- * their length is no measure of time.
+ * their length is no measure of time. It also waits, up to HOLD_NS, for the CPU
+ * to handle the end of a block before the next block ends: a real CPU has many
+ * milliseconds for that, the emulated one can stand still for longer.
  * Not modelled: DIT (S/PDIF) mode, transfers without the FIFO, clock failures,
  * the pins as GPIOs.
  *
@@ -18,12 +20,9 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
-#include "qemu/bswap.h"
-#include "qemu/error-report.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
-#include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -32,6 +31,7 @@
 #include "system/system.h"
 #include "dra7_edma.h"
 #include "dra7_mcasp.h"
+#include "wav_file.h"
 
 #define R_GBLCTL    0x044
 #define R_RGBLCTL   0x060       /* the receiver's part of GBLCTL */
@@ -67,7 +67,7 @@
 /* Shortest time between turns; the FIFO is refilled within one, if need be */
 #define TURN_NS       100000
 
-#define FILE_LIMIT    (1 * GiB)
+#define HOLD_NS       (250 * SCALE_MS)
 
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7McaspState, DRA7_MCASP)
 
@@ -78,6 +78,7 @@ typedef struct Stream {
     uint32_t moved;             /* ... and has moved so many words */
     int64_t since;              /* start of the clock... */
     uint64_t words;             /* ... and the words since then */
+    int64_t held;               /* it waits for the CPU since then, or 0 */
     qemu_irq irq;
 } Stream;
 
@@ -91,10 +92,11 @@ struct Dra7McaspState {
     Stream tx, rx;
     uint32_t regs[REGS_SIZE / 4];
 
-    FILE *file;
-    int files, bits, channels;
-    uint32_t file_size;
-    bool file_full;
+    WavFile file;
+    int files;
+    McaspListener *listener;
+    void *listener_opaque;
+    uint32_t sent;              /* words of this frame */
     Notifier exit;
 };
 
@@ -113,92 +115,33 @@ static const uint32_t mcasp_data[DRA7_MCASPS] = {
 };
 #define MCASP_BASE(number) (0x48460000 + (number) * 0x4000)
 
-/* ------------------------------------------------------------------------
- * The files. A header is right at any time but for the last second.
+static void file_exit(Notifier *notifier, void *data)
+{
+    wav_file_close(&container_of(notifier, Dra7McaspState, exit)->file);
+}
+
+/*
+ * The port starts, always with the first slot of a frame: a new file for each new
+ * format, or else the rest of a frame in which it was stopped is silence. The time
+ * between a stop and a start is not in the file.
  */
-static void wav_header(Dra7McaspState *s)
-{
-    uint8_t h[44] = "RIFF....WAVEfmt ";
-    int frame = s->bits / 8 * s->channels;
-
-    memcpy(h + 36, "data", 4);
-    stl_le_p(h + 4, s->file_size + 36);
-    stl_le_p(h + 16, 16);
-    stw_le_p(h + 20, 1);                        /* PCM */
-    stw_le_p(h + 22, s->channels);
-    stl_le_p(h + 24, s->frame_rate);
-    stl_le_p(h + 28, s->frame_rate * frame);
-    stw_le_p(h + 32, frame);
-    stw_le_p(h + 34, s->bits);
-    stl_le_p(h + 40, s->file_size);
-    rewind(s->file);
-    fwrite(h, sizeof(h), 1, s->file);
-    fseek(s->file, 0, SEEK_END);
-}
-
-static void wav_close(Dra7McaspState *s)
-{
-    if (s->file) {
-        wav_header(s);
-        fclose(s->file);
-        s->file = NULL;
-    }
-}
-
-static void wav_exit(Notifier *notifier, void *data)
-{
-    wav_close(container_of(notifier, Dra7McaspState, exit));
-}
-
-/* A new file for each new format */
-static void wav_open(Dra7McaspState *s, int bits, int channels)
+static void start_file(Dra7McaspState *s, int bits, int channels)
 {
     g_autofree char *name = NULL;
 
-    if (!s->directory || s->file_full ||
-        (s->file && s->bits == bits && s->channels == channels)) {
+    if (!s->directory || s->file.full) {
         return;
     }
-    wav_close(s);
+    if (s->file.f && s->file.bits == bits && s->file.channels == channels) {
+        while (s->file.f && s->file.size % (bits / 8 * channels)) {
+            wav_file_write(&s->file, 0);
+        }
+        return;
+    }
     name = g_strdup_printf("%s/mcasp%d-%d.wav", s->directory, s->number + 1,
                            ++s->files);
-    s->file = fopen(name, "wb");
-    if (!s->file) {
-        warn_report("mcasp: cannot write %s: %s", name, strerror(errno));
-        s->file_full = true;
-        return;
-    }
-    s->bits = bits;
-    s->channels = channels;
-    s->file_size = 0;
-    wav_header(s);
+    wav_file_open(&s->file, name, bits, channels, s->frame_rate);
 }
-
-static void wav_word(Dra7McaspState *s, uint32_t word)
-{
-    uint8_t sample[4];
-
-    if (!s->file) {
-        return;
-    }
-    if (s->bits == 16) {
-        stw_le_p(sample, word >> 16);
-    } else {
-        stl_le_p(sample, word);
-    }
-    fwrite(sample, s->bits / 8, 1, s->file);
-    s->file_size += s->bits / 8;
-    if (s->file_size % (s->frame_rate * s->channels * s->bits / 8) == 0) {
-        wav_header(s);
-        if (s->file_size >= FILE_LIMIT) {
-            warn_report("mcasp%d: the WAV file is full", s->number + 1);
-            wav_close(s);
-            s->file_full = true;
-        }
-    }
-}
-
-/* ------------------------------------------------------------------------ */
 
 static uint32_t *half(Dra7McaspState *s, Stream *t, int offset)
 {
@@ -256,6 +199,24 @@ static uint32_t event_words(Dra7McaspState *s, Stream *t)
     return words <= FIFO_WORDS && (fifo_control(s, t) & FIFO_ENABLE) ? words : 0;
 }
 
+/* The clock has to wait: the CPU is late with the block before */
+static bool held(Dra7McaspState *s, Stream *t)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool ends = false;
+
+    if (!dra7_edma_unserved(s->edma, mcasp_event[s->number][t->sends], &ends)) {
+        t->held = 0;
+    }
+    if (!ends) {
+        return false;
+    }
+    if (!t->held) {
+        t->held = now;
+    }
+    return now - t->held < HOLD_NS;     /* only once if nobody handles them */
+}
+
 /* The transfer is done on return, unless the EDMA is busy or not ready */
 static void request(Dra7McaspState *s, Stream *t)
 {
@@ -263,7 +224,7 @@ static void request(Dra7McaspState *s, Stream *t)
     uint32_t ready = t->sends ? FIFO_WORDS - t->level : t->level;
 
     if (words && ready >= words && !t->requested &&
-        control(s, t, SERIALIZERS_ON)) {
+        control(s, t, SERIALIZERS_ON) && !held(s, t)) {
         t->requested = true;
         t->moved = 0;
         dra7_edma_request(s->edma, mcasp_event[s->number][t->sends]);
@@ -295,10 +256,13 @@ static void push(Stream *t, uint32_t word)
 /* One slot of one serializer. False: the EDMA has to catch up first */
 static bool clock_word(Dra7McaspState *s, Stream *t)
 {
-    uint32_t word = 0;
+    uint32_t word = 0, limit = t->sends ? 0 : FIFO_WORDS;
 
-    if (t->sends ? !t->level : t->level == FIFO_WORDS) {
-        if (dra7_edma_busy(s->edma)) {
+    if (t->level == limit) {
+        request(s, t);
+    }
+    if (t->level == limit) {
+        if (dra7_edma_busy(s->edma) || (!t->requested && held(s, t))) {
             return false;
         }
         *half(s, t, R_STATUS) |= STATUS_ERROR;
@@ -308,8 +272,12 @@ static bool clock_word(Dra7McaspState *s, Stream *t)
         push(t, 0);
     }
     if (t->sends) {
-        wav_word(s, ror32(word & *half(s, t, R_MASK),
-                          (*half(s, t, R_FORMAT) & 7) * 4));
+        word = ror32(word & *half(s, t, R_MASK), (*half(s, t, R_FORMAT) & 7) * 4);
+        wav_file_write(&s->file, word);
+        if (s->listener) {
+            s->listener(s->listener_opaque, s->sent, word);
+        }
+        s->sent = (s->sent + 1) % frame_words(s, t);
     }
     request(s, t);
     return true;
@@ -376,7 +344,8 @@ static void changed(Dra7McaspState *s, bool sent, bool received)
 
         start_clock(&s->tx);
         if (frame_words(s, &s->tx)) {
-            wav_open(s, line & 0xffff ? 32 : 16, frame_words(s, &s->tx));
+            s->sent = 0;
+            start_file(s, line & 0xffff ? 32 : 16, frame_words(s, &s->tx));
         } else {
             qemu_log_mask(LOG_UNIMP, "mcasp%d: sends in a mode without slots\n",
                           s->number + 1);
@@ -392,7 +361,7 @@ static void changed(Dra7McaspState *s, bool sent, bool received)
 
 static void empty_fifo(Stream *t)
 {
-    t->first = t->level = t->moved = 0;
+    t->first = t->level = t->moved = t->held = 0;
     t->requested = false;
 }
 
@@ -531,8 +500,8 @@ static int mcasp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription stream_vmstate = {
     .name = TYPE_DRA7_MCASP "-stream",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(fifo, Stream, FIFO_WORDS),
         VMSTATE_UINT32(first, Stream),
@@ -541,17 +510,19 @@ static const VMStateDescription stream_vmstate = {
         VMSTATE_UINT32(moved, Stream),
         VMSTATE_INT64(since, Stream),
         VMSTATE_UINT64(words, Stream),
+        VMSTATE_INT64(held, Stream),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static const VMStateDescription mcasp_vmstate = {
     .name = TYPE_DRA7_MCASP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = mcasp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Dra7McaspState, REGS_SIZE / 4),
+        VMSTATE_UINT32(sent, Dra7McaspState),
         VMSTATE_STRUCT(tx, Dra7McaspState, 1, stream_vmstate, Stream),
         VMSTATE_STRUCT(rx, Dra7McaspState, 1, stream_vmstate, Stream),
         VMSTATE_TIMER_PTR(timer, Dra7McaspState),
@@ -590,7 +561,7 @@ static void mcasp_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "mcasp: wrong number, frame rate or EDMA");
         return;
     }
-    s->exit.notify = wav_exit;
+    s->exit.notify = file_exit;
     qemu_add_exit_notifier(&s->exit);
 }
 
@@ -629,6 +600,14 @@ DeviceState *dra7_mcasp_create(int number, DeviceState *edma, DeviceState *xbar,
         sysbus_connect_irq(bus, i, qdev_get_gpio_in(xbar, mcasp_irq[number][i]));
     }
     return dev;
+}
+
+void dra7_mcasp_listen(DeviceState *mcasp, McaspListener *listener, void *opaque)
+{
+    Dra7McaspState *s = DRA7_MCASP(mcasp);
+
+    s->listener = listener;
+    s->listener_opaque = opaque;
 }
 
 static const TypeInfo mcasp_types[] = {

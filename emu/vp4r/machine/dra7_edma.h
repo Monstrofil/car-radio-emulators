@@ -23,6 +23,12 @@ DeviceState *dra7_edma_create(qemu_irq irq);
 void dra7_edma_event(DeviceState *edma, unsigned channel);
 /* The same from input @source of the DMA crossbar, to the channels it chooses */
 void dra7_edma_request(DeviceState *edma, unsigned source);
+/*
+ * True while the CPU has not finished with the completion interrupt of this
+ * source's last block: it is pending still, or masked. *ends: the next event
+ * completes another one.
+ */
+bool dra7_edma_unserved(DeviceState *edma, unsigned source, bool *ends);
 bool dra7_edma_busy(DeviceState *edma);
 
 #endif

@@ -20,4 +20,8 @@
 DeviceState *dra7_mcasp_create(int number, DeviceState *edma, DeviceState *xbar,
                                uint32_t frame_rate, const char *directory);
 
+/* What hangs on the port's output; @word counts from the start of the frame */
+typedef void McaspListener(void *opaque, unsigned word, uint32_t sample);
+void dra7_mcasp_listen(DeviceState *mcasp, McaspListener *listener, void *opaque);
+
 #endif
