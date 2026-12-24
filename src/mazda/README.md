@@ -215,8 +215,11 @@ the status of each chunk. The firmware uses chunks of 512 bytes with 16
 correctable bits, over GF(2^13). Its field polynomial and the order of the bits
 are those of Freescale's flashing tool (imx-kobs), and the results are the same
 as those of `lib/bch.c` in Linux. Not confirmed is the polynomial for
-GF(2^14), 0x4443; the firmware does not use that field. No dump of a real chip
-was at hand, so this has been tested with pages of the emulator only.
+GF(2^14), 0x4443; the firmware does not use that field.
+
+No dump of a real chip was at hand. Instead a tenth of all chunks of an
+installed image got 1 to 16 wrong bits each, at random places: the unmodified
+firmware starts from it to the home menu, and no chunk is uncorrectable.
 
 A chunk counts as erased when it has no more zero bits than BCH_MODE allows.
 The firmware leaves that at 0. An erased chunk with a flipped bit is then an
