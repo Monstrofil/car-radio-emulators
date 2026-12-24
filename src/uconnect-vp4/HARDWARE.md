@@ -24,7 +24,7 @@ driver command lines), not from a board inspection.
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
 | GPIO, 6 banks | Used | the V850 lines and the tuner reset are wired; the other resets and LEDs go nowhere |
 | I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
-| SPI, 4 controllers | Tested | only SPI3 (V850) has a device |
+| SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
 | eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. It is QEMU's SD card, not an eMMC model |
 | SD card slot | Written, not tested | `-drive if=sd,index=1` |
@@ -32,8 +32,9 @@ driver command lines), not from a board inspection.
 | Core voltage chip | Used | stores its registers only |
 | LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. No brightness or backlight |
 | SGX530 graphics, 2D | in part | copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
-| Sound output (McBSP2, DMA) | Tested | 48 kHz stereo. Only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
-| AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound does not reach the speakers, see [TUNER.md](TUNER.md) |
+| Sound from the CPU (McBSP2, DMA) | Tested | eight slots at 48 kHz, to the audio DSP |
+| Audio DSP (ADAU1442, 1445 or 1446) | Tested | `hw/adau144x.c`: runs the program that the radio loads into it. Volume, balance, fader, tone, loudness and the choice of the source work and were measured, see [AUDIO.md](AUDIO.md). The instruction set is not public; it was derived. The PC plays the front pair; only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
+| AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
 | Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
 | USB host (EHCI) | Tested | a USB stick, hot plugged. High-speed devices only were tried |
 | V850 controller ("IOC") | in part | see below |
@@ -46,9 +47,9 @@ only for these:
 | Channel | Use | State |
 |---|---|---|
 | 0, 1 | flow control, watchdog | Tested |
-| 2 | ignition, power mode, anti-theft state | Tested (`key-on`, `key-off`) |
+| 2 | ignition, power mode, anti-theft state, shutdown request | Tested (`key-on`, `key-off`, `shutdown`) |
 | 3 | touch | Tested |
-| 4 boot mode and reset, 5 GPS and dead reckoning, 6 CAN, 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+| 4 boot mode and reset, 5 GPS and dead reckoning, 6 CAN (only the volume knob can be sent, `cmc-vm volume`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
@@ -59,7 +60,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 | CAN and vehicle data: speed, temperatures, climate, steering wheel and faceplate buttons, camera trigger | Missing | temperatures `--`, climate off; buttons do nothing |
 | Vehicle configuration in FRAM | in part | `mkfram.py` stores the sockets (USB, SD, AUX) and the default car line; the rest is the firmware's defaults |
 | Microphone, Bluetooth voice (McBSP) | Stub | the ports exist; they record silence |
-| Sigma DSP and amplifier | Missing | on SPI3, chip select 1. Writes are dropped and reads give 0; the real values are unknown. Tone and volume have no effect, and the tuner is silent: its I2S output goes only there |
+| Amplifier, and the DSP's analogue side | Missing | what the DSP sends out is what you hear |
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
 | HD Radio processor (I2C1, 0x17) / second DAB receiver | Missing | `dev-tuner` asks for it now and then; HD stays off |
 | SiriusXM / DAB receiver | Missing | the menus open, no channels |

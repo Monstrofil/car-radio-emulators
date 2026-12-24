@@ -3,7 +3,7 @@
 How firmware 18.45.01 NA drives its AM/FM tuner, and what the same firmware does as a US and as a European unit.
 Seen in the emulator (`hw/si476x.c`, made-up stations), not on a real radio.
 
-- **Measured**: seen on the emulated I2C bus, on the screen, or in the sound that the chip model puts out.
+- **Measured**: seen on the emulated I2C bus, on the screen, or in the sound that comes out of the audio DSP.
 - **Read**: from the decompiled driver or the radio's own scripts and tables.
 - **Assumed**: not known; see also the top of `hw/si476x.c`.
 
@@ -33,9 +33,11 @@ CMC_VM=eu CMC_TUNERS=eu ./cmc-vm run -n           # with the European set of chi
 Which chips are fitted comes from the driver's command line, which the firmware chooses by market. All share one reset line
 (GPIO 91). No interrupt is used: the driver polls.
 
-Sound: the tuner's I2S output goes to the audio DSP (SPI3, chip select 1), which selects the source and does volume and
-tone. In a US unit the main chip's I2S pins are set up as input, for the HD Radio processor's use. The DSP is not
-emulated and its program is not understood, so **the tuner is silent**. No bypass was made.
+Sound: the main tuner's I2S output goes to the audio DSP, which selects the source and does volume and tone
+([AUDIO.md](AUDIO.md)). In a European unit that is a plain I2S output. In a US unit the main chip also has an I2S input for the
+digital sound of the HD Radio processor, and a pin on which that processor chooses between the two (names of the
+pin functions: Linux' `si476x` driver; that the output is on pin ICOP there is inferred, the other pins are taken). The HD processor is not emulated, so
+the switch always stands on analogue FM.
 
 ## How the driver uses the chip
 
@@ -85,14 +87,20 @@ Same firmware; only FRAM and the chips fitted differ.
 Of 96 FM properties of the main tuner 65 differ: besides de-emphasis they are soft mute, stereo blend, treble cut and channel
 filter (the European ones act faster and narrower), HD Radio control, and the tuning error a station may have (0x2000: 100 against 50).
 
-De-emphasis in the chip's I2S output (model of the chip; station with 50 us pre-emphasis):
+De-emphasis, measured at the front left output of the DSP with six equal tones and full volume. Both units play a station with
+50 us pre-emphasis; the difference is the US unit minus the European one:
 
-| Tone | EU unit (50 us) | US unit (75 us) |
-|---|---|---|
-| 1 kHz | 0 dB | -0.5 dB |
-| 5 kHz | 0 dB | -2.8 dB |
-| 10 kHz | 0 dB | -3.35 dB |
-| 15 kHz | 0 dB | -3.5 dB |
+| Tone | EU unit (50 us) | US unit (75 us) | Difference |
+|---|---|---|---|
+| 400 Hz | -25.01 dBFS | -25.09 | -0.08 dB |
+| 1 kHz | -25.01 | -25.47 | -0.46 dB |
+| 3 kHz | -25.01 | -27.04 | -2.03 dB |
+| 5 kHz | -25.01 | -27.81 | -2.81 dB |
+| 10 kHz | -25.01 | -28.36 | -3.35 dB |
+| 15 kHz | -25.01 | -28.48 | -3.48 dB |
+
+The other way round, a European unit with a 75 us station, 15 kHz is 3.48 dB too loud. The filter itself is in the tuner model and
+follows property 0x0302; from there on it is the radio's own signal path.
 
 ## A US unit in Europe
 
@@ -120,7 +128,12 @@ logic, not a fault of the emulation (read, then confirmed by a test): slots that
 tuner script finds one such slot at the start, it shows the whole list with the region's defaults. With all 12 FM and 12 AM slots filled in the
 database, the stored presets came back after a restart.
 
-The station heard last does not come back either: 88.5 was saved, the radio started on 87.7. Not explained.
+**The station heard last** comes back only after a proper shutdown (measured). `dev-tuner` keeps its own table of
+the last frequencies in `/usr/var/tuner/tunerPersistenceData` and writes it when the tuner service gets `stop`. The on/off service sends that
+when the V850 asks for a shutdown (channel 2, byte 5). Without the file `dev-tuner` starts at the lower band
+edge. The tuner script also saves the station, in the key `lastSituation` two seconds after each tune, and reads it back correctly, but it
+passes it to `dev-tuner` only if it is *not* valid; two seconds later it is overwritten with 87.7. So after the power
+is cut, 88.5 is in the database and the radio plays 87.7. After `cmc-vm shutdown` it started on 88.5, and on 94.7 in a second test.
 
 ## Not understood
 

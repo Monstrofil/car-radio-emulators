@@ -12,7 +12,8 @@ middle and **not reviewed**. They were copied while the speed changes were being
 `BRIEF.md` there has the working rules.
 
 ### Sound output: merged (`hw/omap3_mcbsp.c`)
-- All five McBSP ports; McBSP2 drives a QEMU audio backend (`CMC_AUDIO` in `cmc-vm`).
+- All five McBSP ports; McBSP2 feeds the audio DSP, which drives a QEMU audio backend (`CMC_AUDIO` in `cmc-vm`). The tests
+  in this section were made before the DSP was there, straight from McBSP2.
 - Tested by content: a 40 s track on a USB stick, chosen by touch in the stock player, recorded as WAV. At 48 kHz
   each sample is the source's, but for 40 ms of fading in and out by the player. A 44.1 kHz track runs 0.085 % slow,
   because the radio's mixer takes 705 frames, not 705.6, for each 16 ms.
@@ -33,14 +34,15 @@ middle and **not reviewed**. They were copied while the speed changes were being
 - QEMU's buffer for translated code (`tb-size=256`) is about 90 % full at the first play. When it is full QEMU drops all of it.
   Provoked in the middle of a first play (3 boots, `tb-size=232`) this could not be heard, so the size was left.
 - Seen once with the 16 ms version: 26 ms of silence with 1254 `underruns` while a track was repeated. Not explained, not seen again.
-- The Sigma DSP is not emulated (SPI3, chip select 1), so volume, tone and balance do nothing.
 - Left: live playback (PulseAudio, SDL, ALSA) was never heard; Bluetooth McBSP4/5; the microphone records silence.
 - Tools: `drafts/audio/test/an.py` (frequency, level, gaps of a WAV), `drafts/audio/test/tones.c` (tone per voice, in the radio).
 
-### Tuner: works, silent (`hw/si476x.c`, `TUNER.md`)
-- Left: the sound DSP (SPI3, chip select 1), without which the tuner cannot be heard. Known: transfers are a zero byte, a 16-bit
-  address and data; the driver loads a program and switches sources by parameters. What the program does is not understood.
-- Left: why the station heard last is not tuned after a restart; commands 0x1E and 0xF1; markets other than NA and EU were not run.
+### Audio DSP: works (`hw/adau144x.c`, `hw/adau144x_core.h`, `AUDIO.md`)
+- Left: a few instructions of its program without a known effect; chimes and prompts were not heard; outputs 8 and 9 were silent in
+  all tests, their use is unknown; the 44.1 kHz and stall tests of McBSP2 were not repeated behind the DSP.
+
+### Tuner: works (`hw/si476x.c`, `TUNER.md`)
+- Left: the HD Radio processor; commands 0x1E and 0xF1; markets other than NA and EU were not run.
 
 ### 2D graphics modes: mostly done (`sgx2d/`, `hw/omap3_sgx.c`, `hw/omap3_dss.c`)
 - A test program (`test/blt.c`, run in the radio with the stock PVR2D library) compares each mode with its own

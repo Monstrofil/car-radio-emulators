@@ -13,11 +13,13 @@ cd src/uconnect-vp4
 The radio's screen opens in a window (WSLg or a Linux desktop; it may be resized). The mouse is the finger.
 Closing the window switches the radio off hard. For VNC instead, set `CMC_DISPLAY=vnc=127.0.0.1:5` (port 5905).
 The splash comes after half a minute, the HMI in about two minutes on a busy PC.
-Settings are kept if you do `key-off` and wait half a minute before quitting; `run -n` throws all changes away. From another terminal:
+`./cmc-vm shutdown` switches the radio off as the car does, and only that keeps everything: some services, the
+tuner with its last station for example, save their state only then. `run -n` throws all changes away. From another terminal:
 
 ```
 ./cmc-vm shot radio.png       ./cmc-vm touch 230 435
-./cmc-vm key-off              ./cmc-vm key-on
+./cmc-vm key-off              ./cmc-vm key-on              ./cmc-vm shutdown
+./cmc-vm volume 20            # the volume knob; it starts at 0, 38 is full
 ./cmc-vm monitor 'drive_add 0 if=none,id=stick,format=raw,file=/path/usb.img'
 ./cmc-vm monitor 'device_add usb-storage,id=u1,drive=stick'      # USB stick: /fs/usb0
 ```
@@ -73,8 +75,8 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | USB host | works: stick mounted and indexed by the media engine |
 | Serial console | works both ways |
 | CAN / vehicle data | none: temperatures show `--`, climate is off. `mkfram.py --ports` sets the USB, SD and AUX sockets; the rest of the vehicle configuration has the firmware's defaults |
-| Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone, and the sound DSP is not emulated: volume and tone do nothing |
-| Tuner | AM and FM with RDS from made-up stations in a text file (`CMC_AIR`), as a US or a European radio; no sound: [TUNER.md](TUNER.md). To store a preset hold it for 3 s: `cmc-vm touch 320 68 3` |
+| Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone. The audio DSP works too, so **the volume starts at 0**: turn it up with `./cmc-vm volume 20`. Bass, middle and treble need `mkfram.py --cabin`: [AUDIO.md](AUDIO.md) |
+| Tuner | AM and FM with RDS from made-up stations in a text file (`CMC_AIR`), as a US or a European radio, with sound: [TUNER.md](TUNER.md). To store a preset hold it for 3 s: `cmc-vm touch 320 68 3` |
 | SiriusXM, HD Radio | no reception |
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
 
