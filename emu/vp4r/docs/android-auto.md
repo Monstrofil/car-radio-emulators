@@ -9,8 +9,8 @@
 
 Measured with USA QR40.1 (2026-12-24): with the stand-in the stock software goes as
 far as the **check of the telephone's certificate**, and ends there. There was no
-picture of Android Auto so far. With the genuine app, version 15.1, it ends at the same
-place: the certificate in that version is out of date, [see below](#with-the-genuine-app).
+picture of Android Auto so far. The genuine app, version 18.1, passes the check, and the
+session goes on to the app's first setup, [see below](#with-the-genuine-app).
 
 ## First: the country
 
@@ -79,26 +79,25 @@ first word. The server must run before that: the radio comes back only the time 
 next. The app's server handles one session. After it, `vp4r-phone server` again, and for
 a sure start also the radio again.
 
-Measured on 2026-12-24 with USA QR40.1 and Android Auto 15.1.653424, both unmodified, the
+Measured on 2026-12-24 with USA QR40.1 and Android Auto 18.1.664404, both unmodified, the
 radio's clock and the telephone's both right:
 
 | step | |
 |---|---|
 | version | the radio asks for 1.3, the app answers 1.7 and goes on |
-| TLS handshake | completed, TLS 1.2, 1.8 s |
-| the app looks at the radio's certificate | accepted, as far as can be seen: it finishes the handshake and notes the dates of the certificate, 2014-07-04 to 2046-09-22, without a complaint |
-| the radio looks at the app's certificate | **refused, status -3** |
-| service discovery, channels, video | not reached |
+| TLS handshake | completed, TLS 1.2, 1 s |
+| the app looks at the radio's certificate | accepted: it goes on with the session |
+| the radio looks at the app's certificate | accepted, status 0 |
+| service discovery | completed |
+| channels | one opened (6), then the app waits for its owner in its setup on the telephone |
+| video | not reached |
 
-The app then says "Communication error 8 - Your car's software didn't pass Android Auto
-security checks", and in its log `AUTH_FAILED_BY_CAR`.
+The session stays alive while the setup waits.
 
-The app's certificate was valid from 2014-07-04 to **2026-01-07**. So the refusal is most
-likely right: the app is from August 2025 and was out of date by eleven months. The radio
-gives the same -3 for the stand-in's certificate and no reason, so this is a conclusion,
-not something it said. We do not turn the clocks back for it. What it needs is a current
-version of the app, with a current certificate; that was not tried, because the site that
-has it does not give it to a program.
+**The version of the app matters.** With 15.1.653424, from August 2025, the radio refused
+the certificate, status -3, and the app said "Communication error 8 - Your car's software
+didn't pass Android Auto security checks". That certificate was valid until 2026-01-07.
+The one in 18.1 is valid until 2027-02-17, so a newer app will be needed after that.
 
 For a picture another part is missing for certain: the app sends H.264 video, and the
 radio decodes it in the chip's video decoder (IVA-HD), which has no model here. Its

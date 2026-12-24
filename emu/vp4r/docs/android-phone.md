@@ -94,19 +94,22 @@ apps for the apps. Nothing of it may be passed on. No account is needed, and non
    development settings. This stays. `server` then chooses "Start head unit server" in the
    menu and forwards port 5277.
 
-What the app was seen to demand (15.1.653424 for arm64-v8a, 2026-12-24):
+What the app was seen to demand (15.1.653424 and 18.1.664404 for arm64-v8a, 2026-12-24):
 
 | | without it |
 |---|---|
 | Google Play services | not tried without |
 | the Play Store | the app answers the car's version and then nothing: "requires the Google Play Store, but it is missing", "GMS not available!" in its log |
 | the role "automotive projection" | the app crashes when a car connects. Android gives the role only to the app that the system's configuration names. Google's images do that; Redroid does not, and `overlay/` does it here |
-| a current version | the car refuses the certificate in the app, see [android-auto.md](android-auto.md) |
-| Bluetooth, an account, the Google app, Maps | not demanded before the certificates are checked. What comes later is open |
+| a current version | the car refuses the certificate in an old app, see [android-auto.md](android-auto.md) |
+| Google Text-to-speech | the first setup stops at "Download apps from Google Play". Its list had the Google app and Maps as installed, although they were not |
+| Bluetooth, an account | not demanded up to that page. What comes later is open |
 
 - Its ARM code runs, translated by Redroid. A build for x86_64 was not tried.
-- Terms and permissions were not asked for up to that point; the app asks for them when a
-  car has been accepted (our guess).
+- The first setup begins on the telephone when the car has accepted the app: a welcome,
+  what the app wants to do (Bluetooth, contacts, notifications), then the apps it needs.
+- The copy of Google Text-to-speech in Google's emulator image (Android 14) cannot be
+  installed: Play Protect blocks it as built for an older version of Android.
 - `server` ends the app first: after a session that failed, the server still listens, but
   does not answer.
 - 15.1 has a newer signing key of Google. `app` looks for the older one, which must be there

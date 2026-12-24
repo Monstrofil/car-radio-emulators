@@ -88,8 +88,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - the other screens that the firmware can drive, each with the touch driver that goes with
   it: 10 and 12 inch with USB touch; two of them behind a video cable, only in diagnostic
   starts: [docs/displays.md](docs/displays.md);
-- Android Auto by cable up to the check of the telephone's certificate, which only a
-  genuine one passes: [docs/android-auto.md](docs/android-auto.md).
+- Android Auto by cable, with the genuine app up to its first setup on the telephone: [docs/android-auto.md](docs/android-auto.md).
 
 ## Answers that do not come from the hardware
 
@@ -186,7 +185,7 @@ pictures, nothing else of them.
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound of the stations, HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
-| Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | the radio refuses the genuine app 15.1, whose certificate is out of date; a picture also needs the video decoder (IVA-HD) |
+| Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | with the genuine app 18.1 also service discovery; its setup is not finished, and a picture needs the video decoder (IVA-HD) |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
 | IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
