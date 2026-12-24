@@ -148,6 +148,9 @@ def qemu_command(args, disk=STATE, discard=False):
         machine += ",audio=/work/audio"
     command = [
         "qemu-system-arm", "-M", machine, "-display", "none",
+        # else QEMU makes a user network that reaches the outside. Nothing is
+        # connected to it, but only as long as no network card is added
+        "-nic", "none",
         "-blockdev", "driver=qcow2,node-name=cache,file.driver=file,"
                      "file.filename=" + CACHE,
         "-blockdev", "driver=copy-on-read,node-name=dump,file=cache",
@@ -434,6 +437,14 @@ def running(process):
         return "CoreDumping:\t1" not in status.read()
 
 
+def network_closed(net):
+    """No network but the one of --net, and that without a way out."""
+    text = Qmp(INPUT_QMP)("human-monitor-command", **{"command-line": "info network"})
+    networks = [line for line in text.splitlines() if "type=user" in line]
+    return (len(networks) == bool(net) and
+            all("restrict=on" in line for line in networks))
+
+
 def run_test(command, shell, net, rh850_options):
     start = time.monotonic()
     error = scanout_test.run(command)
@@ -444,7 +455,8 @@ def run_test(command, shell, net, rh850_options):
         return 1
     command = command + ["-monitor", "none", "-chardev",
                 "socket,id=con,path=%s,server=on,wait=on,"
-                "logfile=/work/console.log" % CONSOLE, "-serial", "chardev:con"]
+                "logfile=/work/console.log" % CONSOLE, "-serial", "chardev:con",
+                "-qmp", "unix:%s,server=on,wait=off" % INPUT_QMP]
     command += start_companions(rh850_options)
     qemu = subprocess.Popen(command)
     console = connect(CONSOLE)
@@ -458,9 +470,12 @@ def run_test(command, shell, net, rh850_options):
             time.sleep(0.2)
         return True
 
-    failed = False
+    failed = not network_closed(net)
+    print("%s %-26s" % ("FAIL" if failed else "ok  ", "no open network"), flush=True)
     try:
         for name, pattern in MILESTONES:
+            if failed:
+                break
             failed = not wait_for(pattern)
             print("%s %-26s %4.0f s" % ("FAIL" if failed else "ok  ", name,
                                         time.monotonic() - start), flush=True)
