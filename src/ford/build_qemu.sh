@@ -54,13 +54,19 @@ if [ ! -x "$root/usr/bin/bwrap" ]; then
     exit 1
 fi
 
+# Like the cage of run.sh: no network, no capabilities, nothing of the caller's
+# environment, and no way to the host's kernel settings, not even for root.
 sandbox() {
     nice "$root/usr/bin/bwrap" \
-        --unshare-user --unshare-pid --unshare-ipc --unshare-net \
-        --die-with-parent \
-        --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
+        --unshare-all --unshare-user --disable-userns \
+        --die-with-parent --new-session --cap-drop ALL \
+        --uid 1000 --gid 1000 --clearenv \
+        --tmpfs / --ro-bind /usr /usr \
+        --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+        --ro-bind-try /etc/alternatives /etc/alternatives \
         --symlink usr/bin /bin --symlink usr/lib /lib \
-        --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+        --symlink usr/lib64 /lib64 --proc /proc --remount-ro /proc \
+        --dev /dev --tmpfs /tmp \
         --ro-bind "$root" "$root" --bind "$tree" /src \
         --setenv HOME /tmp --setenv LD_LIBRARY_PATH "$libs" \
         --setenv PKG_CONFIG_PATH "$libs/pkgconfig" \

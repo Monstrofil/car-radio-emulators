@@ -32,19 +32,38 @@ and `build_qemu.sh` list their variables at the top; the ones used most:
 | `STATE` | overlay for the guest's writes; empty = throw them away |
 | `DISPLAY_MODE` | `sdl` or `none` |
 | `VEHICLE` | the car, default `vehicles/us.conf` |
-| `AUDIO` | path prefix of WAV files with what the sound links send |
+| `AUDIO` | path prefix of WAV files with what the sound links send, in a directory of their own |
 | `ICOUNT=0` | counted clock: slower than real time, but no gaps in the sound (see below) |
 | `VARIANT` | board variant straps, default 3: MY17, no navigation, 1 GiB, 8 GB eMMC |
 | `TRACE=1` | log unmodelled registers to `logs/registers.log` |
-| `GDB=1` | wait for a debugger on 127.0.0.1 |
+| `GDB=1` | wait for a debugger on the socket `logs/gdb.sock` |
+| `FILES` | files that further arguments for QEMU name, separated by `:` |
+| `CAGE=0` | run QEMU without the cage (see below) |
 | `LOG_MAX` | bytes for each log, default 256 MiB; what comes after is dropped |
 
 The machine cannot be saved: `savevm` is refused, because the WLAN chip and the
 virtual telephones have state that no snapshot would hold. `STATE` keeps what is
 on the eMMC.
 
-Everything that listens does so on 127.0.0.1 or a UNIX socket. The guest has no
-way to the host's network.
+### The cage
+
+The firmware is untrusted code, and an emulator can have faults that let it out.
+So `run.sh` starts QEMU, and with it the process that draws, with bubblewrap in
+namespaces of their own: no network, no capabilities, no other processes, a
+read-only `/proc` (root could write the kernel's settings there otherwise), and
+an environment of the few variables that the script names. Of the host's files it
+sees `/usr`, a few of `/etc` for the libraries, the emulator, the image, the
+vehicle and `FILES`, all read-only, and to write the overlay `STATE`, the
+directory `LOGS` and that of `AUDIO`. Open files of the caller are closed. Root on
+a host with systemd also sets a limit for the memory (`MEMORY`, 6 GiB). A signal to
+`run.sh` goes on to QEMU, which writes what is left to `STATE` before it ends.
+
+What listens is a UNIX socket in `LOGS`; `-vnc` and `-qmp` can use one there, too
+(`-vnc unix:$PWD/logs/vnc.sock`). A window gets the socket of the X display, and
+an X client can watch and control the others on the same display: use
+`DISPLAY_MODE=none` or a display of its own if that matters. `build_qemu.sh` builds
+in a similar cage; `tests/test_machine.py` runs QEMU without one, with programs of
+its own and no firmware.
 
 USB devices are given to `run.sh` as QEMU arguments. The firmware expects them
 behind a hub at the root port, as the car's media hub is; ports 2 and 3 of the
@@ -52,6 +71,7 @@ hub are those where a telephone may start a projection:
 
 ```bash
 hub="-device usb-hub,id=mcm,port=1"
+FILES=stick.img \
 ./run.sh $hub -drive if=none,id=stick,format=raw,readonly=on,file=stick.img \
               -device usb-storage,drive=stick,port=1.1
 ./run.sh $hub -device accessory-phone,port=1.2
@@ -159,9 +179,7 @@ the player's own pause of about 720 frames between two repeats, and each of 50
 taps had its effect. (With `ICOUNT=2`, processors of a quarter of the speed, 5 of
 50 had none.) The price is time: the guest runs at about 0.3 to 0.45 of real
 time, the start to the first page takes five to seven minutes, and the sound is
-only right in the file. It also helps on a host that is far too busy: at a load
-of 30 to 50, one first start in real time had no picture after 8 minutes; one
-with the counted clock showed the home page after 18.
+only right in the file.
 
 `accessory-phone` shows what the stock software does with a telephone that knows
 Android's accessory mode: it asks for the protocol, names itself, starts the
