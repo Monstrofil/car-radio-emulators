@@ -95,6 +95,9 @@ enum { KIND_DATA, KIND_PLAIN, KIND_ACK };
 #define CAN_SEND_SIGNALS        0x02
 #define CAN_RECEIVE_SIGNALS     0x04    /* what is the last value? */
 #define CAN_SET_FILTER          0x05
+#define FILTER_ALWAYS           0
+#define FILTER_NEVER            1
+#define FILTER_NEW_IS_DIFFERENT 5
 #define CAN_REGISTER            0x06
 #define WHEN_MISSING            0x14    /* tell if the frame stays away */
 #define CAN_INDICATE            0x0a    /* from the VMCU: a new value */
@@ -131,8 +134,8 @@ struct Sync3VmcuState {
     QEMUTimer window_timer, rtc_timer, missing_timer;
     int64_t rtc_offset;                 /* of the VMCU's clock to -rtc, in s */
     Sync3Vehicle vehicle;
-    GHashTable *registered;             /* signal groups the SoC listens to */
-    GHashTable *missing;                /* ... and wants to know if they stay away */
+    GHashTable *registered;             /* signal groups to tell the SoC about */
+    GHashTable *missing;                /* ... and to tell if they stay away */
 };
 
 /*
@@ -327,6 +330,7 @@ static void vmcu_link(Sync3VmcuState *s, const uint8_t *msg, int len)
         answer[2] = LINK_COMPLETE;
         vmcu_send_frame(s, answer, 10);
         s->up = true;
+        sync3_acm_start(&s->vehicle.acm);
         /* the SoC resets its channels when it sees the link up */
         timer_mod(&s->window_timer, 20 + qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
         break;
@@ -410,8 +414,8 @@ static void vmcu_power(Sync3VmcuState *s, const uint8_t *msg, int len)
 /*
  * Signal arrays: status, transaction (16 bits), count (16 bits), then for each
  * a number (32 bits) and its value. What the SoC receives are whole CAN frames
- * of 8 bytes; what it sends are single signals of a length that only the
- * signal database knows.
+ * of 8 bytes, the last byte first (VS_CANShadow turns them round); what it
+ * sends are single signals of a length that only the signal database knows.
  */
 static void vmcu_send_frame_value(Sync3VmcuState *s, uint8_t function,
                                   uint16_t transaction, uint32_t group)
@@ -425,7 +429,9 @@ static void vmcu_send_frame_value(Sync3VmcuState *s, uint8_t function,
     stw_le_p(body + 1, transaction);
     stw_le_p(body + 3, 1);
     stl_le_p(body + 5, group);
-    memcpy(body + 9, data, 8);
+    for (int i = 0; i < 8; i++) {
+        body[9 + i] = data[7 - i];
+    }
     vmcu_send(s, CH_CAN_SIGNALS, function, body, sizeof(body));
 }
 
@@ -434,6 +440,32 @@ static void vmcu_frame_changed(Sync3VmcuState *s, uint32_t group)
     if (g_hash_table_contains(s->registered, GUINT_TO_POINTER(group))) {
         vmcu_send_frame_value(s, CAN_INDICATE, ++s->indication, group);
     }
+}
+
+/*
+ * When to tell about a new value. The numbers are those of OSEK COM: the
+ * firmware sets 5 for nearly all frames, and 1 for just those that it asks
+ * for once a second.
+ */
+static void vmcu_set_filter(Sync3VmcuState *s, uint32_t group, uint8_t filter)
+{
+    if (filter != FILTER_ALWAYS && filter != FILTER_NEW_IS_DIFFERENT) {
+        if (filter != FILTER_NEVER) {
+            vmcu_log("unknown filter", &filter, 1);
+        }
+        g_hash_table_remove(s->registered, GUINT_TO_POINTER(group));
+        return;
+    }
+    g_hash_table_add(s->registered, GUINT_TO_POINTER(group));
+    /* the ECUs repeat their frames; the first one is new */
+    vmcu_frame_changed(s, group);
+}
+
+static void vmcu_acm_send(void *opaque, uint16_t id, const uint8_t *data)
+{
+    Sync3VmcuState *s = opaque;
+
+    vmcu_frame_changed(s, sync3_vehicle_store(&s->vehicle, id, data));
 }
 
 /* Nobody sends these frames on the buses of this car. */
@@ -484,19 +516,18 @@ static void vmcu_can(Sync3VmcuState *s, const uint8_t *msg, int len)
             break;
         }
         memcpy(body + 1, msg + 4, 2);
-        vmcu_log("CAN signals", msg + 2, len - 2);
         vmcu_send(s, CH_CAN_SIGNALS, msg[2] | ANSWER, body, sizeof(body));
-        if (msg[2] == CAN_REGISTER && len >= 12) {
-            uint32_t group = ldl_le_p(msg + 8);
-
-            g_hash_table_add(s->registered, GUINT_TO_POINTER(group));
-            if (sync3_vehicle_frame(&s->vehicle, group)) {
-                /* the ECUs repeat their frames; the first one is new */
-                vmcu_frame_changed(s, group);
-            } else if (msg[3] == WHEN_MISSING) {
-                g_hash_table_add(s->missing, GUINT_TO_POINTER(group));
-                timer_mod(&s->missing_timer, CAN_MISSING_MS +
-                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        if (msg[2] == CAN_SET_FILTER && len > 10) {
+            vmcu_set_filter(s, ldl_le_p(msg + 6), msg[10]);
+        } else if (msg[2] == CAN_REGISTER && len >= 12 &&
+                   msg[3] == WHEN_MISSING) {
+            g_hash_table_add(s->missing, GUINT_TO_POINTER(ldl_le_p(msg + 8)));
+            timer_mod(&s->missing_timer, CAN_MISSING_MS +
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        } else {
+            vmcu_log("CAN signals", msg + 2, len - 2);
+            if (msg[2] == CAN_SEND_SIGNALS && len > 8) {
+                sync3_acm_receive(&s->vehicle.acm, msg + 8, len - 8);
             }
         }
         return;
@@ -759,6 +790,8 @@ static void vmcu_init(Object *obj)
     s->registered = g_hash_table_new(NULL, NULL);
     s->missing = g_hash_table_new(NULL, NULL);
     sync3_vehicle_init(&s->vehicle);
+    s->vehicle.acm.send = vmcu_acm_send;
+    s->vehicle.acm.opaque = s;
 }
 
 static void vmcu_finalize(Object *obj)

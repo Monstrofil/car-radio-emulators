@@ -33,12 +33,14 @@ void sync3_vehicle_init(Sync3Vehicle *v)
     v->config_other = -1;
     memset(v->config, 0xff, sizeof(v->config));
     v->frames = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    sync3_acm_init(&v->acm);
 }
 
 void sync3_vehicle_free(Sync3Vehicle *v)
 {
     g_free(v->vmcu_version);
     g_hash_table_destroy(v->frames);
+    sync3_acm_free(&v->acm);
 }
 
 int sync3_vehicle_config(Sync3Vehicle *v, uint16_t major, uint16_t minor,
@@ -68,6 +70,20 @@ uint8_t *sync3_vehicle_frame(Sync3Vehicle *v, uint32_t group)
     return g_hash_table_lookup(v->frames, GUINT_TO_POINTER(group));
 }
 
+/* Returns the frame's signal group. */
+uint32_t sync3_vehicle_store(Sync3Vehicle *v, uint16_t id, const uint8_t *data)
+{
+    uint8_t *frame = sync3_vehicle_frame(v, GROUP_RECEIVED | id);
+
+    if (!frame) {
+        frame = g_malloc(8);
+        g_hash_table_insert(v->frames, GUINT_TO_POINTER(GROUP_RECEIVED | id),
+                            frame);
+    }
+    memcpy(frame, data, 8);
+    return GROUP_RECEIVED | id;
+}
+
 /* "0x3b3 40 00 ...": returns the signal group, 0 on error. */
 uint32_t sync3_vehicle_set_frame(Sync3Vehicle *v, const char *text,
                                  Error **errp)
@@ -76,7 +92,6 @@ uint32_t sync3_vehicle_set_frame(Sync3Vehicle *v, const char *text,
     uint8_t data[8];
     unsigned id, byte;
     int n = 0;
-    uint8_t *frame;
 
     if (!word[0] || qemu_strtoui(word[0], NULL, 0, &id) || id > 0x7ff) {
         error_setg(errp, "not a CAN identifier: %s", text);
@@ -96,19 +111,13 @@ uint32_t sync3_vehicle_set_frame(Sync3Vehicle *v, const char *text,
         error_setg(errp, "a frame has 8 bytes in hexadecimal: %s", text);
         return 0;
     }
-    frame = sync3_vehicle_frame(v, GROUP_RECEIVED | id);
-    if (!frame) {
-        frame = g_malloc(8);
-        g_hash_table_insert(v->frames, GUINT_TO_POINTER(GROUP_RECEIVED | id),
-                            frame);
-    }
-    memcpy(frame, data, 8);
-    return GROUP_RECEIVED | id;
+    return sync3_vehicle_store(v, id, data);
 }
 
 static bool vehicle_line(Sync3Vehicle *v, const char *key, const char *rest,
                          Error **errp)
 {
+    ERRP_GUARD();
     unsigned minor, value;
     const char *end;
 
@@ -138,8 +147,11 @@ static bool vehicle_line(Sync3Vehicle *v, const char *key, const char *rest,
     if (!strcmp(key, "frame")) {
         return sync3_vehicle_set_frame(v, rest, errp);
     }
-    error_setg(errp, "unknown key: %s", key);
-    return false;
+    if (!sync3_acm_config(&v->acm, key, rest, errp)) {
+        error_setg(errp, "unknown key: %s", key);
+        return false;
+    }
+    return !*errp;
 }
 
 bool sync3_vehicle_load(Sync3Vehicle *v, const char *path, Error **errp)
