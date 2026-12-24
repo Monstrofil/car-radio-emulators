@@ -38,7 +38,7 @@ docs/
 
 | Platform | SoC | Display | Wireless AA | FM Fix Available | Checked |
 |----------|-----|---------|-------------|------------------|---------|
-| Ford SYNC 3 | TI OMAP5432 | 8" 800x480 (other modules exist) | No | FORScan, tuner region in the ACM (unverified) | firmware |
+| Ford SYNC 3 | TI OMAP5432 | 8" 800x480 (other modules exist) | No | Three separate settings, in the APIM and in the ACM; no known fix; measured in an emulator, not on a car | firmware |
 | Mazda Connect CMU v1 | i.MX6 Quad | 7" 800x480 | No (unverified) | TAU swap (unverified) | firmware |
 | Mazda Connect CMU v2 | DRA821 | 8.8" 1280x480 | Yes | Unverified | no |
 | Hyundai Gen5W | TCC8935 | 8"/10.25" 1280x720 | No (hackable) | Unknown | no |

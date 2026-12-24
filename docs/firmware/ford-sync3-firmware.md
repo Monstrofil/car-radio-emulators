@@ -41,7 +41,7 @@ The community-standard tool for SYNC 3 firmware updates, including cross-region 
 
 ### Cross-Region (US→EU) for FM Fix
 
-The tool says "Supports all regions" and lets you "Choose your region, release and maps." The software database at https://cyanlabs.net/fhub/sync3/sw-db/ lists packages by region. **Unverified:** that this changes the FM band. The tuner is in the ACM, not in the APIM that this firmware runs on, and the claim "most reliable FM region change on any platform" had no source. See [Ford SYNC 3](../platforms/ford-sync3.md#fm-region-fix).
+The tool says "Supports all regions" and lets you "Choose your region, release and maps." The software database at https://cyanlabs.net/fhub/sync3/sw-db/ lists packages by region. **Unverified:** that this changes the FM band. The tuner is in the ACM, not in the APIM that this firmware runs on, and the claim "most reliable FM region change on any platform" had no source. See [Ford SYNC 3](../platforms/ford-sync3.md#fm-three-separate-settings).
 
 ### Documentation
 

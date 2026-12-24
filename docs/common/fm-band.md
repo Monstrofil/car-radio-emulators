@@ -44,7 +44,7 @@ In Ford SYNC 3 and Mazda CMU v1 the tuner is not in the head unit computer but i
 
 | Platform | Fix Method | Reliable? | Tool | Sourced? |
 |----------|------------|-----------|------|----------|
-| Ford SYNC 3 | Tuner region in the ACM as-built data (727-04-01) | Not verified | FORScan | The field, yes ([CyanLabs](https://community.cyanlabs.net/t/installation-of-row-nng-maps-on-na-32gb-sync-3-apim/3817)); its effect on FM, no |
+| Ford SYNC 3 | None known. Three separate settings, two in the APIM and one in the ACM, which has the tuner | The APIM's two measured in an emulator, not on a car; the ACM's effect not verified | — | See [SYNC 3](../platforms/ford-sync3.md#fm-three-separate-settings) |
 | Mazda CMU v1 | TAU hardware swap + software | Not verified | MZD-AIO-TI | No |
 | Mazda CMU v2 | Software region config | Not verified | Dealer tool | No |
 | VW MIB2/MIB3 | Region coding | Not verified | ODIS / VCP | No |

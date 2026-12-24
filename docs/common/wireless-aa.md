@@ -23,7 +23,7 @@ Chips of Ford SYNC 3, Mazda CMU v1, VP4 and VP4R come from driver names in their
 
 | Platform | WiFi Chip | WiFi Direct | 5 GHz | Wireless AA | Notes |
 |----------|-----------|-------------|-------|-------------|-------|
-| Ford SYNC 3 | TI WL18xx (WL1873) | Configured | Configured | No | Ford names wireless use only for SYNC 4 ([FAQ](https://www.ford.com/support/how-tos/sync/getting-started-with-sync/android-auto-frequently-asked-questions/), search extract) |
+| Ford SYNC 3 | TI WL18xx (WL1873) | Configured | Configured | No | Firmware 3.4 build 26057 has [no code for it, only USB](../platforms/ford-sync3.md#android-auto-usb-only); Ford names wireless use only for SYNC 4 ([FAQ](https://www.ford.com/support/how-tos/sync/getting-started-with-sync/android-auto-frequently-asked-questions/), search extract) |
 | Mazda CMU v1 | TI WL128x | Not verified | Not verified | No (unverified) | — |
 | Mazda CMU v2 | QCA6174A | Yes | Yes | **Yes** | 2019.5+ models |
 | Hyundai Gen5W | BCM4354 | HW capable | Yes | No | Firmware-locked, hackable via USB |
