@@ -66,7 +66,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 | Bluetooth and Wi-Fi (Marvell 8688) | Missing | phone page stays at "Hands-Free System Loading" |
 | Cellular modem | Missing | no online services |
 | GPS receiver, gyro | Missing | no position |
-| Rear camera and video input | Missing | `isp-screen` looks for its ADV7180 video decoder (I2C2, 0x21) once at the start |
+| Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
 | Apple authentication chip | Missing | iPhone and iPod functions cannot work |
 | SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log` with `CMC_LOG=unimp`, not drawn: 3D maps would stay blank |
 | USB OTG port, device mode | Stub | always shows an empty port |
@@ -80,7 +80,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
 - **Good to test here:** HMI screens and themes, Lua and native services, boot scripts, settings and
   databases, files on USB.
-- **Good to test here:** how the radio tunes, seeks and shows stations of any market.
+- **Good to test here:** how the radio tunes, seeks and shows stations as a US or a European unit.
 - **Needs the real radio:** real reception and the tuner's sound, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
   timing or speed, and installing an update. Sound output works (`CMC_AUDIO`, see `cmc-vm`).
 

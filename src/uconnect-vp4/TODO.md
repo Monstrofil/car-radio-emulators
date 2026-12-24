@@ -26,7 +26,7 @@ middle and **not reviewed**. They were copied while the speed changes were being
   DMA ring was heard twice; once the track then ran 0.67 s late and lost its last 0.64 s. 14 restarts of the
   track in one boot were clean. For 2 to 3 s after the touch the emulated CPU is at 95-99 % and hardly waits for the PC (seen in
   four clean boots), so a too slow CPU is the likely cause; the two bad boots were not measured.
-  Since the tuner is emulated: 9 first plays in 9 boots clean. That does not prove it gone (at 2 in 10, nine clean ones
+  Since the tuner is emulated: 9 first plays in 9 boots clean (6 of them with another `tb-size`, see below). That does not prove it gone (at 2 in 10, nine clean ones
   happen by chance in 13 % of cases). The CPU is still full for about 1.4 s after the touch. A host profile of that time: looking up translated
   code 30 %, running it 23 %, devices and the rest of QEMU 21 %, address translation 15 %, translating new code 7 %; a later play in
   the same boot looks the same. So no single cost to remove.
