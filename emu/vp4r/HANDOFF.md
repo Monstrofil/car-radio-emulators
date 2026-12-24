@@ -27,7 +27,8 @@ export VP4R_DUMPS=<folder>     # holds USA-ASO-8.4-QR-40.1.0/raw/emmc_sd1.img
   must not be**: the repository is public, and the image holds the vendor's
   firmware and the owner's private data.
 - Allow a few GB of disk in `~/.cache/vp4r-vm` for QEMU, the VM's own disk and
-  snapshots. The image itself is only read.
+  snapshots. The local copy of the blocks that were read grows with use, at most
+  to the size of the image. The image itself is only read.
 - `<dump>/die-id` (optional) has the chip identity of the unit, `DIE_ID=<5 hex
   words>` and `MAC=<16 hex digits>`. Without it those registers read as zero; the
   VM booted that way for most of its development.

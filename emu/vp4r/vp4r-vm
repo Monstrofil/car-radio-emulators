@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # VP4R head unit in QEMU. See README.md.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,7 +8,6 @@ VP4R_SCRATCH=${VP4R_SCRATCH:-$here/scratch}      # logs
 default_dump=USA-ASO-8.4-QR-40.1.0
 
 qemu_version=10.0.16
-bumble_version=0.0.235          # virtual Bluetooth, the last for Python 3.10
 qemu_sha256=6b7fb4f4b68a5c499daf711ef5f73e6a0577f050ab95d49377459e67bbb41812
 packages="bubblewrap ninja-build flex bison m4 libfl-dev libfl2 python3-tomli
     libpixman-1-dev libpixman-1-0 libslirp-dev libslirp0 libpng-dev
@@ -145,12 +145,14 @@ prepare_base() {
 }
 
 prepare_bt() {
-    [ "$(cat "$bt/.complete" 2>/dev/null)" = "$bumble_version" ] && return
+    lock=$(sha256sum < "$here/bumble.lock")
+    [ "$(cat "$bt/.complete" 2>/dev/null)" = "$lock" ] && return
     # pip from the sysroot: python3-venv need not be installed
     rm -rf "$bt"; python3 -m venv --without-pip "$bt"
     pip=$(ls "$root"/usr/share/python-wheels/pip-*.whl)
-    "$bt/bin/python3" "$pip/pip" install --quiet --no-cache-dir "bumble==$bumble_version"
-    echo "$bumble_version" > "$bt/.complete"
+    "$bt/bin/python3" "$pip/pip" install --quiet --no-cache-dir --no-deps \
+        --require-hashes -r "$here/bumble.lock"
+    echo "$lock" > "$bt/.complete"
 }
 
 build() {

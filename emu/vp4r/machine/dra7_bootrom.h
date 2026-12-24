@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Generated from bootrom.S by gen-bootrom.sh; linked at 0x40000000. */
 static const uint32_t dra7_bootrom[] = {
     0xe59f0158, 0xee0c0f30, 0xe59f0154, 0xee0e0f10,

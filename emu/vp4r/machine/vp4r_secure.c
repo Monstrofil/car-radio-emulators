@@ -8,6 +8,9 @@
  * so data that a radio encrypted stays unreadable.
  *
  * Interface: docs/secure-storage-interface.md.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "qemu/units.h"

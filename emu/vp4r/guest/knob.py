@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Turn a knob of a running VM's front panel: runs in its sandbox, talks to
 rh850.py, because in the unit the RH850 reads the knobs.
 

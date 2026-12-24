@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Derive a VM-only boot IFS that opens a root shell on the console UART.
 
 Reads the stock boot IFS (from an eMMC image or a carved file), decompresses it,

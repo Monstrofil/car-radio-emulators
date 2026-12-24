@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """The radio's virtual Bluetooth: chip, air and phone, on the host side.
 
 QEMU exposes the HCI UART of the radio (UART8) as a unix socket; this process is

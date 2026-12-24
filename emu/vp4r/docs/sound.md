@@ -91,8 +91,10 @@ content again, gaps where it stopped, and the ends of the file.
 21 ms, on McASP7) to handle the interrupt of the
 one before. A busy host can stop a virtual CPU for longer. The driver then loses count
 of its interrupts and repeats old blocks for good. So the port's clock waits, up to
-250 ms, until the interrupt was handled; a real clock would not. The files have no
-gap from this, only the unit's own time passes more slowly for the sound.
+250 ms, until the interrupt was handled; a real clock would not. This is so only
+with `--audio`, and QEMU prints at its end how often it happened. The files have no
+gap from this, only the unit's own time passes more slowly for the sound. Without
+`--audio` the clock never waits, and the driver can lose count as described.
 
 What the ports receive is silence.
 

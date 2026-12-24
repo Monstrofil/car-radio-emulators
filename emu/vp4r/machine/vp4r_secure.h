@@ -1,6 +1,9 @@
 /*
  * Stand-in for the secure world services that libsy_secure_storage.so calls.
  * The interface is described in docs/secure-storage-interface.md.
+ *
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef HW_ARM_VP4R_SECURE_H
 #define HW_ARM_VP4R_SECURE_H

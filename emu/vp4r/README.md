@@ -74,6 +74,26 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - the HMI (`GtfStatic`) on the unmodified image: the disclaimer about a minute
   after the start, then the home screen; it reacts to touches.
 
+## Answers that do not come from the hardware
+
+The machine is made for one firmware build and one unit's strapping. These answers
+are there because a program wants them, and tell nothing about a real radio:
+
+| Where | What the guest sees |
+|---|---|
+| Clock domains | always "functional"; the one of the GPU reads `0x702`, the value its driver compares with |
+| PLLs | locked, as the replaced IPL would leave them |
+| Reset cause (`RSTST`) | always a cold reset, also after the guest's own restart |
+| Touch sensor | the configuration checksum that the unit's `mtouch.conf` names, so its driver never writes a configuration |
+| General purpose timers | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
+| GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
+| Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
+| Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
+| Reset request of an IPU2 core | starts that core again; how far it reaches in the chip is not known |
+
+The files here are GPL-2.0-or-later, the patches under the licence of the QEMU
+files that they change.
+
 ## What does not
 
 - **The GPU leaves out what it does not know**, and logs it, once each: see
@@ -217,9 +237,10 @@ ssh -p 2222 -i <unit key> -oHostKeyAlgorithms=+ssh-dss \
 `--net` cannot be combined with `--resume`: `usb-asix` saves no device state.
 
 **What this needs from the dump.** The image is unmodified, but the interface is
-brought up by the vp4r layer that the dump already holds (`/datastore/vp4r401`):
+brought up by programs that were added to the unit of this dump; a plain stock
+image has none of them:
 
-| Stock firmware | vp4r layer in this dump |
+| Stock firmware | Added in this dump |
 |---|---|
 | `io-usb-otg` and its xHCI driver enumerate the adapter | `devnp-asix.so` |
 | `usblauncher` has a rule for `0b95:7720` | a second `io-pkt` (`-i1 prefix=/alt`) with `ax0` at `192.168.2.8/24` |

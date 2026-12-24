@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Touch the screen of a running VM: runs in its sandbox, talks to QEMU.
 
 Coordinates are pixels of the picture the VM shows (a screenshot, a VNC

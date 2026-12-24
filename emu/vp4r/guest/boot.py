@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Runs in the sandbox that vp4r-vm sets up: prepare the disks and start QEMU.
 
 Disk stack: dump (read-only) <- cache.qcow2 (copy-on-read, only a speed-up)

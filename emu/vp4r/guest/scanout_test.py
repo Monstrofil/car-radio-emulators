@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check the display path of the machine without the firmware.
 
 QEMU starts paused. Over the qtest socket a test picture is written to RAM, the
