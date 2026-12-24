@@ -33,6 +33,7 @@
 #include "imx6_iomuxc.h"
 #include "imx6_ipu.h"
 #include "cmu_panel.h"
+#include "cmu_vip.h"
 #include "nand_onfi.h"
 
 #define TYPE_MAZDA_CMU MACHINE_TYPE_NAME("mazda-cmu")
@@ -135,6 +136,20 @@ static void create_nor(MazdaCmuState *m)
     qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 30, qdev_get_gpio_in(mux, 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(&soc->spi[0]), 1,
                        qdev_get_gpio_in(mux, 1));
+}
+
+/* the vehicle interface processor, on ECSPI2 */
+static void create_vip(MazdaCmuState *m)
+{
+    FslIMX6State *soc = m->soc;
+    DeviceState *gpio2 = DEVICE(&soc->gpio[1]);
+    DeviceState *vip = qdev_new(TYPE_CMU_VIP);
+
+    qdev_realize_and_unref(vip, qdev_get_child_bus(DEVICE(&soc->spi[1]), "spi"),
+                           &error_fatal);
+    qdev_connect_gpio_out(gpio2, 26,
+                          qdev_get_gpio_in_named(vip, SSI_GPIO_CS, 0));
+    qdev_connect_gpio_out(vip, 0, qdev_get_gpio_in(gpio2, 10));
 }
 
 static void create_nand(MazdaCmuState *m)
@@ -264,6 +279,7 @@ static void mazda_cmu_init(MachineState *machine)
     create_caam(m);
     create_gpus(m);
     create_nor(m);
+    create_vip(m);
     create_display(m);
     create_nand(m);
     create_sd(m, 0, 2);                 /* eMMC */
