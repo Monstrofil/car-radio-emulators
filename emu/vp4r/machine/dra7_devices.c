@@ -925,6 +925,18 @@ static void i2c_step(Dra7I2cState *s)
     }
 }
 
+/*
+ * Nobody has answered. The controller holds the bus until software asks for the
+ * stop condition, with the start or, as QNX' driver does, after the NACK.
+ */
+static void i2c_stop_unanswered(Dra7I2cState *s)
+{
+    if (s->con & I2C_CON_STP) {
+        s->stat |= I2C_ST_BF | I2C_ST_ARDY;
+        s->con &= ~(I2C_CON_STP | I2C_CON_MST);
+    }
+}
+
 static void i2c_start(Dra7I2cState *s)
 {
     s->con &= ~I2C_CON_STT;
@@ -941,10 +953,7 @@ static void i2c_start(Dra7I2cState *s)
         }
         s->active = false;
         s->filled = 0;
-        if (s->con & I2C_CON_STP) {
-            s->stat |= I2C_ST_BF | I2C_ST_ARDY;
-            s->con &= ~(I2C_CON_STP | I2C_CON_MST);
-        }
+        i2c_stop_unanswered(s);
         return;
     }
     s->active = true;
@@ -1064,6 +1073,8 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
             i2c_start(s);
         } else if ((value & I2C_CON_STP) && s->active) {
             i2c_step(s);
+        } else if (value & I2C_CON_MST) {
+            i2c_stop_unanswered(s);
         }
         break;
     case 0xac:

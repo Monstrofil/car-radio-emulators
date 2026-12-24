@@ -24,6 +24,43 @@ def frames(image):
     yield b"\x82"
 
 
+def wait_for(console, texts, seconds):
+    """Read the console until one of the texts comes; returns it, or None."""
+    console.settimeout(1)
+    seen, end = b"", time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            data = console.recv(4096)
+        except socket.timeout:
+            continue
+        if not data:
+            return None
+        seen = (seen + data)[-65536:]
+        for text in texts:
+            if text in seen:
+                return text
+    return None
+
+
+def send_ifs(console, image):
+    # What came before this program connected is not seen again, so a missing
+    # menu is no error.
+    wait_for(console, [b"entering usb boot"], 5)
+    console.sendall(b"D")
+    if not wait_for(console, [b"through serial now"], 60):
+        raise SystemExit("the boot loader does not ask for the image")
+    console.settimeout(None)
+    start = time.monotonic()
+    for frame in frames(image):
+        console.sendall(frame)
+    # Stay connected: QEMU drops what it has not read yet when this end closes.
+    result = wait_for(console, [b"Download ok", b"image failed"], 120)
+    print("%d bytes in %.0f s: %s" % (len(image), time.monotonic() - start,
+                                      result.decode() if result else "no answer"))
+    if result != b"Download ok":
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -42,14 +79,7 @@ def main():
         raise SystemExit("no console at " + args.socket)
     if args.send_ifs:
         with open(args.send_ifs, "rb") as f:
-            image = f.read()
-        time.sleep(2)                       # the loader's menu
-        console.sendall(b"D")
-        time.sleep(0.5)
-        start = time.monotonic()
-        for frame in frames(image):
-            console.sendall(frame)
-        print("sent %d bytes in %.0f s" % (len(image), time.monotonic() - start))
+            send_ifs(console, f.read())
     if args.type is not None:
         console.sendall(args.type.encode() + b"\n")
     time.sleep(0.5)
