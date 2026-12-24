@@ -454,6 +454,7 @@ def t_gc2d_filter_huge(vm):
     g.state(0x1200, RAM, 0, 0, 6 << 24)
     g.state(0x1220, 0xffffffff, 0xffffffff)
     g.state(0x1228, RAM + 0x1000000, 0, 0, 6)
+    g.state(0x125c, 0x20cccc)
     g.state(0x1298, 0, 0x20002000, 0x80000000, 0x7fffffff, 0, 0x7fff7fff)
     g.state(0x1294, 2)
     g.go()
@@ -1845,6 +1846,11 @@ def fuzz_round(vm, rnd):
             g.state(a, some(), some())
     g.v += [4 << 27 | 1 << 8, 0, some(), some()]
     if rnd.random() < .5:
+        g.state(0x125c, 0x20cccc)
+        if rnd.random() < .7:           # one that is drawn, small and blended
+            g.state(0x12d4, 0)
+            g.state(0x1298, 0, 64 | 64 << 16, 0, 0, 0, 40 | 40 << 16)
+            g.state(0x1294, rnd.randrange(3))
         g.state(0x1298, *(some() for _ in range(6)))
         g.state(0x1294, rnd.randrange(3))
     g.go()
