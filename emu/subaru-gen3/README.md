@@ -4,17 +4,35 @@ Machine `subaru-gen3` of the QEMU build in `../vp4r`: TI DRA74x, 2 GiB RAM,
 eMMC, RH850 companion controller. The unit runs QNX 6.6. No firmware is in this
 repository; the update package `Rel_A2.20.07.20_NAFTA_HIGH` supplies it.
 
-Nothing in the guest is changed or hooked. Two things stand in for parts that
-the package does not have:
+**One step does not use unmodified firmware.** To prepare a blank eMMC, the stock
+boot image is started once with one of its scripts, `/bin/boot.sh`, replaced
+(`host/factory-ifs.py`, "factory bench"). This image runs from RAM and is never
+installed. Everything after it is unmodified and not hooked: boot loader, boot
+image, updater, and the system that the updater writes and that then starts from
+the eMMC.
 
-- **Boot ROM** (`../vp4r/machine/subaru_gen3.c`): finds a boot image in the
-  enabled eMMC boot partition, on the SD card or on UART3, copies it to on-chip
-  RAM and starts it with the ROM's parameter block.
-- **Factory bench** (`host/factory-ifs.py`): a unit leaves the factory with a
-  partitioned eMMC, a vehicle code and an installed version. Without these the
-  stock updater does not start or refuses. The bench image is the stock boot
-  image with one script replaced; it runs the firmware's own format script, sets
-  the state, and is never installed.
+Why there is no unmodified way from the package to a blank unit:
+
+- The updater needs a partitioned eMMC, a request for an update in the data
+  partition, a vehicle code and an installed version. Without the first two it
+  does not start, without the others it refuses.
+- The boot image does hold the scripts for that: `/bin/init.sh` partitions and
+  formats, `/bin/startUpdate.sh` asks for the update stick. Nothing starts them.
+  A person would, at the serial console, but the image puts a login with a password
+  in front of it. The password is not in the package in readable form, and it was
+  not looked for.
+- The boot loader has a USB mode in which a PC writes whole images to the eMMC
+  (its answers are those of the fastboot protocol). Such images are not in
+  the package. This may be how the factory does it (a guess).
+- The boot loader's UART menu loads boot images and writes the QSPI flash; it does
+  not partition the eMMC.
+
+So the bench image runs the firmware's own `/bin/init.sh` without a login and
+writes the vehicle code, a placeholder version and the update request.
+
+The **boot ROM** is not in the package either: `../vp4r/machine/subaru_gen3.c`
+finds a boot image in the enabled eMMC boot partition, on the SD card or on
+UART3, copies it to on-chip RAM and starts it with the ROM's parameter block.
 
 ## Files
 
@@ -23,8 +41,9 @@ the package does not have:
 | `subaru-vm` | starts QEMU in a sandbox; eMMC and logs per `--name` |
 | `host/bench.py` | sends a boot image through the boot loader's UART menu |
 | `host/factory-ifs.py` | makes the factory bench image |
-| `host/ioc.py` | the RH850: update protocol, identity, car state, CAN frames with the market; logs all messages |
-| `host/tuner.py` | one Si479xx tuner chip: start-up, tuning, audio set-up; receives nothing |
+| `host/ioc.py` | the RH850: update protocol, identity, car state, CAN frames with the market, front panel; logs all messages |
+| `host/tuner.py` | one Si479xx tuner chip: start-up, tuning, signal, RDS, audio set-up |
+| `host/air.py` | the stations that the tuners receive, from a file as for the VP4R |
 
 `SUBARU_HOME` (default `/srv/subaru-build`) holds `cache` (build), `vm`,
 `scratch` (logs) and `media` with, all from the package:
@@ -48,7 +67,7 @@ the package's files in `update/KaliSWDL/`.
     # later: cold boot from the eMMC
     ./subaru-vm run --host-time --monitor &
     host/ioc.py $SUBARU_HOME/vm/main/ioc ioc.log ioc.json [MARKET] &
-    for n in 0 1 2; do host/tuner.py $SUBARU_HOME/vm/main/tuner$n tuner$n.log & done
+    for n in 0 1 2; do host/tuner.py --air ../vp4r/guest/air-eu.ini $SUBARU_HOME/vm/main/tuner$n tuner$n.log & done
 
 Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
@@ -58,12 +77,35 @@ Then QEMU runs the two processors in turn, in turns of 20 us
 (`../vp4r/patches/0008`): with longer ones the idle loop of QNX overflowed its
 stack and the kernel crashed during the update, in two of three runs.
 
+With 0008 the complete installation from a blank eMMC was repeated on a shared,
+busy host: five of six runs went through, each with "Update completed
+successfully", three return values of 0, the RH850 application downloaded and no
+kernel crash. The bench takes 206 to 243 s, the update 1107 to 1192 s. The disk of
+the last run was cold booted to the home page and the radio.
+
+The sixth run (the third in order) hung in the bench, before the update: the boot
+loader waited for the end of the image. The fault was in `host/bench.py`, not in the
+firmware or 0008: it left half a second after its last write, and QEMU drops what it
+has not yet read from a socket that is closed while the UART is full. Leaving at
+once gave the hang in two of two trials. The tool now stays until the loader
+confirms the image; the three runs since then were good.
+
 The picture and the touch panel are those of any QEMU display (`-display` after
 `--`, or screendump and input-send-event on the QMP socket). Drawing is done by
 the renderer of `../vp4r/docs/gpu-renderer.md`, on the CPU.
 
 MARKET is what the instrument cluster says the car was built for: 2 United States
 (default), 3 Canada, 4 Europe, 1 Japan ...; the list is in `ioc.py`.
+
+For a bench image on a unit that already has a boot loader add `--uart-first`.
+
+The VM has no network: `subaru-vm` gives QEMU `-nic none` and the sandbox a network
+namespace of its own, so a WLAN or USB network model cannot reach the host by
+accident (`tests/network.py`). A display after `--` therefore needs a UNIX socket
+too, such as `-vnc unix:/vm/vnc`; a TCP port would not be reachable.
+
+`tests/links.py` checks that a program ending at the other side of a tuner or RH850
+link neither stops nor hangs QEMU.
 
 ## FM: what the market changes
 
@@ -78,16 +120,59 @@ CAN bus the tuner application does nothing. Measured on the tuners' SPI bus:
 | Chip property 2600, probably `HdChannelFilter` | 1 | 0 |
 | Radio page | HD Radio, Scan | AF, TA, Station List, Autostore |
 
-A frequency typed on the unit's keypad (98.0, Europe) and the AM button reach the
-main tuner.
+### The same invented stations in both markets
+
+`../vp4r/guest/air-eu.ini`: FM 87.5, 94.3, 98.4, 102.2 and 108.0 MHz, AM 999 and
+1008 kHz. Used through the unit's own pages and front panel; frequencies from the
+tuner's log, texts from the screen.
+
+| | United States (2) | Europe (4) |
+|---|---|---|
+| FM seek stops at | 94.3 only | all five, 98.4 too; wraps at both ends |
+| FM tuning knob | 200 kHz | not tried |
+| AM seek | 530 to 1710 kHz, step 10: stops at neither station | 522 to 1629 kHz, step 9: stops at both |
+| Direct Tune (keypad) | not on the radio page | yes; 98.4 works |
+| ... digits it accepts | - | FM 87.5 to 108.0 in tenths; AM 522 to 1629 in steps of 9 |
+| RDS name and text | shown | shown |
+| RDS programme type 3 | "Sport" (the American list) | "Information" (the European list) |
+
+With `air-us.ini` the US seek stops at 88.5, 94.7, 98.5 and 101.1: it is the
+raster that hides 98.4 there, not the reception. The model gives a station only on its
+own frequency. A real tuner can also hear one that is 100 kHz off, so a car may stop
+beside it (not tested).
+
+### Market 0 and the stored region
+
+| Cluster | `/fs/data/dest` | Radio |
+|---|---|---|
+| 0 | missing | the page stays empty, no tuner gets a frequency (one boot) |
+| 0 | `Europe` | as Europe: 87.5, 87.6, 87.7 ..., AF/TA, Direct Tune |
+| 2 | `Europe` | as the United States; the file stays as it is |
+
+The file was written by a bench image run from RAM (`uart-first`), not by the unit
+itself. On the first US start after European use the page stayed empty at the
+stored 87.5 and seek did nothing; from the next start on it was normal.
+By its code, the "Set Destination" page in a service menu writes this file, so a
+valid market from the cluster overrides what is chosen there. The page itself was
+not reached in the emulator: the menu asks for permissions that come from data
+which is not modelled.
 
 Band and step are in `sys1/etc/tuner/tuner.json`, the chip's settings in
 `dev-tuner-amfm_<vehicle>_settings.xml`. The names of the two properties come from
 comparing the values: de-emphasis is the only FM setting that goes from 0 to 1, but
 three go from 1 to 0. That 0 is 75 us and 1 is 50 us follows
-from the regions that use them; no file says it. If the cluster sends market 0,
-the unit takes the name in `/fs/data/dest` instead (read in the firmware, not
-tried).
+from the regions that use them; no file says it.
+
+## A telephone at the USB port
+
+`-- -device accessory-phone,bus=usb-bus.0,vendorid=0x18d1` adds the virtual
+telephone of the Ford machine. The unit finds it, runs it at high speed and lists it
+as a USB device. It never asks for accessory mode, and the Android Auto and CarPlay
+icons stay grey. The program that would ask (`devConMgr`) knows a fixed list of
+makers, hence `vendorid`; but it does not run here, nor do the services for
+projection and Bluetooth. By their start conditions they need a Bluetooth address
+from the RH850 (`ioc.py` now gives one) and sound devices; which condition stays
+open was not established. The virtual telephone has no CarPlay side.
 
 ## Known from the firmware (F), measured in the VM (M), guessed (G)
 
@@ -109,7 +194,11 @@ tried).
 | Vehicle BC7, series B; the values of the car state and when it is sent | G |
 | Tuners on McSPI1: main CS0, phase diversity CS1, background CS3, with reset pins | F; main and background M |
 | Tuner commands and lengths of the replies | F, M |
-| Part number, power-up state; a tuner without reception answers zeros | G |
+| Which bytes of the tuner's replies are frequency, signal, noise, "valid" and RDS | F, and M by their effect |
+| AM reply byte 20 (`iqsnr`) equals the signal-to-noise ratio; with 0 the AM seek never stops | G |
+| Part number, power-up state | G |
+| Front panel: home, up, down, apps, radio, media, map, tuning knob | M; power, volume knob, eject F |
+| Bluetooth address 02:00:00:00:00:01 | invented |
 | EDMA interrupt 49 for McSPI1 | G, works |
 | Touch panel: 1024 columns, 780 rows (640 with `/fs/data/flags/touch_h640`) | F |
 
