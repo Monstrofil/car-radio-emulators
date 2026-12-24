@@ -17,26 +17,26 @@ driver command lines), not from a board inspection.
 | CPU: OMAP3730, Cortex-A8 | Tested | QEMU's own core. Not cycle accurate |
 | RAM | Tested | 512 MiB set in the model; the size on the real board is not recovered |
 | Boot ROM | Tested | small stand-in that starts the IPL in SRAM; no boot device search |
-| Interrupt controller, 11 timers | Tested | |
+| Interrupt controller, 11 timers, 32 kHz counter | Tested | |
 | Clocks and power (PRCM) | Used | enough for the drivers; no real power saving |
-| System DMA | Tested | of the descriptor lists only type 1 is done |
+| System DMA | Tested | the firmware uses it for the card, the NAND and the sound. Descriptor lists of all types, transparent copy and fill are only covered by `tests/`. No bursts, no channel priorities; it reaches what the manual gives it, not the interrupt controller |
 | UART3, console | Tested | both directions |
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
 | GPIO, 6 banks | Used | the V850 lines and the tuner reset are wired; the other resets and LEDs go nowhere |
 | I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
 | SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
-| eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. It is QEMU's SD card, not an eMMC model |
+| eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. The model is QEMU's `emmc`, which shares most of its code with the SD card. It knows no 1.8 V supply, so the host controller adds that bit to the card's answer to CMD1 |
 | SD card slot | Written, not tested | `-drive if=sd,index=1` |
 | FRAM, 8 KiB | Tested | filled with an invented identity by `mkfram.py` |
 | Core voltage chip | Used | stores its registers only |
-| LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. No brightness or backlight |
-| SGX530 graphics, 2D | in part | copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
+| LCD output | Tested | 640x480, graphics and two video layers, scaling, alpha. The picture comes at the rate that the firmware sets with clocks and blanking. No brightness or backlight |
+| SGX530 graphics, 2D | in part | **A replacement at a high level, not a model of the GPU**: no shader runs. The model recognises the driver's 2D programs and does in C what they do; it reports fixed version numbers and structure sizes, those that this firmware's driver expects. Programs it does not know are drawn as a copy or blending, or not at all, and are in `qemu.log` once each. Copy, fill and alpha blending work. Known wrong: YUV sources, palettes, scaling down, some raster operations and 1555/4444 modes (`TODO.md`) |
 | Sound from the CPU (McBSP2, DMA) | Tested | eight slots at 48 kHz, to the audio DSP |
 | Audio DSP (ADAU1442, 1445 or 1446) | Tested | `hw/adau144x.c`: runs the program that the radio loads into it. Volume, balance, fader, tone, loudness and the choice of the source work and were measured, see [AUDIO.md](AUDIO.md). The instruction set is not public; it was derived. The PC plays the front pair; only the `wav` backend was tried, not PulseAudio, SDL or ALSA |
 | AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
 | Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
-| USB host (EHCI) | Tested | a USB stick, hot plugged. High-speed devices only were tried |
+| USB host (EHCI, OHCI) | Tested | a USB stick, hot plugged. Slow devices go to the OHCI companion, which the firmware was not seen to use |
 | V850 controller ("IOC") | in part | see below |
 
 ### V850 messages
@@ -52,6 +52,10 @@ only for these:
 | 4 boot mode and reset, 5 GPS and dead reckoning, 6 CAN (only the volume knob can be sent, `cmc-vm volume`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
+
+### Not state that can be saved
+
+No device describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
 
 ## Not implemented
 
@@ -69,7 +73,7 @@ Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 | GPS receiver, gyro | Missing | no position |
 | Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
 | Apple authentication chip | Missing | iPhone and iPod functions cannot work |
-| SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log` with `CMC_LOG=unimp`, not drawn: 3D maps would stay blank |
+| SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
 | USB OTG port, device mode | Stub | always shows an empty port |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | Date and time after power off | Missing | the clock starts at 12:00 at each start |

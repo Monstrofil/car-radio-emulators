@@ -82,11 +82,11 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 
 | Part | State |
 |---|---|
-| OMAP3730 CPU, interrupts, timers, DMA, clocks, GPIO, I2C, UART | works |
+| OMAP3730 CPU, interrupts, timers, DMA, clocks, GPIO, I2C, UART | works. The clocks keep the time of the PC as long as its CPU is fast enough |
 | NAND with ECC, ETFS on it | works; `mknand.py` formats ETFS and makes the installer's folders |
 | eMMC, 4 partitions | works |
 | FRAM | works; `mkfram.py` writes an invented product id, serial and part number, and the sockets of the car |
-| Display, SGX530 2D | works, by recognising the driver's 2D programs. 3D is not emulated |
+| Display, SGX530 2D | works, but no shader is executed: the model recognises the driver's 2D programs and replaces them. 3D is not emulated |
 | Touch | works (mouse, `cmc-vm touch`) |
 | V850 | ignition (key-off can take more than 15 s to blank the screen), power mode, touch. Everything else through `cmc-vm ipc 'CHANNEL HEX'`; the radio's messages are in `ioc.log` |
 | USB host | works: stick mounted and indexed by the media engine |

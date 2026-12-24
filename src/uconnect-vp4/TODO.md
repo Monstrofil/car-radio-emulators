@@ -91,6 +91,9 @@ side by side on a busy PC).
   in its SDRC registers, not only pass `-m`. How much the real radio has is not recovered. A smaller `tb-size`
   (128) saved about 235 MB in one test; its cost in speed is unknown.
 - The cost of the window itself (SDL through WSLg) was never measured.
+- The timers do not lose ticks any more, up to 5 s of them. The guest's clock therefore keeps the time of the PC, and every
+  timeout in the firmware lasts as long as on the radio. Before, on a busy PC, the guest's clock ran at a third of that
+  speed, which hid how slow the CPU was: a PC that is too slow shows it in timeouts now.
 - The test pair is `tools/ab.sh` and `abstat.sh` (paths in them need adapting).
 
 ## Not started
@@ -98,7 +101,9 @@ side by side on a busy PC).
 - Clicking in the SDL window is not confirmed by a test (VNC and `cmc-vm touch` are).
 - Vehicle data: CAN on V850 channel 6, buttons, climate, the rest of the vehicle configuration in FRAM.
 - HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, Apple authentication chip, camera input.
-- 3D graphics (OpenGL ES), needed for maps.
+- 3D graphics (OpenGL ES), needed for maps. The 2D part is a replacement too: a model of the SGX530 would execute the
+  driver's shaders instead of recognising them.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.
 - Date and time across power off; reset by the V850.
-- Never tried: SD card slot, reset by software, installing an update over USB, other firmware versions.
+- Snapshots: no device describes its state (`cmc_no_vmstate`).
+- Never tried: SD card slot, installing an update over USB, other firmware versions.

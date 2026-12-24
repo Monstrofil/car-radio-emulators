@@ -5,7 +5,8 @@ When a large page flush occurs, flush the entire jump cache.
 Backport of upstream commit c885271538b4 (Richard Henderson, 2026-11-19), its
 debug output lines kept as in 10.0.16.
 
-Without it the guest ran code of a page that had been mapped elsewhere since:
+Without it the guest runs code of a page that has been mapped elsewhere since.
+Seen in the emulator of another QNX radio (VP4R), not in this one, see TODO.md:
 usblauncher_otg unloads pp-audiocd.so and loads pp-dvd.so at the same address,
 and in about half of the boots the CPU executed the old library's block at
 offset 0xa6c of the new one and crashed.
