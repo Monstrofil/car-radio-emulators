@@ -102,18 +102,38 @@ What the app was seen to demand (15.1.653424 and 18.1.664404 for arm64-v8a, 2026
 | the Play Store | the app answers the car's version and then nothing: "requires the Google Play Store, but it is missing", "GMS not available!" in its log |
 | the role "automotive projection" | the app crashes when a car connects. Android gives the role only to the app that the system's configuration names. Google's images do that; Redroid does not, and `overlay/` does it here |
 | a current version | the car refuses the certificate in an old app, see [android-auto.md](android-auto.md) |
-| Google Text-to-speech | the first setup stops at "Download apps from Google Play". Its list had the Google app and Maps as installed, although they were not |
-| Bluetooth, an account | not demanded up to that page. What comes later is open |
+| Google Text-to-speech | the first setup stops at "Download apps from Google Play" |
+| notification access | the setup stays at its first page and asks for nothing; "Timed out while getting permissions" in its log |
+| Bluetooth, an account | not demanded; the app keeps trying to switch Bluetooth on, which this telephone does not have |
 
 - Its ARM code runs, translated by Redroid. A build for x86_64 was not tried.
-- The first setup begins on the telephone when the car has accepted the app: a welcome,
-  what the app wants to do (Bluetooth, contacts, notifications), then the apps it needs.
-- The copy of Google Text-to-speech in Google's emulator image (Android 14) cannot be
-  installed: Play Protect blocks it as built for an older version of Android.
 - `server` ends the app first: after a session that failed, the server still listens, but
   does not answer.
 - 15.1 has a newer signing key of Google. `app` looks for the older one, which must be there
   too, with a valid signature for the older Androids.
+
+### The first setup
+
+Android Auto begins it on the telephone when a car has accepted the app. It needs three
+more apps of Google, installed with `vp4r-phone adb install FILE`. Sources that give them
+to a program (2026-12-25), each file checked with `apksigner` for Google's key:
+
+| app | version | from |
+|---|---|---|
+| Speech Recognition & Synthesis, `com.google.android.tts` | 20251028, arm64 | NikGapps, addon GoogleTTS for Android 17 |
+| Google, `com.google.android.googlequicksearchbox` | 17.32, arm64 | NikGapps, addon GoogleSearch for Android 17 |
+| Google Maps, `com.google.android.apps.maps` | 26.34, x86_64 | Google's emulator image for Android 17 (37.2), `product/app/Maps` |
+
+The copy of text-to-speech in the Android 14 image is too old: Play Protect blocks it.
+Whether the setup demands Maps and the Google app was not tried.
+
+1. Start the telephone, its server and the radio.
+2. "Welcome to Android Auto": its owner reads the terms, chooses under "Manage" what may
+   be sent to Google, and continues.
+3. Give the app notification access, which this telephone does not do by itself:
+   `cmd notification allow_listener` with
+   `com.google.android.projection.gearhead/com.google.android.gearhead.notifications.SharedNotificationListenerManager$ListenerService`
+   in a shell of the telephone, with the `$` quoted. Then the setup closes.
 
 What others report:
 

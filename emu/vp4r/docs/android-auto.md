@@ -9,8 +9,8 @@
 
 Measured with USA QR40.1 (2026-12-24): with the stand-in the stock software goes as
 far as the **check of the telephone's certificate**, and ends there. There was no
-picture of Android Auto so far. The genuine app, version 18.1, passes the check, and the
-session goes on to the app's first setup, [see below](#with-the-genuine-app).
+picture of Android Auto so far. The genuine app, version 18.1, passes the check and sends
+its video, [see below](#with-the-genuine-app).
 
 ## First: the country
 
@@ -89,10 +89,11 @@ radio's clock and the telephone's both right:
 | the app looks at the radio's certificate | accepted: it goes on with the session |
 | the radio looks at the app's certificate | accepted, status 0 |
 | service discovery | completed |
-| channels | one opened (6), then the app waits for its owner in its setup on the telephone |
-| video | not reached |
+| the app's first setup, on the telephone | completed, see [android-phone.md](android-phone.md#the-first-setup) |
+| channels | all opened: 1 is the video, 6 brings the radio's sensors |
+| video | the app sends H.264 in 1280x720, 60 pictures a second, of which the radio is to show 1024x552; it draws its launcher and starts Maps. The radio confirms the first pictures and then stops, for want of the decoder: "Waiting for ack timeout, video frame dropped" in the app's log |
 
-The session stays alive while the setup waits.
+The session stays alive while the setup waits. Touch, sound and the microphone were not tried.
 
 **The version of the app matters.** With 15.1.653424, from August 2025, the radio refused
 the certificate, status -3, and the app said "Communication error 8 - Your car's software
