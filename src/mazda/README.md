@@ -32,9 +32,8 @@ it asks for a login.
 
 `--unit` connects a vehicle bus with a tuner and amplifier unit (TAU), `--air`
 says which stations it receives. Both files explain their keys and mark each
-value as known or chosen. Without `--unit` there is no vehicle bus; the
-firmware then takes the vehicle interface processor for hung and resets it once
-a minute.
+value as known or chosen; a value that is not understood stops the start.
+Without `--unit` the vehicle bus sleeps: no speed, no ignition, no radio.
 
 For a European unit the storage needs another region setting, once, before the
 first start with `--persist`:
@@ -71,6 +70,34 @@ did not. In the three starts none was missed, but there is no guarantee on a
 slower or busier host. The guest can also stop for up to 24 minutes: the stock
 kernel programs its timer without a check for "too late", which a suspended
 emulator is.
+
+### The sandbox
+
+The guest is software that nobody here has checked, and an emulator can have
+faults. So `run.sh` and `make_storage.py` run QEMU through `cage.sh`, and so
+does `run.sh` with the program that writes the log. It needs
+[bubblewrap](https://github.com/containers/bubblewrap), from the PATH or named
+in `BWRAP`. Inside there are
+
+- no network, not even the host's own, no other process, no capabilities and
+  no new user namespaces; `/proc` is read only, because uid 0 of the host could
+  write to `/proc/sys` otherwise;
+- of the files `/usr`, four names of `/etc`, the emulator, the images (read only
+  without `--persist`), what the options of `run.sh` name, and a folder for
+  the changes that are dropped at the end;
+- of the environment only `LANG LC_ALL TERM TZ` and what the display and the
+  sound need; of the open files only the standard ones and the log;
+- the socket of the display only if there is a window, those of the sound
+  server and `/dev/snd` only with `--sound`. Whoever has these can do what any
+  program on that desktop can, listen to the microphone for example.
+  `--headless` without `--sound` gives none of them;
+- 4 GB of memory at most (`CAGE_MEMORY`), where systemd can set the limit. A
+  start to the menu takes 1.3 GB. Without systemd there is no limit.
+
+A display on another host, also one of `ssh -X`, cannot be reached from there.
+QEMU options behind `STORAGE_DIR` see the paths of the sandbox; `--allow DIR`
+adds a folder at its own path, for a monitor socket or a screendump for
+example. `--no-sandbox` turns all this off.
 
 ## How the machine starts
 
@@ -122,9 +149,11 @@ was wrong is measured, that it caused the stop is a conclusion.
   filters.
 - Video decoder: other codecs than VP8. The decoder's own firmware is loaded
   but not executed; libvpx does its work.
-- The vehicle interface processor's own firmware is not run. Messages that it
-  would answer from the vehicle, and that `cmu_vip.c` does not know, are logged
-  with their numbers.
+- The vehicle interface processor's own firmware is not run. What it sends by
+  itself is there as far as this vehicle has the units for it: `cmu_vip.c` lists
+  it. Missing are about 100 reports that each need a message of another unit
+  (climate, doors, tyres, driver assistance, ...), and one with its own load.
+  Messages of the CMU that it does not know are logged with their numbers.
 - Tuner: HD Radio, DAB, traffic announcements, the switch to an alternative
   frequency.
 - Phones: no Bluetooth device is ever found, and an Apple device would refuse
@@ -144,10 +173,15 @@ They need no firmware and run no guest code. Each writes registers and memory
 as a wrong or hostile driver would (descriptor rings that point to themselves,
 sizes at the end of their field, addresses that are not memory, resets in the
 middle of work) and demands that the emulator answers within 2 s, stays alive,
-does not grow without limit and does the right thing afterwards. `sound_works`
+does not grow without limit and does the right thing afterwards. The 2 s are
+measured twice: as the time that the emulator computes, and as the time that it
+sleeps, less what it waited for a CPU of the host. `sound_works`
 and `gc_draw_works` check the good case. `bch_corrects` compares the parity on
 the flash with a second implementation, written in the test from the definition
 of the code, and puts every number of wrong bits up to the limit into a page.
+`run_sh_cage` puts a program in the place of QEMU that looks for ways out of
+the sandbox; it and two others need bubblewrap. Four tests are called guards:
+they pass on all earlier versions, so they have not found a fault yet.
 
 ## Measured, and guessed
 
@@ -181,7 +215,9 @@ None was compared with a real unit.
 | Temperature | always 40 degrees | the kernel's thermal driver reads it |
 | AIPSTZ, MMDC, USB non-core | registers that read back what was written, and do nothing | drivers change single bits in them |
 | Vehicle link | a transfer is offered every 10 ms; the heartbeat clock starts with the first message of the host | the host drops its queue after 500 ms without an offer |
-| Vehicle | wheel speeds once a second. That 10000 means standstill, in steps of 0.01 km/h, is from the public opendbc project, not from the firmware | the message that keeps the link alive |
+| Vehicle | that 10000 means standstill, in steps of 0.01 km/h, is from the public opendbc project, not from the firmware | the wheel speeds, every 100 ms |
+| Vehicle | the ignition switch is in position 5 (`ignition` in the unit file). Gear, parking brake and key are 0, which is "not reverse" | both processors take 4 and 5 for "on" |
+| Vehicle interface processor | its storage is empty: it reports the settings that its firmware then starts with, and 0xff for units that have said nothing. The supplies for microphone, camera and USB have no faults | the CMU asks for the settings and shows them |
 | Vehicle | its lights are off, so it is day (`night` in the unit file) | the interface processor reports it after the host's first message |
 | Tuner | 50 ms to tune, RDS from 18 dBuV, seek starts again at the other end of the band, 32 stations in the list, spectrum losses next to a station | only a real TAU would show it |
 | Display unit | type of the deserializer, the contents of its registers after power-on, status bytes, touch interrupt every 50 ms | see `cmu_display.c` |
@@ -193,7 +229,8 @@ None was compared with a real unit.
 The emulator also has limits that no chip has, so that a guest cannot stop or
 fill the host. Work is cut into turns: GPU 2,000,000 units, then a pause of
 200 us; NAND chain 64 commands or 1 ms of
-the chip's work, then as long as that would take; CAAM 16 jobs or 1 MiB, then
+the chip's work, then as long as that would take, all channels together, as
+they share the chip; CAAM 16 jobs or 1 MiB, then
 100 us; SDMA 8
 bursts and 4 descriptors each; codec 256 frames. One draw may use 256 MB of
 textures. Log lines of one kind end after 64 (Bluetooth) or 200 (3D), the log
