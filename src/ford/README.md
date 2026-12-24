@@ -92,7 +92,8 @@ with Vulkan. Here it draws on the CPU only (lavapipe) and opens no graphics card
 `gpu/` is an unchanged copy of the VP4R machine's renderer (`import_gpu.sh`,
 commit in `gpu/ORIGIN`); fixes belong there. `omap5_sgx*.c` and patches 0006 and
 0007 began as copies from the same machine (commit 1b7e273). What the renderer
-does not know it leaves out and logs ("left out").
+does not know it leaves out and logs ("left out"): one draw in each start with
+`de.conf` (a form of the texture instruction), none in the other runs.
 
 Measured over 15 taps on the bottom bar, build host busy with other work:
 
