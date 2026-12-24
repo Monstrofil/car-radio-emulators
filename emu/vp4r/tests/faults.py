@@ -1836,7 +1836,7 @@ def test_slow_picture():
 
 # ----------------------------------------------------------- other screens
 
-I2C5, GPIO2, GPIO3, TOUCH_LINE = 0x4807c000, 0x48055000, 0x48057000, 1 << 9
+GPIO2, GPIO3, TOUCH_LINE = 0x48055000, 0x48057000, 1 << 9
 SERIALIZER, DESERIALIZER, DCSD = 0x0c, 0x2c, 0x70
 
 
@@ -2057,190 +2057,6 @@ def test_dcsd_snapshot():
     snapshot(options, before, after)
 
 
-class Xhci:
-    """As much of a driver as it takes to talk to one full speed device on the
-    second host controller: one command or transfer at a time."""
-    base, memory = 0x488d0000, RAM + 0x100000
-
-    def __init__(self, m, fresh=True):
-        self.m = m
-        r = self.regs = self.base + (m.read(self.base) & 0xff)
-        self.doorbell = self.base + m.read(self.base + 0x14)
-        runtime = self.base + m.read(self.base + 0x18)
-        self.dcbaa, self.commands, self.events, self.table, self.input, \
-            self.output, self.control, self.reports, self.buffer = (
-                self.memory + 0x1000 * i for i in range(9))
-        self.position = {}
-        self.seen = 0
-        if not fresh:
-            return
-        for area in range(9):
-            m.store(self.memory + 0x1000 * area, bytes(0x1000))
-        m.write(r, 2)                               # reset
-        m.write(r + 0x38, 8)                        # device slots
-        self.write64(r + 0x30, self.dcbaa)
-        self.write64(r + 0x18, self.commands | 1)
-        m.store(self.table, struct.pack("<QII", self.events, 256, 0))
-        m.write(runtime + 0x28, 1)
-        self.write64(runtime + 0x38, self.events)
-        self.write64(runtime + 0x30, self.table)
-        m.write(r, 1)                               # run
-
-    def write64(self, address, value):
-        self.m.write(address, value)
-        self.m.write(address + 4, value >> 32)
-
-    def put(self, ring, parameter, status, control):
-        at = self.position.get(ring, 0)
-        self.m.store(ring + 16 * at, struct.pack("<QII", parameter, status,
-                                                 control | 1))
-        self.position[ring] = at + 1
-
-    def event(self, kind):
-        """code and length of the next event of this kind, None if none comes"""
-        for _ in range(50):
-            _, status, control = struct.unpack(
-                "<QII", self.m.load(self.events + 16 * self.seen, 16))
-            if control & 1:
-                self.seen += 1
-                if control >> 10 & 63 == kind:
-                    self.slot = control >> 24
-                    return status >> 24, status & 0xffffff
-            else:
-                self.m.step()
-        return None
-
-    def command(self, kind, parameter=0, slot=0):
-        self.put(self.commands, parameter, 0, kind << 10 | slot << 24)
-        self.m.write(self.doorbell, 0)
-        code, _ = self.event(33)
-        equal("command %d" % kind, code, 1)
-
-    def attach(self):
-        port = next(p for p in range(4)
-                    if self.m.read(self.regs + 0x400 + 16 * p) & 1)
-        portsc = self.regs + 0x400 + 16 * port
-        self.m.write(portsc, 0x210)                 # port reset
-        equal("port enabled", self.m.read(portsc) >> 1 & 1, 1)
-        speed = self.m.read(portsc) >> 10 & 15
-        self.command(9)                             # enable a slot
-        self.number = self.slot
-        self.write64_memory(self.dcbaa + 8 * self.number, self.output)
-        context = struct.pack("<2I", 0, 3).ljust(32, b"\0")
-        context += struct.pack("<2I", speed << 20 | 1 << 27,
-                               port + 1 << 16).ljust(32, b"\0")
-        context += struct.pack("<IIQI", 0, 8 << 16 | 4 << 3 | 3 << 1,
-                               self.control | 1, 8).ljust(32, b"\0")
-        self.m.store(self.input, context)
-        self.command(11, self.input, self.number)   # address the device
-        self.request(0x00, 9, 1, 0, 0)              # configuration 1
-        self.m.store(self.input, struct.pack("<2I", 0, 1 << 3 | 1))
-        self.m.store(self.input + 32, struct.pack("<I", speed << 20 | 3 << 27))
-        self.m.store(self.input + 32 * 4, struct.pack(
-            "<IIQI", 6 << 16, 8 << 16 | 7 << 3 | 3 << 1, self.reports | 1, 8))
-        self.command(12, self.input, self.number)   # endpoint 1 in
-
-    def write64_memory(self, address, value):
-        self.m.store(address, struct.pack("<Q", value))
-
-    def request(self, kind, number, value, index, length):
-        """a control transfer; the data, or None after a stall"""
-        incoming = kind & 0x80
-        self.m.store(self.buffer, bytes(max(length, 1)))
-        self.put(self.control, struct.unpack("<Q", struct.pack(
-            "<BBHHH", kind, number, value, index, length))[0], 8,
-            2 << 10 | 1 << 6 | ((3 if incoming else 2) << 16 if length else 0))
-        if length:
-            self.put(self.control, self.buffer, length,
-                     3 << 10 | (1 << 16 if incoming else 0) | 1 << 2 | 1 << 5)
-        self.put(self.control, 0, 0,
-                 4 << 10 | 1 << 5 | (0 if incoming and length else 1 << 16))
-        self.m.write(self.doorbell + 4 * self.number, 1)
-        code, left = self.event(32)
-        if code == 6:                               # stalled: start over
-            at = self.control + 16 * self.position[self.control]
-            for kind, parameter in (14, 0), (16, at | 1):   # reset, dequeue
-                self.put(self.commands, parameter, 0,
-                         kind << 10 | 1 << 16 | self.number << 24)
-                self.m.write(self.doorbell, 0)
-                equal("endpoint command", self.event(33)[0], 1)
-            return None
-        if length:
-            self.event(32)                          # that of the status stage
-            return self.m.load(self.buffer, length - left)
-        return b""
-
-    def ask_report(self, size=8):
-        self.put(self.reports, self.buffer + 0x800, size, 1 << 10 | 1 << 5)
-        self.m.write(self.doorbell + 4 * self.number, 3)
-
-    def report(self):
-        """tip switch, x, y; None if there is no news"""
-        got = self.event(32)
-        return got and struct.unpack("<BHH",
-                                     self.m.load(self.buffer + 0x800, 5))
-
-
-def test_usb_touchscreen():
-    """A HID touch screen: what its driver sees, and wrong requests"""
-    with Machine("vp4r", "-machine", "screen=external-10") as m:
-        usb = Xhci(m)
-        usb.attach()
-        report = usb.request(0x81, 6, 0x2200, 0, 255)
-        equal("usage: touch screen", report[:4], b"\x05\x0d\x09\x04")
-        interface = usb.request(0x80, 6, 0x0200, 0, 255)
-        equal("length of the report descriptor", interface[9 + 9 + 7],
-              len(report))
-        equal("report on request", usb.request(0xa1, 1, 0x100, 0, 5)[0], 0)
-        equal("a short read", len(usb.request(0x81, 6, 0x2200, 0, 3)), 3)
-        # what the stock devi-hid makes of the raw values, see docs/displays.md
-        across, down = (639 << 16) // 1023, (479 << 16) // 1023
-        for x, y in (0, 0), (1023, 0), (0, 767), (1023, 767), (511, 200):
-            for touched in True, False:
-                usb.ask_report()
-                equal("no report without a touch", usb.report(), None)
-                finger(m, x / 1023, y / 767, touched)
-                tip, raw_x, raw_y = usb.report()
-                at = raw_x * across >> 16, raw_y * down >> 16
-                assert (tip == touched and abs(at[0] - x) < 2 and
-                        abs(at[1] - y) < 2), "%s, expected %d, %d" % (at, x, y)
-        for bad in (0xa1, 0x55, 0, 0, 8), (0x21, 9, 0x200, 0, 8), \
-                (0x81, 6, 0x2100, 9, 9), (0xc0, 1, 0, 0, 64):
-            equal("request %s" % (bad,), usb.request(*bad), None)
-        usb.ask_report(2)                           # a buffer too small for it
-        finger(m, 0, 0, True)
-        equal("the machine goes on", usb.event(32) is not None, True)
-        for i in range(200):
-            finger(m, i / 200, 0.5, i % 3 != 2)
-        assert "return" in m.qmp("query-status")
-        m.reset()
-        usb = Xhci(m)
-        usb.attach()
-        usb.ask_report()
-        equal("nothing of before the reset", usb.report(), None)
-
-
-def test_usb_touchscreen_snapshot():
-    options = "-machine", "screen=external-12"
-    position = {}
-
-    def before(m):
-        usb = Xhci(m)
-        usb.attach()
-        finger(m, 1, 0, True)
-        finger(m, 1, 0, False)
-        position.update(usb.position, seen=usb.seen, number=usb.number)
-
-    def after(m):
-        usb = Xhci(m, fresh=False)
-        usb.seen, usb.number = position.pop("seen"), position.pop("number")
-        usb.position = position
-        for down in 1, 0:
-            usb.ask_report()
-            equal("report", usb.report(), (down, 4095, 0))
-    snapshot(options, before, after)
-
-
 def test_reboot_reads_boot_area():
     """The guest switches to the other boot image; its restart starts that."""
     nvm, areas = 0x1700000, (0xa00000, 0x1100000)
@@ -2297,7 +2113,7 @@ class Ring:
 
 
 class Xhci:
-    """As much of a driver as one device at the first USB port needs."""
+    """As much of a driver as one device at the first port of a controller needs."""
     BASE, AREA = 0x48890000, 0x90000000
     BUFFER = AREA + 0x100000
     SUCCESS, STALL, SHORT = 1, 6, 13
@@ -2332,25 +2148,29 @@ class Xhci:
         m.write(self.op, 1)
         self.pending.clear()
 
+    def arrived(self, kind, address=None, pipe=None):
+        """The completion of one TRB, if it is there already"""
+        while True:
+            at = self.events + 16 * self.taken
+            where, status, control = struct.unpack("<QII", self.m.load(at, 16))
+            if control & 1 != self.cycle:
+                break
+            self.pending.append((control >> 10 & 63, where, status, control))
+            self.taken = (self.taken + 1) % 256
+            self.cycle ^= not self.taken
+            self.write64(self.interrupter + 0x18,
+                         self.events + 16 * self.taken | 8)
+        for entry in self.pending:
+            if entry[0] == kind and address in (None, entry[1]) and \
+                    pipe in (None, entry[3] >> 16 & 31):
+                return entry
+        return None
+
     def event(self, kind, address=None, seconds=10, pipe=None):
         """Take the completion of one TRB: its code and what was left over"""
-        def look():
-            while True:
-                at = self.events + 16 * self.taken
-                where, status, control = struct.unpack("<QII", self.m.load(at, 16))
-                if control & 1 != self.cycle:
-                    break
-                self.pending.append((control >> 10 & 63, where, status, control))
-                self.taken = (self.taken + 1) % 256
-                self.cycle ^= not self.taken
-                self.write64(self.interrupter + 0x18,
-                             self.events + 16 * self.taken | 8)
-            for entry in self.pending:
-                if entry[0] == kind and address in (None, entry[1]) and \
-                        pipe in (None, entry[3] >> 16 & 31):
-                    return entry
-        wait_for("event %d" % kind, look, seconds)
-        found = look()
+        wait_for("event %d" % kind, lambda: self.arrived(kind, address, pipe),
+                 seconds)
+        found = self.arrived(kind, address, pipe)
         self.pending.remove(found)
         return found[2] >> 24, found[2] & 0xffffff, found[3] >> 24
 
@@ -2381,16 +2201,16 @@ class Xhci:
         self.m.step()
 
     def context(self, *endpoints):
-        """The input context: the slot and (number, type, ring) of endpoints"""
+        """The input context: the slot and the endpoints as (number, type, ring,
+        packet size, interval)"""
         speed = self.port() >> 10 & 15
         data = bytearray(0x420)
-        last = max(number for number, _, _ in endpoints)
-        struct.pack_into("<II", data, 0, 0, 1 | sum(1 << number for number, _, _
-                                                    in endpoints))
+        last = max(endpoint[0] for endpoint in endpoints)
+        struct.pack_into("<II", data, 0, 0, 1 | sum(1 << endpoint[0]
+                                                    for endpoint in endpoints))
         struct.pack_into("<II", data, 0x20, speed << 20 | last << 27, 1 << 16)
-        for number, kind, ring in endpoints:
-            size = 64 if number == 1 else 512
-            struct.pack_into("<IIQI", data, 0x20 * (number + 1), 0,
+        for number, kind, ring, size, interval in endpoints:
+            struct.pack_into("<IIQI", data, 0x20 * (number + 1), interval << 16,
                              3 << 1 | kind << 3 | size << 16, ring.address | 1,
                              size)
         self.m.store(self.AREA + 0x4000, bytes(data))
@@ -2403,7 +2223,7 @@ class Xhci:
         self.m.store(self.AREA + 8 * self.slot,
                      struct.pack("<Q", self.AREA + 0x5000))
         self.control_ring = Ring(self, self.AREA + 0x6000)
-        self.command(11, self.context((1, 4, self.control_ring)), self.slot)
+        self.command(11, self.context((1, 4, self.control_ring, 64, 0)), self.slot)
         _, data = self.control(0x80, 6, 0x100, 0, 18)
         return struct.unpack("<HH", data[8:12])
 
@@ -2411,6 +2231,7 @@ class Xhci:
         self.command(10, slot=self.slot)
 
     def control(self, kind, request, value, index, length, data=b""):
+        """The code and what came, which may be less than length"""
         m, ring, into = self.m, self.control_ring, kind & 0x80
         m.store(self.BUFFER, data.ljust(length, b"\0") or b"\0")
         transfer = (3 if into else 2) if length else 0
@@ -2418,20 +2239,24 @@ class Xhci:
                                             index, length), "little"),
                  8, 2 << 10 | 1 << 6 | transfer << 16)
         if length:
-            ring.add(self.BUFFER, length, 3 << 10 | bool(into) << 16)
+            ring.add(self.BUFFER, length, 3 << 10 | bool(into) << 16 |
+                     (1 << 5 | 1 << 2 if into else 0))
         ring.add(0, 0, 4 << 10 | 1 << 5 | (not into) << 16)
         m.write(self.doorbell + 4 * self.slot, 1)
-        code, _, _ = self.event(32)         # a refusal ends it at an earlier TRB
-        if code != self.SUCCESS:
+        code, left, _ = self.event(32)      # a refusal ends it at an earlier TRB
+        if code not in (self.SUCCESS, self.SHORT):
             return code, b""
-        return code, m.load(self.BUFFER, length) if length else b""
+        if not length or not into:
+            return code, b""
+        code, _, _ = self.event(32)         # of the status, after that of the data
+        return code, m.load(self.BUFFER, length - left)
 
     def open_pipes(self):
         self.pipes = {self.OUT: Ring(self, self.AREA + 0x8000),
                       self.IN: Ring(self, self.AREA + 0x9000)}
         equal("set configuration", self.control(0, 9, 1, 0, 0)[0], self.SUCCESS)
-        self.command(12, self.context((2, 2, self.pipes[2]),
-                                      (3, 6, self.pipes[3])), self.slot)
+        self.command(12, self.context((2, 2, self.pipes[2], 512, 0),
+                                      (3, 6, self.pipes[3], 512, 0)), self.slot)
 
     def submit(self, pipe, address, length):
         """One transfer, of TRBs of 64 KiB at most; return its last TRB"""
@@ -2796,6 +2621,85 @@ def test_android_auto_relay():
         finally:
             process.kill()
             process.wait()
+
+
+class TouchScreen(Xhci):
+    """A driver for the external screen's touch panel, on the second controller"""
+    BASE = 0x488d0000
+
+    def __init__(self, m):
+        super().__init__(m)
+        self.enumerate()
+        self.reports = Ring(self, self.AREA + 0x8000)
+        equal("set configuration", self.control(0, 9, 1, 0, 0)[0], self.SUCCESS)
+        self.command(12, self.context((3, 7, self.reports, 8, 6)), self.slot)
+
+    def ask_report(self, size=8):
+        self.asked = self.reports.add(self.BUFFER, size, 1 << 10 | 1 << 5)
+        self.m.write(self.doorbell + 4 * self.slot, 3)
+
+    def report(self):
+        """Tip switch, x, y; None if there is no news"""
+        for _ in range(50):
+            if self.arrived(32, self.asked):
+                self.event(32, self.asked)
+                return struct.unpack("<BHH", self.m.load(self.BUFFER, 5))
+            self.m.step()
+        return None
+
+
+def test_usb_touchscreen():
+    """A HID touch screen: what its driver sees, and wrong requests"""
+    with Machine("vp4r", "-machine", "screen=external-10") as m:
+        usb = TouchScreen(m)
+        _, report = usb.control(0x81, 6, 0x2200, 0, 255)
+        equal("usage: touch screen", report[:4], b"\x05\x0d\x09\x04")
+        _, interface = usb.control(0x80, 6, 0x0200, 0, 255)
+        equal("length of the report descriptor", interface[9 + 9 + 7],
+              len(report))
+        equal("report on request", usb.control(0xa1, 1, 0x100, 0, 5)[1][0], 0)
+        equal("a short read", len(usb.control(0x81, 6, 0x2200, 0, 3)[1]), 3)
+        # what the stock devi-hid makes of the raw values, see docs/displays.md
+        across, down = (639 << 16) // 1023, (479 << 16) // 1023
+        for x, y in (0, 0), (1023, 0), (0, 767), (1023, 767), (511, 200):
+            for touched in True, False:
+                usb.ask_report()
+                equal("no report without a touch", usb.report(), None)
+                finger(m, x / 1023, y / 767, touched)
+                tip, raw_x, raw_y = usb.report()
+                at = raw_x * across >> 16, raw_y * down >> 16
+                assert (tip == touched and abs(at[0] - x) < 2 and
+                        abs(at[1] - y) < 2), "%s, expected %d, %d" % (at, x, y)
+        for bad in (0xa1, 0x55, 0, 0, 8), (0x21, 9, 0x200, 0, 8), \
+                (0x81, 6, 0x2100, 9, 9), (0xc0, 1, 0, 0, 64):
+            equal("request %s" % (bad,), usb.control(*bad)[0], usb.STALL)
+            usb = TouchScreen(m)
+        usb.ask_report(2)                           # a buffer too small for it
+        finger(m, 0, 0, True)
+        equal("the machine goes on", usb.report() is not None, True)
+        for i in range(200):
+            finger(m, i / 200, 0.5, i % 3 != 2)
+        assert "return" in m.qmp("query-status")
+        m.reset()
+        usb = TouchScreen(m)
+        usb.ask_report()
+        equal("nothing of before the reset", usb.report(), None)
+
+
+def test_usb_touchscreen_snapshot():
+    def before(m):
+        nonlocal usb
+        usb = TouchScreen(m)
+        finger(m, 1, 0, True)
+        finger(m, 1, 0, False)
+
+    def after(m):
+        usb.m = m
+        for down in 1, 0:
+            usb.ask_report()
+            equal("report", usb.report(), (down, 4095, 0))
+    usb = None
+    snapshot(("-machine", "screen=external-12"), before, after)
 
 
 def main():
