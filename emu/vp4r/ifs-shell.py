@@ -4,6 +4,8 @@
 
 Reads the stock boot IFS (from an eMMC image or a carved file), decompresses it,
 replaces a comment block of the startup script in place and fixes the checksums.
+With --marker the same block also makes a link in QNX's path manager, which is
+gone at the next start, so that a file seems to be there: see docs/displays.md.
 The result has no valid signature: it runs in the VM, never on a radio.
 """
 import argparse
@@ -21,6 +23,7 @@ BOOT_AREA_SIZE = 7 << 20
 # A comment the script passes once the root is mounted; most others are dead code
 LIVE_COMMENT = b"#Launching the Uart4 from BUILD.bare file"
 SHELL_LINE = b"on -t /dev/ser3 -p 45 ksh -i &\n"
+MARKER_LINE = "ln -sP /dev/null /etc/system/config/%s\n"
 
 
 def ucl_nrv2b_decompress(src):
@@ -109,23 +112,24 @@ def word_sum(buf):
     return sum(struct.unpack("<%dI" % (len(buf) // 4), buf)) & 0xFFFFFFFF
 
 
-def add_shell(image):
+def add_lines(image, lines):
     script = image.index(LIVE_COMMENT)
     for match in re.compile(rb"(?:^[ \t]*#[^\n]*\n)+", re.M).finditer(image, script):
         room = match.end() - match.start()
-        if room >= len(SHELL_LINE) + 2:
-            pad = room - len(SHELL_LINE)
+        if room >= len(lines) + 2:
+            pad = room - len(lines)
             comment = bytes(match.group())
             image[match.start():match.end()] = (
-                SHELL_LINE + b"#" * (pad - 1) + b"\n")
+                lines + b"#" * (pad - 1) + b"\n")
             return comment
-    sys.exit("no comment block long enough for the shell line")
+    sys.exit("no comment block long enough for the new lines")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="eMMC image or carved boot IFS")
     parser.add_argument("output")
+    parser.add_argument("--marker", help="file name in /etc/system/config")
     args = parser.parse_args()
 
     with open(args.source, "rb") as f:
@@ -138,7 +142,10 @@ def main():
     startup, image = unpack(head)
     if word_sum(startup[HEADER:]) or word_sum(image):
         sys.exit("checksum mismatch in the source image")
-    replaced = add_shell(image)
+    lines = SHELL_LINE
+    if args.marker:
+        lines = (MARKER_LINE % args.marker).encode() + lines
+    replaced = add_lines(image, lines)
     fix_checksum(image, 0, len(image))
     startup[HEADER + 6] &= ~FLAG_COMPRESS_MASK
     struct.pack_into("<I", startup, HEADER + 0x24, len(startup) - HEADER + len(image))

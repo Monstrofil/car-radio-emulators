@@ -26,9 +26,9 @@ usage() {
 usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and patches/
        vp4r-vm run [--net] [--shell] [--snapshot] [--gdb] [--vnc] [--sdl]
                    [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
-                   [--air FILE] [--audio]
+                   [--air FILE] [--audio] [--display NAME]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
-       vp4r-vm test [--net | --resume] [--shell] [--dump NAME]
+       vp4r-vm test [--net | --resume] [--shell] [--dump NAME] [--display NAME]
                                       boot to the system manager, then discard
        vp4r-vm check [NAME...]        what no guest may do to QEMU, and what a reset
                                       resets: tests/faults.py, needs no firmware
@@ -47,6 +47,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
 --air: the stations that the radio receives, like guest/air-us.ini (default) and
 guest/air-eu.ini; the running radio notices changes of the file, if the editor
 writes to the same file instead of replacing it
+--display: the screen that is connected, built-in (default), external-10 or
+external-12; with --shell also mobis and melco. See docs/displays.md
 --audio: a WAV file for each serial audio port, in the folder audio beside the logs
 VP4R_GPU=auto|cpu|gpu: draw the guest's graphics with Vulkan on the host's CPU
 (what auto is), or on a GPU, which others may be using. Only gpu gives the VM access to a device,
