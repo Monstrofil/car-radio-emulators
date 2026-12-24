@@ -296,6 +296,43 @@ def test_edma_huge():
             equal("parameters after a reset", m.read(EDMA + 0x4008), 0)
 
 
+def test_edma_starts_refills():
+    """65,535 full refills of the page table, each started by 16 bytes"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x7fff0000, 1,
+                                          RAM + 0x100000))
+        param(m, 3, 1 << 2, RAM + 0x1000, 16, 0xffff, DMM + 0x500)
+        start = time.monotonic()
+        m.write(EDMA + 0x1010, 1 << 3)
+        for _ in range(20):
+            m.qmp("query-status")
+        took = time.monotonic() - start
+        assert took < 1, "the emulator stood still for %.1f s" % took
+
+
+def test_edma_starts_card_commands():
+    """65,535 reads of 64 KiB from the card, each started by 12 bytes"""
+    with tempfile.NamedTemporaryFile() as image:
+        image.truncate(64 * MIB)
+        with Machine("subaru-gen3", "-drive",
+                     "if=sd,index=1,format=raw,file=" + image.name) as m:
+            sd_command(m, 7, sd_identify(m))
+            sd_command(m, 16, 512)
+            m.store(RAM + 0x1000, struct.pack("<HHI", 0x23, 0, RAM + 0x100000))
+            m.write(MMC1 + 0x228, 0x10)
+            m.write(MMC1 + 0x258, RAM + 0x1000)
+            m.store(RAM + 0x2000, struct.pack(
+                "<3I", 128 << 16 | 512, 0, 18 << 24 | 1 << 21 | 2 << 16 | 0x37))
+            param(m, 3, 1 << 2, RAM + 0x2000, 12, 0xffff, MMC1 + 0x204)
+            start = time.monotonic()
+            m.write(EDMA + 0x1010, 1 << 3)
+            for _ in range(20):
+                m.step()
+                m.qmp("query-status")
+            took = time.monotonic() - start
+            assert took < 1, "the emulator stood still for %.1f s" % took
+
+
 def test_edma_reset():
     """the interrupt line falls with a reset"""
     with Machine("subaru-gen3") as m:
@@ -367,21 +404,26 @@ def sd_command(m, number, argument, response=2):
     return None if m.read(MMC1 + 0x230) & 1 << 16 else m.read(MMC1 + 0x210)
 
 
+def sd_identify(m):
+    """Return the card's address."""
+    sd_command(m, 0, 0, 0)
+    equal("CMD8", sd_command(m, 8, 0x1aa), 0x1aa)
+    for _ in range(5):
+        sd_command(m, 55, 0)
+        if sd_command(m, 41, 0x40300000) >> 31:
+            break
+        m.step(100000000)
+    sd_command(m, 2, 0, 1)
+    return sd_command(m, 3, 0) & 0xffff0000
+
+
 def test_hsmmc_reset_keeps_card():
     """the controller's soft reset is not one of the card"""
     with tempfile.NamedTemporaryFile() as image:
         image.truncate(64 * MIB)
         with Machine("subaru-gen3", "-drive",
                      "if=sd,index=1,format=raw,file=" + image.name) as m:
-            sd_command(m, 0, 0, 0)
-            equal("CMD8", sd_command(m, 8, 0x1aa), 0x1aa)
-            for _ in range(5):
-                sd_command(m, 55, 0)
-                if sd_command(m, 41, 0x40300000) >> 31:
-                    break
-                m.step(100000000)
-            sd_command(m, 2, 0, 1)
-            address = sd_command(m, 3, 0) & 0xffff0000
+            address = sd_identify(m)
             before = sd_command(m, 13, address)
             assert before is not None, "the card does not answer"
             m.write(MMC1 + 0x110, 2)
@@ -802,6 +844,26 @@ def test_speakers():
         equal("music", frames[0], (int(left), int(right),
                                    int(left / 2), int(right / 2)))
         assert len(frames) > 1 and not any(map(any, frames[1:])), "%r" % frames
+
+
+def test_mcasp_changed_by_its_event():
+    """the EDMA answers the port's event with writes to the port's registers"""
+    for register, value in ((0x180, 0), (0xa0, 0), (0x1000, 0), (0xb8, 0)):
+        with Machine("vp4r") as m:
+            m.commands("writew 0x%x 133" % (DREQ + 58 * 2))
+            m.write(RAM + 0x1000, value)
+            param(m, 58, 0, RAM + 0x1000, 4, 1, MCASP3 + register)
+            for offset, word in ((0xa4, 0xffff), (0xa8, 0x80f4), (0xac, 0x1000),
+                                 (0xb8, 0xffffffff), (0x180, 1),
+                                 (0x1000, 1 << 16 | 1 << 8 | 1)):
+                m.write(MCASP3 + offset, word)
+            m.commands(*["writel 0x%x %d" % (MCASP3_DATA, i) for i in range(64)])
+            m.write(EDMA + 0x1034, 1 << 26)
+            m.write(MCASP3 + 0xa0, 0xc00)
+            m.step(5000000)
+            equal("register 0x%x" % register, m.read(MCASP3 + register), value)
+            m.write(MCASP3 + register, 1)
+            m.step(5000000)
 
 
 def test_mcasp_odd_settings():

@@ -42,45 +42,64 @@
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rDmmState, VP4R_DMM)
 
+/* A chain of descriptors, which may lead back into itself */
+typedef struct PatEngine {
+    bool busy;
+    uint32_t next;                      /* descriptor after this area, or 0 */
+    uint32_t area, data;
+    uint32_t filled;                    /* pages of the area */
+} PatEngine;
+
 struct Vp4rDmmState {
     SysBusDevice parent_obj;
     MemoryRegion regs_mr;
     IOMMUMemoryRegion view;
     uint32_t regs[DMM_REGS_SIZE / 4];
     uint32_t lut[LUT_SLOTS];            /* physical page, 0: not filled */
-    /* descriptors still to do, 0: none; a chain may lead back into itself */
-    uint32_t next[DMM_PAT_AREAS];
+    PatEngine engine[DMM_PAT_AREAS];
+    unsigned work, first;               /* in this turn of the main loop */
     QEMUBH *more;
 };
 
-/* Copy the page list of one area into the table; return the slots it has. */
-static unsigned dmm_fill(Vp4rDmmState *s, uint32_t area, uint32_t data)
+/* The next page of the area goes into the table. Return false after the last. */
+static bool dmm_fill(Vp4rDmmState *s, PatEngine *engine)
 {
-    unsigned x0 = area & 0xff, y0 = (area >> 8) & 0xff;
-    unsigned x1 = (area >> 16) & 0xff, y1 = (area >> 24) & 0xff;
+    unsigned x0 = engine->area & 0xff, y0 = (engine->area >> 8) & 0xff;
+    unsigned x1 = (engine->area >> 16) & 0xff, y1 = engine->area >> 24;
+    unsigned width = x1 - x0 + 1, slot;
 
-    qemu_log_mask(LOG_UNIMP, "dmm: fill (%u,%u)-(%u,%u) from 0x%08x\n",
-                  x0, y0, x1, y1, data);
-    if (x1 < x0 || y1 < y0) {
-        return 0;
+    if (x1 < x0 || y1 < y0 || engine->filled >= width * (y1 - y0 + 1)) {
+        return false;
     }
-    for (unsigned y = y0; y <= y1; y++) {
-        for (unsigned x = x0; x <= x1; x++, data += 4) {
-            unsigned slot = y * LUT_WIDTH + x;
-
-            if (slot < LUT_SLOTS) {
-                s->lut[slot] = address_space_ldl_le(&address_space_memory,
-                                   data, MEMTXATTRS_UNSPECIFIED, NULL) &
-                               ~((1u << SLOT_SHIFT) - 1);
-            }
-        }
+    slot = (y0 + engine->filled / width) * LUT_WIDTH + x0 +
+           engine->filled % width;
+    if (slot < LUT_SLOTS) {
+        s->lut[slot] = address_space_ldl_le(&address_space_memory,
+                                            engine->data + engine->filled * 4,
+                                            MEMTXATTRS_UNSPECIFIED, NULL) &
+                       ~((1u << SLOT_SHIFT) - 1);
     }
-    return (x1 - x0 + 1) * (y1 - y0 + 1);
+    engine->filled++;
+    return true;
 }
 
-/* Go on with an engine's chain. Return false if there is more of it. */
-static bool dmm_run(Vp4rDmmState *s, int engine, unsigned done)
+static void dmm_load(PatEngine *engine, uint32_t next, uint32_t area,
+                     uint32_t data)
 {
+    qemu_log_mask(LOG_UNIMP, "dmm: fill (%u,%u)-(%u,%u) from 0x%08x\n",
+                  area & 0xff, (area >> 8) & 0xff, (area >> 16) & 0xff,
+                  area >> 24, data);
+    engine->busy = true;
+    engine->next = next;
+    engine->area = area;
+    engine->data = data;
+    engine->filled = 0;
+}
+
+/* Go on with an engine's chain, as far as this turn of the main loop allows. */
+static void dmm_run(Vp4rDmmState *s, int number)
+{
+    PatEngine *engine = &s->engine[number];
     IOMMUTLBEvent event = {
         .type = IOMMU_NOTIFIER_UNMAP,
         .entry = {
@@ -90,50 +109,60 @@ static bool dmm_run(Vp4rDmmState *s, int engine, unsigned done)
         },
     };
 
-    while (s->next[engine] && done < DMM_TURN) {
+    qemu_bh_schedule(s->more);
+    if (s->work >= DMM_TURN) {
+        return;
+    }
+    while (s->work < DMM_TURN) {
         uint32_t descr[4];              /* next, area, ctrl, data */
 
-        address_space_read(&address_space_memory, s->next[engine],
+        if (dmm_fill(s, engine)) {
+            s->work++;
+            continue;
+        }
+        s->work += 64;
+        if (!engine->next) {
+            engine->busy = false;
+            break;
+        }
+        address_space_read(&address_space_memory, engine->next,
                            MEMTXATTRS_UNSPECIFIED, descr, sizeof(descr));
-        done += 64 + dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
-        s->next[engine] = le32_to_cpu(descr[0]);
+        dmm_load(engine, le32_to_cpu(descr[0]), le32_to_cpu(descr[1]),
+                 le32_to_cpu(descr[3]));
     }
     /* drop the translations the CPUs have cached */
     memory_region_notify_iommu(&s->view, 0, event);
-    if (s->next[engine]) {
-        return false;
+    if (!engine->busy) {
+        /* descriptor and list filled */
+        s->regs[DMM_PAT_IRQSTATUS_RAW / 4] |= 3u << (number * 8);
     }
-    /* descriptor and list filled */
-    s->regs[DMM_PAT_IRQSTATUS_RAW / 4] |= 3u << (engine * 8);
-    return true;
 }
 
+/* The next turn */
 static void dmm_more(void *opaque)
 {
     Vp4rDmmState *s = opaque;
-    bool all = true;
 
-    for (int engine = 0; engine < DMM_PAT_AREAS; engine++) {
-        if (s->next[engine]) {
-            all &= dmm_run(s, engine, 0);
+    s->work = 0;
+    s->first = (s->first + 1) % DMM_PAT_AREAS;
+    for (int i = 0; i < DMM_PAT_AREAS; i++) {
+        int number = (s->first + i) % DMM_PAT_AREAS;
+
+        if (s->engine[number].busy) {
+            dmm_run(s, number);
         }
-    }
-    if (!all) {
-        qemu_bh_schedule(s->more);
     }
 }
 
-/* Done at once, unless the chain is longer than any use of the table needs. */
-static void dmm_refill(Vp4rDmmState *s, int engine)
+/* Done at once, unless it is more than any use of the table needs. */
+static void dmm_refill(Vp4rDmmState *s, int number)
 {
-    hwaddr base = engine * 0x10;
-    unsigned done = dmm_fill(s, s->regs[(DMM_PAT_AREA + base) / 4],
-                             s->regs[(DMM_PAT_DATA + base) / 4]);
+    hwaddr base = number * 0x10;
 
-    s->next[engine] = s->regs[(DMM_PAT_DESCR + base) / 4];
-    if (!dmm_run(s, engine, done)) {
-        qemu_bh_schedule(s->more);
-    }
+    dmm_load(&s->engine[number], s->regs[(DMM_PAT_DESCR + base) / 4],
+             s->regs[(DMM_PAT_AREA + base) / 4],
+             s->regs[(DMM_PAT_DATA + base) / 4]);
+    dmm_run(s, number);
 }
 
 static uint64_t dmm_read(void *opaque, hwaddr offset, unsigned size)
@@ -205,15 +234,30 @@ static int dmm_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static const VMStateDescription engine_vmstate = {
+    .name = TYPE_VP4R_DMM "-engine",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(busy, PatEngine),
+        VMSTATE_UINT32(next, PatEngine),
+        VMSTATE_UINT32(area, PatEngine),
+        VMSTATE_UINT32(data, PatEngine),
+        VMSTATE_UINT32(filled, PatEngine),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription dmm_vmstate = {
     .name = TYPE_VP4R_DMM,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .post_load = dmm_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rDmmState, DMM_REGS_SIZE / 4),
         VMSTATE_UINT32_ARRAY(lut, Vp4rDmmState, LUT_SLOTS),
-        VMSTATE_UINT32_ARRAY(next, Vp4rDmmState, DMM_PAT_AREAS),
+        VMSTATE_STRUCT_ARRAY(engine, Vp4rDmmState, DMM_PAT_AREAS, 1,
+                             engine_vmstate, PatEngine),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -224,7 +268,8 @@ static void dmm_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->lut, 0, sizeof(s->lut));
-    memset(s->next, 0, sizeof(s->next));
+    memset(s->engine, 0, sizeof(s->engine));
+    s->work = 0;
     qemu_bh_cancel(s->more);
     s->regs[DMM_LISA_MAP_3 / 4] = DMM_LISA_2GIB;
 }

@@ -18,6 +18,7 @@
 #include "qemu/units.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "exec/address-spaces.h"
 #include "hw/irq.h"
@@ -37,6 +38,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
 /* work in one go: bytes, and what each access costs in addition */
 #define EDMA_TURN       (4 * MiB)
 #define EDMA_ACCESS     256
+/*
+ * ... and host time, as an access can start work in the device it goes to. This
+ * decides only when the next array comes, never what a transfer does.
+ */
+#define EDMA_TURN_NS    (2 * SCALE_MS)
 
 struct PaRam {
     uint32_t opt, src, a_b_cnt, dst, src_dst_bidx, link_bcntrld,
@@ -54,6 +60,7 @@ struct Dra7EdmaState {
     uint32_t channel, arrays, frame_src, frame_dst;
     bool in_run;
     uint32_t work;                      /* done in this turn of the main loop */
+    int64_t spent;                      /* host time for it */
     QEMUBH *more;
     uint8_t buf[0x10000];               /* one array on its way */
     uint32_t regs[EDMA_SIZE / 4];       /* PaRAM and everything else */
@@ -111,10 +118,13 @@ static void edma_frame_done(Dra7EdmaState *s, struct PaRam *p)
  */
 static void edma_run(Dra7EdmaState *s)
 {
+    int64_t start;
+
     if (s->in_run || !(s->running || s->waiting)) {
         return;                 /* a transfer raised an event: it waits */
     }
     s->in_run = true;
+    start = get_clock();
     qemu_bh_schedule(s->more);
     while (s->running || s->waiting) {
         struct PaRam *p;
@@ -134,7 +144,8 @@ static void edma_run(Dra7EdmaState *s)
         }
         p = edma_param(s, s->channel);
         acnt = p->a_b_cnt & 0xffff;
-        while (s->arrays && s->work < EDMA_TURN) {
+        while (s->arrays && s->work < EDMA_TURN &&
+               s->spent + get_clock() - start < EDMA_TURN_NS) {
             address_space_read(&address_space_memory, p->src,
                                MEMTXATTRS_UNSPECIFIED, s->buf, acnt);
             address_space_write(&address_space_memory, p->dst,
@@ -150,6 +161,7 @@ static void edma_run(Dra7EdmaState *s)
         s->running = false;
         edma_frame_done(s, p);
     }
+    s->spent += get_clock() - start;
     s->in_run = false;
 }
 
@@ -158,7 +170,7 @@ static void edma_more(void *opaque)
 {
     Dra7EdmaState *s = opaque;
 
-    s->work = 0;
+    s->work = s->spent = 0;
     edma_run(s);
 }
 
@@ -337,7 +349,7 @@ static void edma_reset(DeviceState *dev)
     s->event = s->enabled = s->int_enabled = s->int_pending = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->waiting = 0;
-    s->work = 0;
+    s->work = s->spent = 0;
     s->running = false;
     for (int ch = 0; ch < EDMA_CHANNELS; ch++) {
         s->source[ch] = ch + 1;         /* inferred from McSPI1's channels */
