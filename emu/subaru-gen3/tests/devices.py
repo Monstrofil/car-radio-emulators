@@ -302,6 +302,19 @@ def pmic(m):
     assert i2c(m, I2C1, 0x58, b"\x22", 2) == b"\0\0"
 
 
+def camera_decoder(m):
+    gpio5 = 0x4805b000                      # its reset pin: GPIO 157
+    i2c(m, I2C1, 0x45, b"\1\xff\x12\x34")    # register 1 cannot be written
+    assert i2c(m, I2C1, 0x45, b"\1", 3) == b"\0\x12\x34"
+    i2c(m, I2C1, 0x45, bytes([0xfe]) + b"\x55" * 300)
+    assert i2c(m, I2C1, 0x45, b"\1", 1) == b"\0", "a camera"
+    m.write(gpio5 + 0x190, 1 << 29)
+    m.write(gpio5 + 0x134, 0xffffffff & ~(1 << 29))
+    assert i2c(m, I2C1, 0x45, b"\2", 1) is None, "it answers in reset"
+    m.write(gpio5 + 0x194, 1 << 29)
+    assert i2c(m, I2C1, 0x45, b"\2", 1) == b"\0", "it remembers"
+
+
 def touch(m):
     def crc(data):
         value = 0xffff
@@ -416,6 +429,6 @@ def dma_resets_its_own_port(m):
 if __name__ == "__main__":
     run([c for c in (bt_reset_pin, bt_cts, bt_commands, bt_nobody_reads, bt_empty_room,
          bt_pairing, bt_refused, bt_reset_midway, bt_bad_packets,
-         bt_telephone_call, pmic, touch,
+         bt_telephone_call, pmic, camera_decoder, touch,
          tuner_replies, tuner_long_command, dma_resets_its_own_port)
          if len(sys.argv) < 3 or c.__name__ in sys.argv[2:]])

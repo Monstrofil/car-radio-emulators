@@ -41,6 +41,7 @@
 #include "dra7_soc.h"
 #include "subaru_ioc.h"
 #include "subaru_touch.h"
+#include "tw9990.h"
 
 #define TYPE_SUBARU_GEN3_MACHINE MACHINE_TYPE_NAME("subaru-gen3")
 OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
@@ -70,6 +71,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
  * reset_gpio_base_addr=0x48057000 (GPIO3) */
 #define TOUCH_IRQ_GPIO  105
 #define TOUCH_RST_GPIO  94
+/* RvcCmdLineArg.cfg: /dev/i2c0, 0x45; gpio.conf: TW9990_RST */
+#define DECODER_ADDRESS 0x45
+#define DECODER_RST_GPIO 157
 
 /* What the boot ROM hands over: r0 points to this block */
 #define ROM_PARAMS      0x4037e000
@@ -389,6 +393,16 @@ static void subaru_create_touch(Dra7Soc *soc)
                                                        SUBARU_TOUCH_RESET, 0));
 }
 
+static void subaru_create_camera_decoder(Dra7Soc *soc)
+{
+    I2CBus *bus = I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C1], "i2c"));
+
+    qdev_connect_gpio_out_named(soc->gpio[DECODER_RST_GPIO / 32],
+                                DRA7_GPIO_PINS, DECODER_RST_GPIO % 32,
+                                qdev_get_gpio_in(tw9990_create(bus,
+                                                     DECODER_ADDRESS), 0));
+}
+
 static void subaru_init(MachineState *machine)
 {
     SubaruGen3MachineState *s = SUBARU_GEN3_MACHINE(machine);
@@ -406,6 +420,7 @@ static void subaru_init(MachineState *machine)
     }
     dra7_soc_init(soc, machine, &config);
     dra7_pmic_create(I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C1], "i2c")));
+    subaru_create_camera_decoder(soc);
     if (emmc) {
         s->emmc = blk_by_legacy_dinfo(emmc);
         s->emmc_card = subaru_card(soc, DRA7_MMC2, TYPE_EMMC, s->emmc,
