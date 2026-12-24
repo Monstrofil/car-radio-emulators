@@ -27,6 +27,11 @@ New configuration values take effect at the second start: services read them
 from STATE before the VMCU has answered, and `VS_DiagService` then stores the
 new ones there.
 
+Which frame carries day or night depends on the car: with the American
+illumination strategy it is 0x3b3, with the European one the display mode is
+published only when 0x288 or 0x2fd arrives. Without them the HMI stays in its day
+colours.
+
 While the machine runs, `qom-set /chardevs/vmcu can-frame "0x3b3 10 0 0 0 0 0 0 0"`
 in the monitor sends another value, and `qom-set /chardevs/vmcu ignition false`
 turns the ignition off.

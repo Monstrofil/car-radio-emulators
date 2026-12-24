@@ -127,8 +127,10 @@ frames is the least that is needed was not tried.
   is. Seek goes to the next station of the file, round the end of the band.
 - Presets are kept while the machine runs, not longer. A real ACM keeps them.
 - One entertainment source at a time; telephone, voice and news interrupt it.
-- There is no sound: the ACM's amplifier and the audio link to it are not
-  modelled.
+- The radio has no sound here. It is made and amplified inside the ACM; the APIM
+  only selects the source over CAN (measured: while FM plays, it starts none of
+  the APIM's sound links). The APIM's own sound, such as a USB stick's, leaves it
+  as the codec's analogue outputs, presumably to the ACM (inferred).
 
 Not done, and logged: lists of presets (they come through a transport protocol
 on another CAN id, so the buttons say "Preset 1" and not the frequency), Autoset,
