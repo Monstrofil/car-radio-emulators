@@ -204,6 +204,68 @@ def bt_bad_packets(m):
 bt_bad_packets.options = bt_pairing.options
 
 
+class Handsfree:
+    """The car's side of L2CAP, RFCOMM and hands-free, as short as it can be"""
+    def __init__(self, m):
+        self.chip = call(m)
+        self.chip.after(1000)
+        answer = self.l2cap(1, struct.pack("<BBHHH", 2, 1, 4, 3, 0x40))[0]
+        self.cid = struct.unpack("<H", answer[8:10])[0]
+        self.l2cap(1, struct.pack("<BBHHH", 4, 2, 4, self.cid, 0))
+        for dlci in 0, 2:
+            answer = self.frame(dlci, 0x3f)
+            assert answer[0][1] == 0x73, "RFCOMM does not open"
+
+    def l2cap(self, cid, data):
+        data = struct.pack("<HH", len(data), cid) + data
+        self.chip.send(struct.pack("<BHH", 2, 1 | 2 << 12, len(data)) + data)
+        return [p for code, p in self.chip.events() if not code]
+
+    def frame(self, dlci, control, data=b""):
+        frame = bytes([dlci << 2 | 3, control, len(data) << 1 | 1])
+        check = 0xff
+        for byte in frame[:2 if control == 0xef else 3]:
+            check ^= byte
+            for _ in range(8):
+                check = check >> 1 ^ 0xe0 if check & 1 else check >> 1
+        return [p[4:] for p in self.l2cap(self.cid, frame + data + bytes([0xff - check]))]
+
+    @staticmethod
+    def text(frames):
+        """What the telephone says on the hands-free channel"""
+        return b"".join(f[3:-1] for f in frames if f[0] >> 2 == 2 and f[1] == 0xef
+                        ).decode().split()
+
+    def say(self, line):
+        return self.text(self.frame(2, 0xef, line.encode() + b"\r"))
+
+    def after(self, ms):
+        return self.text([p[4:] for code, p in self.chip.after(ms)
+                          if not code and p[2:4] != b"\1\0"])
+
+
+def bt_telephone_call(m):
+    car = Handsfree(m)
+    assert car.say("AT+CIND?")[1] == "1,0,0,0,5,0,5"
+    assert car.say("AT+CMER=3,0,0,1") == ["OK"]
+    assert car.say("AT+CHUP") == ["ERROR"], "there is no call"
+    assert car.say("AT+BLDN") == ["ERROR"], "no number yet"
+    for wrong in "ATD;", "ATD5550100", "ATD55x;", "ATD" + 40 * "5" + ";":
+        assert car.say(wrong) == ["ERROR"], wrong
+    assert car.say("ATD5550100;") == ["OK", "+CIEV:", "3,2"]
+    assert car.say("ATD1;") == ["ERROR"], "two calls"
+    assert car.after(2100) == ["+CIEV:", "3,3"]
+    assert car.after(5100) == ["+CIEV:", "2,1", "+CIEV:", "3,0"]
+    assert car.say("AT+CLCC")[1] == '1,0,0,0,0,"5550100",129'
+    assert car.say("AT+CHUP") == ["OK", "+CIEV:", "2,0"]
+    assert car.say("AT+CLCC") == ["OK"]
+    assert car.say("AT+BLDN")[0] == "OK"
+    assert car.say("AT+CHUP") == ["OK", "+CIEV:", "3,0"]
+    assert car.after(9000) == [], "a call that was ended goes on"
+    assert car.say("AT" + "x" * 100) == ["ERROR"]
+bt_telephone_call.options = bt_pairing.options
+
+
 # ----------------------------------------------------------------- I2C devices
 
 def i2c(m, base, address, data=b"", read=0):
@@ -353,6 +415,7 @@ def dma_resets_its_own_port(m):
 
 if __name__ == "__main__":
     run([c for c in (bt_reset_pin, bt_cts, bt_commands, bt_nobody_reads, bt_empty_room,
-         bt_pairing, bt_refused, bt_reset_midway, bt_bad_packets, pmic, touch,
+         bt_pairing, bt_refused, bt_reset_midway, bt_bad_packets,
+         bt_telephone_call, pmic, touch,
          tuner_replies, tuner_long_command, dma_resets_its_own_port)
          if len(sys.argv) < 3 or c.__name__ in sys.argv[2:]])

@@ -73,6 +73,10 @@ Before step 2 the IOC has to be in its boot loader, as the car's own
 `startUpdate.sh` leaves it: `{"mode": 1, "bolo": "00113415"}` in `ioc.json`.
 Install without `--host-time`: the updater's drivers have limits of 1 ms.
 
+Without it the guest's time follows its instructions, which also helps a cold start
+on a busy host: at a load of 60 on 20 threads the first picture came after one
+minute, and with `--host-time` not within five.
+
 Then QEMU runs the two processors in turn, in turns of 20 us
 (`../vp4r/patches/0008`): with longer ones the idle loop of QNX overflowed its
 stack and the kernel crashed during the update, in two of three runs.
@@ -104,8 +108,10 @@ namespace of its own, so a WLAN or USB network model cannot reach the host by
 accident (`tests/sandbox.py`). A display after `--` therefore needs a UNIX socket
 too, such as `-vnc unix:/vm/vnc`; a TCP port would not be reachable.
 
-`tests/links.py` checks that a program ending at the other side of a tuner or RH850
-link neither stops nor hangs QEMU.
+Tests, all without firmware: `tests/links.py` (a program at the other side of a tuner
+or RH850 link that ends, or does not read, neither stops nor hangs QEMU),
+`tests/devices.py` (Bluetooth chip and telephone, touch panel, PMIC, tuners),
+`tests/host.py` (wrong lengths in the links' programs), `tests/sandbox.py`.
 
 ## FM: what the market changes
 
@@ -163,16 +169,64 @@ comparing the values: de-emphasis is the only FM setting that goes from 0 to 1, 
 three go from 1 to 0. That 0 is 75 us and 1 is 50 us follows
 from the regions that use them; no file says it.
 
-## A telephone at the USB port
+## Sound
+
+`--audio` writes what each McASP sends into `audio/mcaspN-RUN.wav` in the VM's log
+folder. A file begins when the firmware starts the port: after a cold start there
+is none until something plays.
+
+Measured with a WAV file (40 s, 48 kHz, 16 bit, stereo) on a USB stick, played by
+the unit's own media page: McASP1 sends 8 slots of 16 bit at 48 kHz, the left
+channel in slot 0, the right one in slot 2, the others are zero. The time from
+0.1 to 4.0 s and a piece of 3 s near the end were compared sample by sample: no difference. In
+between the player runs up to 0.6 % faster than the port, one sample at a time, as if
+to catch up, and then is exact again; nothing is missing. Most of that is ours: with
+`--audio` the port's clock stands still when the guest or the host is late. In one run
+with a counter it lost 3907 frames and the player made up 5055 (105 ms); the rest is
+not explained.
+
+The radio makes no sound here. The tuner model has no audio, and no port of the
+SoC was seen to start while the radio plays, so the WAV files say nothing about it.
+Volume, balance and equaliser are probably in the amplifier or the tuner's DSP;
+neither is modelled: the WAV file is what the SoC sends, not what is heard.
+
+## Bluetooth and a telephone
+
+The services for Bluetooth, telephone and projection wait for the sound devices
+and for the chip. With McASP, UART10 and the BCM4339 model they all start. The
+firmware loads its patches (43559 bytes) into the chip and sets it up.
+
+`-- -machine telephone=on` puts an invented telephone into the chip's virtual room
+(`../vp4r/machine/bt_phone.c`). It is software only and reaches no radio. When the
+unit's "Add Device" makes the car visible, the telephone calls after 5 s.
+
+Seen on the unit's own pages, in two complete runs (the call in the second):
+
+- "Please confirm below PIN matches on your device" with "Virtual Phone" and six
+  digits, then "Connected"; the unit opens hands-free by itself.
+- "Phone Ready", battery, signal and the operator "Virtual".
+- 555-0100 typed on the keypad: "Calling", then the page of a running call with its
+  time, Mute, Hold and Transfer. "End" hangs up: "Call Ended".
+
+The telephone does what a person would do with it, on its own: it finds the car,
+says yes, and each number that the car dials is answered after 7 s. A call has no
+sound: the firmware asks for a speech channel (HCI 0428 and 043d) and the chip
+model refuses, as unknown. There is no phone book, no messages, no incoming call
+and no music from the telephone.
+
+The telephone also asks for the car's Bluetooth services. In this firmware there is
+no "Android Auto Wireless" (4de17a00-52cb-11e6-bdf4-0800200c9a66) among them; there
+is a "WIRELESS_IAP". So this unit does not offer Android Auto without a cable in
+the way that telephones look for.
+
+## Android Auto by cable
 
 `-- -device accessory-phone,bus=usb-bus.0,vendorid=0x18d1` adds the virtual
-telephone of the Ford machine. The unit finds it, runs it at high speed and lists it
-as a USB device. It never asks for accessory mode, and the Android Auto and CarPlay
-icons stay grey. The program that would ask (`devConMgr`) knows a fixed list of
-makers, hence `vendorid`; but it does not run here, nor do the services for
-projection and Bluetooth. By their start conditions they need a Bluetooth address
-from the RH850 (`ioc.py` now gives one) and sound devices; which condition stays
-open was not established. The virtual telephone has no CarPlay side.
+telephone of the Ford machine; `devConMgr` knows a fixed list of makers, hence
+`vendorid`. The unit asks for the accessory protocol, names itself "Android",
+"Android Auto", and sends the first packet of the projection, the version request
+`00 03 00 06 00 01 00 01 00 03`. The virtual telephone does not answer it, so there is no
+picture. It has no CarPlay side.
 
 ## Known from the firmware (F), measured in the VM (M), guessed (G)
 
@@ -202,6 +256,13 @@ open was not established. The virtual telephone has no CarPlay side.
 | EDMA interrupt 49 for McSPI1 | G, works |
 | Touch panel: 1024 columns, 780 rows (640 with `/fs/data/flags/touch_h640`) | F |
 
-Not modelled: the camera's video decoder (I2C 0x45), Wi-Fi (BCM4339 on SDIO, by its
-firmware file) and Bluetooth, the satellite radio, the processors of the DSP and
-IPU. The unit goes on without them. The phase diversity tuner stays off: `tuner.json` says so.
+| Bluetooth chip on UART10, reset GPIO 113, CTS GPIO 101 | F, M |
+| Chip's version, features and buffer sizes | G |
+| Broadcom's commands for baud rate, clock, sleep, PCM, wide band speech: accepted, without effect | not from hardware |
+| Link key and the six digits: random numbers, not computed | not from hardware |
+| The telephone: its name, address, network, and that it always says yes | invented |
+
+Not modelled: the camera's video decoder (I2C1, 0x45), a device at I2C5, 0x18 that is
+not identified, Wi-Fi (BCM4339 on SDIO, by its firmware file), Bluetooth LE and
+speech over Bluetooth, the satellite radio, the amplifier, the DSPs. The unit goes on
+without them. The IPU2 runs the package's own program on both cores. The phase diversity tuner stays off: `tuner.json` says so.
