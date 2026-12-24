@@ -146,8 +146,9 @@ for "skipinv" and "nosched", which nearly every program has. In the captures the
 are bit 53 of VPCK and of VBW (Vita3K: unknown, and "repeat_sel"). Bit 54 of VTST
 and VTSTMSK, which Vita3K has as reserved, is taken as "nosched": it is that in most
 other formats, and a program of the navigation sets it in VTSTMSK, beside others that
-have it set. The bits of EMIT
-that are not known are not set in the vertex programs.
+have it set. Bit 50 and the low 28 bits of KILL are set by the driver of the
+SGX544MP2 (seen with "discard"). The bits of EMIT that are not known are not set in
+the vertex programs.
 
 An index register that points beyond the secondary attributes reads the last one, in
 the interpreter as in the module. What the chip does is not known. Refused, since
@@ -160,9 +161,9 @@ or more than one component written to an index register.
 Errors, in the interpreter as in the translator: I8MAD; VPCK with O8; VMOV of 8
 and 16 bits and by U8 test; loads and stores of memory; DEPTHF; SMP other than 2D
 with an F16 or F32 result (an input may be a cube, see `UsseInput.cube`); VDP to
-clip planes; saturating I16MAD and I32MAD; tests of bytes; procedure calls; global
-registers; indexed access outside of the secondary attributes; a predicate for each
-channel on an instruction without channels. The interpreter does no derivatives.
+clip planes; saturating I16MAD and I32MAD; tests of bytes, but for "is the sum, or
+difference, 0"; procedure calls; global registers; indexed access outside of the
+secondary attributes; a predicate for each channel on an instruction without channels. The interpreter does no derivatives.
 
 `USSE_PIXEL_INPUT_ATTACHMENT` is only validated, not drawn with.
 

@@ -987,8 +987,17 @@ static void do_test(Spv *s)
         if (p->src[0].neg) {
             a = u_op(s, OpISub, u32(s, 0), a);
         }
-        v = u_op(s, p->op == OP_IADD ? OpIAdd : p->op == OP_ISUB ? OpISub
-                                              : OpIMul, a, b);
+        if (p->op == OP_FPADD) {
+            v = u_op(s, OpIAdd, a, b);
+            v = choose(s, s->t_u32, test(s, OpUGreaterThan, v, u32(s, 255)),
+                       u32(s, 255), v);
+        } else if (p->op == OP_FPSUB) {
+            v = choose(s, s->t_u32, test(s, OpUGreaterThan, a, b),
+                       u_op(s, OpISub, a, b), u32(s, 0));
+        } else {
+            v = u_op(s, p->op == OP_IADD ? OpIAdd : p->op == OP_ISUB ? OpISub
+                                                  : OpIMul, a, b);
+        }
     }
     v = u_op(s, OpShiftLeftLogical, v, u32(s, 32 - width_of(p->src[0].type)));
     PUT(code, OpStore, predicate_at(s, in->tst.pdst),

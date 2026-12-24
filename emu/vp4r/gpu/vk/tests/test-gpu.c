@@ -398,6 +398,34 @@ static void test_masks(void)
 }
 
 /* The colour mask reaches the compiler, which has to keep the bits */
+/* A block without a program keeps the one before it, but one that writes no
+ * colour does not use it. */
+static void test_kept_program(void)
+{
+    static Stream s;
+    Surface t = surface(0, 0, 128, 32);
+
+    begin();
+    look(&s, &LOOK(.program = SOLID));
+    QUAD(&s, 0, 0, 32, 32, 0.5, RED);
+    look(&s, &LOOK(.isp_a = PASS(0) | DEPTH(7)));
+    QUAD(&s, 32, 0, 64, 32, 0.5, GREEN);
+    look(&s, &LOOK(.isp_a = PASS(0) | DEPTH(7) | NO_COLOUR));
+    QUAD(&s, 64, 0, 96, 32, 0.5, WHITE);
+    look(&s, &LOOK(.isp_a = PASS(0) | DEPTH(7)));
+    QUAD(&s, 96, 0, 128, 32, 0.5, BLUE);
+    CHECK(kick(&t, 1, &s, true, true), "render");
+    EXPECT(&t, 16, 16, 0xff0000ff);
+    EXPECT(&t, 48, 16, 0xff00ff00);
+    EXPECT(&t, 80, 16, 0u);
+    EXPECT(&t, 112, 16, 0xffff0000);
+    /* none to keep */
+    begin();
+    look(&s, &LOOK(.isp_a = PASS(0) | DEPTH(7)));
+    QUAD(&s, 0, 0, 32, 32, 0.5, WHITE);
+    CHECK(!kick(&t, 1, &s, true, true), "drawn without a program");
+}
+
 static void test_colour_mask(void)
 {
     static const uint32_t bits[4] = {
@@ -850,6 +878,7 @@ int main(int argc, char **argv)
     test_stencil_operations();
     test_culling_and_viewport();
     test_masks();
+    test_kept_program();
     test_colour_mask();
     test_cube();
     test_index_offset();

@@ -687,7 +687,6 @@ static bool state_block(Front *f, uint32_t address, unsigned words, State *s)
 #define TAKE(n) (at + (n) > words ? (at = 65, false) : (at += (n), true))
     if (HAS(0) && TAKE(1)) {
         s->front.a = w[at - 1];
-        s->has_pixel = false;
     }
     if (HAS(1) && TAKE(1)) {
         s->front.b = w[at - 1];
