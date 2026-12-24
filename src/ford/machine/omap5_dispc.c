@@ -11,6 +11,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "hw/irq.h"
 #include "qom/object.h"
 #include "ui/console.h"
@@ -50,6 +51,13 @@
 #define FRAME_NS              (NANOSECONDS_PER_SECOND / 60)
 #define MAX_WIDTH             2048
 #define MAX_HEIGHT            2048
+/* The DMM's views of tiles: no RAM for QEMU, each access is a call */
+#define TILED_BASE            0x60000000u
+#define TILED_END             0x78000000u
+#define TILED_ACCESSES        (2 * MiB)     /* 2048 x 2048 x 32 bits, once */
+/* A picture that took more of the host's time is followed by a pause */
+#define SLOW_PICTURE_NS       (100 * SCALE_MS)
+#define SLOW_PICTURE_PAUSE    4             /* times as long */
 /*
  * Bytes from one pixel to the next: more is not drawn. The controller can do
  * more, but to fetch each pixel alone stops the emulator for too long.
@@ -116,6 +124,8 @@ struct Omap5DispcState {
     uint32_t regs[DISPC_SIZE / 4];
     uint32_t logged[8];                 /* last logged pipeline setup */
     uint32_t missed;                    /* logged entries of missing[] */
+    int64_t next_picture;               /* host time, after a slow one */
+    unsigned tiled_left;                /* accesses for this picture */
 };
 
 #define REG(s, off) ((s)->regs[(off) / 4])
@@ -194,6 +204,7 @@ static void dispc_reset(DeviceState *dev)
 
     timer_del(s->vsync);
     memset(s->regs, 0, sizeof(s->regs));
+    s->next_picture = 0;
     REG(s, DISPC_SYSSTATUS) = 1;        /* reset done */
     REG(s, DISPC_GLOBAL_ALPHA) = 0xffffffff;
     dispc_update_irq(s);
@@ -374,6 +385,50 @@ static void blend(uint32_t *dst, uint32_t src, unsigned global, bool premult)
     *dst = out;
 }
 
+/*
+ * Memory for a picture: "n" pieces of "size" bytes, "step" from one to the
+ * next, put together in "to". Memory that is not there, and registers, read as
+ * 0. "apart" has room for the whole.
+ */
+static bool dispc_fetch(Omap5DispcState *s, uint32_t addr, unsigned n,
+                        unsigned size, int64_t step, uint8_t *to,
+                        uint8_t *apart)
+{
+    static const MemTxAttrs ram_only = { .memory = 1 };
+    size_t span = (n - 1) * ABS(step) + size, first = step < 0 ? span - size : 0;
+
+    if (addr >= TILED_BASE && addr < TILED_END) {
+        unsigned accesses = step == size ? DIV_ROUND_UP(addr % 8 + span, 8) : n;
+
+        if (accesses > s->tiled_left) {
+            OMAP5_LIMIT("a picture ends after %d accesses to tiles",
+                        (int)TILED_ACCESSES);
+            return false;
+        }
+        s->tiled_left -= accesses;
+        if (step == size) {
+            address_space_read(&omap5_dma_space, addr, MEMTXATTRS_UNSPECIFIED,
+                               to, span);
+            return true;
+        }
+        for (unsigned i = 0; i < n; i++) {
+            address_space_read(&omap5_dma_space, (uint32_t)(addr + i * step),
+                               MEMTXATTRS_UNSPECIFIED, to + i * size, size);
+        }
+        return true;
+    }
+    if (step == size) {
+        apart = to;
+    }
+    memset(apart, 0, span);
+    address_space_read(&omap5_dma_space, (uint32_t)(addr - first), ram_only,
+                       apart, span);
+    for (unsigned i = 0; i < n && step != size; i++) {
+        memcpy(to + i * size, apart + first + i * step, size);
+    }
+    return true;
+}
+
 static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
                             unsigned width, unsigned height)
 {
@@ -382,7 +437,6 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
     uint32_t pos, out, in;
     unsigned x0, y0, w, h, src_w, src_h, bpp, global;
     int64_t pixel_step, line_step;
-    size_t span;
     g_autofree uint8_t *line = NULL, *chroma = NULL, *apart = NULL;
 
     if (!(attr & ATTR_ENABLE) ||
@@ -415,31 +469,22 @@ static void dispc_draw_pipe(Omap5DispcState *s, int n, int m, uint32_t *frame,
     }
     line = g_malloc0(MAX_WIDTH * 4);
     chroma = g_malloc0(MAX_WIDTH * 2);
-    span = (src_w - 1) * ABS(pixel_step) + bpp;
     if (pixel_step != bpp) {
-        apart = g_malloc0(span);
+        apart = g_malloc((src_w - 1) * ABS(pixel_step) + bpp);
     }
 
     for (unsigned y = 0; y < h && y0 + y < height; y++) {
         unsigned sy = y * src_h / h;
         uint32_t addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
 
-        if (pixel_step == bpp) {
-            address_space_read(&omap5_dma_space, addr,
-                               MEMTXATTRS_UNSPECIFIED, line, src_w * bpp);
-        } else {
-            size_t first = pixel_step < 0 ? span - bpp : 0;
-
-            address_space_read(&omap5_dma_space, (uint32_t)(addr - first),
-                               MEMTXATTRS_UNSPECIFIED, apart, span);
-            for (unsigned x = 0; x < src_w; x++) {
-                memcpy(line + x * bpp, apart + first + x * pixel_step, bpp);
-            }
+        if (!dispc_fetch(s, addr, src_w, bpp, pixel_step, line, apart)) {
+            return;
         }
         if (f == FMT_NV12) {
             addr = REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step;
-            address_space_read(&omap5_dma_space, addr,
-                               MEMTXATTRS_UNSPECIFIED, chroma, src_w);
+            if (!dispc_fetch(s, addr, src_w, 1, 1, chroma, NULL)) {
+                return;
+            }
         }
         for (unsigned x = 0; x < w && x0 + x < width; x++) {
             blend(&frame[(y0 + y) * width + x0 + x],
@@ -467,14 +512,27 @@ static void dispc_log_pipes(Omap5DispcState *s, int m)
     }
 }
 
+/* Of this thread, so that a busy host does not make a picture slow */
+static int64_t dispc_host_time(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * NANOSECONDS_PER_SECOND + t.tv_nsec;
+}
+
 static void dispc_update_display(void *opaque)
 {
     Omap5DispcState *s = opaque;
+    int64_t used = dispc_host_time();
     DisplaySurface *surface = qemu_console_surface(s->console);
     unsigned width, height;
     uint32_t *frame;
     int m;
 
+    if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < s->next_picture) {
+        return;
+    }
     for (m = 0; m < ARRAY_SIZE(managers) && !dispc_enabled(s, m); m++) {
     }
     if (m == ARRAY_SIZE(managers)) {
@@ -490,6 +548,7 @@ static void dispc_update_display(void *opaque)
         surface = qemu_console_surface(s->console);
     }
     dispc_log_pipes(s, m);
+    s->tiled_left = TILED_ACCESSES;
     frame = surface_data(surface);
     g_assert(surface_stride(surface) == width * 4);
     for (unsigned i = 0; i < width * height; i++) {
@@ -504,6 +563,14 @@ static void dispc_update_display(void *opaque)
         }
     }
     dpy_gfx_update_full(s->console);
+    used = dispc_host_time() - used;
+    if (used > SLOW_PICTURE_NS) {
+        OMAP5_LIMIT("a picture took %" PRId64 " ms of the host's time, others "
+                    "wait %d times as long", used / SCALE_MS,
+                    SLOW_PICTURE_PAUSE);
+        s->next_picture = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                          used * SLOW_PICTURE_PAUSE;
+    }
 }
 
 static const GraphicHwOps dispc_gfx_ops = {
