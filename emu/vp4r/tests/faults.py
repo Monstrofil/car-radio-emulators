@@ -492,6 +492,16 @@ def test_i2c_reset():
         equal("address register after a soft reset", m.read(I2C4 + 0xac), 0)
 
 
+def test_i2c_stop_after_no_answer():
+    """Nobody answers: QNX' driver then sets the stop bit and waits for the bus."""
+    with Machine("vp4r") as m:
+        equal("address without a device", i2c_start(m, 0x7a), 2)
+        m.write(I2C4 + 0xa4, 0x8602)
+        equal("bus free after the stop", m.read(I2C4 + 0x88) & 0x100, 0x100)
+        m.write(I2C4 + 0x88, 0xffff)
+        equal("and that only once", m.read(I2C4 + 0x88), 0)
+
+
 def test_tuner_trace():
     """starts without a stop, with the tuner's trace on"""
     with Machine("vp4r", "-global", "saf775x.trace=on") as m:
