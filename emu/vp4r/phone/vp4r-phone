@@ -1,0 +1,196 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# An Android telephone for the radio: Redroid in a virtual machine of its own.
+# See docs/android-phone.md.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+home=${VP4R_PHONE_HOME:-$HOME/.cache/vp4r-phone}    # disk, keys, tools: private
+adb_port=${VP4R_PHONE_ADB:-5565}                    # all three on 127.0.0.1 only
+ssh_port=${VP4R_PHONE_SSH:-2265}
+server_port=${VP4R_PHONE_ADB_SERVER:-5038}          # not 5037: another adb may run
+
+box=ubuntu:24.04                                    # QEMU runs in this container
+cloud=https://cloud-images.ubuntu.com/releases/noble/release-20261213
+cloud_image=ubuntu-24.04-server-cloudimg-amd64.img
+cloud_sha256=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+memory=5120                                         # MB; the container has 6 GB
+processors=4
+disk_size=24G
+
+usage() {
+    cat >&2 <<USAGE
+usage: vp4r-phone build         prepare everything from public sources, once
+       vp4r-phone start         start the telephone, wait until Android is there
+       vp4r-phone stop          shut it down
+       vp4r-phone status
+       vp4r-phone adb ARGS...   for example: adb shell, adb forward tcp:5277 tcp:5277
+       vp4r-phone ssh ARGS...   into the machine around Android
+Private files: $home (VP4R_PHONE_HOME)
+USAGE
+    exit 2
+}
+
+say() { echo "vp4r-phone: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+# the libraries of the packages under DIRECTORY
+libraries() {
+    for l in usr/lib/x86_64-linux-gnu lib/x86_64-linux-gnu usr/lib/x86_64-linux-gnu/android; do
+        printf '%s/%s:' "$1" "$l"
+    done
+}
+
+# QEMU must not be root, not even in its container
+uid=$(id -u); [ "$uid" != 0 ] || uid=26277
+
+running() {
+    [ -s "$home/container" ] &&
+        [ "$(docker inspect -f '{{.State.Running}}' "$(cat "$home/container")" 2>/dev/null)" = true ]
+}
+
+remove() {          # the container that ended; the disk stays
+    [ ! -s "$home/container" ] || docker rm "$(cat "$home/container")" >/dev/null 2>&1 || true
+    rm -f "$home/container"
+}
+
+adb() {
+    HOME=$home/adb ANDROID_USER_HOME=$home/adb/.android ADB_MDNS=0 \
+    ANDROID_ADB_SERVER_PORT=$server_port LD_LIBRARY_PATH=$(libraries "$home/tools") \
+        nice -n 10 "$home/tools/usr/lib/android-sdk/platform-tools/adb" "$@"
+}
+
+phone() { adb -s "127.0.0.1:$adb_port" "$@"; }
+
+guest() {
+    ssh -F /dev/null -i "$home/ssh/id" -p "$ssh_port" -o IdentitiesOnly=yes \
+        -o UserKnownHostsFile="$home/ssh/known_hosts" -o StrictHostKeyChecking=accept-new \
+        -o ConnectTimeout=5 -o LogLevel=ERROR phone@127.0.0.1 "$@"
+}
+
+# Without root, capabilities or a way to the host's 127.0.0.1; only /dev/kvm
+start_vm() {
+    ! running || die "it runs already"
+    remove
+    [ -w /dev/kvm ] || die "no access to /dev/kvm"
+    data=/tools/usr/share
+    docker run --detach --name "vp4r-phone-$adb_port" \
+        --user "$uid" --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm \
+        --cap-drop ALL --security-opt no-new-privileges --read-only \
+        --memory 6g --memory-swap 6g --cpus "$processors" --cpu-shares 256 --pids-limit 200 \
+        --publish "127.0.0.1:$adb_port:5555" --publish "127.0.0.1:$ssh_port:2222" \
+        --volume "$home/tools:/tools:ro" --volume "$home/seed:/seed:ro" \
+        --volume "$home/disk:/disk" \
+        --env "LD_LIBRARY_PATH=$(libraries /tools)" \
+        "$box" nice -n 10 /tools/usr/bin/qemu-system-x86_64 \
+        -L $data/qemu -L $data/seabios -L /tools/usr/lib/ipxe/qemu \
+        -nodefaults -no-user-config -display none -serial stdio \
+        -machine q35,accel=kvm -cpu host -smp "$processors" -m "$memory" \
+        -drive file=/disk/phone.qcow2,if=virtio,discard=unmap \
+        -drive driver=vvfat,dir=/seed,label=CIDATA,if=virtio,read-only=on \
+        -nic user,model=virtio-net-pci,ipv6=off,hostfwd=tcp::2222-:22,hostfwd=tcp::5555-:5555 \
+        -device virtio-rng-pci > "$home/container"
+}
+
+wait_for() {        # SECONDS WHAT COMMAND...
+    end=$(($(date +%s) + $1)); what=$2; shift 2
+    until "$@" >/dev/null 2>&1; do
+        running || { docker logs --tail 20 "$(cat "$home/container")" >&2
+                     die "the machine has ended while waiting for $what"; }
+        [ "$(date +%s)" -lt "$end" ] || die "$what: not there in time; the machine still runs"
+        sleep 3
+    done
+}
+
+android_is_up() {
+    adb connect "127.0.0.1:$adb_port"
+    [ "$(phone shell getprop sys.boot_completed | tr -d '\r')" = 1 ]
+}
+
+stop() {
+    if [ -x "$home/tools/usr/lib/android-sdk/platform-tools/adb" ]; then
+        adb kill-server 2>/dev/null || true
+    fi
+    running || { say "it does not run"; remove; return 0; }
+    id=$(cat "$home/container")
+    guest sudo poweroff 2>/dev/null || true
+    n=0
+    while running; do
+        n=$((n + 1))
+        [ $n -lt 45 ] || { say "no answer, ending it"; docker stop "$id" >/dev/null; break; }
+        sleep 2
+    done
+    remove
+}
+
+build() {
+    [ ! -e "$home/disk/phone.qcow2" ] || die "$home/disk/phone.qcow2 is there already"
+    mkdir -p "$home"; chmod 700 "$home"
+    mkdir -p "$home/disk" "$home/seed" "$home/ssh" "$home/adb/.android" "$home/tools"
+
+    if [ ! -e "$home/tools/.complete" ]; then
+        say "QEMU and adb, from Ubuntu's packages"
+        docker run --rm --volume "$home/tools:/out" "$box" sh -ec '
+            apt-get update -qq
+            apt-get install -qq --download-only --no-install-recommends \
+                qemu-system-x86 qemu-utils adb >/dev/null
+            for deb in /var/cache/apt/archives/*.deb; do dpkg -x "$deb" /out; done
+            chown -R '"$(id -u):$(id -g)"' /out'
+        touch "$home/tools/.complete"
+    fi
+
+    if [ ! -e "$home/$cloud_image" ]; then
+        say "Ubuntu's cloud image"
+        curl -fL --no-progress-meter -o "$home/$cloud_image.part" "$cloud/$cloud_image"
+        echo "$cloud_sha256  $home/$cloud_image.part" | sha256sum -c --quiet
+        mv "$home/$cloud_image.part" "$home/$cloud_image"
+    fi
+
+    # keys of this machine alone; nobody has a password
+    [ -e "$home/ssh/id" ] || ssh-keygen -q -t ed25519 -N '' -C phone -f "$home/ssh/id"
+    [ -e "$home/adb/.android/adbkey" ] || adb keygen "$home/adb/.android/adbkey"
+    sed -e "s|@SSH_KEY@|$(cat "$home/ssh/id.pub")|" \
+        -e "s|@ADB_KEY@|$(cut -d' ' -f1 "$home/adb/.android/adbkey.pub") phone|" \
+        "$here/user-data" > "$home/seed/user-data"
+    printf 'instance-id: vp4r-phone\nlocal-hostname: phone\n' > "$home/seed/meta-data"
+    rm -f "$home/ssh/known_hosts"
+
+    LD_LIBRARY_PATH=$(libraries "$home/tools") "$home/tools/usr/bin/qemu-img" convert -O qcow2 \
+        "$home/$cloud_image" "$home/disk/new.qcow2"
+    LD_LIBRARY_PATH=$(libraries "$home/tools") "$home/tools/usr/bin/qemu-img" resize -q "$home/disk/new.qcow2" "$disk_size"
+    chmod -R go+rX "$home/seed" "$home/tools"
+    [ "$(id -u)" != 0 ] || chown -R "$uid" "$home/disk"
+    mv "$home/disk/new.qcow2" "$home/disk/phone.qcow2"
+
+    say "first start: the machine fetches Docker, the binder module and Redroid"
+    start_vm
+    wait_for 1800 "the installation" guest test -e /var/lib/phone-ready
+    stop
+    say "ready; now: vp4r-phone start"
+}
+
+start() {
+    [ -e "$home/disk/phone.qcow2" ] || die "first: vp4r-phone build"
+    start_vm
+    wait_for 300 "Android" android_is_up
+    status
+}
+
+status() {
+    running || { say "it does not run"; return 1; }
+    echo "container $(cut -c1-12 "$home/container"), adb 127.0.0.1:$adb_port, ssh 127.0.0.1:$ssh_port"
+    docker stats --no-stream --format 'processor {{.CPUPerc}}, memory {{.MemUsage}}' \
+        "$(cat "$home/container")"
+    echo "Android $(phone shell getprop ro.build.version.release)," \
+        "$(phone shell getprop ro.product.cpu.abilist)," \
+        "boot completed: $(phone shell getprop sys.boot_completed)"
+    adb forward --list
+}
+
+command=${1:-}; [ $# = 0 ] || shift
+umask 077
+case $command in
+    build|start|stop|status) [ $# = 0 ] || usage; $command ;;
+    adb) phone "$@" ;;
+    ssh) guest "$@" ;;
+    *) usage ;;
+esac

@@ -1,0 +1,52 @@
+#cloud-config
+# The machine around Android. vp4r-phone puts the two public keys in.
+users:
+  - name: phone
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys: ["@SSH_KEY@"]
+ssh_pwauth: false
+disable_root: true
+package_update: true
+packages: [docker.io]
+write_files:
+  - path: /etc/modules-load.d/phone.conf
+    content: |
+      binder_linux
+  - path: /etc/modprobe.d/phone.conf
+    content: |
+      options binder_linux devices=binder,hwbinder,vndbinder
+  - path: /etc/apt/apt.conf.d/99phone
+    content: |
+      APT::Periodic::Enable "0";
+  # QEMU passes on the address of the caller: the Docker outside, by default
+  # 172.17.0.1. The Docker in here must not use the same one, or nobody gets an answer.
+  - path: /etc/docker/daemon.json
+    content: |
+      {"bip": "192.168.231.1/24"}
+  - path: /etc/phone/adb_keys
+    permissions: "0644"
+    content: |
+      @ADB_KEY@
+  - path: /usr/local/sbin/phone-install
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -ex
+      image=redroid/redroid:14.0.0_64only-240527@sha256:0a611199ba2e0b5d60af39b3327a517f6407231f4352114ed3bd3cbfe2be69aa
+      apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+      modprobe binder_linux
+      docker pull -q "$image"
+      # --privileged is what Redroid needs; the machine around it is the wall.
+      # adb only for the one key, also here behind 127.0.0.1.
+      docker create --name android --privileged --restart unless-stopped \
+          --volume /var/lib/android:/data --volume /etc/phone/adb_keys:/adb_keys:ro \
+          --publish 5555:5555 "$image" \
+          androidboot.redroid_width=1080 androidboot.redroid_height=1920 \
+          androidboot.redroid_dpi=420 androidboot.redroid_fps=30 \
+          androidboot.redroid_gpu_mode=guest ro.adb.secure=1
+      docker start android
+      touch /var/lib/phone-ready
+runcmd:
+  - /usr/local/sbin/phone-install
