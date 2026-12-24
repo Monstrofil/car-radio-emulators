@@ -38,8 +38,16 @@ enum {
     APBH_VERSION = REG(0x800),
 };
 #define APBH_CHANNELS 16
-#define TURN_COMMANDS   64      /* of a chain, before the main loop's turn */
-#define TURN_NS         100000
+/*
+ * A chain may be a ring, so it runs in turns. One ends after so many
+ * descriptors, or when the chip and its bus would have worked that long; the
+ * next one begins when they would be done.
+ */
+#define TURN_COMMANDS   64
+#define TURN_NS         1000000
+#define PAUSE_NS        100000  /* at least */
+#define BYTE_NS         25      /* on the bus */
+#define MAX_CYCLES      16      /* command and address bytes in one transfer */
 #define CH_CURCMDAR 0
 #define CH_NXTCMDAR 1
 #define CH_CMD      2
@@ -74,6 +82,8 @@ struct Imx6GpmiState {
     uint32_t gpmi[REG(0x130)];
     uint32_t bch[REG(0x170)];
     uint32_t pending, filled;           /* transfer under way */
+    unsigned spent;                     /* ns of work in this turn */
+    bool told_cycles;
     QEMUTimer *more;                    /* a long chain goes on */
     uint32_t chains;                    /* on which channels */
     uint8_t buf[0x10000];
@@ -262,6 +272,14 @@ static void gpmi_send(Imx6GpmiState *s)
         nand_onfi_write(s->nand, s->buf, s->filled);
         return;
     }
+    if (s->filled > MAX_CYCLES) {
+        if (!s->told_cycles) {
+            qemu_log_mask(LOG_GUEST_ERROR, "gpmi: %u command and address "
+                          "bytes in one transfer: refused\n", s->filled);
+            s->told_cycles = true;
+        }
+        return;
+    }
     for (uint32_t i = 0; i < s->filled; i++) {
         if (line == 1) {
             nand_onfi_command(s->nand, s->buf[i]);
@@ -272,6 +290,8 @@ static void gpmi_send(Imx6GpmiState *s)
             nand_onfi_address(s->nand, s->buf[i]);
         }
     }
+    /* the next transfer comes when the chip is ready again */
+    s->spent += nand_onfi_ready(s->nand);
 }
 
 /* The PIO words of a DMA descriptor start a transfer, without the RUN bit. */
@@ -292,6 +312,7 @@ static void gpmi_run(Imx6GpmiState *s)
     case 1:                             /* read */
         if ((s->gpmi[GPMI_ECCCTRL] & (1u << 12)) && line == 0) {
             bch_page(s, mode == 0);     /* the BCH does its own DMA */
+            s->spent += (ctrl0 & 0xffff) * BYTE_NS;
         } else {
             s->pending = ctrl0 & 0xffff;
         }
@@ -321,6 +342,7 @@ static void gpmi_dma(Imx6GpmiState *s, uint32_t addr, uint32_t len,
         len = to_memory == reading ? s->pending : 0;
     }
     s->pending -= len;
+    s->spent += len * BYTE_NS;
     if (to_memory) {
         nand_onfi_read(s->nand, s->buf, len);
         ram_write(addr, s->buf, len);
@@ -346,12 +368,17 @@ static void apbh_run(Imx6GpmiState *s, unsigned n)
         s->apbh[APBH_CHANNEL] & (1u << n)) {
         return;
     }
+    if (s->chains & (1u << n)) {        /* its next turn comes */
+        return;
+    }
+    s->spent = 0;
     for (int turn = 0; ch[CH_SEMA] >> 16 & 0xff; turn++) {
         uint32_t ccw[3], cmd, pio;
 
-        if (turn == TURN_COMMANDS) {    /* a chain may be a ring */
+        if (turn == TURN_COMMANDS || s->spent >= TURN_NS) {
             s->chains |= 1u << n;
-            timer_mod(s->more, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TURN_NS);
+            timer_mod(s->more, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      MAX(PAUSE_NS, s->spent));
             break;
         }
         ch[CH_CURCMDAR] = ch[CH_NXTCMDAR];

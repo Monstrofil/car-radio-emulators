@@ -26,6 +26,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/ssi/ssi.h"
+#include "migration/blocker.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
@@ -50,6 +51,8 @@ struct MazdaCmuState {
     FslIMX6State *soc;
     BlockBackend *nor;
     DeviceState *iomuxc;
+    Error *no_snapshots;
+    bool started;
 };
 
 #define NOR_SIZE    (8 * MiB)
@@ -309,6 +312,9 @@ static void mazda_cmu_init(MachineState *machine)
         error_report("the CMU has 1 GiB of RAM");
         exit(1);
     }
+    error_setg(&m->no_snapshots, "The state of the CMU's devices cannot be "
+               "saved: no snapshots, no migration");
+    migrate_add_blocker(&m->no_snapshots, &error_fatal);
     m->soc = FSL_IMX6(object_new(TYPE_FSL_IMX6));
     object_property_add_child(OBJECT(machine), "soc", OBJECT(m->soc));
     /* the display unit is on UART1 */
@@ -351,6 +357,25 @@ static void mazda_cmu_init(MachineState *machine)
     create_sd(m, 0, 2);                 /* eMMC */
 }
 
+/*
+ * Without an image to start, the mask ROM waits for one on USB. That is not
+ * modelled: at power-on the emulator ends with a message, and when the guest
+ * has destroyed its boot flash and restarts, the CPU just waits.
+ */
+static void rom_gives_up(MazdaCmuState *m, const char *why)
+{
+    uint32_t *loop = memory_region_get_ram_ptr(&m->soc->rom) + 0x100;
+
+    if (!m->started) {
+        error_report("%s", why);
+        exit(1);
+    }
+    warn_report("%s: the CPU waits for ever", why);
+    stl_le_p(&loop[0], 0xe320f003);     /* wfi */
+    stl_le_p(&loop[1], 0xeafffffd);     /* back to it */
+    cpu_set_pc(CPU(&m->soc->cpu[0]), FSL_IMX6_ROM_ADDR + 0x100);
+}
+
 /* What the mask ROM does for SPI NOR boot, see the comment at the top */
 static void boot_rom(MazdaCmuState *m)
 {
@@ -365,31 +390,31 @@ static void boot_rom(MazdaCmuState *m)
     stl_le_p(memory_region_get_ram_ptr(&soc->rom) + 0x48, 0x12);
 
     if (!m->nor) {
-        error_report("no SPI NOR image: -drive if=mtd,index=0,...");
-        exit(1);
+        rom_gives_up(m, "no SPI NOR image: -drive if=mtd,index=0,...");
+        return;
     }
     if (blk_pread(m->nor, IVT_OFFSET, sizeof(ivt), ivt, 0) < 0 ||
         (le32_to_cpu(ivt[0]) & 0xff0000ff) != 0x400000d1) {
-        error_report("no image vector table in the SPI NOR flash");
-        exit(1);
+        rom_gives_up(m, "no image vector table in the SPI NOR flash");
+        return;
     }
     /* boot data: image start and length, relative to flash offset 0 */
     uint32_t bd[2], self = le32_to_cpu(ivt[5]), bdp = le32_to_cpu(ivt[4]);
     if (blk_pread(m->nor, IVT_OFFSET + (bdp - self), sizeof(bd), bd, 0) < 0) {
-        error_report("cannot read the boot data");
-        exit(1);
+        rom_gives_up(m, "no boot data in the SPI NOR flash");
+        return;
     }
     start = le32_to_cpu(bd[0]);
     len = le32_to_cpu(bd[1]);
     if (ivt[3] || start < FSL_IMX6_OCRAM_ADDR || len > FSL_IMX6_OCRAM_SIZE ||
-        start + len > FSL_IMX6_OCRAM_ADDR + FSL_IMX6_OCRAM_SIZE) {
-        error_report("boot image outside of the internal RAM, or with a DCD");
-        exit(1);
+        start > FSL_IMX6_OCRAM_ADDR + FSL_IMX6_OCRAM_SIZE - len) {
+        rom_gives_up(m, "boot image outside of the internal RAM, or with a DCD");
+        return;
     }
     image = g_malloc(len);
     if (blk_pread(m->nor, 0, len, image, 0) < 0) {
-        error_report("cannot read the boot image");
-        exit(1);
+        rom_gives_up(m, "cannot read the boot image");
+        return;
     }
     address_space_write(&address_space_memory, start, MEMTXATTRS_UNSPECIFIED,
                         image, len);
@@ -405,6 +430,7 @@ static void mazda_cmu_reset(MachineState *machine, ResetType type)
         cpu_reset(CPU(&m->soc->cpu[i]));
     }
     boot_rom(m);
+    m->started = true;
 }
 
 static void mazda_cmu_class_init(ObjectClass *oc, void *data)

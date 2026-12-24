@@ -67,9 +67,8 @@ enum {
 #define SSISH_END    6331
 #define SSISH_CRC    0x12d9162a
 
-/* The bridge of the shared peripherals, among them the SSIs */
-#define SPBA_BASE    0x02000000u
-#define SPBA_SIZE    0x00040000u
+/* The first transmit registers of the SSIs: all that mcu_2_ssish serves */
+static const uint32_t ssi_tx[] = { 0x02028000, 0x0202c000, 0x02030000 };
 
 #define TURN_BURSTS  8                  /* per change of a request line */
 #define TURN_BDS     4                  /* descriptors opened per burst */
@@ -204,15 +203,20 @@ static void sdma_close_bd(Imx6SdmaState *s, int c, uint32_t *ctx)
     }
 }
 
+static bool is_ssi_tx(uint32_t addr)
+{
+    for (int i = 0; i < ARRAY_SIZE(ssi_tx); i++) {
+        if (addr == ssi_tx[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void sdma_to_peripheral(uint32_t addr, uint32_t value)
 {
     uint8_t b[4];
 
-    if (addr < SPBA_BASE || addr > SPBA_BASE + SPBA_SIZE - 4) {
-        qemu_log_mask(LOG_GUEST_ERROR, "sdma: 0x%08x is no shared "
-                      "peripheral\n", addr);
-        return;
-    }
     stl_le_p(b, value);
     address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
                         b, sizeof(b));
@@ -225,6 +229,10 @@ static void sdma_ssish_burst(Imx6SdmaState *s, int c)
     uint32_t pc = ctx[CTX_PC] & 0x3fff, size, bytes;
     uint8_t data[256];
 
+    if (!is_ssi_tx(ctx[CTX_R6])) {      /* the guest may write any address */
+        sdma_stop(s, c, "it does not write to an SSI");
+        return;
+    }
     if (pc == SSISH_ENTRY) {
         if (!sdma_open_bd(s, c, ctx)) {
             return;

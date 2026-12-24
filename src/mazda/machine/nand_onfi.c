@@ -9,7 +9,8 @@
  * made with a NAND reader.
  *
  * Programming can only clear bits, as in the real array. There are no
- * bad blocks, no bit errors and no wear. Commands complete at once.
+ * bad blocks, no bit errors and no wear. The typical time of an array operation
+ * is reported to the controller, which decides what to make of it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,6 +41,11 @@
 #define BLOCKS      2048
 #define PAGES       (PAGES_BLOCK * BLOCKS)
 
+/* typical times from the data sheet, ns; the parameter page has the maximum */
+#define READ_NS     25000
+#define PROGRAM_NS  230000
+#define ERASE_NS    700000
+
 #define STATUS_READY 0xe0       /* not write protected, ready, array ready */
 #define STATUS_FAIL  0x01
 
@@ -58,6 +64,7 @@ struct NandOnfiState {
     unsigned naddr;
     uint32_t column, row;
     bool cache_read;            /* a cache read has put out a page */
+    unsigned busy;              /* ns, for the operation under way */
     unsigned table_len, table_pos;
     enum output out;
 };
@@ -121,8 +128,17 @@ uint32_t nand_onfi_row(NandOnfiState *s)
     return s->row;
 }
 
+unsigned nand_onfi_ready(NandOnfiState *s)
+{
+    unsigned ns = s->busy;
+
+    s->busy = 0;
+    return ns;
+}
+
 static void load_page(NandOnfiState *s)
 {
+    s->busy = READ_NS;
     memset(s->page, 0xff, PAGE_RAW);
     if (s->row >= PAGES) {
         qemu_log_mask(LOG_GUEST_ERROR, "nand: page 0x%x out of range\n",
@@ -139,6 +155,7 @@ static void program_page(NandOnfiState *s)
 {
     g_autofree uint8_t *old = g_malloc(PAGE_RAW);
 
+    s->busy = PROGRAM_NS;
     s->status = STATUS_READY;
     if (s->row >= PAGES || !s->blk || !blk_is_writable(s->blk) ||
         blk_pread(s->blk, (int64_t)s->row * PAGE_RAW, PAGE_RAW, old, 0) < 0) {
@@ -160,6 +177,7 @@ static void erase_block(NandOnfiState *s)
     g_autofree uint8_t *ff = g_malloc(len);
 
     memset(ff, 0xff, len);
+    s->busy = ERASE_NS;
     s->status = STATUS_READY;
     if (block >= BLOCKS || !s->blk || !blk_is_writable(s->blk) ||
         blk_pwrite(s->blk, (int64_t)block * len, len, ff, 0) < 0) {
@@ -177,6 +195,11 @@ static void output_table(NandOnfiState *s, unsigned len)
 void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
 {
     DPRINTF("command %02x\n", cmd);
+    if (s->busy && cmd != 0x70 && cmd != 0x78 && cmd != 0xff) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nand: command 0x%02x while busy\n",
+                      cmd);
+        return;
+    }
     switch (cmd) {
     case 0x00:                  /* read, first cycle; also back to data */
         s->naddr = 0;
@@ -259,6 +282,9 @@ void nand_onfi_command(NandOnfiState *s, uint8_t cmd)
 void nand_onfi_address(NandOnfiState *s, uint8_t addr)
 {
     DPRINTF("address %02x\n", addr);
+    if (s->busy && s->cmd != 0x78) {
+        return;
+    }
     if (s->naddr < ARRAY_SIZE(s->addr)) {
         s->addr[s->naddr++] = addr;
     }
@@ -344,6 +370,7 @@ static void nand_onfi_reset(DeviceState *dev)
     s->cmd = 0xff;
     s->naddr = s->column = s->row = 0;
     s->cache_read = false;
+    s->busy = 0;
     s->table_len = s->table_pos = 0;
     memset(s->page, 0xff, sizeof(s->page));
     memset(s->features, 0, sizeof(s->features));
