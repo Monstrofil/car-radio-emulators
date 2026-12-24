@@ -62,6 +62,7 @@ struct Dra7McspiState {
     DeviceState *edma;
     QEMUTimer *rest;            /* finishes a transfer after its first word */
     bool armed;
+    bool loading;               /* the TX request of this word is made */
     uint8_t mosi[FRAME_MAX], miso[FRAME_MAX];
     unsigned length, position;
     uint8_t in[2 + FRAME_MAX];
@@ -85,22 +86,60 @@ static bool mcspi_is_armed(Dra7McspiState *s)
            (s->regs[MCSPI_CH0CONF / 4] & dma) == dma;
 }
 
-/* Clock one word: the slave's TX request is served before its RX request. */
-static void mcspi_clock_word(Dra7McspiState *s)
+/*
+ * Clock one word: the slave's TX request is served before its RX request. False:
+ * the EDMA has yet to serve the last request. The master of the real link keeps
+ * a pace at which that does not happen, so this one waits.
+ */
+static bool mcspi_clock_word(Dra7McspiState *s)
 {
-    dra7_edma_event(s->edma, EDMA_CH_TX);
+    if (dra7_edma_busy(s->edma)) {
+        return false;
+    }
+    if (!s->loading) {
+        s->loading = true;
+        dra7_edma_event(s->edma, EDMA_CH_TX);
+        if (dra7_edma_busy(s->edma)) {
+            return false;
+        }
+    }
+    s->loading = false;
     s->miso[s->position] = s->regs[MCSPI_TX0 / 4];
     s->regs[MCSPI_RX0 / 4] = s->mosi[s->position];
     dra7_edma_event(s->edma, EDMA_CH_RX);
     s->position++;
+    return true;
 }
 
-static void mcspi_finish(void *opaque)
+static void mcspi_go_on_in(Dra7McspiState *s, int us)
+{
+    timer_mod(s->rest, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + us);
+}
+
+static void mcspi_go_on(void *opaque)
 {
     Dra7McspiState *s = opaque;
 
     while (s->position < s->length) {
-        mcspi_clock_word(s);
+        bool first = s->position == 0;
+
+        if (!mcspi_clock_word(s)) {
+            mcspi_go_on_in(s, 20);
+            return;
+        }
+        if (first) {
+            /*
+             * The driver links a one-word PaRAM set to the set of the remaining
+             * words and expects a completion interrupt for each, so give it time
+             * to take the first one.
+             */
+            mcspi_go_on_in(s, 200);
+            return;
+        }
+    }
+    if (dra7_edma_busy(s->edma)) {              /* the last word */
+        mcspi_go_on_in(s, 20);
+        return;
     }
     mcspi_send(s, s->miso, s->length);
 }
@@ -117,13 +156,8 @@ static void mcspi_transfer(Dra7McspiState *s, const uint8_t *data,
     memcpy(s->mosi, data, length);
     s->length = length;
     s->position = 0;
-    mcspi_clock_word(s);
-    /*
-     * The driver links a one-word PaRAM set to the set of the remaining words
-     * and expects a completion interrupt for each, so give it time to take
-     * the first one.
-     */
-    timer_mod(s->rest, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 200);
+    s->loading = false;
+    mcspi_go_on(s);
 }
 
 static int mcspi_can_receive(void *opaque)
@@ -173,7 +207,7 @@ static uint64_t mcspi_read(void *opaque, hwaddr offset, unsigned size)
 static void mcspi_clear(Dra7McspiState *s)
 {
     timer_del(s->rest);
-    s->armed = false;
+    s->armed = s->loading = false;
     s->length = s->position = 0;
     memset(s->regs, 0, sizeof(s->regs));
 }
@@ -238,12 +272,13 @@ static void mcspi_vm_state(void *opaque, bool running, RunState state)
 
 static const VMStateDescription mcspi_vmstate = {
     .name = TYPE_DRA7_MCSPI_SLAVE,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = mcspi_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(rest, Dra7McspiState),
         VMSTATE_BOOL(armed, Dra7McspiState),
+        VMSTATE_BOOL(loading, Dra7McspiState),
         VMSTATE_UINT8_ARRAY(mosi, Dra7McspiState, FRAME_MAX),
         VMSTATE_UINT8_ARRAY(miso, Dra7McspiState, FRAME_MAX),
         VMSTATE_UINT32(length, Dra7McspiState),
@@ -264,7 +299,7 @@ static void mcspi_realize(DeviceState *dev, Error **errp)
 {
     Dra7McspiState *s = DRA7_MCSPI_SLAVE(dev);
 
-    s->rest = timer_new_us(QEMU_CLOCK_VIRTUAL, mcspi_finish, s);
+    s->rest = timer_new_us(QEMU_CLOCK_VIRTUAL, mcspi_go_on, s);
     chr_queue_init(&s->queue, &s->chr, "mcspi", QUEUE_MAX);
     qemu_chr_fe_set_handlers(&s->chr, mcspi_can_receive, mcspi_receive,
                              mcspi_event, NULL, s, NULL, true);

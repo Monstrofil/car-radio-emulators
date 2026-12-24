@@ -104,6 +104,7 @@ class Radio:
         from bt_qca import QcaVendor
         self.log = log
         self.writer = None
+        self.answers = 0
         self.controller = Controller("radio", link, RADIO_ADDRESS, self)
         self.controller.on_unsupported = lambda command: log.note(
             "UNSUPPORTED command %s" % command.name)
@@ -119,6 +120,7 @@ class Radio:
                       % self.controller.public_address)
 
     def on_packet(self, data):                  # controller -> host
+        self.answers += 1
         self.log.packet(data, False)
         if self.writer:
             self.writer.write(data)             # serve() waits for a slow guest
@@ -137,11 +139,12 @@ class Radio:
 
     def try_from_host(self, data):
         """A packet that makes no sense is the guest's mistake, not the end."""
+        answers = self.answers
         try:
             self.from_host(data)
         except Exception as error:
             self.log.note("bad packet: %r" % error)
-            if data[0] == 1:
+            if data[0] == 1 and self.answers == answers:
                 from bt_controller import command_complete
                 self.on_packet(command_complete(        # invalid parameters
                     int.from_bytes(data[1:3], "little"), b"\x12"))

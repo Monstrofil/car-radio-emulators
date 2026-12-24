@@ -512,6 +512,9 @@ static void core_start_work(CPUState *cs, run_on_cpu_data data)
                 qemu_set_irq(qdev_get_gpio_in(DEVICE(&core->armv7m), i - 16), 1);
             }
         }
+        if (core->ipu->local_regs[R_INTERRUPT / 4] >> (core->number * 16) & 1) {
+            qemu_set_irq(core->intercore, 1);
+        }
         cs->halted = 0;
         core->armv7m.cpu->power_state = PSCI_ON;
     }

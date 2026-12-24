@@ -44,7 +44,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7EdmaState, DRA7_EDMA)
 #define EDMA_ACCESS     256
 /*
  * ... and host time, as an access can start work in the device it goes to. This
- * decides only when the next array comes, never what a transfer does.
+ * decides only when the next array comes. A device whose next request needs the
+ * last one served has to look at dra7_edma_busy() first.
  */
 #define EDMA_TURN_NS    (2 * SCALE_MS)
 
