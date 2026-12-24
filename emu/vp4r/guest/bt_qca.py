@@ -76,6 +76,7 @@ class QcaVendor:
             self.send_version()
             return True
         if (opcode == OP_EDL and parameters[:1] == bytes([EDL_TLV_DOWNLOAD])
+                and len(parameters) > 2
                 and len(parameters) == 2 + parameters[1]):
             self.tlv_segment(parameters[2:])
             return True

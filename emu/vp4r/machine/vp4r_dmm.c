@@ -18,6 +18,7 @@
 #include "qom/object.h"
 #include "vp4r_dmm.h"
 #include "migration/vmstate.h"
+#include "qemu/main-loop.h"
 
 #define DMM_REGS_SIZE         0x800
 #define DMM_LISA_MAP_3        0x04c
@@ -33,6 +34,9 @@
 #define LUT_WIDTH             256
 #define SLOT_SHIFT            12
 #define LUT_SLOTS             (VP4R_TILER_PAGE_SIZE >> SLOT_SHIFT)
+#define DMM_SDRAM_BASE        0x80000000    /* and up to 4 GiB */
+/* work done in one go, in slots; the driver's own refills stay far below */
+#define DMM_TURN              (2 * LUT_SLOTS)
 
 #define TYPE_VP4R_TILER_IOMMU "vp4r-tiler-iommu"
 
@@ -44,16 +48,22 @@ struct Vp4rDmmState {
     IOMMUMemoryRegion view;
     uint32_t regs[DMM_REGS_SIZE / 4];
     uint32_t lut[LUT_SLOTS];            /* physical page, 0: not filled */
+    /* descriptors still to do, 0: none; a chain may lead back into itself */
+    uint32_t next[DMM_PAT_AREAS];
+    QEMUBH *more;
 };
 
-/* Copy the page list of one area into the lookup table. */
-static void dmm_fill(Vp4rDmmState *s, uint32_t area, uint32_t data)
+/* Copy the page list of one area into the table; return the slots it has. */
+static unsigned dmm_fill(Vp4rDmmState *s, uint32_t area, uint32_t data)
 {
     unsigned x0 = area & 0xff, y0 = (area >> 8) & 0xff;
     unsigned x1 = (area >> 16) & 0xff, y1 = (area >> 24) & 0xff;
 
     qemu_log_mask(LOG_UNIMP, "dmm: fill (%u,%u)-(%u,%u) from 0x%08x\n",
                   x0, y0, x1, y1, data);
+    if (x1 < x0 || y1 < y0) {
+        return 0;
+    }
     for (unsigned y = y0; y <= y1; y++) {
         for (unsigned x = x0; x <= x1; x++, data += 4) {
             unsigned slot = y * LUT_WIDTH + x;
@@ -65,12 +75,12 @@ static void dmm_fill(Vp4rDmmState *s, uint32_t area, uint32_t data)
             }
         }
     }
+    return (x1 - x0 + 1) * (y1 - y0 + 1);
 }
 
-static void dmm_refill(Vp4rDmmState *s, int engine)
+/* Go on with an engine's chain. Return false if there is more of it. */
+static bool dmm_run(Vp4rDmmState *s, int engine, unsigned done)
 {
-    hwaddr base = engine * 0x10;
-    uint32_t next = s->regs[(DMM_PAT_DESCR + base) / 4];
     IOMMUTLBEvent event = {
         .type = IOMMU_NOTIFIER_UNMAP,
         .entry = {
@@ -80,20 +90,50 @@ static void dmm_refill(Vp4rDmmState *s, int engine)
         },
     };
 
-    dmm_fill(s, s->regs[(DMM_PAT_AREA + base) / 4],
-             s->regs[(DMM_PAT_DATA + base) / 4]);
-    for (int links = 0; next && links < 1024; links++) {
+    while (s->next[engine] && done < DMM_TURN) {
         uint32_t descr[4];              /* next, area, ctrl, data */
 
-        address_space_read(&address_space_memory, next, MEMTXATTRS_UNSPECIFIED,
-                           descr, sizeof(descr));
-        dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
-        next = le32_to_cpu(descr[0]);
+        address_space_read(&address_space_memory, s->next[engine],
+                           MEMTXATTRS_UNSPECIFIED, descr, sizeof(descr));
+        done += 64 + dmm_fill(s, le32_to_cpu(descr[1]), le32_to_cpu(descr[3]));
+        s->next[engine] = le32_to_cpu(descr[0]);
     }
     /* drop the translations the CPUs have cached */
     memory_region_notify_iommu(&s->view, 0, event);
-    /* the refill finishes at once: descriptor and list filled */
+    if (s->next[engine]) {
+        return false;
+    }
+    /* descriptor and list filled */
     s->regs[DMM_PAT_IRQSTATUS_RAW / 4] |= 3u << (engine * 8);
+    return true;
+}
+
+static void dmm_more(void *opaque)
+{
+    Vp4rDmmState *s = opaque;
+    bool all = true;
+
+    for (int engine = 0; engine < DMM_PAT_AREAS; engine++) {
+        if (s->next[engine]) {
+            all &= dmm_run(s, engine, 0);
+        }
+    }
+    if (!all) {
+        qemu_bh_schedule(s->more);
+    }
+}
+
+/* Done at once, unless the chain is longer than any use of the table needs. */
+static void dmm_refill(Vp4rDmmState *s, int engine)
+{
+    hwaddr base = engine * 0x10;
+    unsigned done = dmm_fill(s, s->regs[(DMM_PAT_AREA + base) / 4],
+                             s->regs[(DMM_PAT_DATA + base) / 4]);
+
+    s->next[engine] = s->regs[(DMM_PAT_DESCR + base) / 4];
+    if (!dmm_run(s, engine, done)) {
+        qemu_bh_schedule(s->more);
+    }
 }
 
 static uint64_t dmm_read(void *opaque, hwaddr offset, unsigned size)
@@ -137,6 +177,13 @@ static IOMMUTLBEntry dmm_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
     hwaddr mask = (1u << SLOT_SHIFT) - 1;
     uint32_t page = s->lut[addr >> SLOT_SHIFT];
 
+    /*
+     * The DMM only reaches SDRAM. Without this check a slot could also lead
+     * back into the view, and QEMU would follow it for ever.
+     */
+    if (page < DMM_SDRAM_BASE) {
+        page = 0;
+    }
     return (IOMMUTLBEntry) {
         .target_as = &address_space_memory,
         .iova = addr & ~mask,
@@ -152,13 +199,21 @@ static int dmm_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
     return 0;
 }
 
+static int dmm_post_load(void *opaque, int version_id)
+{
+    qemu_bh_schedule(VP4R_DMM(opaque)->more);
+    return 0;
+}
+
 static const VMStateDescription dmm_vmstate = {
     .name = TYPE_VP4R_DMM,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = dmm_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rDmmState, DMM_REGS_SIZE / 4),
         VMSTATE_UINT32_ARRAY(lut, Vp4rDmmState, LUT_SLOTS),
+        VMSTATE_UINT32_ARRAY(next, Vp4rDmmState, DMM_PAT_AREAS),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -169,6 +224,8 @@ static void dmm_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->lut, 0, sizeof(s->lut));
+    memset(s->next, 0, sizeof(s->next));
+    qemu_bh_cancel(s->more);
     s->regs[DMM_LISA_MAP_3 / 4] = DMM_LISA_2GIB;
 }
 
@@ -182,6 +239,12 @@ static void dmm_init(Object *obj)
     memory_region_init_iommu(&s->view, sizeof(s->view), TYPE_VP4R_TILER_IOMMU,
                              obj, "vp4r.tiler-page", VP4R_TILER_PAGE_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), MEMORY_REGION(&s->view));
+    s->more = qemu_bh_new(dmm_more, s);
+}
+
+static void dmm_finalize(Object *obj)
+{
+    qemu_bh_delete(VP4R_DMM(obj)->more);
 }
 
 static void dmm_class_init(ObjectClass *klass, void *data)
@@ -204,6 +267,7 @@ static const TypeInfo dmm_types[] = {
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Vp4rDmmState),
         .instance_init = dmm_init,
+        .instance_finalize = dmm_finalize,
         .class_init = dmm_class_init,
     }, {
         .name = TYPE_VP4R_TILER_IOMMU,

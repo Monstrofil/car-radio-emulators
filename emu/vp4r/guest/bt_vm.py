@@ -43,6 +43,10 @@ def h4_packets(buffer):
         del buffer[:total]
 
 
+# A radio that talks without end must not fill the disk
+LOG_MAX = 256 << 20
+
+
 class Log:
     def __init__(self, directory):
         from bumble import snoop
@@ -51,9 +55,14 @@ class Log:
         self.snoop_file = open(directory + "/bt-hci.btsnoop", "wb", buffering=0)
         self.snooper = snoop.BtSnooper(self.snoop_file)
         self.start = time.monotonic()
+        self.room = LOG_MAX
 
     def note(self, text):
-        self.text.write("%9.3f %s\n" % (time.monotonic() - self.start, text))
+        if self.room > 0:
+            self.room -= len(text) + 11
+            self.text.write("%9.3f %s\n" % (time.monotonic() - self.start,
+                                            text if self.room > 0
+                                            else "the log is full"))
 
     def packet(self, data, from_host):
         from bumble import hci
@@ -66,6 +75,9 @@ class Log:
             name = "vendor command %#06x" % int.from_bytes(data[1:3], "little")
         shown = data[:24].hex(" ") + (" .." if len(data) > 24 else "")
         self.note("%s %s  %s" % ("H>C" if from_host else "C>H", shown, name))
+        if self.room <= 0:
+            return
+        self.room -= len(data)
         self.snooper.snoop(data, self.direction.HOST_TO_CONTROLLER if from_host
                            else self.direction.CONTROLLER_TO_HOST)
 

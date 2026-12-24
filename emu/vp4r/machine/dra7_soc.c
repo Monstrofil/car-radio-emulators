@@ -19,6 +19,7 @@
 #include "dra7_bootrom.h"
 #include "dra7_devices.h"
 #include "dra7_soc.h"
+#include "log_limit.h"
 #include "vp4r_dmm.h"
 #include "vp4r_dss.h"
 #include "vp4r_sgx.h"
@@ -192,6 +193,7 @@ static DeviceState *create_gic(Dra7Soc *soc, MachineState *machine)
 void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
                    const Dra7SocConfig *config)
 {
+    log_limit_start();
     create_cpus(machine);
     create_memories(machine, config);
     soc->regs = qdev_new(TYPE_DRA7_REGFILE);

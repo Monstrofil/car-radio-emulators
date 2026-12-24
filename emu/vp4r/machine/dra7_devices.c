@@ -30,6 +30,7 @@
  */
 #define DRA7_REGFILE_BASE 0x40000000u
 #define DRA7_REGFILE_SIZE 0x20000000u
+#define REGFILE_WORDS     (1u << 18)    /* the guests use some thousands */
 
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7RegfileState, DRA7_REGFILE)
 
@@ -41,6 +42,7 @@ struct Dra7RegfileState {
     GHashTable *seen;     /* word address | is_write -> logged */
     /* "values" flattened, only while saving or loading a VM snapshot */
     uint32_t count, *addresses, *words;
+    bool full;            /* said so in the log */
 };
 
 /* CM_IDLEST_DPLL_x; CM_CLKMODE_DPLL_x is the word before each of them. */
@@ -101,12 +103,30 @@ static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
     return 0;
 }
 
+/* Keep a value. Too many are the guest's fault: it must not take our memory. */
+static void regfile_set(Dra7RegfileState *s, uint32_t addr, uint32_t value)
+{
+    if (g_hash_table_size(s->values) >= REGFILE_WORDS &&
+        !g_hash_table_contains(s->values, GUINT_TO_POINTER(addr))) {
+        if (!s->full) {
+            s->full = true;
+            qemu_log_mask(LOG_GUEST_ERROR, "dra7: %u registers without a model "
+                          "written, further ones are not kept (0x%08x)\n",
+                          REGFILE_WORDS, addr);
+        }
+        return;
+    }
+    g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),
+                        GUINT_TO_POINTER(value));
+}
+
 static void regfile_log(Dra7RegfileState *s, uint32_t addr, bool write,
                         uint32_t value)
 {
     void *key = GUINT_TO_POINTER(addr | write);
 
-    if (!qemu_loglevel_mask(LOG_UNIMP) || g_hash_table_contains(s->seen, key)) {
+    if (!qemu_loglevel_mask(LOG_UNIMP) || g_hash_table_contains(s->seen, key) ||
+        g_hash_table_size(s->seen) >= REGFILE_WORDS) {
         return;
     }
     g_hash_table_add(s->seen, key);
@@ -185,16 +205,14 @@ static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
         uint32_t status = core_reset[i].addr + 4;
 
         if (addr == core_reset[i].addr) {
-            g_hash_table_insert(s->values, GUINT_TO_POINTER(status),
-                                GUINT_TO_POINTER(regfile_get(s, status) |
-                                                 (regfile_get(s, addr) &
-                                                  ~word & core_reset[i].resets)));
+            regfile_set(s, status, regfile_get(s, status) |
+                                   (regfile_get(s, addr) & ~word &
+                                    core_reset[i].resets));
         } else if (addr == status) {
             word = regfile_get(s, addr) & ~word;
         }
     }
-    g_hash_table_insert(s->values, GUINT_TO_POINTER(addr),
-                        GUINT_TO_POINTER(word));
+    regfile_set(s, addr, word);
 }
 
 static const MemoryRegionOps regfile_ops = {
@@ -260,6 +278,7 @@ static const VMStateDescription regfile_vmstate = {
 static void regfile_reset(DeviceState *dev)
 {
     g_hash_table_remove_all(DRA7_REGFILE(dev)->values);
+    DRA7_REGFILE(dev)->full = false;
 }
 
 static void regfile_init(Object *obj)
@@ -374,6 +393,18 @@ static uint64_t uart_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static void uart_reset(DeviceState *dev)
+{
+    Dra7UartState *s = DRA7_UART(dev);
+
+    fifo8_reset(&s->rx);
+    s->thr_pending = false;
+    s->ier = s->lcr = s->mcr = s->efr = s->spr = s->tcr = s->tlr = 0;
+    s->dll = s->dlh = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+    uart_update(s);
+}
+
 static void uart_write(void *opaque, hwaddr offset, uint64_t value,
                        unsigned size)
 {
@@ -404,6 +435,7 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
             s->efr = ch;
         } else if (ch & 0x02) {
             fifo8_reset(&s->rx);
+            qemu_chr_fe_accept_input(&s->chr);
         }
         break;
     case 0x0c:
@@ -427,6 +459,10 @@ static void uart_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     case 0x54:                                  /* SYSC: soft reset */
+        if (value & 2) {
+            uart_reset(DEVICE(s));
+            qemu_chr_fe_accept_input(&s->chr);
+        }
         s->regs[0x54 / 4] = value & ~2;
         break;
     default:
@@ -476,17 +512,6 @@ static const VMStateDescription uart_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void uart_reset(DeviceState *dev)
-{
-    Dra7UartState *s = DRA7_UART(dev);
-
-    fifo8_reset(&s->rx);
-    s->thr_pending = false;
-    s->ier = s->lcr = s->mcr = s->efr = s->spr = s->tcr = s->tlr = 0;
-    s->dll = s->dlh = 0;
-    memset(s->regs, 0, sizeof(s->regs));
-}
 
 static void uart_realize(DeviceState *dev, Error **errp)
 {
@@ -587,6 +612,18 @@ static void gpio_input(void *opaque, int pin, int level)
     gpio_update(s);
 }
 
+static void gpio_reset(DeviceState *dev)
+{
+    Dra7GpioState *s = DRA7_GPIO(dev);
+
+    s->oe = s->pin_levels = 0xffffffff;
+    s->out = 0;
+    memset(s->status, 0, sizeof(s->status));
+    memset(s->enable, 0, sizeof(s->enable));
+    memset(s->regs, 0, sizeof(s->regs));
+    gpio_update(s);
+}
+
 static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     Dra7GpioState *s = opaque;
@@ -621,6 +658,15 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
     Dra7GpioState *s = opaque;
 
     switch (offset) {
+    case 0x010:                                 /* SYSCONFIG */
+        if (value & 2) {
+            uint32_t shown = s->pin_levels;
+
+            gpio_reset(DEVICE(s));
+            s->pin_levels = shown;              /* gpio_drive() tells them */
+        }
+        s->regs[offset / 4] = value & ~2;
+        break;
     case 0x024: case 0x028:
         s->status[(offset - 0x24) / 4] |= value;
         break;
@@ -677,17 +723,6 @@ static const VMStateDescription gpio_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void gpio_reset(DeviceState *dev)
-{
-    Dra7GpioState *s = DRA7_GPIO(dev);
-
-    s->oe = s->pin_levels = 0xffffffff;
-    s->out = 0;
-    memset(s->status, 0, sizeof(s->status));
-    memset(s->enable, 0, sizeof(s->enable));
-    memset(s->regs, 0, sizeof(s->regs));
-}
 
 static void gpio_init(Object *obj)
 {
@@ -748,6 +783,20 @@ struct Dra7I2cState {
 static void i2c_update(Dra7I2cState *s)
 {
     qemu_set_irq(s->irq, (s->stat & s->enable) != 0);
+}
+
+static void i2c_reset(DeviceState *dev)
+{
+    Dra7I2cState *s = DRA7_I2C(dev);
+
+    if (s->active) {
+        i2c_end_transfer(s->bus);       /* or the device stays selected */
+    }
+    s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
+    s->filled = 0;
+    s->active = false;
+    memset(s->regs, 0, sizeof(s->regs));
+    i2c_update(s);
 }
 
 /* Raise the status bits for the next byte, or finish the transfer. */
@@ -864,6 +913,9 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value,
 
     switch (offset) {
     case 0x10:                                  /* SYSC: soft reset */
+        if (value & 2) {
+            i2c_reset(DEVICE(s));
+        }
         s->regs[0x10 / 4] = value & ~2;
         break;
     case 0x28: case 0x88:
@@ -953,16 +1005,6 @@ static const VMStateDescription i2c_vmstate = {
     }
 };
 
-static void i2c_reset(DeviceState *dev)
-{
-    Dra7I2cState *s = DRA7_I2C(dev);
-
-    s->stat = s->enable = s->con = s->sa = s->cnt = s->buf = s->left = 0;
-    s->filled = 0;
-    s->active = false;
-    memset(s->regs, 0, sizeof(s->regs));
-}
-
 static void i2c_init(Object *obj)
 {
     Dra7I2cState *s = DRA7_I2C(obj);
@@ -1014,10 +1056,11 @@ static void hsmmc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     Dra7HsmmcState *s = opaque;
 
-    if (offset == 0x010) {
-        value &= ~1;                            /* HL_SYSCONFIG soft reset */
-    } else if (offset == 0x110) {
-        value &= ~2;                            /* SYSCONFIG soft reset */
+    if ((offset == 0x010 && (value & 1)) ||     /* HL_SYSCONFIG, SYSCONFIG */
+        (offset == 0x110 && (value & 2))) {
+        memset(s->regs, 0, sizeof(s->regs));
+        device_cold_reset(DEVICE(&s->sdhci));
+        value &= offset == 0x010 ? ~1 : ~2;
     }
     if (offset < 0x200) {
         s->regs[offset / 4] = value;
@@ -1169,6 +1212,16 @@ static void timer_update(Dra7TimerState *s)
     qemu_set_irq(s->irq, (s->status & s->enable) != 0);
 }
 
+static void timer_reset(DeviceState *dev)
+{
+    Dra7TimerState *s = DRA7_TIMER(dev);
+
+    timer_del(s->overflow);
+    s->tclr = s->tldr = s->count = s->status = s->enable = s->owed = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+    timer_update(s);
+}
+
 static void timer_overflow(void *opaque)
 {
     Dra7TimerState *s = opaque;
@@ -1233,8 +1286,11 @@ static void timer_write(void *opaque, hwaddr offset, uint64_t value,
     uint32_t now;
 
     switch (offset) {
-    case 0x10:
-        s->regs[0x10 / 4] = value & ~1;         /* TIOCP_CFG soft reset */
+    case 0x10:                                  /* TIOCP_CFG soft reset */
+        if (value & 1) {
+            timer_reset(DEVICE(s));
+        }
+        s->regs[0x10 / 4] = value & ~1;
         break;
     case 0x24:
         s->status |= value;
@@ -1297,15 +1353,6 @@ static const VMStateDescription timer_vmstate = {
         VMSTATE_END_OF_LIST()
     }
 };
-
-static void timer_reset(DeviceState *dev)
-{
-    Dra7TimerState *s = DRA7_TIMER(dev);
-
-    timer_del(s->overflow);
-    s->tclr = s->tldr = s->count = s->status = s->enable = s->owed = 0;
-    memset(s->regs, 0, sizeof(s->regs));
-}
 
 static void timer_init_instance(Object *obj)
 {

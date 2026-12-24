@@ -450,7 +450,7 @@ static uint8_t dsp_read_byte(Dirana3State *s)
 
 static void trace_start(Dirana3State *s, char direction)
 {
-    if (s->trace) {
+    if (s->trace && s->log->len < 300) {
         g_string_append_printf(s->log, "%s%c", s->log->len ? " " : "", direction);
     }
 }

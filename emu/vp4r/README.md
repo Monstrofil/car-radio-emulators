@@ -14,6 +14,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --vnc                     # the head unit's screen on 127.0.0.1:5900
 ./vp4r-vm run --sdl                     # the same in a window; the mouse is the finger
 ./vp4r-vm tap 512 471                   # second terminal: touch the screen
+./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
 ./vp4r-vm phone pair                    # second terminal: drive the virtual phone

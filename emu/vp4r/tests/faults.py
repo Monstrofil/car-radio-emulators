@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""What a guest must not be able to do to the emulator: hang it, end it, or make
+it grow without a limit; and what a reset has to reset.
+
+Runs the machines without a CPU (-accel qtest) and without any firmware: all
+data here is made up. Usage: ./vp4r-vm check [NAME...]
+"""
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "guest"))
+sys.dont_write_bytecode = True
+
+QEMU = os.environ.get("VP4R_QEMU", "qemu-system-arm")
+RAM = 0x80000000
+MIB = 1 << 20
+
+
+class Hang(Exception):
+    pass
+
+
+class Machine:
+    """QEMU under qtest. An access or a monitor command that takes longer than
+    `patience` seconds counts as a hang."""
+    patience = 10
+
+    def __init__(self, name, *options):
+        self.directory = tempfile.TemporaryDirectory()
+        path = self.directory.name
+        listeners = {}
+        for link in ("qtest", "qmp", "rh850"):
+            listeners[link] = socket.socket(socket.AF_UNIX)
+            listeners[link].bind("%s/%s" % (path, link))
+            listeners[link].listen(1)
+            listeners[link].settimeout(60)
+        if name == "vp4r":              # an empty boot image: header, no code
+            with open(path + "/ifs", "wb") as f:
+                f.write(bytes(8) + struct.pack("<I", 0x00ff7eeb)
+                        + bytes(0x1000))
+            options += ("-kernel", path + "/ifs", "-machine", "rh850=spi",
+                        "-chardev", "socket,id=spi,path=%s/rh850" % path)
+        self.log = open(path + "/log", "w+")
+        self.process = subprocess.Popen(
+            [QEMU, "-M", name, "-accel", "qtest", "-display", "none",
+             "-nic", "none", "-qtest", "unix:%s/qtest" % path,
+             "-qmp", "unix:%s/qmp" % path, *options],
+            stdout=self.log, stderr=self.log)
+        try:
+            if name == "vp4r":
+                self.rh850 = listeners["rh850"].accept()[0]
+            self.qtest = listeners["qtest"].accept()[0]
+            self.monitor = listeners["qmp"].accept()[0]
+        except TimeoutError:
+            self.close()
+            sys.exit("QEMU did not start: " + self.output()[-500:])
+        self.lines = self.monitor.makefile("rw")
+        self.lines.readline()
+        self.qmp("qmp_capabilities")
+        self.raised = set()             # interrupt lines into the GIC
+        self.commands("irq_intercept_in /machine/mpcore")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.process.kill()
+        self.process.wait()
+
+    def output(self):
+        with open(self.directory.name + "/log", errors="replace") as f:
+            return f.read()
+
+    def qmp(self, command, **arguments):
+        self.monitor.settimeout(self.patience)
+        self.lines.write(json.dumps({"execute": command,
+                                     "arguments": arguments}) + "\n")
+        self.lines.flush()
+        while True:
+            try:
+                reply = json.loads(self.lines.readline())
+            except TimeoutError:
+                raise Hang("the monitor does not answer: %s" % command)
+            if "return" in reply or "error" in reply:
+                return reply
+
+    def commands(self, *lines):
+        """Send them all, then take the answers; return the last one."""
+        self.qtest.settimeout(self.patience)
+        reply, answers = b"", []
+        try:
+            self.qtest.sendall("".join(line + "\n" for line in lines).encode())
+            while len(answers) < len(lines):
+                data = self.qtest.recv(65536)
+                assert data, "QEMU ended (%s) at: %s" % (self.process.wait(),
+                                                         lines[0][:60])
+                *full, reply = (reply + data).split(b"\n")
+                for line in full:
+                    if line.startswith(b"IRQ"):
+                        _, action, number = line.split()
+                        (self.raised.add if action == b"raise"
+                         else self.raised.discard)(int(number))
+                    else:
+                        answers.append(line)
+        except TimeoutError:
+            raise Hang("no end of: " + lines[0][:60])
+        assert answers[-1].startswith(b"OK"), answers[-1][:80]
+        return answers[-1][3:].decode()
+
+    def write(self, address, value):
+        self.commands("writel 0x%x 0x%x" % (address, value & 0xffffffff))
+
+    def read(self, address):
+        return int(self.commands("readl 0x%x" % address), 16)
+
+    def store(self, address, data):
+        self.commands("write 0x%x 0x%x 0x%s" % (address, len(data), data.hex()))
+
+    def load(self, address, size):
+        return bytes.fromhex(self.commands("read 0x%x 0x%x"
+                                           % (address, size))[2:])
+
+    def step(self, ns=1000000):
+        self.commands("clock_step %d" % ns)
+
+    def reset(self):
+        self.qmp("system_reset")
+        time.sleep(0.3)
+        self.qmp("query-status")
+
+    def memory(self):
+        """MiB of host memory in use"""
+        with open("/proc/%d/statm" % self.process.pid) as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") // MIB
+
+    def interrupt(self, spi):
+        self.commands("clock_step 1")
+        return spi in self.raised
+
+
+def equal(what, value, expected):
+    assert value == expected, "%s: 0x%x, expected 0x%x" % (what, value, expected)
+
+
+# ---------------------------------------------------------------------- DMM
+
+DMM, VIEW = 0x4e000000, 0x78000000
+
+
+def refill(m, area, data, descriptor=0):
+    m.write(DMM + 0x500, descriptor)
+    m.write(DMM + 0x504, area)
+    m.write(DMM + 0x50c, data)
+    m.write(DMM + 0x508, 1)
+
+
+def test_dmm_view_of_itself():
+    """a page slot that leads back into the page view"""
+    with Machine("subaru-gen3") as m:
+        m.write(RAM + 0x1000, VIEW)
+        refill(m, 0, RAM + 0x1000)
+        equal("slot to itself", m.read(VIEW), 0)
+
+
+def test_dmm_view_of_registers():
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<2I", 0x48032000, RAM + 0x5000))
+        refill(m, 0x00010000, RAM + 0x1000)
+        m.write(RAM + 0x5004, 0x12345678)
+        equal("slot to RAM", m.read(VIEW + 0x1004), 0x12345678)
+        m.write(VIEW + 0x40, 0x55)
+        equal("register behind a slot", m.read(0x48032040), 0)
+
+
+def test_dmm_endless_chain():
+    """a descriptor that is its own successor"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0x7fff0000, 0,
+                                          RAM + 0x100000))
+        start = time.monotonic()
+        refill(m, 0x7fff0000, RAM + 0x100000, RAM + 0x1000)
+        took = time.monotonic() - start
+        assert took < 0.2, "one register write took %.2f s" % took
+        m.qmp("query-status")
+        m.write(RAM + 0x2000, RAM + 0x5000)     # a new refill replaces it
+        m.write(RAM + 0x5000, 0xcafe)
+        refill(m, 0, RAM + 0x2000)
+        time.sleep(0.2)
+        equal("after a new refill", m.read(VIEW), 0xcafe)
+
+
+def test_dmm_chain():
+    """two linked refills"""
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x00010001, 0,
+                                          RAM + 0x2004))
+        m.store(RAM + 0x2000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
+        m.write(RAM + 0x6000, 0xbeef)
+        refill(m, 0, RAM + 0x2000, RAM + 0x1000)
+        equal("status", m.read(DMM + 0x480), 3)
+        equal("second area", m.read(VIEW + 0x1000), 0xbeef)
+
+
+# --------------------------------------------------------------------- EDMA
+
+EDMA, EDMA_SPI = 0x43300000, 49
+
+
+def param(m, channel, options, source, a, b, destination, source_b=0,
+          destination_b=0, link=0xffff, reload=0, c=1):
+    m.store(EDMA + 0x4000 + 32 * channel, struct.pack(
+        "<IIHHIhhHHhhI", options, source, a, b, destination, source_b,
+        destination_b, link, reload, 0, 0, c))
+
+
+def test_edma_copy():
+    """copies that fit one turn of the main loop, and one that does not"""
+    with Machine("subaru-gen3") as m:
+        data = os.urandom(4096)
+        m.store(RAM + 0x10000, data)
+        param(m, 3, 1 << 2 | 1 << 20 | 3 << 12, RAM + 0x10000, 16, 256,
+              RAM + 0x20000, 16, 16)
+        m.write(EDMA + 0x1010, 1 << 3)
+        equal("small copy is done at once", m.read(EDMA + 0x1068), 1 << 3)
+        assert m.load(RAM + 0x20000, 4096) == data, "small copy differs"
+        big = os.urandom(16 * MIB)
+        for i in range(0, len(big), MIB):
+            m.store(RAM + 0x1000000 + i, big[i:i + MIB])
+        param(m, 40, 1 << 2, RAM + 0x1000000, 4096, 4096,
+              RAM + 0x8000000, 4096, 4096, c=3)
+        param(m, 5, 1 << 20 | 5 << 12, RAM + 0x10000, 64, 1, RAM + 0x30000)
+        m.write(EDMA + 0x1014, 1 << 8)
+        m.write(EDMA + 0x1010, 1 << 5)          # may have to wait for it
+        for _ in range(500):
+            if m.read(EDMA + 0x1068) >> 5 & 1:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("the waiting copy does not come")
+        assert m.load(RAM + 0x30000, 64) == data[:64], "waiting copy differs"
+        for i in range(0, len(big), MIB):
+            assert m.load(RAM + 0x8000000 + i, MIB) == big[i:i + MIB], \
+                "large copy differs at %d MiB" % (i // MIB)
+        equal("frames left", m.read(EDMA + 0x4000 + 32 * 40 + 28), 2)
+        equal("source, at the frame's start again",
+              m.read(EDMA + 0x4000 + 32 * 40 + 4), RAM + 0x1000000)
+
+
+def test_edma_huge():
+    """64 transfers of 4 GiB, started by two register writes"""
+    with Machine("subaru-gen3") as m:
+        for size in (0xffff, 1):
+            for channel in range(64):
+                param(m, channel, 1 << 2, RAM, size, 0xffff, RAM + 0x100000)
+            start = time.monotonic()
+            m.write(EDMA + 0x1010, 0xffffffff)
+            m.write(EDMA + 0x1014, 0xffffffff)
+            m.qmp("query-status")
+            took = time.monotonic() - start
+            assert took < 0.5, "%d-byte pieces: the emulator stood still for " \
+                "%.1f s" % (size, took)
+            m.reset()
+            equal("parameters after a reset", m.read(EDMA + 0x4008), 0)
+
+
+def test_edma_reset():
+    """the interrupt line falls with a reset"""
+    with Machine("subaru-gen3") as m:
+        param(m, 3, 1 << 20 | 3 << 12, RAM, 4, 1, RAM + 0x100)
+        m.write(EDMA + 0x1060, 1 << 3)
+        m.write(EDMA + 0x1010, 1 << 3)
+        equal("interrupt", m.interrupt(EDMA_SPI), 1)
+        m.reset()
+        equal("interrupt after the reset", m.interrupt(EDMA_SPI), 0)
+
+
+# ---------------------------------------------------------------- SD, eMMC
+
+MMC2 = 0x480b4000
+
+
+def adma(m, block=512):
+    """Start an ADMA2 read from the table at RAM + 0x1000. The command is one
+    without a response, so that no card is needed."""
+    m.write(MMC2 + 0x228, 0x10)
+    m.write(MMC2 + 0x22c, 5)
+    m.write(MMC2 + 0x258, RAM + 0x1000)
+    m.write(MMC2 + 0x204, block | 1 << 16)
+    m.write(MMC2 + 0x20c, 1 << 21 | 0x33)
+
+
+def test_adma_link_to_itself():
+    with Machine("subaru-gen3") as m:
+        m.store(RAM + 0x1000, struct.pack("<HHI", 0x31, 0, RAM + 0x1000))
+        adma(m)
+        equal("table address: it runs", m.read(MMC2 + 0x258), RAM + 0x1000)
+        equal("data line busy", m.read(MMC2 + 0x224) >> 1 & 1, 0)
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+def test_adma_empty():
+    """descriptors that transfer nothing, all over the memory; no block size"""
+    with Machine("subaru-gen3") as m:
+        m.commands("memset 0x%x 0x1000000 0x01" % RAM)
+        adma(m)
+        m.step(1000000)
+        m.qmp("query-status")
+        assert m.read(MMC2 + 0x258) > RAM + 0x1000, "it does not run"
+        m.write(MMC2 + 0x22c, 7 << 24 | 5)
+        m.store(RAM + 0x1000, struct.pack("<HHI", 0x23, 0, RAM + 0x2000))
+        adma(m, block=0x1000)
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+def test_hsmmc_soft_reset():
+    with Machine("subaru-gen3") as m:
+        m.write(MMC2 + 0x208, 0x1234)
+        m.write(MMC2 + 0x12c, 0x600)
+        m.write(MMC2 + 0x110, 2)
+        equal("SD_ARG", m.read(MMC2 + 0x208), 0)
+        equal("SD_CON", m.read(MMC2 + 0x12c), 0)
+        equal("SYSSTATUS", m.read(MMC2 + 0x114), 1)
+
+
+# ----------------------------------------------------------- register file
+
+def test_register_memory():
+    """writes to 32 MiB of registers without a model"""
+    with Machine("subaru-gen3") as m:
+        m.patience = 120
+        before = m.memory()
+        for i in range(32):
+            m.commands("memset 0x%x 0x100000 0x5a" % (0x50000000 + i * MIB))
+        grown = m.memory() - before
+        assert grown < 64, "the emulator grew by %d MiB" % grown
+        m.reset()
+        m.write(0x4a002e00, 0xa5a5)
+        equal("a register after a reset", m.read(0x4a002e00), 0xa5a5)
+
+
+# --------------------------------------------------------------------- I2C
+
+I2C4, DIRANA3 = 0x4807a000, 0x1c
+
+
+def i2c_start(m, address):
+    m.write(I2C4 + 0xac, address)
+    m.write(I2C4 + 0x98, 1)
+    m.write(I2C4 + 0xa4, 0x8601)
+    return m.read(I2C4 + 0x24) & 2              # NACK
+
+
+def test_i2c_reset():
+    """a reset in the middle of a transfer frees the bus"""
+    with Machine("vp4r") as m:
+        for name, reset in (("system", m.reset),
+                            ("soft", lambda: m.write(I2C4 + 0x10, 2))):
+            equal("address without a device", i2c_start(m, 0x7a), 2)
+            m.write(I2C4 + 0xa4, 0)
+            equal("the tuner", i2c_start(m, DIRANA3), 0)
+            reset()
+            equal(name + " reset: address without a device",
+                  i2c_start(m, 0x7a), 2)
+            m.write(I2C4 + 0xa4, 0)
+        m.write(I2C4 + 0x10, 2)
+        equal("address register after a soft reset", m.read(I2C4 + 0xac), 0)
+
+
+def test_tuner_trace():
+    """starts without a stop, with the tuner's trace on"""
+    with Machine("vp4r", "-global", "saf775x.trace=on") as m:
+        i2c_start(m, DIRANA3)
+        for _ in range(1000):
+            m.commands(*["writel 0x%x 0x8601" % (I2C4 + 0xa4)] * 100)
+        m.write(I2C4 + 0xa4, 0)
+        longest = max(map(len, m.output().splitlines()))
+        assert "saf775x" in m.output(), "no trace"
+        assert longest < 1000, "a trace line of %d bytes" % longest
+
+
+# ------------------------------------------------------ soft and hard resets
+
+def test_timer_reset():
+    timer, spi = 0x48032000, 38
+    with Machine("subaru-gen3") as m:
+        def run():
+            m.write(timer + 0x2c, 2)
+            m.write(timer + 0x3c, 0xffffff00)
+            m.write(timer + 0x38, 1)
+            m.step(1000000)
+            equal("interrupt", m.interrupt(spi), 1)
+        run()
+        m.reset()
+        equal("interrupt after a reset", m.interrupt(spi), 0)
+        run()
+        m.write(timer + 0x38, 1)
+        m.write(timer + 0x10, 1)
+        equal("TCLR", m.read(timer + 0x38), 0)
+        equal("TCRR", m.read(timer + 0x3c), 0)
+        equal("interrupt enable", m.read(timer + 0x2c), 0)
+
+
+def test_uart_soft_reset():
+    uart = 0x48020000
+    with Machine("subaru-gen3") as m:
+        m.write(uart + 0x04, 5)
+        m.write(uart + 0x0c, 3)
+        m.write(uart + 0x54, 2)
+        equal("LCR", m.read(uart + 0x0c), 0)
+        equal("IER", m.read(uart + 0x04), 0)
+        equal("SYSS", m.read(uart + 0x58), 1)
+
+
+def test_gpio_soft_reset():
+    gpio = 0x48055000
+    with Machine("subaru-gen3") as m:
+        m.write(gpio + 0x134, 0)
+        m.write(gpio + 0x13c, 0xffff)
+        m.write(gpio + 0x34, 1)
+        m.write(gpio + 0x10, 2)
+        equal("OE", m.read(gpio + 0x134), 0xffffffff)
+        equal("DATAOUT", m.read(gpio + 0x13c), 0)
+        equal("interrupt enable", m.read(gpio + 0x34), 0)
+        equal("SYSCONFIG", m.read(gpio + 0x10) & 2, 0)
+
+
+def test_rh850_link():
+    """McSPI1 as slave: a soft reset disarms it; frames of a bad length"""
+    spi = 0x48098000
+    with Machine("vp4r") as m:
+        m.write(spi + 0x12c, 3 << 14)
+        m.write(spi + 0x134, 1)
+        m.rh850.settimeout(5)
+        equal("armed, bytes", len(m.rh850.recv(2)), 2)
+        m.write(spi + 0x110, 2)
+        equal("CH0CONF", m.read(spi + 0x12c), 0)
+        equal("CH0CTRL", m.read(spi + 0x134), 0)
+        m.rh850.sendall(struct.pack("<H", 512) + bytes(512))    # nobody armed
+        m.rh850.sendall(struct.pack("<H", 0xffff) + bytes(600))
+        m.step(1000000)
+        m.qmp("query-status")
+
+
+# ------------------------------------------------------ the virtual RH850
+
+def rh850():
+    from rh850 import Rh850
+    return Rh850(lambda text, show=False: None, 5.0)
+
+
+def test_rh850_messages():
+    """every message that it knows, in all lengths, with odd contents"""
+    from rh850 import IPC_REPLIES, PAYLOAD_MAX
+    for (module, message), (name, _) in IPC_REPLIES.items():
+        for size in range(PAYLOAD_MAX + 1):
+            odd = [bytes(size), b"\xff" * size, os.urandom(size)]
+            if size:
+                odd += [bytes([kind]) + os.urandom(size - 1)
+                        for kind in range(6)]
+            for payload in odd:
+                r = rh850()
+                try:
+                    r.message(module, message, payload)
+                    r.clock_wanted = True
+                    r.periodic(time.monotonic())
+                    r.wall_clock.message(3)
+                except Exception as error:
+                    raise AssertionError("%s, %d bytes: %r"
+                                         % (name, size, error)) from error
+
+
+def test_rh850_queue():
+    """a guest that asks for more than it fetches"""
+    r = rh850()
+    for _ in range(100000):
+        r.message(8, 0x27, b"")
+    assert len(r.queue) <= 4096, "%d answers wait" % len(r.queue)
+
+
+def test_bluetooth_vendor_commands():
+    """the Qualcomm commands in all short lengths"""
+    from bt_qca import OP_EDL, OP_SET_BAUD, SOC_VERSIONS, QcaVendor
+    for soc in SOC_VERSIONS:
+        for opcode in (OP_EDL, OP_SET_BAUD):
+            chip = QcaVendor(lambda data: None, lambda delay, call: call(),
+                             lambda text: None, soc, lambda address: None)
+            for first in range(256):
+                for size in range(6):
+                    rest = [size - 2] + [0] * (size - 2) if size > 1 else []
+                    chip.command(opcode, bytes([first, *rest][:size]))
+
+
+def main():
+    tests = {name[5:]: function for name, function in globals().items()
+             if name.startswith("test_")}
+    failed = 0
+    for name in sys.argv[1:] or tests:
+        try:
+            tests[name]()
+            print("ok    " + name, flush=True)
+        except Exception as error:      # any other is a finding too
+            failed += 1
+            print("FAIL  %s: %s" % (name, str(error) or repr(error)), flush=True)
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
