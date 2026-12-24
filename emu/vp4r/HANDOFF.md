@@ -4,8 +4,8 @@ Goal set by the owner: the **unmodified** firmware boots from its eMMC image and
 works with virtual peripherals, at good speed. No adapters, no real radio, no
 changes to the firmware. `--shell` is for diagnosis only.
 
-Start with [README.md](README.md): "What works" and "What is missing" (state,
-branches and suggested order). Findings are in [docs/](docs/).
+Start with [README.md](README.md): "What works" and "What is missing" (state
+and suggested order). Findings are in [docs/](docs/).
 
 ## Set up
 
