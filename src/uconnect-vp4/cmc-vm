@@ -7,6 +7,8 @@
 #   cmc-vm shot FILE.png                        save the picture of the running radio
 #   cmc-vm touch X Y [SECONDS]                  touch the 640x480 screen for a moment, or hold the finger there
 #   cmc-vm key-off | key-on                     ignition
+#   cmc-vm volume N                             turn the volume knob N steps, negative for down (38 is full, it starts at 0)
+#   cmc-vm shutdown                             let the radio save everything and switch it off (about 40 s)
 #   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
 #   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
 #
@@ -120,6 +122,25 @@ P
     ;;
 key-on) talk "$sock.ioc" "2 0201000300000300000004" ;;
 key-off) talk "$sock.ioc" "2 0201000100000300000001" ;;
+shutdown)       # ignition off, then the V850's shutdown request; the radio answers 02 03 when it is ready
+    python3 -I - "$sock.ioc" <<'P'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.settimeout(90); s.connect(sys.argv[1])
+s.sendall(b"2 0201000100000300000001\n"); time.sleep(1)
+s.sendall(b"2 0201000101000300000001\n")
+got = b""
+try:
+    while b"> 2 0203" not in got:
+        new = s.recv(4096)
+        if not new: sys.exit("the machine is gone")
+        got = got[-64:] + new
+except TimeoutError: sys.exit("the radio did not get ready in 90 s; it still runs")
+P
+    monitor quit ;;
+volume)         # CAN message 0x273 of the faceplate: steps << 2 | direction, 1 up, 2 down
+    n=$1; d=1; [ "$n" -ge 0 ] || { n=$((-n)); d=2; }
+    [ "$n" -le 63 ] || { echo "at most 63 steps" >&2; exit 1; }
+    talk "$sock.ioc" "6 0273$(printf %02x $((n << 2 | d)))" ;;
 ipc) talk "$sock.ioc" "$1" ;;
 monitor) monitor "$1" ;;
 *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
