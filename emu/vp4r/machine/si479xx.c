@@ -25,6 +25,7 @@
 #include "hw/qdev-properties-system.h"
 #include "hw/ssi/ssi.h"
 #include "migration/vmstate.h"
+#include "chr_queue.h"
 #include "si479xx.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Si479xxState, SI479XX)
@@ -32,10 +33,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Si479xxState, SI479XX)
 #define STATUS_CTS      0x80
 #define COMMAND_MAX     8192
 #define REPLY_MAX       4096
+#define QUEUE_BYTES     65536
 
 struct Si479xxState {
     SSIPeripheral parent_obj;
     CharBackend chr;
+    ChrQueue to_program;
     bool running;                       /* not in reset */
     uint32_t position;                  /* in the transfer */
     uint32_t in_length, reply_length;
@@ -46,8 +49,7 @@ static void si_send(Si479xxState *s, const uint8_t *data, unsigned length)
 {
     uint8_t header[2] = { length, length >> 8 };
 
-    qemu_chr_fe_write_all(&s->chr, header, sizeof(header));
-    qemu_chr_fe_write_all(&s->chr, data, length);
+    chr_queue_send(&s->to_program, header, sizeof(header), data, length);
 }
 
 static int si_set_cs(SSIPeripheral *dev, bool level)
@@ -113,6 +115,16 @@ static void si_receive(void *opaque, const uint8_t *buf, int size)
     }
 }
 
+static void si_event(void *opaque, QEMUChrEvent event)
+{
+    Si479xxState *s = opaque;
+
+    if (event == CHR_EVENT_CLOSED) {    /* the next program starts afresh */
+        s->in_length = 0;
+        chr_queue_closed(&s->to_program);
+    }
+}
+
 static void si_set_reset(void *opaque, int line, int level)
 {
     Si479xxState *s = opaque;
@@ -133,6 +145,7 @@ static void si_reset(DeviceState *dev)
     s->running = false;
     s->position = s->reply_length = 0;
     s->reply[0] = 0;
+    chr_queue_reset(&s->to_program);
 }
 
 static void si_realize(SSIPeripheral *dev, Error **errp)
@@ -140,8 +153,9 @@ static void si_realize(SSIPeripheral *dev, Error **errp)
     Si479xxState *s = SI479XX(dev);
 
     qdev_init_gpio_in(DEVICE(dev), si_set_reset, 1);
-    qemu_chr_fe_set_handlers(&s->chr, si_can_receive, si_receive, NULL, NULL,
-                             s, NULL, true);
+    chr_queue_init(&s->to_program, &s->chr, TYPE_SI479XX, QUEUE_BYTES);
+    qemu_chr_fe_set_handlers(&s->chr, si_can_receive, si_receive, si_event,
+                             NULL, s, NULL, true);
 }
 
 static const VMStateDescription si_vmstate = {

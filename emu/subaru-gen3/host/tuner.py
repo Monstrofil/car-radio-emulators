@@ -65,11 +65,10 @@ guide: 0 before power up, 2 boot loader, 3 firmware runs), no memory errors
 found at power up; the part number, 42 (the application accepts 3d to 43 and 45).
 """
 import argparse
-import socket
-import sys
 import time
 
 from air import Air
+from link import Link, Log
 
 READY, FAILED, DONE, PARTS_READY = 0x80, 0x40, 0x01, 0x3f
 OFF, BOOT_LOADER, RUNNING = 0, 2, 3
@@ -87,27 +86,27 @@ AUDIO = {
 CONFIGURE = (0x1a, 0x1b, 0x35, 0x38, 0x45, 0x48, 0x50, 0x68, 0x78, 0x90, 0x92, 0x93,
              0x96, 0xa0, 0xa2)
 RDS_GROUPS = 1187.5 / 104       # a second
+REPLY_MAX = 4096                # of the VM's chip
+# shortest commands, where it is more than the command byte
+LEAST = {0x13: 6, 0x14: 4, 0x15: 2, 0x2f: 2, 0x30: 4, 0x32: 2, 0x34: 2, 0x40: 4, 0x42: 2,
+         0x70: 4, 0x80: 4, 0x81: 4, 0x82: 4, 0x83: 4}
 RDS_WAITING = 15                # at most; the depth is not known
 AUDIO_QUERIES = 0x03, 0x04, 0x07, 0x13, 0x14, 0x19, 0x1c, 0x44, 0x46, 0x48
 
 
 class Tuner:
-    def __init__(self, link, log, power=OFF, air=None):
-        self.link, self.log, self.start = link, log, time.monotonic()
+    def __init__(self, link, note, power=OFF, air=None):
+        self.link, self.note = link, note
         self.power, self.loaded = power, 0
         self.ports, self.audio = {}, {}
         self.mode, self.done, self.properties = 0, 0, {}
         self.air = Air(air, self.note)
         self.tune(False, 0)
 
-    def note(self, text):
-        self.log.write("%8.3f %s\n" % (time.monotonic() - self.start, text))
-        self.log.flush()
-
     def reply(self, data=b"", error=0):
         parts = PARTS_READY if self.power == RUNNING else 0
         status = bytes([READY | error | self.done, 0, parts, self.power << 6])
-        self.link.sendall((len(status) + len(data)).to_bytes(2, "little") + status + data)
+        self.link.send(status + data[:REPLY_MAX - 4])
 
     def packets(self, message):
         """The reply to a message to an audio core."""
@@ -225,7 +224,10 @@ class Tuner:
             return
         text = message[:48].hex(" ") + (" ... %d bytes" % len(message) if len(message) > 48 else "")
         self.note("-> " + text)
-        if code == 0x01:
+        if len(message) < LEAST.get(code, 1):
+            self.note("   too short: fails")
+            self.reply(error=FAILED)
+        elif code == 0x01:
             self.power = BOOT_LOADER
             self.reply(b"\0\0")
         elif code == 0x06:
@@ -261,16 +263,6 @@ class Tuner:
             self.reply(error=FAILED)
 
 
-def exact(link, length):
-    data = b""
-    while len(data) < length:
-        part = link.recv(length - len(data))
-        if not part:
-            raise EOFError
-        data += part
-    return data
-
-
 def main():
     args = argparse.ArgumentParser(description=__doc__,
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -279,22 +271,9 @@ def main():
     args.add_argument("log")
     args.add_argument("state", nargs="?", choices=["running"])
     args = args.parse_args()
-    link = socket.socket(socket.AF_UNIX)
-    for _ in range(300):
-        try:
-            link.connect(args.socket)
-            break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        sys.exit("no VM at " + args.socket)
-    with open(args.log, "w") as log:
-        tuner = Tuner(link, log, RUNNING if args.state else OFF, args.air)
-        try:
-            while True:
-                tuner.receive(exact(link, int.from_bytes(exact(link, 2), "little")))
-        except (EOFError, ConnectionError):
-            tuner.note("VM closed the link")
+    log = Log(args.log)
+    link = Link(args.socket, 2, log.note)
+    link.run(Tuner(link, log.note, RUNNING if args.state else OFF, args.air).receive)
 
 
 if __name__ == "__main__":

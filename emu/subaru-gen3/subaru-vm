@@ -50,6 +50,8 @@ def main():
     parser.add_argument("--host-time", action="store_true",
                         help="guest time is host time: two threads, faster, but a busy "
                              "host makes drivers of the guest time out")
+    parser.add_argument("--audio", action="store_true",
+                        help="a WAV file for each serial audio port, in audio beside the logs")
     parser.add_argument("--snapshot", action="store_true", help="discard all writes")
     parser.add_argument("--seconds", type=float, help="stop after this time")
     end = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
@@ -88,6 +90,9 @@ def main():
         command[2] += ",uart-boot=/media/" + args.uart_boot
         if args.uart_first:
             command[2] += ",uart-first=on"
+    if args.audio:
+        os.makedirs(os.path.join(logs, "audio"), exist_ok=True)
+        command[2] += ",audio=/work/audio"
     if args.sd:
         command += ["-drive", "if=sd,index=1,format=raw,snapshot=on,file=/media/" + args.sd]
     if args.usb:

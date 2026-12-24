@@ -64,11 +64,9 @@ stored next to it.
 """
 import json
 import os
-import select
-import socket
 import sys
-import time
 
+from link import Link, Log, datagrams
 
 BOOT_LOADER, APPLICATION = 1, 2
 IDENTITY, KWP, CAN, KEYS = 2, 4, 6, 10     # channels
@@ -105,16 +103,17 @@ FIELDS = {
     0x19: ("SAP date", 1), 0x1a: ("SAP plant", 1),
     0x1b: ("SAP serial number", 1), 0x1d: ("Bluetooth address", 6),
 }
+FLASH_BYTES = 8 << 20   # chosen: the largest RH850 has that much
 BLOCK = 254             # longest message without the channel byte
 FACTORY = {"mode": APPLICATION, "bolo": "00113415",
            "fields": {"8": "BC7", "29": "\2\0\0\0\0\1"}}
 
 
 class Ioc:
-    def __init__(self, link, log, state_file, market):
-        self.link, self.log, self.start = link, log, time.monotonic()
+    def __init__(self, link, note, state_file, market):
+        self.link, self.note = link, note
         self.state_file, self.state = state_file, dict(FACTORY)
-        self.size, self.data = 0, b""
+        self.size, self.data = 0, bytearray()
         self.told = False       # the state of the car
         self.market, self.on_bus = market, False
         self.panel = bytearray(7)
@@ -128,13 +127,9 @@ class Ioc:
         with open(self.state_file, "w") as f:
             json.dump(self.state, f)
 
-    def note(self, text):
-        self.log.write("%8.3f %s\n" % (time.monotonic() - self.start, text))
-        self.log.flush()
-
     def send(self, channel, data):
         self.note("ioc -> j6  ch%-2d %s" % (channel, data.hex(" ")))
-        self.link.sendall(bytes([len(data) + 1, channel]) + data)
+        self.link.send(bytes([channel]) + data)
 
     def receive(self, channel, data):
         text = data[:32].hex(" ") + (" ..." if len(data) > 32 else "")
@@ -191,7 +186,10 @@ class Ioc:
         elif data == b"\x21\xf0" and mode == BOOT_LOADER:
             self.send(KWP, b"\x61\xf0" + bytes.fromhex(self.state["bolo"]))
         elif data[0] == 0x34 and len(data) == 5 and mode != APPLICATION:
-            self.size, self.data = int.from_bytes(data[1:], "big"), b""
+            size = int.from_bytes(data[1:], "big")
+            if not 24 <= size <= FLASH_BYTES:
+                return self.note("download of %d bytes refused" % size)
+            self.size, self.data = size, bytearray()
             self.send(KWP, b"\x74" + BLOCK.to_bytes(2, "big"))
         elif data[0] == 0x36 and self.size:
             self.data += data[2:]
@@ -212,43 +210,15 @@ class Ioc:
             self.update(mode=APPLICATION, appl=name)
 
 
-def exact(link, length):
-    data = b""
-    while len(data) < length:
-        part = link.recv(length - len(data))
-        if not part:
-            raise EOFError
-        data += part
-    return data
-
-
 def main():
     if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
-    link = socket.socket(socket.AF_UNIX)
-    for _ in range(300):
-        try:
-            link.connect(sys.argv[1])
-            break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        sys.exit("no VM at " + sys.argv[1])
-    panel = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    if os.path.exists(sys.argv[1] + ".panel"):
-        os.unlink(sys.argv[1] + ".panel")
-    panel.bind(sys.argv[1] + ".panel")
-    with open(sys.argv[2], "w") as log:
-        ioc = Ioc(link, log, sys.argv[3], int((sys.argv + ["2"])[4]))
-        try:
-            while True:
-                if panel in select.select([link, panel], [], [])[0]:
-                    ioc.press(panel.recv(64).decode("latin1").strip())
-                    continue
-                message = exact(link, exact(link, 1)[0])
-                ioc.receive(message[0], message[1:])
-        except (EOFError, ConnectionError):
-            ioc.note("VM closed the link")
+    log = Log(sys.argv[2])
+    link = Link(sys.argv[1], 1, log.note)
+    ioc = Ioc(link, log.note, sys.argv[3], int((sys.argv + ["2"])[4]))
+    panel = datagrams(sys.argv[1] + ".panel")
+    link.run(lambda message: ioc.receive(message[0], message[1:]), panel,
+             lambda: ioc.press(panel.recv(64).decode("latin1").strip()))
 
 
 if __name__ == "__main__":

@@ -31,8 +31,10 @@
 #include "system/system.h"
 #include "chardev/char.h"
 #include "hw/ssi/ssi.h"
+#include "bcm4339_bt.h"
 #include "dra7_devices.h"
 #include "dra7_edma.h"
+#include "dra7_mcasp.h"
 #include "dra7_mcspi.h"
 #include "si479xx.h"
 #include "dra7_pmic.h"
@@ -52,6 +54,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(SubaruGen3MachineState, SUBARU_GEN3_MACHINE)
 #define EDMA_SPI        49              /* as on the VP4R: a guess */
 #define MCSPI2_BASE     0x4809a000
 #define MCSPI2_SPI      66              /* irq=98 */
+/*
+ * Bluetooth: devc-seromap at 0x4ae2b000 is UART10. Its interrupt 181 is line 149,
+ * to which the start-up code routes this source.
+ */
+#define UART10_BASE     0x4ae2b000
+#define UART10_SOURCE   221
+#define BT_RESET_GPIO   113             /* gpio.conf: BtReset, BtCTS */
+#define BT_CTS_GPIO     101
 #define IPC_REQ_GPIO    159             /* -I1159,1128 */
 #define IPC_ACK_GPIO    128
 /* Read by librvcplatformdra7xx.so; RvcApp takes 0 for "reverse gear engaged" */
@@ -81,6 +91,13 @@ struct SubaruGen3MachineState {
     char *emmc_nv;              /* file with the eMMC's non-volatile EXT_CSD */
     char *uart_boot;
     bool uart_first;
+    Chardev *bluetooth;
+    char *audio;                /* directory for what the McASPs send */
+};
+
+/* Frame rates of the McASPs, from the command lines of io-audio */
+static const uint32_t subaru_mcasp_rate[DRA7_MCASPS] = {
+    48000, 48000, 48000, 8000, 44100, 48000, 48000, 48000,
 };
 
 /* Check a boot image and copy it to where its header says. */
@@ -250,6 +267,7 @@ static void rom_boot(SubaruGen3MachineState *s)
 
 static void subaru_reset(MachineState *machine, ResetType type)
 {
+    bcm4339_bt_reset(SUBARU_GEN3_MACHINE(machine)->bluetooth);
     qemu_devices_reset(type);
     rom_boot(SUBARU_GEN3_MACHINE(machine));
 }
@@ -301,7 +319,7 @@ static void subaru_create_ioc(Dra7Soc *soc)
  * The three tuners on McSPI1, with their chip selects and reset pins; -chardev
  * ...,id=tuner0 to tuner2 are their programs.
  */
-static void subaru_create_tuners(Dra7Soc *soc)
+static void subaru_create_tuners(Dra7Soc *soc, DeviceState *edma)
 {
     static const struct {
         unsigned cs, reset;
@@ -310,7 +328,6 @@ static void subaru_create_tuners(Dra7Soc *soc)
         { 1, 140 },                     /* phase diversity, "PDTunerReset" */
         { 3, 92 },                      /* background, "BGTunerReset" */
     };
-    DeviceState *edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_SPI));
     DeviceState *spi = qdev_new(TYPE_DRA7_MCSPI);
 
     object_property_set_link(OBJECT(spi), "edma", OBJECT(edma), &error_fatal);
@@ -338,6 +355,27 @@ static void subaru_create_tuners(Dra7Soc *soc)
     }
 }
 
+static void subaru_create_bluetooth(SubaruGen3MachineState *s)
+{
+    static const unsigned gpio[BCM4339_BT_PINS] = {
+        [BCM4339_BT_ON] = BT_RESET_GPIO, [BCM4339_BT_CTS] = BT_CTS_GPIO,
+    };
+    Dra7Soc *soc = &s->soc;
+    DeviceState *uart = qdev_new(TYPE_DRA7_UART);
+    qemu_irq pins[BCM4339_BT_PINS];
+
+    s->bluetooth = bcm4339_bt_create("bluetooth", pins);
+    for (int i = 0; i < BCM4339_BT_PINS; i++) {
+        qdev_connect_gpio_out_named(soc->gpio[gpio[i] / 32], DRA7_GPIO_PINS,
+                                    gpio[i] % 32, pins[i]);
+    }
+    qdev_prop_set_chr(uart, "chardev", s->bluetooth);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, UART10_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0,
+                       qdev_get_gpio_in(soc->xbar, UART10_SOURCE));
+}
+
 static void subaru_create_touch(Dra7Soc *soc)
 {
     I2CBus *bus = I2C_BUS(qdev_get_child_bus(soc->i2c[DRA7_I2C3], "i2c"));
@@ -354,7 +392,8 @@ static void subaru_init(MachineState *machine)
 {
     SubaruGen3MachineState *s = SUBARU_GEN3_MACHINE(machine);
     Dra7Soc *soc = &s->soc;
-    Dra7SocConfig config = { 0 };
+    Dra7SocConfig config = { .ipu2 = true };
+    DeviceState *edma;
     DriveInfo *emmc = drive_get(IF_SD, 0, 0), *sd = drive_get(IF_SD, 0, 1);
 
     if (machine->ram_size != 2 * GiB) {
@@ -376,8 +415,13 @@ static void subaru_init(MachineState *machine)
         subaru_card(soc, DRA7_MMC1, TYPE_SD_CARD, s->sd, NULL);
     }
     subaru_create_ioc(soc);
-    subaru_create_tuners(soc);
+    edma = dra7_edma_create(qdev_get_gpio_in(soc->gic, EDMA_SPI));
+    subaru_create_tuners(soc, edma);
+    for (int i = 0; i < DRA7_MCASPS; i++) {
+        dra7_mcasp_create(i, edma, soc->xbar, subaru_mcasp_rate[i], s->audio);
+    }
     subaru_create_touch(soc);
+    subaru_create_bluetooth(s);
     qemu_irq_raise(subaru_gpio(soc, REVERSE_N_GPIO));
     dra7_soc_create_display(soc, true);
 }
@@ -412,6 +456,21 @@ static void subaru_set_uart_first(Object *obj, bool value, Error **errp)
     SUBARU_GEN3_MACHINE(obj)->uart_first = value;
 }
 
+static char *subaru_get_audio(Object *obj, Error **errp)
+{
+    return g_strdup(SUBARU_GEN3_MACHINE(obj)->audio);
+}
+
+static void subaru_set_audio(Object *obj, const char *value, Error **errp)
+{
+    SUBARU_GEN3_MACHINE(obj)->audio = g_strdup(value);
+}
+
+static void subaru_instance_init(Object *obj)
+{
+    dra7_soc_machine_init_ipu2(MACHINE(obj));
+}
+
 static void subaru_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -434,12 +493,17 @@ static void subaru_class_init(ObjectClass *oc, void *data)
                                    subaru_set_uart_first);
     object_class_property_set_description(oc, "uart-first",
         "look for the boot image on UART3 only");
+    object_class_property_add_str(oc, "audio", subaru_get_audio,
+                                  subaru_set_audio);
+    object_class_property_set_description(oc, "audio",
+        "directory for WAV files of what the serial audio ports send");
 }
 
 static const TypeInfo subaru_machine_type = {
     .name = TYPE_SUBARU_GEN3_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(SubaruGen3MachineState),
+    .instance_init = subaru_instance_init,
     .class_init = subaru_class_init,
 };
 

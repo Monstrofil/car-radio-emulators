@@ -28,6 +28,7 @@
 #include "hw/qdev-properties-system.h"
 #include "hw/ssi/ssi.h"
 #include "migration/vmstate.h"
+#include "chr_queue.h"
 #include "subaru_ioc.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(SubaruIocState, SUBARU_IOC)
@@ -45,6 +46,7 @@ enum { IOC_IDLE, IOC_WRITE_BODY, IOC_READ_HEAD, IOC_READ_BODY };
 struct SubaruIocState {
     SSIPeripheral parent_obj;
     CharBackend chr;
+    ChrQueue to_program;
     qemu_irq req, ack;
     QEMUTimer *ack_timer, *req_timer;
     bool ack_low, req_low;
@@ -117,8 +119,9 @@ static void ioc_end_of_transfer(SubaruIocState *s)
             return;             /* a guess: it does not acknowledge that */
         }
         length = s->in_length;
-        qemu_chr_fe_write_all(&s->chr, &length, 1);
-        qemu_chr_fe_write_all(&s->chr, s->in, length);
+        if (!chr_queue_send(&s->to_program, &length, 1, s->in, length)) {
+            return;             /* nor one for which it has no room */
+        }
         break;
     case IOC_READ_HEAD:
         if (s->out[1]) {
@@ -206,6 +209,7 @@ static void ioc_event(void *opaque, QEMUChrEvent event)
 
     if (event == CHR_EVENT_CLOSED) {
         fifo8_reset(&s->queue);
+        chr_queue_closed(&s->to_program);
     }
 }
 
@@ -215,6 +219,7 @@ static void ioc_reset(DeviceState *dev)
 
     timer_del(s->ack_timer);
     timer_del(s->req_timer);
+    chr_queue_reset(&s->to_program);
     s->ack_low = s->req_low = false;
     s->state = IOC_IDLE;
     s->in_length = s->out_length = s->position = s->announced = 0;
@@ -230,6 +235,7 @@ static void ioc_realize(SSIPeripheral *dev, Error **errp)
     s->ack_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ioc_ack_tick, s);
     s->req_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ioc_req_tick, s);
     fifo8_create(&s->queue, QUEUE_BYTES);
+    chr_queue_init(&s->to_program, &s->chr, TYPE_SUBARU_IOC, QUEUE_BYTES);
     qdev_init_gpio_out_named(DEVICE(dev), &s->req, SUBARU_IOC_REQ, 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->ack, SUBARU_IOC_ACK, 1);
     qemu_chr_fe_set_handlers(&s->chr, ioc_can_receive, ioc_receive, ioc_event,
