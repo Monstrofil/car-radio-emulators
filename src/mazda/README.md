@@ -182,6 +182,7 @@ None was compared with a real unit.
 | AIPSTZ, MMDC, USB non-core | registers that read back what was written, and do nothing | drivers change single bits in them |
 | Vehicle link | a transfer is offered every 10 ms; the heartbeat clock starts with the first message of the host | the host drops its queue after 500 ms without an offer |
 | Vehicle | wheel speeds once a second. That 10000 means standstill, in steps of 0.01 km/h, is from the public opendbc project, not from the firmware | the message that keeps the link alive |
+| Vehicle | its lights are off, so it is day (`night` in the unit file) | the interface processor reports it after the host's first message |
 | Tuner | 50 ms to tune, RDS from 18 dBuV, seek starts again at the other end of the band, 32 stations in the list, spectrum losses next to a station | only a real TAU would show it |
 | Display unit | type of the deserializer, the contents of its registers after power-on, status bytes, touch interrupt every 50 ms | see `cmu_display.c` |
 | Bluetooth | address 02:00:00:00:00:01, version 4.0, buffer sizes, feature bits; vendor commands and patches are acknowledged and ignored | the start scripts want an answer |
@@ -246,17 +247,31 @@ The GPUs have a memory base and a page table for each of their units. The driver
 gives all units the same ones; the model uses those of the front end for all, and
 says so in the log when another unit has a different one.
 
-The display processor of the IPU lays two planes over each other. Two of its
-functions are not modelled, and the log says so when the software switches
-them on, which the stock software does during the start:
+The display processor of the IPU lays two planes over each other and converts
+colours with the coefficients that the software loads, by the formula of
+Freescale's reference manuals. The stock software uses that for its videos.
 
-- Colour conversion of the video plane. YUV pictures are converted, but by the
-  usual formula for BT.601 and not with the coefficients that are loaded.
-- Gamma correction. It is still on at the home menu. If the table is read
-  as 16 straight pieces of 16 levels each (every constant in it is the one
-  before plus the slope, which fits), everything below level 80 becomes black
-  and everything from 240 on white. So the panel of a real unit probably gets a
-  picture with more contrast than the window shows.
+Gamma correction is not carried out, and the log says so once. The software
+switches it on during the start and leaves it on, so a real panel shows other
+levels than the window. What is known:
+
+- The table is a contrast setting. The display service has the driver load it.
+  The firmware's own function gives exactly the values that are in the
+  registers: 54 of 100 by day, 60 by night, 50 would change nothing. Day or
+  night comes from the vehicle (`night` in the unit file).
+- That function follows the manuals of i.MX53 and i.MX6: 16 pieces that begin at
+  input 0, 2, 4, 8, 16, 32, 64, 96 and so on to 352, and an input that ends at
+  383. Read so, with the level times 1.5 as input, the night table makes
+  levels up to 21 black and levels from 235 white, with 1.25 times the contrast
+  between.
+- The same manuals say in the formula above that table that the input is twice
+  the level, so it ends at 511, beyond the last piece. The manual of the i.MX51
+  has the same input, but 16 pieces of equal length. Read that way, levels up
+  to 80 would be black.
+
+The readings give very different pictures, and nothing here can tell which one
+the chip follows. Grey levels measured at the output of an i.MX6 with a known
+table would.
 
 Of the SDMA, the override of request lines (EVTOVR) is only stored. The log says
 so when a channel other than 0 is started with it.
