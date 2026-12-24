@@ -404,13 +404,17 @@ def render_kicked():
 
 
 def splash_drawn():
-    return log_contains("/work/devices.log", "^sgx: draw 480819a7")
+    return log_contains("/work/devices.log", "^sgx: scene .* done: [1-9]")
 
 
 def hmi_goes_on():
-    # every scene starts with a clear; the client stops after three if the GPU
-    # does not give its render structures back
-    return log_contains("/work/devices.log", "^sgx: draw c23f61be", 8)
+    # the client stops after three scenes if the GPU does not give its render
+    # structures back
+    return log_contains("/work/devices.log", "^sgx: scene .* done: [1-9]", 8)
+
+
+def draws_left_out():
+    return log_contains("/work/devices.log", "^sgx: .* is not complete")
 
 
 def heartbeat_answered():
@@ -499,6 +503,10 @@ def run_test(command, shell, net, rh850_options):
             print("%s %-26s %4.0f s" % ("FAIL" if failed else "ok  ",
                                         "QEMU still running",
                                         time.monotonic() - start), flush=True)
+        if not failed:
+            failed = draws_left_out()
+            print("%s %-26s" % ("FAIL" if failed else "ok  ",
+                                "GPU draws everything"), flush=True)
     finally:
         qemu.kill()
         qemu.wait()

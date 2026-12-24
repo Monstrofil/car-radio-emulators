@@ -26,7 +26,11 @@ def sandbox(vm, logs, media, command):
             "--ro-bind", SYSROOT, SYSROOT, "--ro-bind", TREE, "/src",
             "--bind", vm, "/vm", "--bind", logs, "/work", "--ro-bind", media, "/media",
             "--setenv", "LD_LIBRARY_PATH", LIBS, "--setenv", "TMPDIR", "/vm",
-            "--setenv", "HOME", "/vm", "--chdir", "/work", "--"] + command
+            "--setenv", "HOME", "/vm",
+            # Vulkan on the CPU; the sandbox has no device of a GPU
+            "--setenv", "VP4R_GPU", "cpu",
+            "--setenv", "VP4R_GPU_SERVER", "/src/build/hw/arm/vp4r/gpu/sgx-vulkan",
+            "--setenv", "VP4R_GPU_CACHE", "/vm/gpu-pipelines", "--chdir", "/work", "--"] + command
 
 
 def main():
