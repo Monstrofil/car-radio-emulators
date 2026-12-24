@@ -21,20 +21,41 @@
 #define FRAME_RESPONSE  0x1e6
 #define FRAME_PS_NAME   0x1e9
 #define FRAME_TUNER     0x2d5
+#define FRAME_VOLUME    0x2d8
+#define FRAME_SOUND     0x2d9
+#define FRAME_PRESET    0x2dc
 #define FRAME_ACTION    0x2f5
 
 /* signals that it receives, by their number in the signal database */
 #define SIGNAL          0x01000000
+#define SIG_STORE       0xb3            /* preset to store in, or 0 */
 #define SIG_TUNE_FREQ   0xbc
 #define SIG_TUNE        0xbd
 #define SIG_TUNE_PROG   0xbe            /* HD Radio programme, not used here */
+#define SIG_MID         0xbf            /* sound: 7 is the middle, 15 none */
 #define SIG_PRIORITY    0xc0
 #define SIG_SOURCE      0xc1
 #define SIG_REQUESTER   0xc2
 #define SIG_OPERATION   0xc3
+#define SIG_FADE        0xcc
+#define SIG_BALANCE     0xcd
+#define SIG_TREBLE      0xce
+#define SIG_BASS        0xcf
 #define SIG_SEEK        0xee
+/* five signals of one request: what, preset, page, band, preset again */
 #define SIG_LIST_FIRST  0xfa
+#define SIG_LIST        0xfb
+#define SIG_PRESET      0xfc
 #define SIG_BAND        0xfe
+#define SOUND_NONE      15
+#define SOUND_MIDDLE    7
+#define PRESET_NONE     0x1f
+
+/* SIG_LIST; with 0 the request is for a band. 6 asks for a list of presets,
+ * which would be sent with another protocol (not done, see acm.md) */
+#define LIST_RECALL     1
+/* SIG_SEEK. 6 and 7 are the buttons held down, 12 is "Autoset" */
+enum { SEEK_STOP = 1, SEEK_UP, SEEK_DOWN };
 
 /* ACU_AROperationType */
 enum { OP_INACTIVE, OP_REQUEST, OP_RELEASE, OP_RELEASE_ALL, OP_GET, OP_GET_ALL };
@@ -86,6 +107,25 @@ static void acm_send_action(Sync3Acm *acm, uint8_t seek)
     uint8_t action[8] = { acm->band << 4, seek << 3 };
 
     acm->send(acm->opaque, FRAME_ACTION, action);
+}
+
+static void acm_send_preset(Sync3Acm *acm, uint8_t stored)
+{
+    uint8_t data[8] = { acm->current_preset, stored, 0, PRESET_NONE };
+
+    acm->send(acm->opaque, FRAME_PRESET, data);
+}
+
+static void acm_send_sound(Sync3Acm *acm)
+{
+    /* the volume is that of the knob, which is not modelled: our choice */
+    uint8_t volume[8] = { 0, 10 << 3, acm->mid };
+    uint8_t sound[8] = {
+        0, acm->bass << 4 | acm->treble, acm->balance << 4 | acm->fade,
+    };
+
+    acm->send(acm->opaque, FRAME_VOLUME, volume);
+    acm->send(acm->opaque, FRAME_SOUND, sound);
 }
 
 static void acm_respond(Sync3Acm *acm, int operation, int response,
@@ -214,22 +254,140 @@ static void acm_tune(Sync3Acm *acm, uint16_t freq)
         return;
     }
     acm->freq[am] = freq;
+    acm->current_preset = PRESET_NONE;
+    for (int i = 1; i < ACM_PRESETS; i++) {
+        if (acm->preset[acm->band][i] == freq + 1) {
+            acm->current_preset = i;
+            break;
+        }
+    }
     acm_send_tuner(acm);
+    acm_send_preset(acm, PRESET_NONE);
 }
 
-static void acm_receive_signal(Sync3Acm *acm, const uint8_t *value)
+/* The next station that there is; round the end of the band */
+static void acm_seek(Sync3Acm *acm, bool up)
 {
-    /* the band is not in the request: it is the current one */
-    if (value[SIG_TUNE] == 1) {
-        acm_tune(acm, lduw_le_p(value + 0x100));
+    bool am = acm_is_am(acm);
+    int first = -1, next = -1, freq = acm->freq[am];
+
+    for (int k = 0; k < acm->stations->len; k++) {
+        int i = up ? k : acm->stations->len - 1 - k;
+        Sync3Station *st = &g_array_index(acm->stations, Sync3Station, i);
+
+        if (st->am != am) {
+            continue;
+        }
+        first = first < 0 ? st->freq : first;
+        if (next < 0 && (up ? st->freq > freq : st->freq < freq)) {
+            next = st->freq;
+        }
     }
+    if (first >= 0) {
+        acm_tune(acm, next < 0 ? first : next);
+    }
+}
+
+/* What the source page asks for is numbered otherwise than the status */
+static void acm_set_band(Sync3Acm *acm, uint8_t request)
+{
+    static const uint8_t band[] = {
+        [1] = BAND_FM1, [2] = BAND_FM2, [4] = BAND_FM3,
+        [5] = BAND_AM1, [6] = BAND_AM2,
+    };
+
+    if (request >= ARRAY_SIZE(band) || !band[request]) {
+        qemu_log_mask(LOG_UNIMP, "acm: no band %d\n", request);
+        return;
+    }
+    acm->band = band[request];
+    acm_tune(acm, acm->freq[acm_is_am(acm)]);
+    acm_send_action(acm, 0);
+}
+
+static void acm_preset(Sync3Acm *acm, uint8_t what, uint8_t preset)
+{
+    if (what != LIST_RECALL || !preset || preset >= ACM_PRESETS) {
+        qemu_log_mask(LOG_UNIMP, "acm: preset request %d, %d is not done\n",
+                      what, preset);
+    } else if (acm->preset[acm->band][preset]) {
+        acm_tune(acm, acm->preset[acm->band][preset] - 1);
+    }
+}
+
+static void acm_store(Sync3Acm *acm, uint8_t preset)
+{
+    if (preset && preset < ACM_PRESETS) {
+        acm->preset[acm->band][preset] = acm->freq[acm_is_am(acm)] + 1;
+        acm->current_preset = preset;
+        acm_send_preset(acm, preset);
+    } else {
+        acm_send_preset(acm, PRESET_NONE);
+    }
+}
+
+/* The APIM sets each signal back to "none" after the request. */
+static bool acm_receive_signal(Sync3Acm *acm, uint8_t id, const uint8_t *value)
+{
+    uint8_t v = value[id];
+    uint8_t *sound = id == SIG_MID ? &acm->mid : id == SIG_FADE ? &acm->fade :
+                     id == SIG_BALANCE ? &acm->balance :
+                     id == SIG_TREBLE ? &acm->treble : &acm->bass;
+
+    switch (id) {
+    case SIG_TUNE:
+        /* the band is not in the request: it is the current one */
+        if (v == 1) {
+            acm_tune(acm, lduw_le_p(value + 0x100));
+        }
+        return true;
+    case SIG_STORE:
+        acm_store(acm, v);
+        return true;
+    case SIG_SEEK:
+        if (v == SEEK_UP || v == SEEK_DOWN) {
+            acm_seek(acm, v == SEEK_UP);
+        } else if (v > SEEK_DOWN) {
+            qemu_log_mask(LOG_UNIMP, "acm: seek mode %d is not done\n", v);
+        }
+        return true;
+    case SIG_LIST:
+        if (v) {
+            acm_preset(acm, v, value[SIG_PRESET]);
+        } else if (value[SIG_BAND]) {
+            acm_set_band(acm, value[SIG_BAND]);
+        }
+        return true;
+    case SIG_OPERATION:
+        acm_operation(acm, v, value[SIG_SOURCE], value[SIG_PRIORITY]);
+        return true;
+    case SIG_MID:
+    case SIG_FADE:
+    case SIG_BALANCE:
+    case SIG_TREBLE:
+    case SIG_BASS:
+        if (v < SOUND_NONE) {
+            *sound = v;
+            acm_send_sound(acm);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool acm_knows(uint32_t id)
+{
+    return id == SIG_STORE || id == SIG_SEEK ||
+           (id >= SIG_TUNE_FREQ && id <= SIG_OPERATION) ||
+           (id >= SIG_FADE && id <= SIG_BASS) ||
+           (id >= SIG_LIST_FIRST && id <= SIG_BAND);
 }
 
 bool sync3_acm_receive(Sync3Acm *acm, const uint8_t *signals, int len)
 {
     /* by the low byte of the signal's number; the frequency has 16 bits */
     uint8_t value[0x102] = { 0 };
-    bool seen[0x100] = { false };
+    bool seen[0x100] = { false }, known = false;
 
     if (!acm->present) {
         return false;
@@ -237,8 +395,7 @@ bool sync3_acm_receive(Sync3Acm *acm, const uint8_t *signals, int len)
     while (len >= 5) {
         uint32_t id = ldl_le_p(signals) - SIGNAL;
 
-        if (id != SIG_SEEK && (id < SIG_TUNE_FREQ || id > SIG_OPERATION) &&
-            (id < SIG_LIST_FIRST || id > SIG_BAND)) {
+        if (!acm_knows(id)) {
             return false;
         }
         seen[id] = true;
@@ -252,14 +409,13 @@ bool sync3_acm_receive(Sync3Acm *acm, const uint8_t *signals, int len)
         }
     }
     if (seen[SIG_TUNE]) {
-        acm_receive_signal(acm, value);
-    } else if (seen[SIG_OPERATION]) {
-        acm_operation(acm, value[SIG_OPERATION], value[SIG_SOURCE],
-                      value[SIG_PRIORITY]);
-    } else {
-        return false;
+        /* comes with source and requester, but is no request for them */
+        return acm_receive_signal(acm, SIG_TUNE, value);
     }
-    return true;
+    for (int id = 0; id < ARRAY_SIZE(seen); id++) {
+        known |= seen[id] && acm_receive_signal(acm, id, value);
+    }
+    return known;
 }
 
 /* ---- configuration ---- */
@@ -351,6 +507,8 @@ void sync3_acm_start(Sync3Acm *acm)
         }
         acm_send_tuner(acm);
         acm_send_action(acm, 0);
+        acm_send_preset(acm, PRESET_NONE);
+        acm_send_sound(acm);
         acm_respond(acm, OP_INACTIVE, RSP_INACTIVE, SOURCE_NONE, PRIORITY_NONE);
     }
 }
@@ -358,6 +516,9 @@ void sync3_acm_start(Sync3Acm *acm)
 void sync3_acm_init(Sync3Acm *acm)
 {
     acm->band = BAND_FM1;
+    acm->current_preset = PRESET_NONE;
+    acm->treble = acm->mid = acm->bass = SOUND_MIDDLE;
+    acm->fade = acm->balance = SOUND_MIDDLE;
     acm->stations = g_array_new(false, false, sizeof(Sync3Station));
 }
 

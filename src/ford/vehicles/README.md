@@ -16,6 +16,9 @@ One statement per line, `#` starts a comment:
 | `config OID VALUE` | one configuration value ("DE bit", as-built data): minor number of object 160 |
 | `config-other VALUE` | all values that are not listed; without it the VMCU answers "not supported" |
 | `frame ID B0 .. B7` | the last content of a CAN frame that some ECU sends, in hexadecimal |
+| `acm-fm`, `acm-am` `LOW HIGH STEP` | there is an audio control module, and its tuner has this range (MHz, kHz) |
+| `acm-rds 1` | it decodes RDS |
+| `station fm\|am FREQ [PI PTY NAME]` | something to receive |
 
 A frame that is not listed is one that no ECU sends. If the SoC asks to be told
 about a missing frame, it is told so after three seconds.

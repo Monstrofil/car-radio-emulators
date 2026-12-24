@@ -18,6 +18,8 @@ typedef struct Sync3Station {
 } Sync3Station;
 
 #define ACM_STACK       8
+#define ACM_BANDS       6               /* by number; 0 is none */
+#define ACM_PRESETS     31
 
 typedef struct Sync3Acm {
     bool present;
@@ -28,6 +30,9 @@ typedef struct Sync3Acm {
 
     uint8_t band;
     uint16_t freq[2];                   /* last of FM and AM */
+    uint16_t preset[ACM_BANDS][ACM_PRESETS];    /* from 1; frequency + 1 */
+    uint8_t current_preset;
+    uint8_t treble, mid, bass, fade, balance;   /* 7 is the middle */
     uint8_t request;                    /* operation that was answered */
     /* who has the loudspeakers; the most urgent is first */
     struct {
