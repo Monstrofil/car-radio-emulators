@@ -658,7 +658,7 @@ static void gpio_class_init(ObjectClass *klass, void *data)
 
 /* ------------------------------------------------------------------------
  * I2C controller (OMAP4+ register layout), master mode. An address without a
- * device on the QEMU bus is answered with NACK.
+ * device on the QEMU bus is answered with NACK, and logged once.
  */
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7I2cState, DRA7_I2C)
 
@@ -686,6 +686,7 @@ struct Dra7I2cState {
     uint8_t fifo[64];       /* transmit bytes written before the start */
     uint32_t filled;
     uint32_t regs[0x100 / 4];
+    DECLARE_BITMAP(unanswered, 128);            /* logged, not migrated */
 };
 
 static void i2c_update(Dra7I2cState *s)
@@ -727,6 +728,11 @@ static void i2c_start(Dra7I2cState *s)
     s->left = s->cnt;
     if (i2c_start_transfer(s->bus, s->sa & 0x7f, !(s->con & I2C_CON_TRX))) {
         s->stat |= I2C_ST_NACK;
+        if (!test_and_set_bit(s->sa & 0x7f, s->unanswered)) {
+            qemu_log_mask(LOG_UNIMP, "i2c %08" HWADDR_PRIx ": nothing at 0x%02x"
+                          " (%s, %u bytes)\n", s->iomem.addr, s->sa & 0x7f,
+                          s->con & I2C_CON_TRX ? "write" : "read", s->cnt);
+        }
         if (s->active) {
             i2c_end_transfer(s->bus);
         }
