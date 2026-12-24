@@ -254,6 +254,74 @@ static void test_compressed(void)
           out[8] == 255 * 3 / 8 && out[10] == 255 * 5 / 8 && out[12] == 0 &&
           out[14] == 255, "PVRTC: %u,%u %u,%u %u,%u %u,%u", out[0], out[2],
           out[4], out[6], out[8], out[10], out[12], out[14]);
+
+    /*
+     * 2 bits, the same colours, every other texel with a value of its own. The
+     * first texel has only bit 1; bit 0 is clear: averages of four neighbours,
+     * and texel (4, 2) keeps both of its bits, 21:20. (1, 0) has the neighbours
+     * (0, 0) and (2, 0), 1 and 0, and above and below it (1, 3) and (1, 1),
+     * both 0.
+     */
+    for (int i = 0; i < 4; i++) {
+        static const uint8_t block[8] = {
+            0x02, 0, 0x10, 0, 0x01, 0xfc, 0x1f, 0x80
+        };
+
+        memcpy(memory + i * 8, block, 8);
+    }
+    decode(0, 8, memory, out);
+    CHECK(out[0] == 0 && out[2] == 255, "PVRTC 2 bits, first texel: %u,%u",
+          out[0], out[2]);
+    CHECK(out[4] == 255 * 6 / 8 && out[6] == 255 * 2 / 8,
+          "PVRTC 2 bits, average: %u,%u", out[4], out[6]);
+    CHECK(out[8] == 255 && out[10] == 0, "PVRTC 2 bits, texel 2: %u,%u",
+          out[8], out[10]);
+    CHECK(out[(2 * 8 + 4) * 4] == 255 * 5 / 8 &&
+          out[(2 * 8 + 4) * 4 + 2] == 255 * 3 / 8,
+          "PVRTC 2 bits, middle texel: %u,%u", out[(2 * 8 + 4) * 4],
+          out[(2 * 8 + 4) * 4 + 2]);
+}
+
+/* What is written comes back, as far as the format has room for it. */
+static void test_targets(void)
+{
+    static const struct { unsigned format, bytes; uint32_t lost; } formats[] = {
+        { 0, 4, 0 }, { 3, 2, 0x00070307 }, { 4, 2, 0x7f070707 },
+        { 5, 2, 0x0f0f0f0f }, { 8, 1, 0xffffff00 },
+    };
+
+    for (int f = 0; f < 5; f++) {
+        for (unsigned order = 0; order < (formats[f].format == 3 ? 2 : 4);
+             order++) {
+            Target t = { .format = formats[f].format, .bytes = formats[f].bytes,
+                         .swizzle = order };
+
+            for (uint32_t v = 0; v < 256; v += 5) {
+                uint32_t word = v * 0x01000000 | (255 - v) << 16 | v << 8 |
+                                (v ^ 0x55), back, twice;
+                uint8_t raw[4], again[4] = { 0 };
+
+                target_pack_row(&t, &word, raw, 1);
+                target_unpack_row(&t, raw, &back, 1);
+                target_pack_row(&t, &back, again, 1);
+                target_unpack_row(&t, again, &twice, 1);
+                CHECK(!memcmp(raw, again, t.bytes) && back == twice &&
+                      (formats[f].format || back == word),
+                      "format %u, order %u: %08x became %08x", t.format, order,
+                      word, back);
+                for (int c = 0; c < 4 && formats[f].format != 8; c++) {
+                    int most = (formats[f].lost >> (8 * c) & 255) + 1;
+                    int a = word >> (8 * c) & 255, b = back >> (8 * c) & 255;
+
+                    /* the alpha of 565 is 1 */
+                    CHECK((formats[f].format == 3 && c == 3) ||
+                          abs(a - b) <= (order & 2 ? 128 : most),
+                          "format %u, order %u: %08x became %08x", t.format,
+                          order, word, back);
+                }
+            }
+        }
+    }
 }
 
 int main(void)
@@ -263,6 +331,7 @@ int main(void)
     test_layouts();
     test_mipmaps();
     test_compressed();
+    test_targets();
     printf("textures: %s\n", failures ? "FAILED" : "ok");
     return failures != 0;
 }

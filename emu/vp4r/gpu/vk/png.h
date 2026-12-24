@@ -1,3 +1,7 @@
+/*
+ * Copyright (c) 2026 vp4r project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
 #ifndef SGX_PNG_H
 #define SGX_PNG_H
 #include <stdbool.h>

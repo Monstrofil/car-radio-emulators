@@ -19,7 +19,6 @@ void front_say(Front *f, SgxLogLevel level, const char *format, ...)
     va_start(args, format);
     vsnprintf(text, sizeof(text), format, args);
     va_end(args);
-    f->failed = true;
     for (const char *p = text; *p; p++) {
         hash = (hash ^ (uint8_t)*p) * 0x100000001b3u;
     }
@@ -104,9 +103,18 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
         .mag_linear = (t0 >> 12) & 1,
     };
     if ((t0 >> 13) & 1 || (t0 & 0x6001c001 && t1 >> 29 != LAYOUT_STRIDED) ||
-        t3 & 0x0fffdfff || word[2] & 3) {
+        word[2] & 3) {
         front_say(f, SGX_UNKNOWN, "texture %08x %08x %08x %08x: bits not known",
                   t0, t1, word[2], t3);
+    }
+    if (t3 & 0x0fffdfff) {      /* bit 13 is mostly set, and not known (seen) */
+        front_say(f, SGX_UNKNOWN, "texture's fourth word %08x: bits not known",
+                  t3);
+    }
+    if (t3 >> 31) {
+        /* once: all 8-bit textures of one channel have it, few others (seen) */
+        front_say(f, SGX_UNKNOWN, "texture's fourth word: bit 31 is not "
+                  "understood");
     }
     switch (t->layout) {
     case LAYOUT_STRIDED: {
@@ -234,6 +242,11 @@ bool front_target(Front *f, uint32_t pixel_event, Target *t)
             return false;
         }
     }
+    if (t->format == 3 && t->swizzle & 2) {
+        front_say(f, SGX_UNKNOWN, "target format %08x: 565 has two orders",
+                  w[0]);
+        return false;
+    }
     switch (t->format) {
     case 0:
         t->bytes = 4;
@@ -254,14 +267,40 @@ bool front_target(Front *f, uint32_t pixel_event, Target *t)
                   "impossible", w[0], w[1], w[2], w[3], w[4], w[5]);
         return false;
     }
+    if (w[3]) {                 /* another number in each context (seen) */
+        front_say(f, SGX_UNKNOWN, "a target's fourth word is not understood");
+    }
     t->width = (last & 0xfff) - t->x + 1;
     t->height = ((last >> 12) & 0xfff) - t->y + 1;
-    if (t->layout == 2 && (t->x || t->y || t->stride != t->width ||
-                           t->width & (t->width - 1) ||
-                           t->height & (t->height - 1))) {
-        front_say(f, SGX_UNKNOWN, "twiddled target %ux%u at %u,%u, stride %u",
-                  t->width, t->height, t->x, t->y, t->stride);
-        return false;
+    t->full_width = t->stride;
+    t->full_height = t->y + t->height;
+    if (t->layout == 2) {
+        /* 16 << n, height above width; seen with targets of 32 to 512 */
+        unsigned columns = 16u << ((w[4] >> 24) & 15);
+        unsigned rows = 16u << (w[4] >> 28);
+
+        /*
+         * Smaller ones have no number of their own: 0 as well (assumed). With
+         * the whole of one written, its size is known without it.
+         */
+        if (columns > 16 || t->stride > 16) {
+            t->full_width = columns;
+        }
+        if (rows > 16 || t->full_height > 16) {
+            t->full_height = rows;
+        }
+        if (t->full_width != t->stride || t->full_width > 4096 ||
+            t->full_height > 4096 || t->y + t->height > t->full_height ||
+            t->full_width & (t->full_width - 1) ||
+            t->full_height & (t->full_height - 1) || last >> 24) {
+            front_say(f, SGX_UNKNOWN, "twiddled target %ux%u at %u,%u, stride "
+                      "%u, sizes %02x %02x", t->width, t->height, t->x, t->y,
+                      t->stride, w[4] >> 24, last >> 24);
+            return false;
+        }
+    } else if ((w[4] | last) >> 24) {
+        front_say(f, SGX_UNKNOWN, "target %08x: corners %08x %08x", w[0], w[4],
+                  last);
     }
     return true;
 }
@@ -376,6 +415,16 @@ bool front_pixel_program(Front *f, uint32_t reference, PixelProgram *p)
                 front_say(f, SGX_UNKNOWN, "iterator %08x: point sprites are "
                           "not supported", w);
                 return false;
+            }
+            /*
+             * Bit 11 goes with a texture coordinate; bits 25:24 are 3 or,
+             * rarely, 1 with a varying, and else 0. What they do is not known.
+             * (seen)
+             */
+            if ((w & 0x002f0000) || (coord != 15) != ((w >> 11) & 1) ||
+                (varying != 15) != ((w >> 24) & 1) ||
+                (varying == 15 && w & 0x02000000)) {
+                front_say(f, SGX_UNKNOWN, "iterator %08x: bits not known", w);
             }
             if (varying != 15) {
                 bool colour = varying == 10 || varying == 11;
@@ -663,8 +712,10 @@ static bool state_block(Front *f, uint32_t address, unsigned words, State *s)
     if (HAS(10) && TAKE(1)) {
         s->output = w[at - 1];
     }
-    if (HAS(11) && TAKE(1)) {
-        s->clamp = w[at - 1];
+    /* the least w of a position; 0.00001 always, which changes nothing that
+     * can be seen (seen) */
+    if (HAS(11) && TAKE(1) && w[at - 1] != 0x3727c5ac) {
+        front_say(f, SGX_UNKNOWN, "output clamp %08x", w[at - 1]);
     }
     if (HAS(12) && TAKE(1)) {
         s->mte = w[at - 1];
@@ -676,10 +727,23 @@ static bool state_block(Front *f, uint32_t address, unsigned words, State *s)
     if (HAS(14) && TAKE(1)) {
         s->coord = w[at - 1];
     }
-    if (HAS(15) && TAKE(1)) {
-        s->f16 = w[at - 1];
+    /* which coordinates the chip keeps with 16 bits: here all have 32 */
+    if (HAS(15) && TAKE(1) && w[at - 1] >> 10) {
+        front_say(f, SGX_UNKNOWN, "F16 coordinates %08x", w[at - 1]);
     }
 #undef TAKE
+    if (HAS(0) && s->front.a & 0x000ff400) {
+        front_say(f, SGX_UNKNOWN, "ISP word A %08x: bits not known",
+                  s->front.a);
+    }
+    if (HAS(1) && s->front.b & 0xfc000fff) {
+        front_say(f, SGX_UNKNOWN, "ISP word B %08x: bits not known",
+                  s->front.b);
+    }
+    if (HAS(2) && s->front.c & 0xf0000000) {
+        front_say(f, SGX_UNKNOWN, "ISP word C %08x: bits not known",
+                  s->front.c);
+    }
     if (at != words) {
         front_say(f, SGX_UNKNOWN, "state header %08x in a block of %u words",
                   header, words);
@@ -696,7 +760,6 @@ static bool stream_state(Front *f, uint32_t reference, uint32_t tag, State *s,
     if (kind == TAG_CONSTANTS) {
         /* the sizes of a state reference: 5 bits, in the same place */
         s->constants = (tag & 0xf8000000) | (reference & 0x00ffffff);
-        s->constant_words = (tag & 0xff) * 4;
         return true;
     }
     if (TAG_IS_TERMINATE(kind)) {
@@ -765,6 +828,11 @@ bool front_stream(Front *f, uint32_t vdm, State *state, FrontDraw draw,
                 .vertex = w[4], .vertex_words = (w[5] & 31) * 4,
             };
 
+            if (w[3] != 0x003fffff) {           /* always this (seen) */
+                front_say(f, SGX_UNKNOWN, "draw: its fourth word is %08x",
+                          w[3]);
+            }
+
             if ((w[0] & 0x03ff0000) != 0x01c00000 ||
                 primitive >= PRIM_COUNT ||
                 (w[2] & 0xfe000000) != 0x70000000) {
@@ -792,7 +860,7 @@ bool front_stream(Front *f, uint32_t vdm, State *state, FrontDraw draw,
 
 /*
  * Output registers: the position, the colours, the texture coordinates, the
- * point size. They stay 32 bits wide where the "F16" mask is set: this says
+ * point size. They are 32 bits wide where the "F16" mask is set, too: this says
  * how the chip keeps them. (sizes: driver and seen)
  */
 unsigned front_varyings(Front *f, const State *s, UsseVarying *v)
@@ -842,7 +910,6 @@ unsigned front_varyings(Front *f, const State *s, UsseVarying *v)
  * offset, and the depth. (seen)
  */
 #define TRANSFER_WORDS      48
-#define TRANSFER_WINDOW     (1u << 20)
 #define TRANSFER_ZERO       0x4000
 
 static float to_float(uint32_t word)
@@ -898,23 +965,17 @@ static bool transfer_object(Front *f, uint32_t address, TransferObject *o)
 }
 
 /*
- * Where in the window the stream is, the command does not say: it is a fixed
- * buffer that the driver made with the context, always the first thing in a
- * page. "offset" remembers it from one transfer to the next.
+ * The streams are in a ring, 0x80 bytes each. The command's first word has the
+ * place of its own in the window, in units of 16 bytes. (seen)
  */
-bool front_transfer(Front *f, uint32_t window, uint32_t *offset,
-                    TransferObject *o)
+bool front_transfer(Front *f, uint32_t window, uint32_t word, TransferObject *o)
 {
-    if (*offset && transfer_object(f, window + *offset, o)) {
+    uint32_t address = window + ((word & 0xffff) << 4);
+
+    if (transfer_object(f, address, o)) {
         return true;
     }
-    for (uint32_t at = 0; at < TRANSFER_WINDOW; at += 4096) {
-        if (transfer_object(f, window + at, o)) {
-            *offset = at;
-            return true;
-        }
-    }
-    front_say(f, SGX_UNKNOWN, "transfer: no control stream in the MiB at "
-              "0x%08x", window);
+    front_say(f, SGX_UNKNOWN, "transfer %08x: its control stream at 0x%08x is "
+              "not understood", word, address);
     return false;
 }

@@ -191,7 +191,7 @@ int main(int argc, char **argv)
 {
     SgxHost host = { NULL, read_current, write_current, message };
     SgxHost silent = { NULL, read_current, write_current, NULL };
-    SgxOptions options = { SGX_DEVICE_AUTO };
+    SgxOptions options = { SGX_DEVICE_CPU };
     const char *out = NULL;
     bool alpha = false, tiled = false;
     unsigned times = 1, done = 0, right = 0;
@@ -268,7 +268,6 @@ int main(int argc, char **argv)
                 front.code_base = kind == CAPTURE_RENDER ? r.code_base :
                                                            t.code_base;
                 if (!tiled) {
-                    uint32_t offset = 0;
                     TransferObject o;
 
                     fix_target(&front, event);
@@ -277,7 +276,7 @@ int main(int argc, char **argv)
 
                         front_state_reset(&state);
                         front_stream(&front, r.vdm, &state, fix_draw, &front);
-                    } else if (front_transfer(&front, t.stream_window, &offset,
+                    } else if (front_transfer(&front, t.stream_window, t.flags,
                                               &o)) {
                         fix_program(&front, o.primary);
                     }

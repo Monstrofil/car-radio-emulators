@@ -57,5 +57,8 @@ static inline uint32_t texture_tile(uint32_t x, uint32_t y, uint32_t stride)
  */
 void target_pack_row(const Target *t, const uint32_t *word, uint8_t *out,
                      unsigned count);
+/* The other way round; channels that the target does not have are 0, alpha 1 */
+void target_unpack_row(const Target *t, const uint8_t *in, uint32_t *word,
+                       unsigned count);
 
 #endif

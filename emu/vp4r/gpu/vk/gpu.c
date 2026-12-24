@@ -13,6 +13,8 @@
 #include "texture.h"
 #include "vk.h"
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -21,15 +23,33 @@ typedef struct {
     uint32_t address, word;
 } CodeWord;
 
+/*
+ * What the guest can use up. Everything that is kept has a limit, and so has
+ * the work for one command: whoever waits for it is the guest's own driver.
+ */
+#define MAX_PROGRAMS        256
+#define MAX_SCENES          16
+#define MAX_RECTANGLES      64
+#define DEVICE_MEMORY       ((size_t)400 << 20)
+#define TEXTURE_MEMORY      ((size_t)192 << 20)
+#define CANVAS_MEMORY       ((size_t)128 << 20)
+#define MAX_VERTEX_SPAN     (64u << 20)
+#define COMMAND_STEPS       (16u << 20)         /* of the interpreter */
+#define COMMAND_SECONDS     10.0                /* outside of Vulkan */
+
 typedef struct Program Program;
 struct Program {
     Program *next;
     UsseConfig config;
     CodeWord *code;             /* all that the compiler has read */
     unsigned code_words;
-    GpuModule *module;          /* NULL: cannot be translated */
+    GpuModule *module;          /* NULL: not with this device yet */
     UsseReflection reflection;
+    bool refused;               /* cannot be translated, or must not be */
+    unsigned crashes;           /* while a pipeline with it was compiled */
+    uint32_t scenes;            /* open ones that draw with it, a bit each */
     uint64_t checked;           /* command in which "code" was last compared */
+    uint64_t used;
 };
 
 typedef struct CachedTexture CachedTexture;
@@ -41,13 +61,13 @@ struct CachedTexture {
     GpuTexture *texture;
     uint64_t checked;           /* command that last compared the contents */
     uint64_t used;              /* command that last drew with it */
+    uint32_t scenes;            /* as above */
 };
 
-#define MAX_SCENES          16
-#define MAX_RECTANGLES      64
 typedef struct {
     bool open;
-    uint32_t id;
+    unsigned slot;              /* its bit in "scenes" */
+    uint32_t id, context;
     uint64_t started;           /* command */
     Target target;
     Canvas *canvas;             /* its pixel 0, 0 is the target's */
@@ -57,25 +77,31 @@ typedef struct {
     Rectangle mask[MAX_RECTANGLES];
     unsigned masks;
     bool complete;              /* nothing was left out */
+    bool unknown;               /* what the target had is not in the canvas:
+                                 * it must not be written */
 } Scene;
 
-#define MAX_LOSSES          3
 struct SgxGpu {
     SgxHost host;
     SgxCompiler compiler;
     SgxOptions options;
-    char *cache_file;
+    char *cache_file, *server;
     Front front;
     uint64_t said[FRONT_MAX_SAID];
-    Vk *vk;
-    unsigned losses;
+    Vk *vk;                     /* NULL: lost, until "retry_at" */
+    unsigned losses;            /* since it last went well */
+    double lost_at, retry_at;
+    unsigned refused;           /* commands without a device */
     GpuModule *quad;            /* vertex stage of transfers, backgrounds */
     Program *programs;
+    unsigned program_count;
     CachedTexture *textures;
     size_t texture_bytes;
     Scene scene[MAX_SCENES];
+    unsigned slot;              /* of the scene that is drawn */
     uint64_t command;
-    uint32_t transfer_offset;
+    double started;
+    unsigned steps;             /* left for this command */
     uint8_t *guest;             /* a buffer for guest data */
     size_t guest_size;
     SgxStats stats;
@@ -124,6 +150,11 @@ static uint64_t hash_bytes(const uint8_t *p, size_t size)
         hash ^= hash >> 32;
     }
     return hash;
+}
+
+static bool cancelled(const SgxGpu *g)
+{
+    return g->options.cancel && atomic_load(g->options.cancel);
 }
 
 /* ---- programs ---- */
@@ -209,64 +240,131 @@ static bool same_config(const UsseConfig *a, const UsseConfig *b)
     return true;
 }
 
-static void program_free(SgxGpu *g, Program *p)
+static void program_drop(SgxGpu *g, Program **link)
 {
+    Program *p = *link;
+
+    *link = p->next;
+    g->program_count--;
     vk_module_free(g->vk, p->module);
     free(p->code);
     free(p);
 }
 
-/* NULL: it cannot be translated; the log says so */
-static Program *find_program(SgxGpu *g, UsseConfig *config)
+/* Room for one more: without the one that was not used for longest */
+static bool trim_programs(SgxGpu *g)
+{
+    while (g->program_count >= MAX_PROGRAMS) {
+        Program **worst = NULL;
+
+        for (Program **l = &g->programs; *l; l = &(*l)->next) {
+            if (!(*l)->scenes && (!worst || (*l)->used < (*worst)->used)) {
+                worst = l;
+            }
+        }
+        if (!worst) {
+            front_say(&g->front, SGX_GUEST, "more than %d programs in the "
+                      "scenes under way", MAX_PROGRAMS);
+            return false;
+        }
+        program_drop(g, worst);
+    }
+    return true;
+}
+
+static void say_program(SgxGpu *g, const UsseConfig *config,
+                        const UsseError *error)
+{
+    front_say(&g->front, error->unmapped ? SGX_GUEST : SGX_UNKNOWN,
+              "%s program 0x%08x: 0x%08x: %08x %08x: %s",
+              config->stage == USSE_VERTEX ? "vertex" : "fragment",
+              config->address, error->address, (uint32_t)error->code,
+              (uint32_t)(error->code >> 32), error->reason);
+}
+
+static bool translate(SgxGpu *g, Program *p, UsseError *error)
 {
     CodeReader reader = { .gpu = g, .size = 256 };
-    UsseError error = { 0 };
+    UsseConfig config = p->config;
     uint32_t *words = NULL;
     size_t count = 0;
-    Program *p;
+    bool ok;
 
-    config->pixel = USSE_PIXEL_INTERLOCK;
-    config->read = read_code;
-    for (Program **link = &g->programs; (p = *link); link = &p->next) {
-        if (same_config(&p->config, config)) {
-            if (program_valid(g, p)) {
-                return p->module ? p : NULL;
-            }
-            /* the guest has put other code there */
-            *link = p->next;
-            program_free(g, p);
-            break;
-        }
-    }
-    p = calloc(1, sizeof(*p));
     reader.code = malloc(reader.size * sizeof(*reader.code));
-    if (!p || !reader.code) {
-        free(p);
-        free(reader.code);
-        return NULL;
+    if (!reader.code) {
+        return false;
     }
-    config->opaque = &reader;
-    if (g->compiler.translate(g->compiler.opaque, config, &words, &count,
-                              &p->reflection, &error)) {
+    config.read = read_code;
+    config.opaque = &reader;
+    memset(&p->reflection, 0, sizeof(p->reflection));
+    ok = g->compiler.translate(g->compiler.opaque, &config, &words, &count,
+                               &p->reflection, error);
+    if (ok) {
         p->module = vk_module(g->vk, words, count);
         g->stats.programs++;
-    } else {
-        front_say(&g->front, SGX_UNKNOWN, "%s program 0x%08x: 0x%08x: "
-                  "%08x %08x: %s", config->stage == USSE_VERTEX ? "vertex" :
-                  "fragment", config->address, error.address,
-                  (uint32_t)error.code, (uint32_t)(error.code >> 32),
-                  error.reason);
     }
     free(words);
-    /* a program that failed is kept as well, so that it is not tried again */
-    p->config = *config;
-    p->config.opaque = NULL;
+    free(p->code);
     p->code = reader.code;
     p->code_words = reader.words;
     p->checked = g->command;
-    p->next = g->programs;
-    g->programs = p;
-    return p->module ? p : NULL;
+    for (unsigned i = 0; ok && i < p->reflection.notes; i++) {
+        const UsseNote *n = &p->reflection.note[i];
+
+        /* once for all programs: the first one is not in the message */
+        front_say(&g->front, SGX_UNKNOWN, "%s instructions have bits that are "
+                  "not understood: %08x %08x", n->format, (uint32_t)n->bits,
+                  (uint32_t)(n->bits >> 32));
+    }
+    return ok;
+}
+
+/* NULL: it cannot be translated; the log says so */
+static Program *find_program(SgxGpu *g, UsseConfig *config)
+{
+    UsseError error = { 0 };
+    Program *p;
+
+    config->pixel = USSE_PIXEL_INTERLOCK;
+    /* there may be several: the guest puts other code in the same place */
+    for (p = g->programs; p; p = p->next) {
+        if (same_config(&p->config, config) && program_valid(g, p)) {
+            break;
+        }
+    }
+    if (!p) {
+        if (!trim_programs(g) || !(p = calloc(1, sizeof(*p)))) {
+            return NULL;
+        }
+        p->config = *config;
+        p->next = g->programs;
+        g->programs = p;
+        g->program_count++;
+    }
+    p->used = g->command;
+    if (!p->module && !p->refused && !translate(g, p, &error)) {
+        say_program(g, config, &error);
+        if (error.unmapped || !error.reason[0]) {
+            /* that says nothing about the program: it may be there later */
+            program_drop(g, &g->programs);
+            return NULL;
+        }
+        /* kept as well, so that it is not tried again */
+        p->refused = true;
+    }
+    if (p->refused || !p->module) {
+        return NULL;
+    }
+    p->scenes |= 1u << g->slot;
+    return p;
+}
+
+/* the most instructions that one vertex or pixel can execute */
+static float program_work(const Program *p)
+{
+    const UsseReflection *r = &p->reflection;
+
+    return (r->instructions + 8.0f) * (r->loops ? USSE_TURNS : 1);
 }
 
 /* The secondary attributes, after their program has run */
@@ -292,7 +390,8 @@ static bool load_constants(SgxGpu *g, uint32_t reference,
     }
     if (c.code && !g->compiler.run_secondary(g->compiler.opaque, c.code,
                                              c.code_base, read_code, &reader,
-                                             sa, USSE_MAX_SECONDARY, &error)) {
+                                             sa, USSE_MAX_SECONDARY, &g->steps,
+                                             &error)) {
         front_say(&g->front, SGX_UNKNOWN, "constants program 0x%08x: 0x%08x: "
                   "%08x %08x: %s", c.code, error.address, (uint32_t)error.code,
                   (uint32_t)(error.code >> 32), error.reason);
@@ -313,30 +412,27 @@ static void texture_drop(SgxGpu *g, CachedTexture **link)
     free(t);
 }
 
-/* Bring the cache below its limit, but keep what open scenes draw with. */
-static void trim_textures(SgxGpu *g)
+/*
+ * Room for "bytes" more, without what open scenes draw with. False: they need
+ * too much.
+ */
+static bool trim_textures(SgxGpu *g, size_t bytes)
 {
-    uint64_t oldest = g->command;
-
-    for (int i = 0; i < MAX_SCENES; i++) {
-        if (g->scene[i].open && g->scene[i].started < oldest) {
-            oldest = g->scene[i].started;
-        }
-    }
-    while (g->texture_bytes > g->options.texture_memory) {
+    while (g->textures && g->texture_bytes + bytes >
+                          g->options.texture_memory) {
         CachedTexture **worst = NULL;
 
         for (CachedTexture **l = &g->textures; *l; l = &(*l)->next) {
-            if ((*l)->used < oldest && (!worst || (*l)->used <
-                                                  (*worst)->used)) {
+            if (!(*l)->scenes && (!worst || (*l)->used < (*worst)->used)) {
                 worst = l;
             }
         }
         if (!worst) {
-            return;
+            break;
         }
         texture_drop(g, worst);
     }
+    return g->texture_bytes + bytes <= g->options.texture_memory;
 }
 
 /* the bits of the first word that change the picture itself */
@@ -367,10 +463,18 @@ static GpuTexture *find_texture(SgxGpu *g, const uint32_t word[4],
             c->word[1] == word[1] && c->word[3] == word[3] &&
             !((c->word[0] ^ word[0]) & mask)) {
             c->used = g->command;
+            c->scenes |= 1u << g->slot;
             return c->texture;
         }
     }
     if (!texture_plan(&g->front, &t, &plan)) {
+        return NULL;
+    }
+    if (plan.host_size > g->options.texture_memory ||
+        plan.guest_size > g->options.texture_memory) {
+        front_say(&g->front, SGX_GUEST, "texture %08x %08x %08x %08x: its %zu "
+                  "bytes are too many", word[0], word[1], word[2], word[3],
+                  plan.host_size);
         return NULL;
     }
     guest = guest_buffer(g, plan.guest_size);
@@ -387,10 +491,15 @@ static GpuTexture *find_texture(SgxGpu *g, const uint32_t word[4],
             /* the same picture, maybe in another place now */
             c->word[2] = word[2];
             c->checked = c->used = g->command;
+            c->scenes |= 1u << g->slot;
             return c->texture;
         }
     }
-    trim_textures(g);
+    if (!trim_textures(g, plan.host_size)) {
+        front_say(&g->front, SGX_GUEST, "the textures of the scenes under way "
+                  "need more than %zu bytes", g->options.texture_memory);
+        return NULL;
+    }
     c = calloc(1, sizeof(*c));
     if (!c || !(c->texture = vk_texture(g->vk, &plan, &texels))) {
         free(c);
@@ -401,6 +510,7 @@ static GpuTexture *find_texture(SgxGpu *g, const uint32_t word[4],
     c->hash = hash;
     c->bytes = plan.host_size;
     c->checked = c->used = g->command;
+    c->scenes = 1u << g->slot;
     c->next = g->textures;
     g->textures = c;
     g->texture_bytes += c->bytes;
@@ -467,6 +577,8 @@ static bool change_mask(Scene *s, Rectangle cut, bool allow)
     return true;
 }
 
+#define CORNERS             8
+
 /* Keep the part of a polygon on one side of a line across "axis" (0: x). */
 static unsigned cut_polygon(float (*in)[2], unsigned n, float (*out)[2],
                             int axis, float at, int keep)
@@ -477,10 +589,12 @@ static unsigned cut_polygon(float (*in)[2], unsigned n, float (*out)[2],
         const float *a = in[i], *b = in[(i + 1) % n];
         float da = keep * (a[axis] - at), db = keep * (b[axis] - at);
 
-        if (da >= 0) {
+        /* a triangle cut four times has 7 corners at most, but rounding can
+         * make more of a thin one */
+        if (da >= 0 && m < CORNERS) {
             memcpy(out[m++], a, 8);
         }
-        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+        if (m < CORNERS && ((da < 0 && db > 0) || (da > 0 && db < 0))) {
             float t = da / (da - db);
 
             out[m][0] = a[0] + (b[0] - a[0]) * t;
@@ -490,6 +604,11 @@ static unsigned cut_polygon(float (*in)[2], unsigned n, float (*out)[2],
         }
     }
     return m;
+}
+
+static Rectangle target_area(const Target *t)
+{
+    return (Rectangle) { t->x, t->y, t->x + t->width, t->y + t->height };
 }
 
 typedef struct {
@@ -506,7 +625,7 @@ static bool covered_rectangle(const Triangle *triangle, unsigned triangles,
     float box[4] = { in.right, in.bottom, in.left, in.top }, area = 0;
 
     for (unsigned t = 0; t < triangles; t++) {
-        float a[8][2], b[8][2], twice = 0;
+        float a[CORNERS][2], b[CORNERS][2], twice = 0;
         unsigned n = 3;
 
         memcpy(a, triangle[t].at, sizeof(triangle[t].at));
@@ -564,32 +683,52 @@ static void viewport(const State *s, float scale[2], float offset[2])
     }
 }
 
-static uint32_t *read_indices(SgxGpu *g, const Draw *d, uint32_t *first,
-                              uint32_t *last)
+/*
+ * The indices, strips and fans as lists of triangles, in Vulkan's order: so
+ * that a draw can be cut into parts. "count": how many there are then.
+ */
+static uint32_t *read_indices(SgxGpu *g, const Draw *d, unsigned *count,
+                              uint32_t *first, uint32_t *last)
 {
-    unsigned size = d->index32 ? 4 : 2;
-    uint32_t *index = malloc((d->count + 1) * sizeof(*index));
-    uint8_t *raw = guest_buffer(g, d->count * size + 1);
+    unsigned size = d->index32 ? 4 : 2, n = d->count;
+    bool strip = d->primitive == PRIM_STRIP, fan = d->primitive == PRIM_FAN;
+    size_t room = strip || fan ? (size_t)n * 3 : n;
+    uint32_t *index = malloc((room + 1) * sizeof(*index));
+    uint32_t *read = index + room - n;          /* what is read goes last */
+    uint8_t *raw = guest_buffer(g, (size_t)n * size + 1);
 
     if (!index || !raw || !front_read(&g->front, d->index_address, raw,
-                                      d->count * size)) {
+                                      (size_t)n * size)) {
         front_say(&g->front, SGX_GUEST, "%u indices at 0x%08x are not mapped",
-                  d->count, d->index_address);
+                  n, d->index_address);
         free(index);
         return NULL;
     }
-    *first = d->count ? UINT32_MAX : 0;
+    *first = n ? UINT32_MAX : 0;
     *last = 0;
-    for (unsigned i = 0; i < d->count; i++) {
+    for (unsigned i = 0; i < n; i++) {
         uint32_t v = raw[i * size] | raw[i * size + 1] << 8;
 
         if (d->index32) {
             v |= raw[i * 4 + 2] << 16 | (uint32_t)raw[i * 4 + 3] << 24;
         }
         v += d->index_offset;
-        index[i] = v;
+        read[i] = v;
         *first = v < *first ? v : *first;
         *last = v > *last ? v : *last;
+    }
+    *count = d->primitive == PRIM_LINES ? n & ~1u : n - n % 3;
+    if (strip || fan) {
+        uint32_t *out = index, hub = n ? read[0] : 0;
+
+        for (unsigned i = 0; i + 2 < n; i++) {
+            uint32_t a = read[i], b = read[i + 1], c = read[i + 2];
+
+            *out++ = fan ? b : a;
+            *out++ = fan ? c : i % 2 ? c : b;
+            *out++ = fan ? hub : i % 2 ? b : c;
+        }
+        *count = out - index;
     }
     return index;
 }
@@ -624,7 +763,7 @@ static bool read_vertices(SgxGpu *g, const VertexProgram *p, unsigned words,
             uint8_t *raw = NULL;
 
             ok = start <= UINT32_MAX && span <= UINT32_MAX - start &&
-                 span <= (256u << 20) && (raw = guest_buffer(g, span)) &&
+                 span <= MAX_VERTEX_SPAN && (raw = guest_buffer(g, span)) &&
                  front_read(&g->front, start, raw, span);
             for (unsigned i = 0; ok && i < vertices; i++) {
                 memcpy(to + i * words, raw + (size_t)i * stride, bytes);
@@ -640,13 +779,14 @@ static bool read_vertices(SgxGpu *g, const VertexProgram *p, unsigned words,
 }
 
 /* A draw that changes where the next ones may draw */
-#define MAX_MASK_VERTICES   256
+#define MAX_MASK_VERTICES   768
 static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
+                      unsigned count,
                       const VertexProgram *p, const uint32_t *index,
                       const uint32_t *sa)
 {
     SgxGpu *g = c->gpu;
-    unsigned words = p->words ? p->words : 1, triangles;
+    unsigned words = p->words ? p->words : 1, triangles = count / 3;
     CodeReader reader = { .gpu = g };
     float at[MAX_MASK_VERTICES][2], scale[2], offset[2];
     Triangle triangle[MAX_MASK_VERTICES];
@@ -654,19 +794,18 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
     bool ok, allow = !(s->front.a & ISP_HAS_C) || (s->front.c & ISP_C_ALLOW);
     Rectangle in, r;
 
-    if ((d->primitive != PRIM_TRIANGLES && d->primitive != PRIM_STRIP &&
-         d->primitive != PRIM_FAN) || d->count > MAX_MASK_VERTICES) {
+    if (d->primitive == PRIM_LINES || count > MAX_MASK_VERTICES) {
         front_say(&g->front, SGX_UNKNOWN, "mask of primitive %u, %u indices",
                   d->primitive, d->count);
         return false;
     }
-    if (d->count < 3) {
+    if (!count) {
         return true;
     }
-    pa = malloc((size_t)words * d->count * 4);
-    ok = pa && read_vertices(g, p, words, index, 0, d->count, pa);
+    pa = malloc((size_t)words * count * 4);
+    ok = pa && read_vertices(g, p, words, index, 0, count, pa);
     viewport(s, scale, offset);
-    for (unsigned i = 0; ok && i < d->count; i++) {
+    for (unsigned i = 0; ok && i < count; i++) {
         UsseError error = { 0 };
         uint32_t out[USSE_MAX_REGS] = { 0 };
         float o[4];
@@ -674,8 +813,8 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
         memcpy(secondary, sa, sizeof(secondary));
         ok = g->compiler.run_vertex(g->compiler.opaque, p->code, p->code_base,
                                     read_code, &reader, pa + i * words, words,
-                                    secondary, USSE_MAX_SECONDARY, out,
-                                    &error);
+                                    secondary, USSE_MAX_SECONDARY, &g->steps,
+                                    out, &error);
         if (!ok) {
             front_say(&g->front, SGX_UNKNOWN, "mask's vertex program 0x%08x: "
                       "0x%08x: %08x %08x: %s", p->code, error.address,
@@ -696,17 +835,10 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
     if (!ok) {
         return false;
     }
-    triangles = d->primitive == PRIM_TRIANGLES ? d->count / 3 : d->count - 2;
     for (unsigned t = 0; t < triangles; t++) {
-        unsigned first = d->primitive == PRIM_TRIANGLES ? t * 3 :
-                         d->primitive == PRIM_STRIP ? t : 0;
-        unsigned next = d->primitive == PRIM_FAN ? t + 1 : first + 1;
-
-        memcpy(triangle[t].at[0], at[first], 8);
-        memcpy(triangle[t].at[1], at[next], 8);
-        memcpy(triangle[t].at[2], at[next + 1], 8);
+        memcpy(triangle[t].at, at[t * 3], sizeof(triangle[t].at));
     }
-    in = intersect((Rectangle) { 0, 0, c->scene->width, c->scene->height },
+    in = intersect(target_area(&c->scene->target),
                    (Rectangle) { s->clip[0], s->clip[1], s->clip[2],
                                  s->clip[3] });
     if (empty(in)) {
@@ -730,10 +862,9 @@ static bool draw_mask(DrawContext *c, const State *s, const Draw *d,
 static unsigned visible(const Scene *scene, const State *s,
                         Rectangle out[MAX_RECTANGLES])
 {
-    const Target *t = &scene->target;
     Rectangle limit = intersect(
         (Rectangle) { s->clip[0], s->clip[1], s->clip[2], s->clip[3] },
-        (Rectangle) { t->x, t->y, t->x + t->width, t->y + t->height });
+        target_area(&scene->target));
     unsigned n = 0;
 
     for (unsigned i = 0; i < scene->masks; i++) {
@@ -920,6 +1051,7 @@ static bool draw_fragment(SgxGpu *g, Canvas *canvas, uint32_t secondary,
         return false;
     }
     call->fragment = p->module;
+    call->pixel_work = program_work(p);
     return upload(g, canvas, sa, USSE_MAX_SECONDARY,
                   &call->fragment_secondary);
 }
@@ -953,6 +1085,7 @@ static bool draw_vertices(SgxGpu *g, Canvas *canvas, const State *s,
         return false;
     }
     call->vertex = p->module;
+    call->vertex_work = program_work(p);
     data = vk_data(g->vk, canvas, (size_t)vertices * config.primary_words);
     if (!data.words) {
         front_say(&g->front, SGX_HOST, "no memory for a draw");
@@ -975,7 +1108,7 @@ static bool draw_geometry(DrawContext *c, const State *s, const Draw *d)
 {
     SgxGpu *g = c->gpu;
     Scene *scene = c->scene;
-    DrawCall call = { .primitive = d->primitive, .index_count = d->count };
+    DrawCall call = { .lines = d->primitive == PRIM_LINES, .pixel_work = 1 };
     Rectangle rectangles[MAX_RECTANGLES];
     VertexProgram vertex;
     uint32_t sa[USSE_MAX_SECONDARY], first, last, *index;
@@ -995,16 +1128,16 @@ static bool draw_geometry(DrawContext *c, const State *s, const Draw *d)
     if (!front_vertex_program(&g->front, d->vertex, d->vertex_words,
                               &vertex) ||
         !load_constants(g, s->constants, sa) ||
-        !(index = read_indices(g, d, &first, &last))) {
+        !(index = read_indices(g, d, &call.index_count, &first, &last))) {
         return false;
     }
     if (pass == PASS_MASK) {
-        ok = draw_mask(c, s, d, &vertex, index, sa);
+        ok = draw_mask(c, s, d, call.index_count, &vertex, index, sa);
         free(index);
         return ok;
     }
     call.rectangle = rectangles;
-    call.rectangles = visible(scene, s, rectangles);
+    call.rectangles = call.index_count ? visible(scene, s, rectangles) : 0;
     ok = !call.rectangles || draw_vertices(g, scene->canvas, s, &vertex, index,
                                            first, last, sa, &call);
     free(index);
@@ -1039,6 +1172,16 @@ static bool draw(void *opaque, const State *state, const Draw *d)
 {
     DrawContext *c = opaque;
 
+    if (cancelled(c->gpu)) {
+        c->scene->complete = false;
+        return false;
+    }
+    if (now() - c->gpu->started > COMMAND_SECONDS) {
+        front_say(&c->gpu->front, SGX_GUEST, "a render is given up after %.0f "
+                  "s: the rest of it is left out", COMMAND_SECONDS);
+        c->scene->complete = false;
+        return false;
+    }
     c->gpu->stats.draws++;
     if (!draw_geometry(c, state, d)) {
         c->gpu->stats.skipped++;
@@ -1055,13 +1198,13 @@ static bool draw_quad(SgxGpu *g, Scene *scene, uint32_t secondary,
                       uint32_t primary, const TransferObject *o,
                       const Rectangle *area)
 {
-    static const uint32_t order[4] = { 0, 1, 2, 3 };
+    static const uint32_t order[6] = { 0, 1, 2, 1, 3, 2 };
     /* how much of each corner is in the four: the last is opposite of 0 */
     static const float share[4][3] = {
         { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { -1, 1, 1 },
     };
     DrawCall call = {
-        .vertex = g->quad, .primitive = PRIM_STRIP, .index_count = 4,
+        .vertex = g->quad, .index_count = 6, .vertex_work = 16,
         .rectangles = 1, .rectangle = area, .depth_function = 7,
         .scale = { 2.0f / scene->width, 2.0f / scene->height, 1 },
         .offset = { -1, -1, 0 }, .line_width = 1,
@@ -1080,7 +1223,7 @@ static bool draw_quad(SgxGpu *g, Scene *scene, uint32_t secondary,
         v[i][3] = 1;
     }
     if (!upload(g, scene->canvas, v, 48, &call.primary) ||
-        !upload(g, scene->canvas, order, 4, &call.indices) ||
+        !upload(g, scene->canvas, order, 6, &call.indices) ||
         !draw_fragment(g, scene->canvas, secondary, primary, 0, &call)) {
         return false;
     }
@@ -1095,34 +1238,143 @@ static unsigned round_up(unsigned n)
     return (n + 127) & ~127u;   /* few sizes: canvases are used again */
 }
 
-static bool scene_open(SgxGpu *g, Scene *s, uint32_t id, uint32_t pixel_event,
-                       float depth)
+/* What a scene drew with is no longer needed. */
+static void scene_release(SgxGpu *g, Scene *s)
 {
-    *s = (Scene) { .id = id, .started = g->command, .complete = true };
-    if (!front_target(&g->front, pixel_event, &s->target)) {
-        return false;
+    s->open = false;
+    s->canvas = NULL;
+    for (CachedTexture *t = g->textures; t; t = t->next) {
+        t->scenes &= ~(1u << s->slot);
     }
-    s->width = round_up(s->target.x + s->target.width);
-    s->height = round_up(s->target.y + s->target.height);
-    s->mask[0] = (Rectangle) { 0, 0, s->width, s->height };
-    s->masks = 1;
-    front_state_reset(&s->state);
-    s->canvas = vk_canvas(g->vk, s->width, s->height, depth);
-    s->open = s->canvas != NULL;
-    return s->open;
+    for (Program *p = g->programs; p; p = p->next) {
+        p->scenes &= ~(1u << s->slot);
+    }
 }
 
 static void scene_drop(SgxGpu *g, Scene *s)
 {
     if (s->open) {
         vk_canvas_drop(g->vk, s->canvas);
-        s->open = false;
+        scene_release(g, s);
     }
 }
 
-static Rectangle target_area(const Target *t)
+static size_t canvas_bytes(const Scene *s)
 {
-    return (Rectangle) { t->x, t->y, t->x + t->width, t->y + t->height };
+    return (size_t)s->width * s->height * CANVAS_BYTES;
+}
+
+/* Scenes that the guest never ends must not take all memory. */
+static void trim_scenes(SgxGpu *g, size_t bytes)
+{
+    for (;;) {
+        Scene *oldest = NULL;
+        size_t sum = bytes;
+
+        for (int i = 0; i < MAX_SCENES; i++) {
+            Scene *s = &g->scene[i];
+
+            if (s->open) {
+                sum += canvas_bytes(s);
+                oldest = !oldest || s->started < oldest->started ? s : oldest;
+            }
+        }
+        if (!oldest || sum <= CANVAS_MEMORY) {
+            return;
+        }
+        front_say(&g->front, SGX_GUEST, "the scenes under way need more than "
+                  "%zu bytes: scene 0x%x is dropped", CANVAS_MEMORY,
+                  oldest->id);
+        scene_drop(g, oldest);
+    }
+}
+
+static bool read_target(SgxGpu *g, const Scene *s, uint32_t *pixels);
+
+/*
+ * A canvas for a scene whose target is known: black, or with what the target
+ * has now.
+ */
+static bool scene_canvas(SgxGpu *g, Scene *s, float depth, bool load)
+{
+    uint8_t *contents;
+
+    trim_scenes(g, canvas_bytes(s));
+    s->canvas = vk_canvas(g->vk, s->width, s->height, depth,
+                          load ? CANVAS_PIXELS : CANVAS_CLEAR, &contents);
+    s->open = s->canvas != NULL;
+    if (s->open && load && !read_target(g, s, (uint32_t *)contents)) {
+        scene_drop(g, s);
+    }
+    return s->open;
+}
+
+static bool scene_open(SgxGpu *g, Scene *s, unsigned slot, uint32_t id,
+                       uint32_t pixel_event)
+{
+    *s = (Scene) {
+        .slot = slot, .id = id, .started = g->command, .complete = true
+    };
+    g->slot = slot;
+    if (!front_target(&g->front, pixel_event, &s->target)) {
+        return false;
+    }
+    s->width = round_up(s->target.x + s->target.width);
+    s->height = round_up(s->target.y + s->target.height);
+    s->mask[0] = target_area(&s->target);
+    s->masks = 1;
+    front_state_reset(&s->state);
+    return true;
+}
+
+/* The pixels that a target has, in the shader's order */
+static bool read_target(SgxGpu *g, const Scene *s, uint32_t *pixels)
+{
+    const Target *t = &s->target;
+    unsigned size = t->bytes, stride = t->layout == 1 ? (t->stride + 31) & ~31u :
+                                                       t->stride;
+    unsigned rows = t->layout == 2 ? t->full_height : t->y + t->height;
+    size_t bytes = (size_t)stride * (t->layout == 1 ? (rows + 31) & ~31u :
+                                                      rows) * size;
+    /* from the first row that is needed; in a buffer: single tiles or rows may
+     * not be mapped, but then the target is not either */
+    unsigned skip = t->layout == 2 ? 0 : t->layout == 1 ? t->y & ~31u : t->y;
+    size_t before = (size_t)skip * stride * size;
+    /* the end of the last row need not be there */
+    size_t beyond = t->layout ? 0 : (size_t)(stride - t->x - t->width) * size;
+    uint8_t *raw = guest_buffer(g, bytes), line[4096 * 4];
+
+    memset(pixels, 0, (size_t)s->width * s->height * 4);
+    if (!raw || bytes - before - beyond > UINT32_MAX ||
+        !front_read(&g->front, t->address + before, raw + before,
+                    bytes - before - beyond)) {
+        front_say(&g->front, SGX_GUEST, "target 0x%08x, %ux%u, is not mapped",
+                  t->address, t->width, t->height);
+        return false;
+    }
+    for (unsigned y = t->y; y < t->y + t->height; y++) {
+        for (unsigned x = t->x, n; x < t->x + t->width; x += n) {
+            size_t at;
+
+            if (t->layout == 2) {
+                at = texture_twiddle(x, y, t->full_width, t->full_height);
+                n = 1;
+            } else if (t->layout == 1) {
+                at = texture_tile(x, y, stride);
+                n = 32 - x % 32;
+            } else {
+                at = (size_t)y * stride + x;
+                n = t->width;
+            }
+            if (n > t->x + t->width - x) {
+                n = t->x + t->width - x;
+            }
+            memcpy(line + (x - t->x) * size, raw + at * size, n * size);
+        }
+        target_unpack_row(t, line, pixels + (size_t)y * s->width + t->x,
+                          t->width);
+    }
+    return true;
 }
 
 /* pixels of the canvas to the guest, in the target's format and layout */
@@ -1134,24 +1386,40 @@ static bool write_target(SgxGpu *g, const Target *t, Rectangle area,
     uint8_t row[4096 * 4], tile[32 * 32 * 4];
     bool ok = true;
 
-    if (t->layout == 2) {
-        /* front_target() lets only whole ones pass */
-        size_t bytes = (size_t)width * height * size;
-        uint8_t *out = guest_buffer(g, bytes);
+    /*
+     * The pixels are in memory that the Vulkan process can still write. They
+     * are only pixels, and are packed into buffers of this process.
+     */
 
-        if (!out || width != t->width || height != t->height) {
-            front_say(&g->front, SGX_UNKNOWN, "a part of a twiddled target");
+    if (t->layout == 2) {
+        /* the texels, and which of them there are */
+        size_t texels = (size_t)t->full_width * t->full_height;
+        uint8_t *out = guest_buffer(g, texels * (size + 1)), *there;
+
+        if (!out) {
             return false;
         }
+        there = out + texels * size;
+        memset(there, 0, texels);
         for (unsigned y = 0; y < height; y++) {
             target_pack_row(t, pixels + (size_t)y * width, row, width);
             for (unsigned x = 0; x < width; x++) {
-                memcpy(out + (size_t)size * texture_twiddle(x, y, width,
-                                                            height),
-                       row + x * size, size);
+                size_t at = texture_twiddle(area.left + x, area.top + y,
+                                            t->full_width, t->full_height);
+
+                memcpy(out + at * size, row + x * size, size);
+                there[at] = 1;
             }
         }
-        ok = g->host.write(g->host.opaque, t->address, out, bytes);
+        /* only what was drawn: the rest can be anyone's */
+        for (size_t at = 0, end; at < texels; at = end) {
+            for (end = at + 1; end < texels && there[end] == there[at]; end++) {
+            }
+            if (there[at]) {
+                ok &= g->host.write(g->host.opaque, t->address + at * size,
+                                    out + at * size, (end - at) * size);
+            }
+        }
     } else if (t->layout == 1) {
         unsigned stride = (t->stride + 31) & ~31u;
 
@@ -1198,23 +1466,125 @@ static bool write_target(SgxGpu *g, const Target *t, Rectangle area,
     return ok;
 }
 
-static bool scene_finish(SgxGpu *g, Scene *s, Rectangle area)
+typedef enum { DONE, FAILED, NO_MEMORY } Outcome;
+
+/* "again": the caller can start over, so do not write what has gaps */
+static Outcome scene_finish(SgxGpu *g, Scene *s, Rectangle area, bool again)
 {
     double start = now(), drawn;
-    const uint32_t *pixels = vk_canvas_finish(g->vk, s->canvas, area);
+    CanvasResult result;
+    const uint32_t *pixels = vk_canvas_finish(g->vk, s->canvas, area, &result);
     bool ok;
 
-    s->open = false;
+    scene_release(g, s);
     drawn = now();
     g->stats.seconds_gpu += drawn - start;
-    ok = pixels && write_target(g, &s->target, area, pixels);
+    g->stats.skipped += result.left_out;
+    if (result.turns) {
+        front_say(&g->front, SGX_GUEST, "a program of scene 0x%x was stopped "
+                  "after %u turns of a loop", s->id, USSE_TURNS);
+    }
+    if (result.no_memory && again) {
+        return NO_MEMORY;
+    }
+    if (result.left_out && !vk_lost(g->vk)) {
+        char text[120];
+
+        /* each time, it is not the guest's state */
+        snprintf(text, sizeof(text), "%u draws are left out%s",
+                 result.left_out, result.no_memory ?
+                 ": there is no more device memory" : "");
+        if (g->host.log) {
+            g->host.log(g->host.opaque, SGX_HOST, text);
+        }
+    }
+    ok = pixels && !s->unknown && !result.blank &&
+         write_target(g, &s->target, area, pixels);
     g->stats.seconds_write += now() - drawn;
-    return ok;
+    return ok && !result.left_out && !result.turns ? DONE : FAILED;
 }
 
 /* ---- the device ---- */
 
-static void forget_device(SgxGpu *g)
+static void __attribute__((format(printf, 2, 3)))
+say_host(SgxGpu *g, const char *format, ...)
+{
+    char text[300];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    if (g->host.log) {
+        g->host.log(g->host.opaque, SGX_HOST, text);
+    }
+}
+
+/*
+ * The file of compiled pipelines: this header, then what the driver gave. Only
+ * the driver knows whether it can use it; here is checked that it is what was
+ * written.
+ */
+typedef struct {
+    uint32_t magic, size;
+    uint64_t hash;
+} CacheHeader;
+#define CACHE_MAGIC         0x53475843
+#define MAX_CACHE           ((size_t)16 << 20)
+
+static void *load_cache(SgxGpu *g, size_t *size)
+{
+    FILE *f = g->cache_file ? fopen(g->cache_file, "rb") : NULL;
+    CacheHeader h;
+    void *data = NULL;
+
+    if (f && fread(&h, sizeof(h), 1, f) == 1 && h.magic == CACHE_MAGIC &&
+        h.size && h.size <= MAX_CACHE && (data = malloc(h.size)) &&
+        (fread(data, h.size, 1, f) != 1 || fgetc(f) != EOF ||
+         hash_bytes(data, h.size) != h.hash)) {
+        free(data);
+        data = NULL;
+    }
+    if (f) {
+        fclose(f);
+    }
+    *size = data ? h.size : 0;
+    return data;
+}
+
+static void save_cache(SgxGpu *g)
+{
+    CacheHeader h = { .magic = CACHE_MAGIC };
+    size_t size;
+    void *data;
+    char *part;
+    FILE *f;
+    bool ok;
+
+    if (!g->cache_file || !g->vk || vk_lost(g->vk) || cancelled(g) ||
+        !(data = vk_cache(g->vk, &size))) {
+        return;
+    }
+    part = malloc(strlen(g->cache_file) + 6);
+    if (size <= MAX_CACHE && part) {
+        h.size = size;
+        h.hash = hash_bytes(data, size);
+        sprintf(part, "%s.part", g->cache_file);
+        f = fopen(part, "wb");
+        ok = f && fwrite(&h, sizeof(h), 1, f) == 1 &&
+             fwrite(data, size, 1, f) == 1;
+        ok = f && !fclose(f) && ok;
+        if (!ok || rename(part, g->cache_file)) {
+            say_host(g, "cannot write %s", g->cache_file);
+            remove(part);
+        }
+    }
+    free(part);
+    free(data);
+}
+
+/* Without the device, but with what is known about the guest's programs */
+static void close_device(SgxGpu *g)
 {
     for (int i = 0; i < MAX_SCENES; i++) {
         scene_drop(g, &g->scene[i]);
@@ -1222,11 +1592,10 @@ static void forget_device(SgxGpu *g)
     while (g->textures) {
         texture_drop(g, &g->textures);
     }
-    while (g->programs) {
-        Program *p = g->programs;
-
-        g->programs = p->next;
-        program_free(g, p);
+    for (Program *p = g->programs; p; p = p->next) {
+        vk_module_free(g->vk, p->module);
+        p->module = NULL;
+        p->scenes = 0;
     }
     vk_module_free(g->vk, g->quad);
     g->quad = NULL;
@@ -1237,42 +1606,111 @@ static void forget_device(SgxGpu *g)
 static bool open_device(SgxGpu *g)
 {
     VkLog log = { g->host.opaque, g->host.log };
+    VkSettings settings = {
+        .device = g->options.device, .validation = g->options.validation,
+        .memory = g->options.memory, .server = g->server,
+        .cancel = g->options.cancel,
+    };
+    void *cache = load_cache(g, &settings.cache_size);
 
-    g->vk = vk_new(g->options.device, g->options.validation, g->cache_file,
-                   &log);
-    if (!g->vk) {
-        return false;
+    settings.cache = cache;
+    g->vk = vk_new(&settings, &log);
+    free(cache);
+    if (g->vk && !(g->quad = vk_module(g->vk, NULL, 0))) {
+        close_device(g);
     }
-    g->quad = vk_module(g->vk, NULL, 0);
-    if (!g->quad) {
-        forget_device(g);
-        return false;
+    return g->vk != NULL;
+}
+
+/* When to try again: at once the first time, then later and later */
+#define MAX_PAUSE           30.0
+static void set_pause(SgxGpu *g)
+{
+    double pause = 0;
+
+    g->lost_at = now();
+    if (cancelled(g)) {
+        g->retry_at = 0;        /* it was not the device's fault */
+        return;
+    }
+    if (g->losses) {
+        pause = 0.25 * (1u << (g->losses < 8 ? g->losses : 8));
+        pause = pause > MAX_PAUSE ? MAX_PAUSE : pause;
+        say_host(g, "nothing is drawn for %.1f s, then Vulkan is started again",
+                 pause);
+    }
+    g->losses++;
+    g->retry_at = g->lost_at + pause;
+}
+
+/*
+ * The device is lost, and the scenes under way with it. If a pipeline was
+ * being compiled: one of its two programs is not tried again, at once if it
+ * took too long, or when that happens for the second time.
+ */
+static void device_lost(SgxGpu *g)
+{
+    unsigned scenes = 0;
+    Program *worst = NULL;
+
+    for (int i = 0; i < MAX_SCENES; i++) {
+        scenes += g->scene[i].open;
+    }
+    for (Program *p = g->programs; p; p = p->next) {
+        if (vk_module_blamed(g->vk, p->module) &&
+            (!worst || p->reflection.instructions >
+                       worst->reflection.instructions)) {
+            worst = p;
+        }
+    }
+    if (worst && !cancelled(g) &&
+        (++worst->crashes > 1 || vk_timed_out(g->vk))) {
+        worst->refused = true;
+        say_host(g, "the driver cannot compile %s program 0x%08x: what it "
+                 "draws is left out from now on",
+                 worst->config.stage == USSE_VERTEX ? "vertex" : "fragment",
+                 worst->config.address);
+    }
+    if (scenes) {
+        say_host(g, "%u scenes under way are dropped", scenes);
+    }
+    close_device(g);
+    set_pause(g);
+}
+
+/* A new command. False: there is no device now. */
+static bool begin_command(SgxGpu *g, const uint32_t *code_base)
+{
+    g->command++;
+    g->started = now();
+    g->steps = COMMAND_STEPS;
+    g->front.code_base = code_base;
+    if (g->vk && vk_lost(g->vk)) {
+        device_lost(g);
+    }
+    if (!g->vk) {
+        if (g->started < g->retry_at || cancelled(g)) {
+            g->refused++;
+            return false;
+        }
+        if (!open_device(g)) {
+            set_pause(g);
+            g->refused++;
+            return false;
+        }
+        say_host(g, "Vulkan is started again; %u commands were not drawn",
+                 g->refused);
+        g->refused = 0;
     }
     return true;
 }
 
-/*
- * A new command. After the loss of the device: go on with a new one, a few
- * times at most. Scenes under way are lost with it.
- */
-static bool begin_command(SgxGpu *g, const uint32_t *code_base)
+/* It went well for a while: the next loss is a first one again */
+static void device_good(SgxGpu *g)
 {
-    g->command++;
-    g->front.code_base = code_base;
-    if (g->vk && !vk_lost(g->vk)) {
-        return true;
+    if (g->losses && now() - g->lost_at > 10) {
+        g->losses = 0;
     }
-    if (g->vk) {
-        forget_device(g);
-    }
-    if (g->losses == MAX_LOSSES) {
-        return false;
-    }
-    g->losses++;
-    if (g->host.log) {
-        g->host.log(g->host.opaque, SGX_HOST, "Vulkan: starting again");
-    }
-    return open_device(g);
 }
 
 /* ---- the interface ---- */
@@ -1287,21 +1725,21 @@ static bool translate_hook(void *opaque, const UsseConfig *config,
 
 static bool secondary_hook(void *opaque, uint32_t address, uint32_t code_base,
                            UsseRead read, void *read_opaque, uint32_t *sa,
-                           unsigned words, UsseError *error)
+                           unsigned words, unsigned *steps, UsseError *error)
 {
     (void)opaque;
     return usse_run_secondary(address, code_base, read, read_opaque, sa, words,
-                              error);
+                              steps, error);
 }
 
 static bool vertex_hook(void *opaque, uint32_t address, uint32_t code_base,
                         UsseRead read, void *read_opaque, uint32_t *pa,
                         unsigned pa_words, uint32_t *sa, unsigned sa_words,
-                        uint32_t *out, UsseError *error)
+                        unsigned *steps, uint32_t *out, UsseError *error)
 {
     (void)opaque;
     return usse_run_vertex(address, code_base, read, read_opaque, pa, pa_words,
-                           sa, sa_words, out, error);
+                           sa, sa_words, steps, out, error);
 }
 
 SgxGpu *sgx_gpu_new(const SgxHost *host, const SgxOptions *options)
@@ -1314,10 +1752,16 @@ SgxGpu *sgx_gpu_new(const SgxHost *host, const SgxOptions *options)
     g->host = *host;
     g->options = *options;
     if (!g->options.texture_memory) {
-        g->options.texture_memory = 192u << 20;
+        g->options.texture_memory = TEXTURE_MEMORY;
+    }
+    if (!g->options.memory) {
+        g->options.memory = DEVICE_MEMORY;
     }
     if (options->cache_file) {
         g->cache_file = strdup(options->cache_file);
+    }
+    if (options->server) {
+        g->server = strdup(options->server);
     }
     g->compiler = options->compiler ? *options->compiler : (SgxCompiler) {
         NULL, translate_hook, secondary_hook, vertex_hook
@@ -1335,9 +1779,14 @@ void sgx_gpu_free(SgxGpu *g)
 {
     if (g) {
         if (g->vk) {
-            forget_device(g);
+            save_cache(g);
+            close_device(g);
+        }
+        while (g->programs) {
+            program_drop(g, &g->programs);
         }
         free(g->cache_file);
+        free(g->server);
         free(g->guest);
         free(g);
     }
@@ -1352,6 +1801,9 @@ void sgx_gpu_stats(const SgxGpu *g, SgxStats *stats)
 {
     *stats = g->stats;
     stats->pipelines = g->vk ? vk_pipelines(g->vk) : 0;
+    stats->programs_kept = g->program_count;
+    stats->texture_bytes = g->texture_bytes;
+    stats->losses = g->losses;
 }
 
 void sgx_gpu_reset(SgxGpu *g)
@@ -1359,23 +1811,30 @@ void sgx_gpu_reset(SgxGpu *g)
     for (int i = 0; i < MAX_SCENES; i++) {
         scene_drop(g, &g->scene[i]);
     }
-    g->transfer_offset = 0;
+}
+
+void sgx_gpu_drop(SgxGpu *g, uint32_t address)
+{
+    for (int i = 0; i < MAX_SCENES; i++) {
+        Scene *s = &g->scene[i];
+
+        if (s->open && (s->id == address || s->context == address)) {
+            front_say(&g->front, SGX_GUEST, "scene 0x%x ends without its last "
+                      "kick", s->id);
+            scene_drop(g, s);
+        }
+    }
 }
 
 typedef struct {
     uint32_t magic, scene_bytes;        /* another build has another Scene */
-    uint32_t scenes, transfer_offset;
+    uint32_t scenes, reserved;
 } SavedHeader;                          /* then: Scene, contents, Scene, ... */
-#define SAVED_MAGIC         0x53475831
-
-static size_t canvas_bytes(const Scene *s)
-{
-    return (size_t)s->width * s->height * CANVAS_BYTES;
-}
+#define SAVED_MAGIC         0x53475833
 
 void *sgx_gpu_save(SgxGpu *g, size_t *size)
 {
-    SavedHeader h = { SAVED_MAGIC, sizeof(Scene), 0, g->transfer_offset };
+    SavedHeader h = { SAVED_MAGIC, sizeof(Scene), 0, 0 };
     uint8_t *data, *p;
 
     *size = sizeof(h);
@@ -1393,6 +1852,9 @@ void *sgx_gpu_save(SgxGpu *g, size_t *size)
     p = data + sizeof(h);
     for (int i = 0; i < MAX_SCENES; i++) {
         Scene *s = &g->scene[i], saved = *s;
+        const uint8_t *contents;
+        uint8_t *again;
+        CanvasResult result;
 
         if (!s->open) {
             continue;
@@ -1400,15 +1862,20 @@ void *sgx_gpu_save(SgxGpu *g, size_t *size)
         saved.canvas = NULL;
         memcpy(p, &saved, sizeof(saved));
         p += sizeof(saved);
-        s->open = false;
-        if (!vk_canvas_save(g->vk, s->canvas, p)) {
+        contents = vk_canvas_save(g->vk, s->canvas, &result);
+        scene_release(g, s);
+        if (!contents) {
             goto failed;
         }
-        s->canvas = vk_canvas_load(g->vk, s->width, s->height, p);
-        s->open = s->canvas != NULL;
-        if (!s->open) {
+        memcpy(p, contents, canvas_bytes(s));
+        s->canvas = vk_canvas(g->vk, s->width, s->height, 1, CANVAS_SAVED,
+                              &again);
+        if (!s->canvas) {
             goto failed;
         }
+        s->open = true;
+        s->complete &= !result.left_out;
+        memcpy(again, p, canvas_bytes(s));
         p += canvas_bytes(s);
     }
     return data;
@@ -1434,9 +1901,10 @@ bool sgx_gpu_load(SgxGpu *g, const void *data, size_t size)
         h.scenes > MAX_SCENES || !g->vk || vk_lost(g->vk)) {
         return false;
     }
-    g->transfer_offset = h.transfer_offset;
     for (unsigned i = 0; i < h.scenes; i++) {
         Scene *s = &g->scene[i];
+        const Target *t = &s->target;
+        uint8_t *contents;
 
         if ((size_t)(end - p) < sizeof(*s)) {
             return false;
@@ -1444,16 +1912,22 @@ bool sgx_gpu_load(SgxGpu *g, const void *data, size_t size)
         memcpy(s, p, sizeof(*s));
         p += sizeof(*s);
         s->open = false;
+        s->slot = i;
         s->started = g->command;
-        if (!s->width || !s->height || s->width > 8192 || s->height > 8192 ||
+        if (t->x > 4095 || t->y > 4095 || !t->width || !t->height ||
+            t->width > 4096 || t->height > 4096 || t->bytes > 4 ||
+            s->width != round_up(t->x + t->width) ||
+            s->height != round_up(t->y + t->height) ||
             s->masks > MAX_RECTANGLES || (size_t)(end - p) < canvas_bytes(s)) {
             return false;
         }
-        s->canvas = vk_canvas_load(g->vk, s->width, s->height, p);
+        s->canvas = vk_canvas(g->vk, s->width, s->height, 1, CANVAS_SAVED,
+                              &contents);
         s->open = s->canvas != NULL;
         if (!s->open) {
             return false;
         }
+        memcpy(contents, p, canvas_bytes(s));
         p += canvas_bytes(s);
     }
     return p == end;
@@ -1533,61 +2007,87 @@ static Scene *find_scene(SgxGpu *g, const SgxRender *r)
         s = oldest;
         scene_drop(g, s);
     }
-    if (!scene_open(g, s, r->scene, r->pixel_event, r->background_depth)) {
+    if (!scene_open(g, s, s - g->scene, r->scene, r->pixel_event) ||
+        !scene_canvas(g, s, r->background_depth, false)) {
         return NULL;
     }
+    s->context = r->context;
     s->complete = r->first;
-    s->complete &= draw_background(g, s, r->background);
+    if (!draw_background(g, s, r->background)) {
+        /* then the target's pixels, which it mostly is, or none at all */
+        s->complete = false;
+        scene_drop(g, s);
+        if (!scene_canvas(g, s, r->background_depth, true)) {
+            s->unknown = true;
+            if (!scene_canvas(g, s, r->background_depth, false)) {
+                return NULL;
+            }
+        }
+    }
     return s;
 }
 
-bool sgx_gpu_render(SgxGpu *g, const SgxRender *r)
+static Outcome render(SgxGpu *g, const SgxRender *r, bool again)
 {
-    double start = now();
     DrawContext c = { g, NULL };
-    bool ok;
+    Outcome outcome;
 
-    g->stats.renders++;
     if (!begin_command(g, r->code_base) || !(c.scene = find_scene(g, r))) {
-        return false;
+        return FAILED;
     }
+    g->slot = c.scene->slot;
     if (!front_stream(&g->front, r->vdm, &c.scene->state, draw, &c)) {
         c.scene->complete = false;
     }
-    ok = c.scene->complete;
-    g->stats.seconds_front += now() - start;
-    if (vk_lost(g->vk)) {
-        return false;           /* the next command cleans up */
+    outcome = c.scene->complete ? DONE : FAILED;
+    g->stats.seconds_front += now() - g->started;
+    if (r->last && !vk_lost(g->vk)) {
+        Outcome end = scene_finish(g, c.scene, target_area(&c.scene->target),
+                                   again);
+
+        outcome = end != DONE ? end : outcome;
     }
-    if (r->last) {
-        ok &= scene_finish(g, c.scene, target_area(&c.scene->target));
-    }
-    return ok;
+    return outcome;
 }
 
-bool sgx_gpu_transfer(SgxGpu *g, const SgxTransfer *t)
+/* What is drawn for a transfer: does its result depend on what is there? */
+static bool needs_target(SgxGpu *g, uint32_t primary)
 {
-    double start = now();
+    PixelProgram pixel;
+    UsseConfig config = { .stage = USSE_FRAGMENT };
+    const Program *p;
+
+    if (!front_pixel_program(&g->front, primary, &pixel)) {
+        return false;           /* it will not be drawn either */
+    }
+    config.address = pixel.code;
+    config.code_base = pixel.code_base;
+    config.inputs = pixel.inputs;
+    memcpy(config.input, pixel.input, sizeof(config.input));
+    p = find_program(g, &config);
+    return p && (p->reflection.reads_pixel || p->reflection.discards);
+}
+
+static Outcome transfer(SgxGpu *g, const SgxTransfer *t, bool again)
+{
     TransferObject o;
     Rectangle area;
     Scene s;
     const float (*p)[3] = (const float (*)[3])o.position;
 
-    g->stats.transfers++;
     if (!begin_command(g, t->code_base) ||
-        !front_transfer(&g->front, t->stream_window, &g->transfer_offset,
-                        &o)) {
-        return false;
+        !front_transfer(&g->front, t->stream_window, t->flags, &o)) {
+        return FAILED;
     }
     /* upright: the first corner shares a coordinate with each other one */
     if (!(p[0][0] == p[1][0] && p[0][1] == p[2][1]) &&
         !(p[0][0] == p[2][0] && p[0][1] == p[1][1])) {
         front_say(&g->front, SGX_UNKNOWN, "transfer %08x is not upright",
                   t->flags);
-        return false;
+        return FAILED;
     }
-    if (!scene_open(g, &s, 0, t->pixel_event, 1)) {
-        return false;
+    if (!scene_open(g, &s, MAX_SCENES, 0, t->pixel_event)) {
+        return FAILED;
     }
     /* what the object does not cover stays as it is */
     area = intersect(target_area(&s.target), (Rectangle) {
@@ -1596,18 +2096,72 @@ bool sgx_gpu_transfer(SgxGpu *g, const SgxTransfer *t)
         ceilf(fmaxf(p[1][0], p[2][0]) - 0.5f),
         ceilf(fmaxf(p[1][1], p[2][1]) - 0.5f),
     });
+    area = intersect(area, (Rectangle) {
+        (t->first_tile >> 16) * 32, (t->first_tile & 0xffff) * 32,
+        ((t->last_tile >> 16) + 1) * 32, ((t->last_tile & 0xffff) + 1) * 32,
+    });
     if (empty(area)) {
         front_say(&g->front, SGX_GUEST, "transfer %08x covers nothing",
                   t->flags);
-        scene_drop(g, &s);
-        return false;
+        return FAILED;
     }
     g->stats.draws++;
-    if (!draw_quad(g, &s, o.secondary, o.primary, &o, &area)) {
+    if (!scene_canvas(g, &s, 1, needs_target(g, o.primary)) ||
+        !draw_quad(g, &s, o.secondary, o.primary, &o, &area)) {
         g->stats.skipped++;
         scene_drop(g, &s);
-        return false;
+        scene_release(g, &s);
+        return FAILED;
     }
-    g->stats.seconds_front += now() - start;
-    return scene_finish(g, &s, area);
+    g->stats.seconds_front += now() - g->started;
+    return scene_finish(g, &s, area, again);
+}
+
+/*
+ * Render or transfer. The guest's memory is as it was as long as the guest has
+ * not been told and the target is not written. So if the device has just gone,
+ * or its memory was full of what other scenes needed, it can be done again.
+ */
+static bool command(SgxGpu *g, const SgxRender *r, const SgxTransfer *t)
+{
+    bool whole = !r || (r->first && r->last);
+    SgxStats before = g->stats;
+
+    for (bool again = whole; ; again = false) {
+        Outcome outcome = r ? render(g, r, again) : transfer(g, t, again);
+        bool lost = g->vk && vk_lost(g->vk);
+
+        if (lost && again) {
+            /* not if it was this command that took too long */
+            again = !vk_timed_out(g->vk) && !g->losses && !cancelled(g);
+        }
+        if (lost) {
+            device_lost(g);     /* now, for the messages to be in order */
+        } else if (outcome == DONE) {
+            device_good(g);
+        }
+        if (!again || !(lost || outcome == NO_MEMORY)) {
+            return outcome == DONE && !lost;
+        }
+        if (!lost) {
+            size_t most = g->options.texture_memory;
+
+            g->options.texture_memory = 0;
+            trim_textures(g, 0);
+            g->options.texture_memory = most;
+        }
+        g->stats = before;
+    }
+}
+
+bool sgx_gpu_render(SgxGpu *g, const SgxRender *r)
+{
+    g->stats.renders++;
+    return command(g, r, NULL);
+}
+
+bool sgx_gpu_transfer(SgxGpu *g, const SgxTransfer *t)
+{
+    g->stats.transfers++;
+    return command(g, NULL, t);
 }

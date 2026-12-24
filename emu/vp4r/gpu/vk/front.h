@@ -19,7 +19,6 @@ typedef struct {
     const uint32_t *code_base;      /* registers EUR_CR_USE_CODE_BASE_n */
     uint64_t *said;                 /* hashes of messages given before */
     unsigned said_count;
-    bool failed;                    /* something was reported since cleared */
 } Front;
 
 #define FRONT_MAX_SAID      512
@@ -71,6 +70,7 @@ typedef struct {
     unsigned bytes;             /* per pixel */
     uint32_t address, stride;   /* stride in pixels */
     unsigned x, y, width, height;       /* the rectangle that is written */
+    unsigned full_width, full_height;   /* of a twiddled one, the whole */
 } Target;
 
 bool front_target(Front *f, uint32_t pixel_event, Target *t);
@@ -140,9 +140,8 @@ typedef struct {
     unsigned clip[4];           /* pixels: left, top, right, bottom; the last
                                  * two not included */
     float view[6];
-    uint32_t output, clamp, mte, coord, f16;
+    uint32_t output, mte, coord;
     uint32_t constants;         /* PDS reference of the vertex constants */
-    unsigned constant_words;    /* secondary attributes they need */
 } State;
 
 #define ISP_HAS_B           0x00000200
@@ -164,7 +163,7 @@ typedef struct {
 
 void front_state_reset(State *s);
 
-/* outputs of the vertex program, from "output", "coord" and "f16" */
+/* outputs of the vertex program, from "output" and "coord" */
 unsigned front_varyings(Front *f, const State *s, UsseVarying *v);
 
 typedef struct {
@@ -189,7 +188,8 @@ typedef struct {
     float position[3][3];       /* pixels, depth */
     float coord[3][4][2];
 } TransferObject;
-bool front_transfer(Front *f, uint32_t window, uint32_t *offset,
+/* "word" is the command's first one */
+bool front_transfer(Front *f, uint32_t window, uint32_t word,
                     TransferObject *o);
 
 #endif

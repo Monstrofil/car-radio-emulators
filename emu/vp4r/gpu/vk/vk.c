@@ -3,8 +3,11 @@
  * the fragment shaders read and write under pixel interlock: the SGX blends in
  * the shader. Depth and stencil are an attachment.
  *
- * One command buffer per scene, submitted when the scene ends; one more, before
- * it, for the uploads of textures.
+ * One command buffer per scene, submitted when the scene ends or has much to
+ * do; one more, before it, for the uploads of textures. Each submission is
+ * waited for.
+ *
+ * Only the process sgx-vulkan has this file in it: see vk.h.
  *
  * Copyright (c) 2026 vp4r project
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -21,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const uint32_t quad_vert[] = {
 #include "shaders/quad.vert.inc"
@@ -46,6 +50,7 @@ static const uint32_t quad_vert[] = {
     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) \
     X(CmdPipelineBarrier2) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
+    X(CmdClearColorImage) \
     X(CmdBeginRendering) X(CmdEndRendering) X(CmdBindPipeline) \
     X(CmdBindDescriptorSets) X(CmdBindIndexBuffer) X(CmdPushConstants) \
     X(CmdSetViewport) X(CmdSetScissor) X(CmdSetCullMode) X(CmdSetFrontFace) \
@@ -55,17 +60,33 @@ static const uint32_t quad_vert[] = {
     X(CmdSetStencilReference) X(CmdSetDepthBiasEnable) X(CmdSetDepthBias) \
     X(CmdSetLineWidth) X(CmdDrawIndexed)
 
-/* a scene that takes longer is given up, and the device with it */
-#define TIMEOUT_NS          10000000000u
+/*
+ * Limits on what a guest's programs can cost. A submission that has not ended
+ * after TIMEOUT_NS is not waited for any longer, and the device is given up. To
+ * stay far below that, a scene is cut into submissions of at most
+ * MOST_WORK instructions, counted as if every triangle filled its rectangle and
+ * every program took its longest way. A scene that has taken SCENE_SECONDS gets
+ * no more draws.
+ */
+#define TIMEOUT_NS          5000000000u
+#define MOST_WORK           4e9f
+#define SCENE_SECONDS       4.0
 
 /* memory in big pieces, given back as a whole when nothing in them is used */
 #define BLOCK_SIZE          (16u << 20)
 #define MAX_BLOCKS          256
+typedef struct { VkDeviceSize at, size; } Span;
 typedef struct {
     VkDeviceMemory memory;
-    VkDeviceSize size, used;
-    unsigned type, users;
+    VkDeviceSize size;
+    unsigned type;
+    Span *span;                 /* what is used, in order */
+    unsigned spans, room;
 } Block;
+typedef struct {
+    int block;                  /* -1: none */
+    VkDeviceSize at;
+} Place;
 
 /* what the shaders read, and texels on their way */
 #define CHUNK_SIZE          (4u << 20)
@@ -74,7 +95,7 @@ typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint8_t *map;
-    VkDeviceSize size, used;
+    VkDeviceSize size, used, allocated;
 } Chunk;
 typedef struct {
     Chunk chunk[MAX_CHUNKS];
@@ -89,14 +110,18 @@ struct GpuModule {
 struct GpuTexture {
     VkImage image;
     VkImageView view;
-    int block;
+    Place place;
     bool nearest;               /* the device cannot filter the format */
 };
 
 typedef struct {
-    uint32_t vertex, fragment, topology;
+    uint32_t vertex, fragment;
+    bool lines;
     VkPipeline pipeline;
+    uint64_t used;
+    uint32_t canvases;          /* open ones that draw with it, a bit each */
 } Pipeline;
+#define MAX_PIPELINES       512
 
 #define MAX_DATA            (1u << 20)
 #define SETS_PER_POOL       256
@@ -105,7 +130,7 @@ struct Canvas {
     unsigned width, height;
     VkImage colour, depth;
     VkImageView colour_view, depth_view;
-    int colour_block, depth_block;
+    Place colour_place, depth_place;
     VkCommandPool pool;
     VkCommandBuffer commands;
     Arena arena;
@@ -113,6 +138,12 @@ struct Canvas {
     unsigned data_count, data_size;
     VkDescriptorPool sets[MAX_POOLS];
     unsigned pools, sets_left, pool_at;
+    VkDescriptorSet pixel_set;
+    unsigned bit;               /* its number among the open ones */
+    float work;                 /* recorded since the last submission */
+    double seconds;             /* all submissions of the scene */
+    bool over;                  /* SCENE_SECONDS are used up */
+    bool filled;                /* its first contents are an upload */
     Canvas *next;                       /* in the list of the unused ones */
 };
 #define KEPT_CANVASES       4
@@ -120,6 +151,11 @@ struct Canvas {
 #define MAX_SAMPLERS        512
 struct Vk {
     VkLog log;
+    VkSettings settings;
+    size_t memory_limit, memory_used;
+    CanvasResult result;
+    uint32_t *depths;           /* that are being uploaded, or NULL */
+    size_t depth_count;
     void *library;
     PFN_vkGetInstanceProcAddr get;
     VkInstance instance;
@@ -144,19 +180,34 @@ struct Vk {
     VkDescriptorSetLayout set_layout[3];
     VkPipelineLayout layout;
     VkPipelineCache cache;
-    char *cache_file;
-    Pipeline *pipeline;
-    unsigned pipelines, pipeline_size;
-    uint32_t modules;
+    Pipeline pipeline[MAX_PIPELINES];
+    unsigned pipelines;
+    uint64_t draws;
+    uint32_t modules, open;
     VkSampler sampler[MAX_SAMPLERS];
     VkCommandPool pool;
     VkCommandBuffer upload;
     bool uploading;
     Arena staging;
-    Chunk readback;
+    Chunk readback, status;     /* status: where programs report */
     VkFence fence;
     Canvas *unused;
 };
+
+static void watch(Vk *vk, bool compiling)
+{
+    if (vk->settings.watch) {
+        vk->settings.watch(vk->settings.opaque, compiling);
+    }
+}
+
+static double now(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 static void __attribute__((format(printf, 3, 4)))
 say(Vk *vk, SgxLogLevel level, const char *format, ...)
@@ -178,10 +229,12 @@ static bool check(Vk *vk, VkResult result, const char *what)
     if (result == VK_SUCCESS) {
         return true;
     }
-    if (result == VK_ERROR_DEVICE_LOST ||
-        result == VK_ERROR_OUT_OF_HOST_MEMORY ||
-        result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_TIMEOUT) {
+    if (result == VK_ERROR_DEVICE_LOST || result == VK_TIMEOUT) {
         vk->lost = true;
+    }
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+        result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        vk->result.no_memory = true;    /* something is left out */
     }
     say(vk, SGX_HOST, "Vulkan: %s: error %d%s", what, result,
         result == VK_ERROR_DEVICE_LOST ? ", the device is lost" :
@@ -203,10 +256,121 @@ static int memory_type(const Vk *vk, uint32_t allowed, uint32_t wanted)
     return -1;
 }
 
-/* Give the image memory; the number of its block, or -1. */
-static int image_memory(Vk *vk, VkImage image)
+static void canvas_free(Vk *vk, Canvas *c);
+static bool submit(Vk *vk, VkCommandBuffer commands);
+
+/*
+ * All memory of the device is asked for here. The limit is ours, not the
+ * device's: others use it too. If it fails, and make_room() does something, it
+ * is worth another try.
+ */
+static bool allocate(Vk *vk, VkDeviceSize size, unsigned type,
+                     VkDeviceMemory *memory)
+{
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = size, .memoryTypeIndex = type,
+    };
+
+    *memory = VK_NULL_HANDLE;
+    while (vk->memory_used + size > vk->memory_limit && vk->unused) {
+        Canvas *c = vk->unused;
+
+        vk->unused = c->next;
+        canvas_free(vk, c);
+    }
+    if (vk->memory_used + size > vk->memory_limit) {
+        return false;
+    }
+    if (!CHECK(AllocateMemory(vk->device, &info, NULL, memory))) {
+        *memory = VK_NULL_HANDLE;
+        return false;
+    }
+    vk->memory_used += size;
+    return true;
+}
+
+/* Uploads that wait for the next scene take memory twice. */
+static bool make_room(Vk *vk)
+{
+    return vk->uploading && submit(vk, VK_NULL_HANDLE);
+}
+
+static void no_memory(Vk *vk, VkDeviceSize size)
+{
+    if (!vk->result.no_memory) {
+        say(vk, SGX_HOST, "Vulkan: no memory for %llu more bytes, with %zu of "
+            "%zu in use", (unsigned long long)size, vk->memory_used,
+            vk->memory_limit);
+    }
+    vk->result.no_memory = true;
+}
+
+/* The first gap that fits. False: there is none. */
+static bool block_take(Block *b, VkDeviceSize size, VkDeviceSize align,
+                       VkDeviceSize *at)
+{
+    unsigned i;
+
+    *at = 0;
+    for (i = 0; i <= b->spans; i++) {
+        VkDeviceSize end = i < b->spans ? b->span[i].at : b->size;
+
+        if (*at + size <= end) {
+            break;
+        }
+        if (i < b->spans) {
+            *at = (end + b->span[i].size + align - 1) & ~(align - 1);
+        }
+    }
+    if (i > b->spans) {
+        return false;
+    }
+    if (b->spans == b->room) {
+        unsigned room = b->room ? b->room * 2 : 16;
+        Span *p = realloc(b->span, room * sizeof(*p));
+
+        if (!p) {
+            return false;
+        }
+        b->span = p;
+        b->room = room;
+    }
+    memmove(&b->span[i + 1], &b->span[i], (b->spans - i) * sizeof(Span));
+    b->span[i] = (Span) { *at, size };
+    b->spans++;
+    return true;
+}
+
+static void image_memory_free(Vk *vk, Place p)
+{
+    Block *b;
+
+    if (p.block < 0) {
+        return;
+    }
+    b = &vk->block[p.block];
+    for (unsigned i = 0; i < b->spans; i++) {
+        if (b->span[i].at == p.at) {
+            b->spans--;
+            memmove(&b->span[i], &b->span[i + 1],
+                    (b->spans - i) * sizeof(Span));
+            break;
+        }
+    }
+    if (!b->spans) {
+        vk->FreeMemory(vk->device, b->memory, NULL);
+        vk->memory_used -= b->size;
+        free(b->span);
+        *b = (Block) { 0 };
+    }
+}
+
+/* Give the image memory; block -1: failed. */
+static Place image_memory(Vk *vk, VkImage image)
 {
     VkMemoryRequirements need;
+    Place p = { -1, 0 };
     int type, empty = -1;
 
     vk->GetImageMemoryRequirements(vk->device, image, &need);
@@ -215,61 +379,54 @@ static int image_memory(Vk *vk, VkImage image)
     if (type < 0) {
         type = memory_type(vk, need.memoryTypeBits, 0);
     }
-    for (int i = 0; i < MAX_BLOCKS && type >= 0; i++) {
+    for (int i = 0; i < MAX_BLOCKS && type >= 0 && p.block < 0; i++) {
         Block *b = &vk->block[i];
-        VkDeviceSize at;
 
         if (!b->memory) {
             empty = empty < 0 ? i : empty;
-            continue;
-        }
-        at = (b->used + need.alignment - 1) & ~(need.alignment - 1);
-        if (b->type == (unsigned)type && at + need.size <= b->size) {
-            if (!CHECK(BindImageMemory(vk->device, image, b->memory, at))) {
-                return -1;
-            }
-            b->used = at + need.size;
-            b->users++;
-            return i;
+        } else if (b->type == (unsigned)type &&
+                   block_take(b, need.size, need.alignment, &p.at)) {
+            p.block = i;
         }
     }
-    if (type >= 0 && empty >= 0) {
+    if (p.block < 0 && type >= 0 && empty >= 0) {
         Block *b = &vk->block[empty];
-        VkMemoryAllocateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = need.size > BLOCK_SIZE / 4 ? need.size :
-                                                           BLOCK_SIZE,
-            .memoryTypeIndex = type,
-        };
+        VkDeviceSize size = need.size > BLOCK_SIZE / 4 ? need.size : BLOCK_SIZE;
         VkDeviceMemory memory;
 
-        if (!CHECK(AllocateMemory(vk->device, &info, NULL, &memory))) {
-            return -1;
+        if (!allocate(vk, size, type, &memory) &&
+            (!make_room(vk) || !allocate(vk, size, type, &memory))) {
+            no_memory(vk, size);
+            return p;
         }
-        if (!CHECK(BindImageMemory(vk->device, image, memory, 0))) {
+        *b = (Block) { .memory = memory, .size = size, .type = type };
+        if (!block_take(b, need.size, need.alignment, &p.at)) {
             vk->FreeMemory(vk->device, memory, NULL);
-            return -1;
+            vk->memory_used -= size;
+            *b = (Block) { 0 };
+            vk->result.no_memory = true;
+            return p;
         }
-        *b = (Block) { memory, info.allocationSize, need.size, type, 1 };
-        return empty;
+        p.block = empty;
     }
-    say(vk, SGX_HOST, "Vulkan: no memory for an image");
-    vk->lost = true;
-    return -1;
-}
-
-static void image_memory_free(Vk *vk, int block)
-{
-    if (block >= 0 && --vk->block[block].users == 0) {
-        vk->FreeMemory(vk->device, vk->block[block].memory, NULL);
-        vk->block[block] = (Block) { 0 };
+    if (p.block < 0) {
+        say(vk, SGX_HOST, "Vulkan: no memory for an image");
+        vk->result.no_memory = true;
+    } else if (!CHECK(BindImageMemory(vk->device, image,
+                                      vk->block[p.block].memory, p.at))) {
+        image_memory_free(vk, p);
+        p.block = -1;
     }
+    return p;
 }
 
 static void chunk_free(Vk *vk, Chunk *c)
 {
     vk->DestroyBuffer(vk->device, c->buffer, NULL);
-    vk->FreeMemory(vk->device, c->memory, NULL);        /* and its mapping */
+    if (c->memory) {
+        vk->FreeMemory(vk->device, c->memory, NULL);    /* and its mapping */
+        vk->memory_used -= c->allocated;
+    }
     *c = (Chunk) { 0 };
 }
 
@@ -279,9 +436,6 @@ static bool chunk_new(Vk *vk, Chunk *c, VkDeviceSize size,
     VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size, .usage = usage,
-    };
-    VkMemoryAllocateInfo allocate = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
     };
     VkMemoryRequirements need;
     void *map;
@@ -299,13 +453,11 @@ static bool chunk_new(Vk *vk, Chunk *c, VkDeviceSize size,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     }
-    allocate.allocationSize = need.size;
-    allocate.memoryTypeIndex = type;
-    if (!CHECK(AllocateMemory(vk->device, &allocate, NULL, &c->memory))) {
-        c->memory = VK_NULL_HANDLE;
+    if (!allocate(vk, need.size, type, &c->memory)) {
         chunk_free(vk, c);
         return false;
     }
+    c->allocated = need.size;
     if (!CHECK(BindBufferMemory(vk->device, c->buffer, c->memory, 0)) ||
         !CHECK(MapMemory(vk->device, c->memory, 0, VK_WHOLE_SIZE, 0, &map))) {
         chunk_free(vk, c);
@@ -316,6 +468,18 @@ static bool chunk_new(Vk *vk, Chunk *c, VkDeviceSize size,
 }
 
 /* The number of the chunk that has "size" bytes at *offset, or -1. */
+static bool arena_grow(Vk *vk, Arena *a, VkDeviceSize size)
+{
+    return a->chunks < MAX_CHUNKS &&
+           chunk_new(vk, &a->chunk[a->chunks],
+                     size > CHUNK_SIZE ? size : CHUNK_SIZE,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+}
+
 static int arena_take(Vk *vk, Arena *a, VkDeviceSize size, VkDeviceSize align,
                       VkDeviceSize *offset)
 {
@@ -328,15 +492,12 @@ static int arena_take(Vk *vk, Arena *a, VkDeviceSize size, VkDeviceSize align,
             return i;
         }
     }
-    if (a->chunks == MAX_CHUNKS ||
-        !chunk_new(vk, &a->chunk[a->chunks],
-                   size > CHUNK_SIZE ? size : CHUNK_SIZE,
-                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                   VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-        return -1;
+    /* making room can take chunks away, so "chunks" is looked at again */
+    for (bool again = true; !arena_grow(vk, a, size); again = false) {
+        if (!again || !make_room(vk)) {
+            no_memory(vk, size);
+            return -1;
+        }
     }
     a->chunk[a->chunks].used = size;
     *offset = 0;
@@ -500,6 +661,9 @@ static const char *device_lacks(Vk *vk, VkPhysicalDevice device,
     if (!have->core.features.fragmentStoresAndAtomics) {
         return "fragmentStoresAndAtomics";
     }
+    if (!have->core.features.vertexPipelineStoresAndAtomics) {
+        return "vertexPipelineStoresAndAtomics";
+    }
     if (!have->v12.descriptorBindingPartiallyBound) {
         return "descriptorBindingPartiallyBound";
     }
@@ -626,6 +790,9 @@ static bool make_device(Vk *vk, const Features *have)
 
     link_features(&want);
     want.core.features.fragmentStoresAndAtomics = VK_TRUE;
+    want.core.features.vertexPipelineStoresAndAtomics = VK_TRUE;
+    /* what the guest's indices reach stays inside of what they are given */
+    want.core.features.robustBufferAccess = VK_TRUE;
     want.core.features.wideLines = have->core.features.wideLines;
     /* the translator may use these */
     want.core.features.shaderInt16 = have->core.features.shaderInt16;
@@ -665,13 +832,15 @@ static bool make_device(Vk *vk, const Features *have)
 
 static bool make_layouts(Vk *vk)
 {
-    VkDescriptorSetLayoutBinding registers[3] = {
+    VkDescriptorSetLayoutBinding registers[4] = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT,
           NULL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT,
           NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
           NULL },
+        { USSE_BINDING_STATUS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
     };
     VkDescriptorSetLayoutBinding textures[USSE_MAX_TEXTURES];
     VkDescriptorBindingFlags partial[USSE_MAX_TEXTURES];
@@ -686,7 +855,7 @@ static bool make_layouts(Vk *vk)
     VkDescriptorSetLayoutCreateInfo info[3] = {
         [USSE_SET_REGISTERS] = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 3, .pBindings = registers },
+            .bindingCount = 4, .pBindings = registers },
         [USSE_SET_TEXTURES] = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .pNext = &flags, .bindingCount = USSE_MAX_TEXTURES,
@@ -718,64 +887,30 @@ static bool make_layouts(Vk *vk)
     return CHECK(CreatePipelineLayout(vk->device, &layout, NULL, &vk->layout));
 }
 
-/* The driver checks what it is given: a file of another device is ignored. */
-static bool make_cache(Vk *vk, const char *path)
+/* The driver checks what it is given: data of another device is ignored. */
+static bool make_cache(Vk *vk, const void *data, size_t size)
 {
     VkPipelineCacheCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = data ? size : 0, .pInitialData = data,
     };
-    void *data = NULL;
-    FILE *file = path ? fopen(path, "rb") : NULL;
-    bool ok;
 
-    if (path) {
-        vk->cache_file = strdup(path);
-    }
-    if (file) {
-        long size;
-
-        if (!fseek(file, 0, SEEK_END) && (size = ftell(file)) > 0 &&
-            size < (64 << 20) && !fseek(file, 0, SEEK_SET) &&
-            (data = malloc(size)) &&
-            fread(data, 1, size, file) == (size_t)size) {
-            info.pInitialData = data;
-            info.initialDataSize = size;
-        }
-        fclose(file);
-    }
-    ok = CHECK(CreatePipelineCache(vk->device, &info, NULL, &vk->cache));
-    free(data);
-    return ok;
+    return CHECK(CreatePipelineCache(vk->device, &info, NULL, &vk->cache));
 }
 
-static void save_cache(Vk *vk)
+void *vk_cache(Vk *vk, size_t *size)
 {
-    size_t size = 0, written = 0;
-    void *data;
-    char *part;
-    FILE *file;
+    void *data = NULL;
 
-    if (!vk->cache_file || !vk->cache || vk->lost ||
-        vk->GetPipelineCacheData(vk->device, vk->cache, &size, NULL) ||
-        !(data = malloc(size))) {
-        return;
+    *size = 0;
+    if (!vk->lost &&
+        CHECK(GetPipelineCacheData(vk->device, vk->cache, size, NULL)) &&
+        *size && (data = malloc(*size)) &&
+        !CHECK(GetPipelineCacheData(vk->device, vk->cache, size, data))) {
+        free(data);
+        data = NULL;
     }
-    /* never a file that is only half there: drivers trust its contents */
-    part = malloc(strlen(vk->cache_file) + 6);
-    if (part && vk->GetPipelineCacheData(vk->device, vk->cache, &size, data) ==
-        VK_SUCCESS) {
-        sprintf(part, "%s.part", vk->cache_file);
-        file = fopen(part, "wb");
-        if (file) {
-            written = fwrite(data, 1, size, file);
-            if (fclose(file) || written != size ||
-                rename(part, vk->cache_file)) {
-                remove(part);
-            }
-        }
-    }
-    free(part);
-    free(data);
+    return data;
 }
 
 static bool make_pool(Vk *vk, VkCommandPool *pool, VkCommandBuffer *commands)
@@ -798,8 +933,7 @@ static bool make_pool(Vk *vk, VkCommandPool *pool, VkCommandBuffer *commands)
     return CHECK(AllocateCommandBuffers(vk->device, &allocate, commands));
 }
 
-Vk *vk_new(SgxDevice device, bool validation, const char *cache_file,
-           const VkLog *log)
+Vk *vk_new(const VkSettings *settings, const VkLog *log)
 {
     Vk *vk = calloc(1, sizeof(*vk));
     VkFenceCreateInfo fence = {
@@ -811,6 +945,8 @@ Vk *vk_new(SgxDevice device, bool validation, const char *cache_file,
         return NULL;
     }
     vk->log = *log;
+    vk->memory_limit = settings->memory;
+    vk->settings = *settings;
     vk->library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (vk->library) {
         vk->get = (PFN_vkGetInstanceProcAddr)dlsym(vk->library,
@@ -818,18 +954,21 @@ Vk *vk_new(SgxDevice device, bool validation, const char *cache_file,
     }
     if (!vk->get) {
         say(vk, SGX_HOST, "libvulkan.so.1 cannot be loaded");
-    } else if (make_instance(vk, validation) &&
-               choose_device(vk, device, &have) && make_device(vk, &have) &&
-               make_layouts(vk) && make_cache(vk, cache_file) &&
+    } else if (make_instance(vk, settings->validation) &&
+               choose_device(vk, settings->device, &have) && make_device(vk, &have) &&
+               make_layouts(vk) && make_cache(vk, settings->cache, settings->cache_size) &&
                make_pool(vk, &vk->pool, &vk->upload) &&
-               CHECK(CreateFence(vk->device, &fence, NULL, &vk->fence))) {
+               CHECK(CreateFence(vk->device, &fence, NULL, &vk->fence)) &&
+               chunk_new(vk, &vk->status, 256,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        memset(vk->status.map, 0, 256);
         return vk;
     }
     vk_free(vk);
     return NULL;
 }
-
-static void canvas_free(Vk *vk, Canvas *c);
 
 void vk_free(Vk *vk)
 {
@@ -838,7 +977,6 @@ void vk_free(Vk *vk)
     }
     if (vk->device) {
         vk->DeviceWaitIdle(vk->device);
-        save_cache(vk);
         while (vk->unused) {
             Canvas *c = vk->unused;
 
@@ -853,6 +991,7 @@ void vk_free(Vk *vk)
         }
         arena_reset(vk, &vk->staging, true);
         chunk_free(vk, &vk->readback);
+        chunk_free(vk, &vk->status);
         vk->DestroyFence(vk->device, vk->fence, NULL);
         vk->DestroyCommandPool(vk->device, vk->pool, NULL);
         vk->DestroyPipelineCache(vk->device, vk->cache, NULL);
@@ -863,6 +1002,7 @@ void vk_free(Vk *vk)
         }
         for (int i = 0; i < MAX_BLOCKS; i++) {
             vk->FreeMemory(vk->device, vk->block[i].memory, NULL);
+            free(vk->block[i].span);
         }
         vk->DestroyDevice(vk->device, NULL);
     }
@@ -877,8 +1017,6 @@ void vk_free(Vk *vk)
     if (vk->library) {
         dlclose(vk->library);
     }
-    free(vk->pipeline);
-    free(vk->cache_file);
     free(vk);
 }
 
@@ -919,16 +1057,27 @@ GpuModule *vk_module(Vk *vk, const uint32_t *words, size_t count)
     return m;
 }
 
+static void pipeline_free(Vk *vk, unsigned i)
+{
+    vk->DestroyPipeline(vk->device, vk->pipeline[i].pipeline, NULL);
+    vk->pipeline[i] = vk->pipeline[--vk->pipelines];
+}
+
 void vk_module_free(Vk *vk, GpuModule *m)
 {
     if (m) {
+        for (unsigned i = vk->pipelines; i-- > 0;) {
+            if (vk->pipeline[i].vertex == m->id ||
+                vk->pipeline[i].fragment == m->id) {
+                pipeline_free(vk, i);
+            }
+        }
         vk->DestroyShaderModule(vk->device, m->module, NULL);
         free(m);
     }
 }
 
-static VkPipeline find_pipeline(Vk *vk, const DrawCall *d,
-                                VkPrimitiveTopology topology)
+static VkPipeline find_pipeline(Vk *vk, const Canvas *c, const DrawCall *d)
 {
     static const VkDynamicState dynamic[] = {
         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -956,7 +1105,8 @@ static VkPipeline find_pipeline(Vk *vk, const DrawCall *d,
     };
     VkPipelineInputAssemblyStateCreateInfo assembly = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology = topology,
+        .topology = d->lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     };
     VkPipelineViewportStateCreateInfo viewport = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -1000,26 +1150,37 @@ static VkPipeline find_pipeline(Vk *vk, const DrawCall *d,
     for (unsigned i = 0; i < vk->pipelines; i++) {
         p = &vk->pipeline[i];
         if (p->vertex == d->vertex->id && p->fragment == fragment &&
-            p->topology == topology) {
+            p->lines == d->lines) {
+            p->used = ++vk->draws;
+            p->canvases |= 1u << c->bit;
             return p->pipeline;
         }
     }
-    if (vk->pipelines == vk->pipeline_size) {
-        unsigned size = vk->pipeline_size ? vk->pipeline_size * 2 : 64;
+    if (vk->pipelines == MAX_PIPELINES) {
+        unsigned oldest = MAX_PIPELINES;
 
-        p = realloc(vk->pipeline, size * sizeof(*p));
-        if (!p) {
+        for (unsigned i = 0; i < vk->pipelines; i++) {
+            if (!vk->pipeline[i].canvases && (oldest == MAX_PIPELINES ||
+                vk->pipeline[i].used < vk->pipeline[oldest].used)) {
+                oldest = i;
+            }
+        }
+        if (oldest == MAX_PIPELINES) {
+            say(vk, SGX_HOST, "Vulkan: more than %d pipelines in use",
+                MAX_PIPELINES);
             return VK_NULL_HANDLE;
         }
-        vk->pipeline = p;
-        vk->pipeline_size = size;
+        pipeline_free(vk, oldest);
     }
     p = &vk->pipeline[vk->pipelines++];
-    *p = (Pipeline) { d->vertex->id, fragment, topology, VK_NULL_HANDLE };
+    *p = (Pipeline) { d->vertex->id, fragment, d->lines, VK_NULL_HANDLE,
+                      ++vk->draws, 1u << c->bit };
+    watch(vk, true);
     if (!CHECK(CreateGraphicsPipelines(vk->device, vk->cache, 1, &info, NULL,
                                        &p->pipeline))) {
         p->pipeline = VK_NULL_HANDLE;   /* remembered: not tried again */
     }
+    watch(vk, false);
     return p->pipeline;
 }
 
@@ -1030,7 +1191,7 @@ static bool make_image(Vk *vk, VkFormat format, unsigned width, unsigned height,
                        VkImageUsageFlags usage,
                        VkImageAspectFlags aspect,
                        const VkComponentMapping *order, VkImage *image,
-                       VkImageView *view, int *block)
+                       VkImageView *view, Place *place)
 {
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1049,7 +1210,7 @@ static bool make_image(Vk *vk, VkFormat format, unsigned width, unsigned height,
     };
 
     *view = VK_NULL_HANDLE;
-    *block = -1;
+    *place = (Place) { -1, 0 };
     if (order) {
         look.components = *order;
     }
@@ -1063,15 +1224,15 @@ static bool make_image(Vk *vk, VkFormat format, unsigned width, unsigned height,
         *image = VK_NULL_HANDLE;
         return false;
     }
-    *block = image_memory(vk, *image);
+    *place = image_memory(vk, *image);
     look.image = *image;
-    if (*block < 0 ||
+    if (place->block < 0 ||
         !CHECK(CreateImageView(vk->device, &look, NULL, view))) {
         vk->DestroyImage(vk->device, *image, NULL);
-        image_memory_free(vk, *block);
+        image_memory_free(vk, *place);
         *image = VK_NULL_HANDLE;
         *view = VK_NULL_HANDLE;
-        *block = -1;
+        *place = (Place) { -1, 0 };
         return false;
     }
     return true;
@@ -1086,6 +1247,10 @@ typedef struct {
 static const Use unused = { 0, 0, VK_IMAGE_LAYOUT_UNDEFINED };
 static const Use copied_to = {
     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+};
+static const Use cleared = {
+    VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 };
 static const Use copied_from = {
@@ -1145,6 +1310,26 @@ static bool begin(Vk *vk, VkCommandPool pool, VkCommandBuffer commands)
            CHECK(BeginCommandBuffer(commands, &info));
 }
 
+/* Depths are floats outside, but 24 bits in the image of some devices. */
+static void convert_depths(const Vk *vk, uint32_t *depth, size_t count,
+                           bool to_float)
+{
+    if (vk->depth_format != VK_FORMAT_D24_UNORM_S8_UINT) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        float f;
+
+        if (to_float) {
+            f = (depth[i] & 0xffffff) / 16777215.0f;
+            memcpy(&depth[i], &f, 4);
+        } else {
+            memcpy(&f, &depth[i], 4);
+            depth[i] = f >= 0 && f <= 1 ? lrint(f * 16777215.0) : 0xffffff;
+        }
+    }
+}
+
 /* The uploads so far, then "commands" (or nothing); waits for them. */
 static bool submit(Vk *vk, VkCommandBuffer commands)
 {
@@ -1156,6 +1341,10 @@ static bool submit(Vk *vk, VkCommandBuffer commands)
 
     if (vk->uploading) {
         vk->uploading = false;
+        if (vk->depths) {       /* written by now */
+            convert_depths(vk, vk->depths, vk->depth_count, false);
+            vk->depths = NULL;
+        }
         if (!CHECK(EndCommandBuffer(vk->upload))) {
             vk->lost = true;    /* the images' contents would be missing */
             return false;
@@ -1174,10 +1363,15 @@ static bool submit(Vk *vk, VkCommandBuffer commands)
          CHECK(ResetFences(vk->device, 1, &vk->fence));
     if (!ok) {
         vk->lost = true;        /* what is still being used is not known */
-    } else {
-        arena_reset(vk, &vk->staging, false);
+        return false;
     }
-    return ok;
+    arena_reset(vk, &vk->staging, false);
+    if (*(volatile uint32_t *)vk->status.map) {
+        *(volatile uint32_t *)vk->status.map = 0;
+        vk->result.turns = true;
+    }
+    watch(vk, false);
+    return true;
 }
 
 GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
@@ -1204,7 +1398,7 @@ GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
                     plan->level[0].height, plan->levels, plan->faces,
                     VK_IMAGE_USAGE_SAMPLED_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                    &map, &t->image, &t->view, &t->block)) {
+                    &map, &t->image, &t->view, &t->place)) {
         free(t);
         return NULL;
     }
@@ -1239,10 +1433,10 @@ GpuTexture *vk_texture(Vk *vk, const TexturePlan *plan, uint8_t **texels)
 void vk_texture_free(Vk *vk, GpuTexture *t)
 {
     if (t) {
-        submit(vk, VK_NULL_HANDLE);     /* its upload may be waiting */
+        submit(vk, VK_NULL_HANDLE);     /* its upload, if that waits */
         vk->DestroyImageView(vk->device, t->view, NULL);
         vk->DestroyImage(vk->device, t->image, NULL);
-        image_memory_free(vk, t->block);
+        image_memory_free(vk, t->place);
         free(t);
     }
 }
@@ -1303,8 +1497,8 @@ static void canvas_free(Vk *vk, Canvas *c)
     vk->DestroyImageView(vk->device, c->depth_view, NULL);
     vk->DestroyImage(vk->device, c->colour, NULL);
     vk->DestroyImage(vk->device, c->depth, NULL);
-    image_memory_free(vk, c->colour_block);
-    image_memory_free(vk, c->depth_block);
+    image_memory_free(vk, c->colour_place);
+    image_memory_free(vk, c->depth_place);
     free(c->data);
     free(c);
 }
@@ -1312,7 +1506,7 @@ static void canvas_free(Vk *vk, Canvas *c)
 static VkDescriptorSet descriptor_set(Vk *vk, Canvas *c, int layout)
 {
     static const VkDescriptorPoolSize sizes[3] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS_PER_POOL * 3 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS_PER_POOL * 4 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           SETS_PER_POOL * USSE_MAX_TEXTURES },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS_PER_POOL },
@@ -1357,17 +1551,17 @@ static Canvas *canvas_new(Vk *vk, unsigned width, unsigned height)
     }
     c->width = width;
     c->height = height;
-    c->colour_block = c->depth_block = -1;
+    c->colour_place.block = c->depth_place.block = -1;
     if (make_image(vk, VK_FORMAT_R32_UINT, width, height, 1, 1,
                    VK_IMAGE_USAGE_STORAGE_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                   NULL, &c->colour, &c->colour_view, &c->colour_block) &&
+                   NULL, &c->colour, &c->colour_view, &c->colour_place) &&
         make_image(vk, vk->depth_format, width, height, 1, 1,
                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, DEPTH_ASPECTS, NULL,
-                   &c->depth, &c->depth_view, &c->depth_block) &&
+                   &c->depth, &c->depth_view, &c->depth_place) &&
         make_pool(vk, &c->pool, &c->commands)) {
         return c;
     }
@@ -1382,6 +1576,13 @@ void vk_canvas_drop(Vk *vk, Canvas *c)
 
     if (!c) {
         return;
+    }
+    if (c->filled) {
+        submit(vk, VK_NULL_HANDLE);     /* unless that is over already */
+    }
+    vk->open &= ~(1u << c->bit);
+    for (unsigned i = 0; i < vk->pipelines; i++) {
+        vk->pipeline[i].canvases &= ~(1u << c->bit);
     }
     c->next = vk->unused;
     vk->unused = c;
@@ -1415,72 +1616,82 @@ static void canvas_parts(const Canvas *c, VkDeviceSize at,
     }
 }
 
-/* Depths are floats outside, but 24 bits in the image of some devices. */
-static void convert_depths(const Vk *vk, uint32_t *depth, size_t count,
-                           bool to_float)
-{
-    if (vk->depth_format != VK_FORMAT_D24_UNORM_S8_UINT) {
-        return;
-    }
-    for (size_t i = 0; i < count; i++) {
-        float f;
-
-        if (to_float) {
-            f = (depth[i] & 0xffffff) / 16777215.0f;
-            memcpy(&depth[i], &f, 4);
-        } else {
-            memcpy(&f, &depth[i], 4);
-            depth[i] = f >= 0 && f <= 1 ? lrint(f * 16777215.0) : 0xffffff;
-        }
-    }
-}
-
-/* Fill a canvas that is not in use: with the next submission's uploads */
-static bool canvas_upload(Vk *vk, Canvas *c, const uint8_t *contents)
+/* Fill a canvas that nothing is recorded for: with the next uploads */
+static bool canvas_upload(Vk *vk, Canvas *c, CanvasInit init,
+                          uint8_t **contents)
 {
     size_t count = (size_t)c->width * c->height;
+    bool all = init == CANVAS_SAVED;
     VkBufferImageCopy part[3];
     VkDeviceSize offset;
-    int chunk = arena_take(vk, &vk->staging, count * CANVAS_BYTES, 16, &offset);
-    uint8_t *to;
+    int chunk;
+    VkBuffer from;
 
+    if (vk->depths) {
+        submit(vk, VK_NULL_HANDLE);     /* only one at a time is noted */
+    }
+    chunk = arena_take(vk, &vk->staging, count * (all ? CANVAS_BYTES : 4), 16,
+                       &offset);
     if (chunk < 0 || (!vk->uploading &&
                       !(vk->uploading = begin(vk, vk->pool, vk->upload)))) {
         return false;
     }
-    to = vk->staging.chunk[chunk].map + offset;
-    memcpy(to, contents, count * CANVAS_BYTES);
-    convert_depths(vk, (uint32_t *)(to + count * 4), count, false);
+    from = vk->staging.chunk[chunk].buffer;
+    *contents = vk->staging.chunk[chunk].map + offset;
     canvas_parts(c, offset, part);
     barrier(vk, vk->upload, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
             &copied_to);
-    barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &unused, &copied_to);
-    vk->CmdCopyBufferToImage(vk->upload, vk->staging.chunk[chunk].buffer,
-                             c->colour, copied_to.layout, 1, part);
-    vk->CmdCopyBufferToImage(vk->upload, vk->staging.chunk[chunk].buffer,
-                             c->depth, copied_to.layout, 2, part + 1);
+    vk->CmdCopyBufferToImage(vk->upload, from, c->colour, copied_to.layout, 1,
+                             part);
     barrier(vk, vk->upload, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &copied_to,
             &pixels);
-    barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &copied_to, &depth_test);
+    if (all) {
+        vk->depths = (uint32_t *)(*contents + count * 4);
+        vk->depth_count = count;
+        barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &unused, &copied_to);
+        vk->CmdCopyBufferToImage(vk->upload, from, c->depth, copied_to.layout,
+                                 2, part + 1);
+        barrier(vk, vk->upload, c->depth, DEPTH_ASPECTS, &copied_to,
+                &depth_test);
+    }
+    c->filled = true;
     return true;
 }
 
-static Canvas *canvas_open(Vk *vk, unsigned width, unsigned height, float depth,
-                           const uint8_t *contents)
+/* Start recording draws; "depth" NULL: with the depths that there are */
+static void begin_drawing(Vk *vk, Canvas *c, const float *depth)
 {
-    Canvas *c = NULL;
     VkRenderingAttachmentInfo attachment = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageLayout = depth_test.layout,
-        .loadOp = contents ? VK_ATTACHMENT_LOAD_OP_LOAD :
-                             VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,        /* it may be saved */
-        .clearValue.depthStencil = { depth >= 0 && depth <= 1 ? depth : 1, 0 },
+        .imageView = c->depth_view, .imageLayout = depth_test.layout,
+        .loadOp = depth ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+                          VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
     };
     VkRenderingInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = { { 0, 0 }, { width, height } }, .layerCount = 1,
+        .renderArea = { { 0, 0 }, { c->width, c->height } }, .layerCount = 1,
         .pDepthAttachment = &attachment, .pStencilAttachment = &attachment,
+    };
+    VkViewport viewport = { 0, 0, c->width, c->height, 0, 1 };
+
+    if (depth) {
+        attachment.clearValue.depthStencil.depth =
+            *depth >= 0 && *depth <= 1 ? *depth : 1;
+    }
+    vk->CmdBeginRendering(c->commands, &rendering);
+    vk->CmdSetViewport(c->commands, 0, 1, &viewport);
+    vk->CmdBindDescriptorSets(c->commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              vk->layout, USSE_SET_PIXEL, 1, &c->pixel_set, 0,
+                              NULL);
+}
+
+Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth,
+                  CanvasInit init, uint8_t **contents)
+{
+    static const VkClearColorValue black = { .uint32 = { 0 } };
+    static const VkImageSubresourceRange all = {
+        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1
     };
     VkDescriptorImageInfo pixel = { .imageLayout = pixels.layout };
     VkWriteDescriptorSet write = {
@@ -1489,9 +1700,13 @@ static Canvas *canvas_open(Vk *vk, unsigned width, unsigned height, float depth,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         .pImageInfo = &pixel,
     };
-    VkViewport viewport = { 0, 0, width, height, 0, 1 };
+    unsigned bit = 0;
+    Canvas *c = NULL;
 
-    if (vk->lost) {
+    while (bit < 32 && vk->open >> bit & 1) {
+        bit++;
+    }
+    if (vk->lost || bit == 32) {
         return NULL;
     }
     for (Canvas **link = &vk->unused; *link; link = &(*link)->next) {
@@ -1507,41 +1722,33 @@ static Canvas *canvas_open(Vk *vk, unsigned width, unsigned height, float depth,
     c->next = NULL;
     c->data_count = 0;
     c->sets_left = c->pool_at = 0;
+    c->bit = bit;
+    c->work = c->seconds = 0;
+    c->over = c->filled = false;
     arena_reset(vk, &c->arena, false);
-    write.dstSet = descriptor_set(vk, c, USSE_SET_PIXEL);
-    if (!write.dstSet || (contents && !canvas_upload(vk, c, contents)) ||
-        !begin(vk, c->pool, c->commands)) {
-        if (contents) {         /* the upload may be recorded already */
-            submit(vk, NULL);
-        }
-        canvas_free(vk, c);
+    c->pixel_set = write.dstSet = descriptor_set(vk, c, USSE_SET_PIXEL);
+    vk->open |= 1u << bit;
+    if (!write.dstSet || !begin(vk, c->pool, c->commands) ||
+        (init != CANVAS_CLEAR && !canvas_upload(vk, c, init, contents))) {
+        vk_canvas_drop(vk, c);
         return NULL;
     }
     pixel.imageView = c->colour_view;
     vk->UpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
-    if (!contents) {
+    if (init == CANVAS_CLEAR) {
+        /* or a scene would show what another client's has left here */
         barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &unused,
-                &pixels);
+                &cleared);
+        vk->CmdClearColorImage(c->commands, c->colour, cleared.layout, &black,
+                               1, &all);
+        barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT,
+                &cleared, &pixels);
+    }
+    if (init != CANVAS_SAVED) {
         barrier(vk, c->commands, c->depth, DEPTH_ASPECTS, &unused, &depth_test);
     }
-    attachment.imageView = c->depth_view;
-    vk->CmdBeginRendering(c->commands, &rendering);
-    vk->CmdSetViewport(c->commands, 0, 1, &viewport);
-    vk->CmdBindDescriptorSets(c->commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              vk->layout, USSE_SET_PIXEL, 1, &write.dstSet, 0,
-                              NULL);
+    begin_drawing(vk, c, init == CANVAS_SAVED ? NULL : &depth);
     return c;
-}
-
-Canvas *vk_canvas(Vk *vk, unsigned width, unsigned height, float depth)
-{
-    return canvas_open(vk, width, height, depth, NULL);
-}
-
-Canvas *vk_canvas_load(Vk *vk, unsigned width, unsigned height,
-                       const uint8_t *contents)
-{
-    return canvas_open(vk, width, height, 0, contents);
 }
 
 Data vk_data(Vk *vk, Canvas *c, size_t words)
@@ -1612,66 +1819,23 @@ static void stencil_face(Vk *vk, VkCommandBuffer commands,
     vk->CmdSetStencilReference(commands, face, f->reference);
 }
 
-bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
-{
-    static const VkPrimitiveTopology topologies[PRIM_COUNT] = {
-        [PRIM_TRIANGLES] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        [PRIM_LINES] = VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-        [PRIM_POINTS] = VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
-        [PRIM_STRIP] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-        [PRIM_FAN] = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
-    };
-    VkDescriptorBufferInfo buffers[3] = {
-        [USSE_BINDING_VERTEX_SECONDARY] = buffer_info(c, d->vertex_secondary),
-        [USSE_BINDING_VERTEX_PRIMARY] = buffer_info(c, d->primary),
-        [USSE_BINDING_FRAGMENT_SECONDARY] =
-            buffer_info(c, d->fragment_secondary),
-    }, indices = buffer_info(c, d->indices);
-    VkDescriptorImageInfo images[USSE_MAX_TEXTURES];
-    VkWriteDescriptorSet write[4];
-    VkCommandBuffer commands = c->commands;
-    VkPipeline pipeline = find_pipeline(vk, d, topologies[d->primitive]);
+typedef struct {
+    VkPipeline pipeline;
     VkDescriptorSet sets[2];
+    VkBuffer indices;
+    VkDeviceSize offset;
+} Bound;
+
+static void bind_draw(Vk *vk, Canvas *c, const DrawCall *d, const Bound *b)
+{
+    VkCommandBuffer commands = c->commands;
     bool bias = d->bias_constant != 0 || d->bias_slope != 0;
     float push[8], line = d->line_width;
 
-    if (!pipeline || vk->lost) {
-        return false;
-    }
-    sets[USSE_SET_REGISTERS] = descriptor_set(vk, c, USSE_SET_REGISTERS);
-    sets[USSE_SET_TEXTURES] = descriptor_set(vk, c, USSE_SET_TEXTURES);
-    if (!sets[0] || !sets[1]) {
-        return false;
-    }
-    for (int i = 0; i < 4; i++) {
-        bool texture = i == 3;
-
-        write[i] = (VkWriteDescriptorSet) {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = sets[texture ? USSE_SET_TEXTURES : USSE_SET_REGISTERS],
-            .dstBinding = texture ? 0 : i,
-            .descriptorCount = texture ? d->textures : 1,
-            .descriptorType = texture ?
-                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
-                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .pBufferInfo = texture ? NULL : &buffers[i],
-            .pImageInfo = images,
-        };
-    }
-    for (unsigned i = 0; i < d->textures; i++) {
-        images[i] = (VkDescriptorImageInfo) {
-            find_sampler(vk, d->sampler[i], d->texture[i]->nearest),
-            d->texture[i]->view, sampled.layout
-        };
-        if (!images[i].sampler) {
-            return false;
-        }
-    }
-    vk->UpdateDescriptorSets(vk->device, d->textures ? 4 : 3, write, 0, NULL);
-    vk->CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vk->CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipeline);
     vk->CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              vk->layout, 0, 2, sets, 0, NULL);
-    vk->CmdBindIndexBuffer(commands, indices.buffer, indices.offset,
+                              vk->layout, 0, 2, b->sets, 0, NULL);
+    vk->CmdBindIndexBuffer(commands, b->indices, b->offset,
                            VK_INDEX_TYPE_UINT32);
     memcpy(push, d->scale, 16);
     memcpy(push + 4, d->offset, 16);
@@ -1697,16 +1861,152 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
     line = !vk->wide_lines || line < 1 ? 1 :
            line > vk->max_line ? vk->max_line : line;
     vk->CmdSetLineWidth(commands, line);
+}
+
+/* Execute what is recorded, and go on recording. False: no more of this. */
+static bool flush(Vk *vk, Canvas *c)
+{
+    double start = now();
+
+    if (c->over) {
+        return false;
+    }
+    vk->CmdEndRendering(c->commands);
+    barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &pixels,
+            &pixels);
+    barrier(vk, c->commands, c->depth, DEPTH_ASPECTS, &depth_test, &depth_test);
+    if (!CHECK(EndCommandBuffer(c->commands)) || !submit(vk, c->commands) ||
+        !begin(vk, c->pool, c->commands)) {
+        vk->lost = true;        /* there is nothing to record into */
+        return false;
+    }
+    begin_drawing(vk, c, NULL);
+    c->work = 0;
+    c->seconds += now() - start;
+    if (c->seconds > SCENE_SECONDS) {
+        say(vk, SGX_HOST, "a scene is given up after %.1f s of drawing: the "
+            "rest of it is left out", c->seconds);
+        c->over = true;
+    }
+    return !c->over;
+}
+
+/* A part of a draw, in a submission of its own if it is too much for this one */
+static bool draw_part(Vk *vk, Canvas *c, const DrawCall *d, const Bound *b,
+                      float work, unsigned first, unsigned count, VkRect2D area)
+{
+    if (c->work > 0 && c->work + work > MOST_WORK) {
+        if (!flush(vk, c)) {
+            return false;
+        }
+        bind_draw(vk, c, d, b);
+    }
+    c->work += work;
+    vk->CmdSetScissor(c->commands, 0, 1, &area);
+    vk->CmdDrawIndexed(c->commands, count, 1, first, 0, 0);
+    return true;
+}
+
+bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
+{
+    VkDescriptorBufferInfo buffers[4], indices;
+    VkDescriptorImageInfo images[USSE_MAX_TEXTURES];
+    VkWriteDescriptorSet write[5];
+    unsigned corners = d->lines ? 2 : 3, count = d->index_count / corners;
+    Bound b;
+
+    if (vk->lost || c->over || d->vertex_secondary >= c->data_count ||
+        d->primary >= c->data_count || d->fragment_secondary >= c->data_count ||
+        d->indices >= c->data_count) {
+        return false;
+    }
+    buffers[USSE_BINDING_VERTEX_SECONDARY] = buffer_info(c,
+                                                         d->vertex_secondary);
+    buffers[USSE_BINDING_VERTEX_PRIMARY] = buffer_info(c, d->primary);
+    buffers[USSE_BINDING_FRAGMENT_SECONDARY] =
+        buffer_info(c, d->fragment_secondary);
+    buffers[USSE_BINDING_STATUS] = (VkDescriptorBufferInfo) {
+        vk->status.buffer, 0, 256
+    };
+    indices = buffer_info(c, d->indices);
+    b.indices = indices.buffer;
+    b.offset = indices.offset;
+    b.pipeline = find_pipeline(vk, c, d);
+    if (!b.pipeline) {
+        return false;
+    }
+    b.sets[USSE_SET_REGISTERS] = descriptor_set(vk, c, USSE_SET_REGISTERS);
+    b.sets[USSE_SET_TEXTURES] = descriptor_set(vk, c, USSE_SET_TEXTURES);
+    if (!b.sets[0] || !b.sets[1]) {
+        return false;
+    }
+    for (int i = 0; i < 5; i++) {
+        bool texture = i == 4;
+
+        write[i] = (VkWriteDescriptorSet) {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = b.sets[texture ? USSE_SET_TEXTURES : USSE_SET_REGISTERS],
+            .dstBinding = texture ? 0 : i,
+            .descriptorCount = texture ? d->textures : 1,
+            .descriptorType = texture ?
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = texture ? NULL : &buffers[i],
+            .pImageInfo = images,
+        };
+    }
+    for (unsigned i = 0; i < d->textures; i++) {
+        images[i] = (VkDescriptorImageInfo) {
+            find_sampler(vk, d->sampler[i], d->texture[i]->nearest),
+            d->texture[i]->view, sampled.layout
+        };
+        if (!images[i].sampler) {
+            return false;
+        }
+    }
+    vk->UpdateDescriptorSets(vk->device, d->textures ? 5 : 4, write, 0, NULL);
+    bind_draw(vk, c, d, &b);
     for (unsigned i = 0; i < d->rectangles; i++) {
         const Rectangle *r = &d->rectangle[i];
-        VkRect2D scissor = {
-            { r->left, r->top }, { r->right - r->left, r->bottom - r->top }
-        };
+        unsigned width = r->right - r->left, height = r->bottom - r->top;
+        VkRect2D area = { { r->left, r->top }, { width, height } };
+        float row, one, vertices = d->vertex_work * corners;
 
-        if (r->right > r->left && r->bottom > r->top && r->left >= 0 &&
-            r->top >= 0) {
-            vk->CmdSetScissor(commands, 0, 1, &scissor);
-            vk->CmdDrawIndexed(commands, d->index_count, 1, 0, 0, 0);
+        if (r->right <= r->left || r->bottom <= r->top || r->left < 0 ||
+            r->top < 0) {
+            continue;
+        }
+        row = d->pixel_work * (d->lines ? d->line_width + 1 : width);
+        one = row * (d->lines ? width + height : height) + vertices;
+        if (one * count <= MOST_WORK) {
+            if (!draw_part(vk, c, d, &b, one * count, 0, count * corners,
+                           area)) {
+                return false;
+            }
+        } else if (one <= MOST_WORK || d->lines) {
+            unsigned step = one < MOST_WORK ? MOST_WORK / one : 1;
+
+            for (unsigned k = 0; k < count; k += step) {
+                unsigned n = count - k < step ? count - k : step;
+
+                if (!draw_part(vk, c, d, &b, one * n, k * corners, n * corners,
+                               area)) {
+                    return false;
+                }
+            }
+        } else {
+            unsigned step = row < MOST_WORK ? MOST_WORK / row : 1;
+
+            for (unsigned k = 0; k < count; k++) {
+                for (unsigned y = 0; y < height; y += step) {
+                    area.offset.y = r->top + y;
+                    area.extent.height = height - y < step ? height - y : step;
+                    if (!draw_part(vk, c, d, &b, row * area.extent.height +
+                                   vertices, k * corners, corners, area)) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     return true;
@@ -1715,7 +2015,8 @@ bool vk_draw(Vk *vk, Canvas *c, const DrawCall *d)
 /* Draw, then copy "part" of the pixels, or if there are three the depths and
  * stencils too, "size" bytes in all. */
 static const uint8_t *read_canvas(Vk *vk, Canvas *c, VkDeviceSize size,
-                                  const VkBufferImageCopy *part, unsigned parts)
+                                  const VkBufferImageCopy *part, unsigned parts,
+                                  CanvasResult *result)
 {
     VkMemoryBarrier2 to_host = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1743,6 +2044,9 @@ static const uint8_t *read_canvas(Vk *vk, Canvas *c, VkDeviceSize size,
                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     }
     ok = !vk->lost && vk->readback.map;
+    if (!vk->readback.map) {
+        no_memory(vk, size);
+    }
     if (ok) {
         barrier(vk, c->commands, c->colour, VK_IMAGE_ASPECT_COLOR_BIT, &pixels,
                 &copied_from);
@@ -1759,14 +2063,14 @@ static const uint8_t *read_canvas(Vk *vk, Canvas *c, VkDeviceSize size,
         ok = CHECK(EndCommandBuffer(c->commands)) && submit(vk, c->commands) &&
              CHECK(InvalidateMappedMemoryRanges(vk->device, 1, &range));
     }
-    if (vk->lost) {
-        vk->DeviceWaitIdle(vk->device);
-    }
     vk_canvas_drop(vk, c);
+    *result = vk->result;
+    vk->result = (CanvasResult) { 0 };
     return ok ? vk->readback.map : NULL;
 }
 
-const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
+const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area,
+                                 CanvasResult *result)
 {
     unsigned width = area.right - area.left, height = area.bottom - area.top;
     VkBufferImageCopy part = {
@@ -1775,26 +2079,20 @@ const uint32_t *vk_canvas_finish(Vk *vk, Canvas *c, Rectangle area)
         .imageExtent = { width, height, 1 },
     };
 
-    if (c->width < (unsigned)area.right || c->height < (unsigned)area.bottom) {
-        vk_canvas_drop(vk, c);
-        return NULL;
-    }
     return (const uint32_t *)read_canvas(vk, c, (VkDeviceSize)width * height * 4,
-                                         &part, 1);
+                                         &part, 1, result);
 }
 
-bool vk_canvas_save(Vk *vk, Canvas *c, uint8_t *contents)
+const uint8_t *vk_canvas_save(Vk *vk, Canvas *c, CanvasResult *result)
 {
     size_t count = (size_t)c->width * c->height;
     VkBufferImageCopy part[3];
     const uint8_t *data;
 
     canvas_parts(c, 0, part);
-    data = read_canvas(vk, c, count * CANVAS_BYTES, part, 3);
-    if (!data) {
-        return false;
+    data = read_canvas(vk, c, count * CANVAS_BYTES, part, 3, result);
+    if (data) {
+        convert_depths(vk, (uint32_t *)(data + count * 4), count, true);
     }
-    memcpy(contents, data, count * CANVAS_BYTES);
-    convert_depths(vk, (uint32_t *)(contents + count * 4), count, true);
-    return true;
+    return data;
 }

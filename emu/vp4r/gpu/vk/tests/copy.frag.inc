@@ -1,3 +1,6 @@
+// colour.frag, compiled by "make shaders"
+// Copyright (c) 2026 vp4r project
+// SPDX-License-Identifier: GPL-2.0-or-later
 	// 1115.1.0
 	0x07230203,0x00010600,0x0008000b,0x0000002e,0x00000000,0x00020011,0x00000001,0x00020011,
 	0x00001502,0x000a000a,0x5f565053,0x5f545845,0x67617266,0x746e656d,0x6168735f,0x5f726564,

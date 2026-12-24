@@ -309,6 +309,8 @@ CaptureKind capture_command(Capture *c, SgxRender *r, SgxTransfer *t)
         *t = (SgxTransfer) {
             .flags = kernel(c, cmd), .stream_window = kernel(c, cmd + 0x18),
             .pixel_event = kernel(c, cmd + 0x24),
+            .first_tile = kernel(c, cmd + 0x30),
+            .last_tile = kernel(c, cmd + 0x34),
         };
         memcpy(t->code_base, bases, sizeof(bases));
         return CAPTURE_TRANSFER;
