@@ -9,8 +9,8 @@ writes registers and memory as a driver would. No firmware is needed, the boot
 image is made here. No network port is opened. After each abuse QEMU has to
 answer on its control socket quickly, and must not have died.
 """
-import argparse, json, os, random, shutil, signal, socket, struct, subprocess, sys
-import tempfile, time, zlib
+import argparse, json, os, random, re, shutil, signal, socket, struct, subprocess, sys
+import tempfile, threading, time, zlib
 
 RAM, RAM_END = 0x10000000, 0x50000000
 GC3D, GC2D, VG = 0x00130000, 0x00134000, 0x02204000
@@ -84,9 +84,10 @@ class VM:
                 return r
 
     def cmd(self, text):
-        """A qtest command; fails when QEMU needs longer than SLOW for it."""
+        """A qtest command; fails when QEMU works longer than SLOW for it, or
+        when it sleeps that long."""
         self.q.settimeout(120)
-        t, busy = time.monotonic(), self.cpu()
+        t, busy, queue = time.monotonic(), self.cpu(), self.queued()
         self.q.sendall(text.encode() + b'\n')
         b = b''
         while not b.endswith(b'\n') or b.rsplit(b'\n', 2)[-2][:3] == b'IRQ':
@@ -94,9 +95,13 @@ class VM:
             if not d:
                 raise EOFError
             b += d
-        # on a loaded host QEMU may wait long for a CPU: that is not its fault
-        took = min(time.monotonic() - t, self.cpu() - busy + .1)
-        assert took < SLOW, f'"{text[:40]}" held QEMU for {took:.1f} s'
+        took, busy = time.monotonic() - t, self.cpu() - busy
+        # waiting for a CPU of a loaded host is not its fault
+        idle = took - busy
+        if took > SLOW:
+            idle -= self.waited(queue)
+        assert busy < SLOW, f'"{text[:40]}" kept QEMU busy for {busy:.1f} s'
+        assert idle < SLOW, f'"{text[:40]}": QEMU slept for {idle:.1f} s'
         r = [x for x in b.decode().split('\n') if x and x[:3] != 'IRQ'][-1]
         assert r.startswith('OK'), r
         return r[3:]
@@ -134,6 +139,21 @@ class VM:
             v = f.read().rsplit(')', 1)[1].split()
         return (int(v[11]) + int(v[12])) / os.sysconf('SC_CLK_TCK')
 
+    def queued(self):
+        """Seconds that each thread was ready to run and had no CPU."""
+        r = {}
+        for tid in os.listdir(f'/proc/{self.p.pid}/task'):
+            try:
+                with open(f'/proc/{self.p.pid}/task/{tid}/schedstat') as f:
+                    r[tid] = int(f.read().split()[1]) / 1e9
+            except OSError:             # the thread has ended
+                pass
+        return r
+
+    def waited(self, before):
+        """The same, all threads together, since queued() said that."""
+        return sum(v - before.get(k, 0) for k, v in self.queued().items())
+
     def rss(self):
         with open(f'/proc/{self.p.pid}/status') as f:
             return int(next(x for x in f if x[:6] == 'VmHWM:').split()[1]) >> 10
@@ -159,71 +179,115 @@ class VM:
         return text
 
 
+# ---- the tests themselves
+
+def t_waits_are_seen(vm):
+    """A QEMU that does nothing for longer than SLOW is found out, and so is
+    one that works that long."""
+    for what in 'sleep', 'work':
+        if what == 'sleep':
+            vm.p.send_signal(signal.SIGSTOP)
+            threading.Timer(SLOW + .5, vm.p.send_signal,
+                            [signal.SIGCONT]).start()
+        else:
+            real, spent = vm.cpu, iter((0, SLOW + .5))
+            vm.cpu = lambda: next(spent)
+        try:
+            vm.r(RAM)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(what + ' was not noticed')
+    vm.cpu = real
+
+
 # ---- no way out for the guest
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def run_sh(vm, *words, program='import json, sys; print(json.dumps(sys.argv[1:]))',
+           env=(), code=0, **how):
+    """What a program says that run.sh starts in place of QEMU."""
+    fake = vm.dir + '/fake'
+    with open(fake, 'w') as f:
+        f.write('#!/usr/bin/python3 -I\n' + program)
+    os.chmod(fake, 0o755)
+    r = subprocess.run(['sh', HERE + '/run.sh', *words], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, timeout=60,
+                       env={**os.environ, 'TMPDIR': vm.dir, 'QEMU': fake,
+                            'SDL_VIDEODRIVER': 'dummy', 'DISPLAY': '', **dict(env)},
+                       **how)
+    assert r.returncode == code, r.stderr[-800:]
+    left = [x for x in os.listdir(vm.dir) if x.startswith('mazda-cmu.')]
+    assert not left, left
+    return json.loads(r.stdout) if not code else r.stderr
+
+
+def make_store(path):
+    os.mkdir(path)
+    for name in 'nor', 'nand', 'emmc':
+        open(f'{path}/{name}.img', 'w').close()
+    return path
+
 
 def t_no_network(vm):
     """Nothing starts QEMU with its default network, and it has none."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     r = subprocess.run([vm.qemu, '-M', 'mazda-cmu', '-netdev', 'help'],
                        capture_output=True, text=True)
     assert 'user' not in (r.stdout + r.stderr).split(), 'QEMU with slirp'
-    fake, said = vm.dir + '/fake', vm.dir + '/said'
-    with open(fake, 'w') as f:
-        f.write(f'#!/bin/sh\necho "$*" >> {said}\n')
-    os.chmod(fake, 0o755)
-    store = vm.dir + '/a store'
-    os.mkdir(store)
-    for name in 'nor', 'nand', 'emmc':
-        open(f'{store}/{name}.img', 'w').close()
-    ways = [], ['--realtime'], ['--headless', '--persist']
-    for way in ways:
-        subprocess.run(['sh', here + '/run.sh', *way, store], check=True,
-                       env={**os.environ, 'QEMU': fake})
-    os.rename(store, store + ',b')
-    r = subprocess.run(['sh', here + '/run.sh', store + ',b'],
-                       stderr=subprocess.PIPE, env={**os.environ, 'QEMU': fake})
-    assert r.returncode == 2, 'a comma in the path'
+    store = make_store(vm.dir + '/a store')
+    lines = [run_sh(vm, *way, store) for way in (
+        [], ['--realtime'], ['--headless', '--persist'], ['--no-sandbox'])]
     code = ('import importlib.util as u, sys; '
             's = u.spec_from_file_location("m", sys.argv[1]); '
             'm = u.module_from_spec(s); s.loader.exec_module(m); '
+            'm.Console.sandbox = sys.argv[4] == "1"; '
             'm.Console(sys.argv[2], sys.argv[3]).vm.wait()')
-    subprocess.run([sys.executable, '-I', '-c', code,
-                    here + '/make_storage.py', fake, vm.dir], check=True)
-    with open(said) as f:
-        lines = f.read().splitlines()
-    assert len(lines) == len(ways) + 1
-    for line in lines:
-        assert ' -nic none ' in line, line
+    for cage in '01':
+        r = subprocess.run([sys.executable, '-I', '-c', code,
+                            HERE + '/make_storage.py', vm.dir + '/fake', store,
+                            cage], check=True, stdout=subprocess.PIPE)
+        lines.append(json.loads(r.stdout))
+        assert (store in str(lines[-1])) == (cage == '0'), lines[-1]
+    for words in lines:
+        assert words[words.index('-nic') + 1] == 'none', words
 
 
 def t_run_sh_words(vm):
-    """File names with spaces and commas reach QEMU in one piece."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    """Odd file names reach QEMU in one piece, in the sandbox and without."""
     d = vm.dir + '/my files, new * $x'
     os.mkdir(d)
-    fake, said = d + '/fake', d + '/said'
-    with open(fake, 'w') as f:
-        f.write('#!/bin/sh\nprintf "%s\\0" "$@" > "$SAID"\n')
-    os.chmod(fake, 0o755)
-    store = vm.dir + '/a store'
-    os.mkdir(store)
-    for name in 'nor', 'nand', 'emmc':
-        open(f'{store}/{name}.img', 'w').close()
-    unit, air = d + '/unit, us.ini', d + '/air = 1.ini'
-    for name in unit, air:
-        shutil.copy(here + '/' + ('unit' if name == unit else 'air') +
-                    '-us.ini', name)
+    store = make_store(d + '/a:b, c')
+    for name, to in ('unit', '-unit, us.ini'), ('air', '-r = 1.ini'):
+        shutil.copy(f'{HERE}/{name}-us.ini', f'{d}/{to}')
+    open(d + '/-stick, 1.img', 'w').close()
     sound = 'wav,path=/a b,out.frequency=48000'
-    subprocess.run(['sh', here + '/run.sh', '--unit', unit, '--air', air,
-                    '--sound', sound, '--wav', d + '/out.wav', store, '-S'],
-                   check=True, env={**os.environ, 'QEMU': fake, 'SAID': said})
-    with open(said) as f:
-        words = f.read().split('\0')[:-1]
-    for want in (f'cmu-vip.unit={unit}', f'cmu-vip.air={air}',
-                 f'tlv320aic310x.capture={d}/out.wav', sound + ',id=cmu',
-                 'tlv320aic310x.audiodev=cmu', '-S'):
-        assert words.count(want) == 1, (want, words)
-    # and QEMU takes them so
+    show = 'import json, sys; print(json.dumps([sys.argv[1:], ' \
+           '[open(w.split("=", 1)[1]).read(99) for w in sys.argv ' \
+           'if w[:8] == "cmu-vip."]]))'
+    odd = ('--unit', '-unit, us.ini', '--air', '-r = 1.ini', '--sound', sound,
+           '--usb', '-stick, 1.img', '--wav', '-out.wav', '--log', '-x.log')
+    for way in [], ['--no-sandbox']:
+        for where in 'a:b, c', './a:b, c', store:
+            words, texts = run_sh(vm, *way, *odd, where, '-S', program=show, cwd=d)
+            assert [t[-30:] in open(f'{HERE}/{n}-us.ini').read()
+                    for t, n in zip(sorted(texts), ('air', 'unit'))]
+            assert len(texts) == 2 and all('SPDX' in t for t in texts), texts
+            for want in sound + ',id=cmu', 'tlv320aic310x.audiodev=cmu', '-S':
+                assert words.count(want) == 1, (want, words)
+            files = [w.split('file=')[1].split(',snap')[0] for w in words
+                     if 'file=' in w]
+            assert files == ([d.replace(',', ',,') + '/' + n for n in (
+                'a:b,, c/nor.img', 'a:b,, c/nand.img', 'a:b,, c/emmc.img',
+                '-stick,, 1.img')] if way else [f'/cmu/{n}.img' for n in (
+                    'nor', 'nand', 'emmc', 'stick')]), files
+            assert os.path.exists(d + '/-out.wav') and os.path.exists(d + '/-x.log')
+    os.rename(store, d + '/-store')
+    run_sh(vm, '--', '-store', cwd=d)
+    assert 'unknown option' in run_sh(vm, '-store', cwd=d, code=2)
+    # and QEMU takes such names
+    unit, air = d + '/-unit, us.ini', d + '/-r = 1.ini'
     r = subprocess.run(
         [vm.qemu, '-M', 'mazda-cmu', '-accel', 'qtest', '-display', 'none',
          '-nic', 'none', '-serial', 'null', '-monitor', 'stdio', '-drive',
@@ -234,6 +298,110 @@ def t_run_sh_words(vm):
              'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1:quarantine_size_mb=32'})
     assert r.returncode == 0, r.stderr[-500:]
     assert f'unit = "{unit}"' in r.stdout and f'air = "{air}"' in r.stdout
+
+
+LOOK = """
+import errno, json, os, socket, subprocess, sys
+r = {'env': sorted(os.environ), 'words': sys.argv[1:], 'proc': []}
+def can(path, how):
+    try:
+        os.close(os.open(path, how | os.O_NONBLOCK))    # never written to
+        return True
+    except OSError as e:
+        return errno.errorcode[e.errno]
+r['core_pattern'] = can('/proc/sys/kernel/core_pattern', os.O_WRONLY)
+r['fds'] = {n: os.readlink('/proc/self/fd/' + n) for n in os.listdir('/proc/self/fd')
+            if os.path.islink('/proc/self/fd/' + n)}
+for d, _, files in os.walk('/proc'):
+    if '/fd' not in d:
+        r['proc'] += [d + '/' + f for f in files if can(d + '/' + f, os.O_WRONLY) is True]
+r['net'] = [n for i, n in socket.if_nameindex()]
+s = socket.socket()
+try:
+    s.connect(('127.0.0.1', int(os.path.basename(sys.argv[-1]))))
+    r['connect'] = True
+except OSError as e:
+    r['connect'] = errno.errorcode[e.errno]
+r['home'] = [p for p in sys.argv[-2].split(':') if os.path.exists(p)]
+r['roots'] = sorted(os.listdir('/'))
+r['files'] = {f: can('/cmu/' + f, os.O_RDWR) for f in os.listdir('/cmu')}
+r['tmp'] = can(os.environ['TMPDIR'] + '/x', os.O_RDWR | os.O_CREAT)
+r['caps'] = [x.split()[1] for x in open('/proc/self/status') if x[:3] == 'Cap']
+r['user'] = subprocess.run(['unshare', '-U', 'true'], capture_output=True).returncode
+r['sockets'] = sorted(d + '/' + f for d, _, files in (*os.walk('/run'), *os.walk('/tmp'))
+                      for f in files)
+r['snd'] = os.path.exists('/dev/snd')
+print(json.dumps(r))
+"""
+
+
+def t_run_sh_cage(vm):
+    """What a program finds that took QEMU over."""
+    store, home = make_store(vm.dir + '/store'), vm.dir + '/home'
+    for d in home, home + '/run', home + '/run/pulse', home + '/share':
+        os.mkdir(d)
+    with open(home + '/secret', 'w') as f:
+        f.write('x')
+    port = socket.socket()              # somebody listens on this host
+    port.bind(('127.0.0.1', 0))
+    port.listen()
+    pulse = socket.socket(socket.AF_UNIX)
+    pulse.bind(home + '/run/pulse/native')
+    env = {'HOME': home, 'SECRET_TOKEN': 'x', 'XDG_RUNTIME_DIR': home + '/run',
+           'LANG': 'C.UTF-8', 'TERM': 'xterm', 'LD_LIBRARY_PATH': home}
+    for v in 'PULSE_SERVER', 'WAYLAND_DISPLAY', 'SDL_AUDIODRIVER', 'TZ', 'LC_ALL':
+        env[v] = ''
+    x11 = '/tmp/.X11-unix'
+    spy = os.open(home + '/secret', os.O_RDONLY)
+    tail = f'{home}/secret:{home}:{store}:/etc/passwd:/root:/srv:/home', \
+        str(port.getsockname()[1])
+
+    def look(*way, **more):
+        return run_sh(vm, *way, store, *tail, program=LOOK, env={**env, **more},
+                      pass_fds=[spy])
+    names = {'HOME', 'PATH', 'TMPDIR', 'XDG_RUNTIME_DIR', 'LANG', 'TERM', 'TZ',
+             'LC_ALL', 'PWD', 'LC_CTYPE'}
+    r = look('--headless')
+    assert r['core_pattern'] == 'EROFS' and r['proc'] == [], r
+    assert r['net'] == ['lo'] and r['connect'] != True, r
+    assert r['home'] == [] and set(r['env']) <= names, r
+    assert set(r['fds']) <= {'0', '1', '2', '3'}, r['fds']  # 3: the listing
+    assert r['roots'] == ['bin', 'cmu', 'dev', 'etc', 'lib', 'lib64', 'proc',
+                          'tmp', 'usr', 'work'], r['roots']
+    assert set(r['caps']) == {'0' * 16} and r['user'] != 0 and r['tmp'], r
+    assert r['files'] == {'qemu-system-arm': 'EROFS', 'nor.img': 'EROFS',
+                          'nand.img': 'EROFS', 'emmc.img': 'EROFS'}, r['files']
+    assert r['sockets'] == [] and not r['snd'], r
+    r = look('--headless', '--persist', '--log', home + '/log')
+    assert r['files'] == {'qemu-system-arm': 'EROFS', 'nor.img': True,
+                          'nand.img': True, 'emmc.img': True}, r['files']
+    assert set(r['fds']) - {'3'} == {'0', '1', '2', '9'}, r['fds']
+    r = look('--headless', '--allow', home + '/share')
+    assert set(r['home']) <= {home, '/root', '/srv', '/home'}   # empty ones
+    r = look('--headless', '--sound', 'pa')
+    assert r['sockets'] == ['/run/user/pulse/native'] and not r['snd'], r
+    assert set(r['env']) <= names | {'PULSE_SERVER', 'PULSE_COOKIE'}, r['env']
+    # a window: the socket of the named display, and only that
+    free = next(n for n in range(200, 900) if not os.path.exists(f'{x11}/X{n}'))
+    made = not os.path.isdir(x11)
+    if made:
+        os.mkdir(x11, 0o1777)
+    window = socket.socket(socket.AF_UNIX)
+    window.bind(f'{x11}/X{free}')
+    try:
+        r = look(DISPLAY=f':{free}.0')
+        assert r['sockets'] == [f'{x11}/X{free}'], r['sockets']
+        assert set(r['env']) - names == {'DISPLAY', 'XAUTHORITY',
+                                         'SDL_VIDEODRIVER'}, r['env']
+    finally:
+        os.unlink(f'{x11}/X{free}')
+        if made:
+            os.rmdir(x11)
+    assert 'on a network' in run_sh(vm, store, env={'DISPLAY': 'far:0'}, code=1)
+    assert 'no bubblewrap' in run_sh(vm, store, env={'BWRAP': '/none'}, code=1)
+    r = run_sh(vm, '--no-sandbox', '--headless', store, env=env)
+    assert f'file={store}/nor.img' in ' '.join(r), r
+    os.close(spy)
 
 
 # ---- the GPU cores
@@ -741,9 +909,9 @@ def t_gc_states_cost_time(vm):
             vm.w(base + 0x654, g.at)
             vm.w(base + 0x658, 0x10000)
             for _ in range(4):
-                t = time.monotonic()
+                queue, t = vm.queued(), time.monotonic()
                 vm.run(.2, 1)
-                t = time.monotonic() - t
+                t = time.monotonic() - t - vm.waited(queue)
                 assert t < .15, f'{base:#x} {first:#x} {n}: {t * 1000:.0f} ms'
             g.reset()
 
@@ -860,7 +1028,8 @@ def t_apbh_held(vm):
 
 def t_gpmi_lengths(vm):
     """Transfers longer than announced, a rest that a reset ends, and page
-    layouts that no page can have."""
+    layouts that no page can have.
+    A guard: it passes on the earlier versions of the machine too."""
     a = RAM + 0x1000
     vm.w(APBH + 8, 0xc0000000)
     for ctrl0 in 0x0000ffff, 0x0100ffff, 0x00000001, 0x0300ffff:
@@ -1197,6 +1366,71 @@ def t_bch_costs_time(vm):
 t_bch_costs_time.nand = True
 
 
+def t_apbh_channels_share(vm):
+    """One bus and one BCH unit for all channels: empty rings on others, more
+    rings of pages, resets and single pages do not make it do more; and every
+    channel gets its turn."""
+    a, to = RAM + 0x1000, RAM + 0x200000
+    vm.w(APBH + 8, 0xc0000000)
+    vm.w(BCH + 8, 0xc0000000)
+    vm.w(BCH + 0x70, 0)
+    vm.w(BCH + 0x80, 7 << 24 | 20 << 11 | 0x500)    # 16 KiB, 0.41 ms and more
+    vm.w(BCH + 0x90, 0x4000 << 16 | 20 << 11 | 0x500)
+    pio = 0, 0, 0x3000 | 0x1ff, 0x4000, to, RAM + 0x300000
+
+    def pages(n):
+        vm.words(a + n * 0x100, a + n * 0x100, 0x44 | 6 << 12, 0, *pio)
+        vm.w(APBH + 0x110 + n * 0x70, a + n * 0x100)
+        vm.w(APBH + 0x140 + n * 0x70, 255)
+
+    def done(n):
+        return 255 - (vm.r(APBH + 0x140 + n * 0x70) >> 16)
+
+    def stop():
+        vm.w(APBH + 0x34, 0xff << 16)
+        vm.run(5, 4)
+
+    def alone(ms=20):
+        pages(0)
+        vm.run(ms / 10, 10)
+        n = done(0)
+        stop()
+        return n
+    want = alone()
+    assert 5 < want < 50, want
+    vm.words(a + 0x800, a + 0x800, 4, 0)            # an empty ring
+    for others in range(1, 8), range(1, 2):
+        pages(0)
+        for n in others:
+            vm.w(APBH + 0x110 + n * 0x70, a + 0x800)
+            vm.w(APBH + 0x140 + n * 0x70, 1)
+        vm.run(2, 10)
+        n = done(0)
+        stop()
+        assert want / 2 <= n <= want + 3, f'{n} pages, {want} without the rings'
+    for n in range(8):
+        pages(n)
+    vm.run(4, 10)
+    got = [done(n) for n in range(8)]
+    stop()
+    assert sum(got) <= 2 * want + 11 and min(got) > 0, (got, want)
+    many = 0
+    for i in range(20):                 # a new start after a reset, in 1 ms
+        pages(0)
+        many += done(0)
+        vm.w(APBH + 0x34, 1 << 16)
+    assert many <= want / 4 + 6, many
+    vm.run(5, 4)
+    vm.words(a, 0, 0x40 | 6 << 12, 0, *pio)
+    vm.w(APBH + 0x18, 0xffff)
+    n = 0
+    for i in range(100):                # chains of one page
+        vm.w(APBH + 0x110, a)
+        vm.w(APBH + 0x140, 1)
+        n += vm.r(APBH + 0x140) == 0
+    assert n <= want / 4 + 6, f'{n} pages in no time'
+
+
 def t_nand_power_on(vm):
     """The status and the features after power-on. A warm reset does not reach
     the chip, command 0xff ends what it does."""
@@ -1241,10 +1475,10 @@ def t_nand_erases(vm):
             return f.read(4096)
 
     def go(first=a):
-        t = time.monotonic()
+        queue, t = vm.queued(), time.monotonic()
         vm.w(APBH + 0x110, first)
         vm.w(APBH + 0x140, 1)
-        return time.monotonic() - t
+        return time.monotonic() - t - vm.waited(queue)
     nand_chain(vm, a, [0x60, 0x80, 1, 0], a + 0x40)     # row 0x180: block 3
     vm.words(a + 0x40, 0, 0x40 | 1 << 16 | 1 << 12 | 2, RAM + 0x100100,
              1 << 17 | 1)
@@ -1277,9 +1511,9 @@ def t_nand_erase_ring(vm):
     vm.w(APBH + 0x140, 1)
     wrote = vm.written()
     for _ in range(10):
-        t = time.monotonic()
+        queue, t = vm.queued(), time.monotonic()
         vm.cmd('clock_step 10000000')
-        assert time.monotonic() - t < .5
+        assert time.monotonic() - t - vm.waited(queue) < .5
     erases = (vm.written() - wrote) / NAND_BLOCK
     assert 100 < erases <= 160, f'{erases:.0f} erases in 100 ms'
 
@@ -1719,7 +1953,8 @@ def t_said_when_ignored(vm):
 
 def t_codec_clocks(vm):
     """Every divider at its end, changed while the clock runs; then the rates
-    of the data sheet's examples, and buffers that take as long as they say."""
+    of the data sheet's examples, and buffers that take as long as they say.
+    A guard: it passes on the earlier versions of the machine too."""
     rnd = random.Random(5)
     sound_on(vm)
     buffers(vm, (0xfffc | 0x0f << 16 | 2 << 24, RAM + 0x10000))
@@ -1807,7 +2042,7 @@ def t_vip_day(vm):
     vm.w(0x020a0000 + 4, 1 << 26)
     vm.w(0x020a0000, 1 << 26)
     vm.w(0x020a0000, 0)
-    got = vip_talk(vm, struct.pack('<HB', 2, 0))
+    got = vip_talk(vm, struct.pack('<HB', 2, 0), 16)
     assert (2, b'') in got, got
     assert [d for m, d in got if m == 0xe0] == [b'\x01'], got
 
@@ -1815,9 +2050,126 @@ def t_vip_day(vm):
 t_vip_day.unit = True
 
 
+def vip_settings(body):
+    """The settings that the VIP reports; body: a byte of the vehicle or ff."""
+    return [(int(m, 16), bytes.fromhex(d)) for m, d in (x.split(':') for x in (
+        '124:ff3f0000ff00ffff00ffffffffffff00 17f:010e 17f:0203 '
+        '134:ff1f000000000000000000000000 177:02 178:00 161:14 17f:0401 '
+        '17d:00000000ffffffffffffffffffffffff 17d:01ffffffffffffffffffffffffff '
+        '17d:02ffffffffffffffffffffffff 17d:03ffffffffffffffffffff%s%s '
+        '17d:04ffffffffffffffffffff 12f:80800000 131:000401 17f:0401 103:010000'
+        % (body, body)).split())]
+
+
+def vip_start(vm):
+    vm.w(0x020a0000 + 4, 1 << 26)
+    vm.w(0x020a0000, 1 << 26)
+    vm.w(0x020a0000, 0)
+
+
+def vip_ask(vm, m, data=b'', turns=12):
+    got = vip_talk(vm, struct.pack('<HB', m, len(data)) + data, turns)
+    return [x for x in got if x[0] != 0x3c1]
+
+
+def t_vip_unasked(vm):
+    """What the VIP sends by itself: order, content and how often (a turn of
+    vip_talk takes 20 ms)."""
+    vip_start(vm)
+    first = [(0xc0, bytes((1, 1, 1, 0, 1, 1, 1, 0))), (0xe2, b'\1'), (0xe0, b'\1')]
+    hello = [(2, b'')]
+    assert vip_ask(vm, 2, turns=16) == hello + [(0x44, b'\1\0'),
+                                                (0x41, b'\1\0')] + first
+    assert vip_ask(vm, 2, turns=16) == hello + first, 'only once'
+    assert vip_ask(vm, 0x46) == [(0x41, b'\1\0')]
+    assert vip_ask(vm, 0x4b, b'1') == [], 'the camera has power already'
+    assert vip_ask(vm, 0x4b, b'0') == [(0xc0, bytes((1, 0, 1, 0, 1, 0, 1, 0)))]
+    assert vip_ask(vm, 0x4b, b'x') == []
+    body = (0x118, bytes((31, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0)))
+    assert vip_ask(vm, 0x1d5, b'\x18\1') == [body]
+    got = vip_ask(vm, 0x144, b'\1', 200)
+    often = {m: [d for n, d in got if n == m] for m in (0x100, 0x175)}
+    for m, d in (0x100, b'\x0f' + 4 * b'\x10\x27'), (0x175, b'\2\x0f\xff\xff'):
+        assert 36 <= len(often[m]) <= 41 and set(often[m]) == {d}, (hex(m), often)
+    got = [x for x in got if x[0] not in often]
+    want = [(0x144, b'\1')] + vip_settings('00') + [(0xe0, b'\1'), body]
+    assert got[:len(want)] == want, got
+    got = vip_ask(vm, 0x144, b'\1', 60)
+    assert body in got and not [m for m, d in got if m == 0x17d], got
+    got = [x for x in vip_ask(vm, 0x1d5, b'\x7f\1', 60) if x[0] not in often]
+    assert [m for m, d in got] == [0x17f, 0x17f, 0x124, 0x177, 0x178, 0x161], got
+
+
+t_vip_unasked.unit = True
+
+
+def t_unit_values(vm):
+    """A value that is not understood stops the start; it is not taken for 0."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(here + '/unit-us.ini') as f:
+        good = f.read()
+    path = vm.dir + '/unit.ini'
+
+    def start(key, value):
+        new = re.sub(f'(?m)^{key} = .*$', f'{key} = {value}', good)
+        assert new != good or f'{key} = {value}\n' in good
+        with open(path, 'w') as f:
+            f.write(new)
+        r = subprocess.run(
+            [vm.qemu, '-M', 'mazda-cmu', '-accel', 'qtest', '-display', 'none',
+             '-nic', 'none', '-serial', 'null', '-monitor', 'stdio', '-drive',
+             f'if=mtd,index=0,format=raw,file={vm.dir}/nor.img,snapshot=on',
+             '-global', f'cmu-vip.unit={path}'], input='quit\n', text=True,
+            capture_output=True, timeout=60, env={
+                **os.environ, 'TMPDIR': vm.dir, 'ASAN_OPTIONS':
+                'detect_leaks=0:allocator_may_return_null=1'})
+        return not r.returncode, r.stderr
+    for key, value in (('night', 1), ('night', 0), ('speed', 12.5),
+                       ('ignition', 0), ('sources', '3;3;3;'), ('volume', 63)):
+        ok, err = start(key, value)
+        assert ok, (key, value, err)
+    for key, value in (('night', 'yes'), ('night', '1 # dim'), ('night', 2),
+                       ('night', ''), ('speed', '10 km/h'), ('speed', -1),
+                       ('speed', 'nan'), ('ignition', 16), ('ignition', 'on'),
+                       ('sources', '0;x;0'), ('sources', '0;0;0;0'),
+                       ('sources', '256;0;0'), ('rds', 'yes'), ('volume', 64),
+                       ('fm', '87.7; 107.9'), ('am', '530; 1710; ten')):
+        ok, err = start(key, value)
+        assert not ok and key in err, (key, value, err)
+
+
+def t_vip_night(vm):
+    """With its lights on the vehicle says so, in both messages."""
+    vip_start(vm)
+    got = vip_ask(vm, 2, turns=16)
+    assert [d for m, d in got if m == 0xe0] == [b'\0'], got
+    got = vip_ask(vm, 0x1d5, b'\x18\1')
+    assert got == [(0x118, bytes((31, 0, 0, 1, 0, 1, 0, 0, 0, 5, 0)))], got
+
+
+t_vip_night.unit = {'night': 1}
+
+
+def t_vip_no_vehicle(vm):
+    """Without a vehicle the VIP makes none up, but goes on sending."""
+    vip_start(vm)
+    assert vip_ask(vm, 2, turns=16) == [
+        (2, b''), (0x44, b'\1\0'), (0xc0, bytes((1, 1, 1, 0, 1, 1, 1, 1))),
+        (0xe2, b'\0')]
+    assert vip_ask(vm, 0x46) == [(0x41, b'\2\0')]
+    assert vip_ask(vm, 0x1d5, b'\x18\1') == []
+    got = vip_ask(vm, 0x144, b'\1', 100)
+    assert 18 <= len([m for m, d in got if m == 0x175]) <= 21, got
+    want = [(0x144, b'\1')] + vip_settings('ff')
+    got = [x for x in got if x[0] != 0x175]
+    assert got[:len(want)] == want, got
+    assert not {m for m, d in got} & {0x41, 0xe0, 0x100, 0x118}, got
+
+
 def t_display_messages(vm):
     """Registers of the two link chips, up to 255 in one message, around the
-    end; messages to nobody, broken off or with a wrong sum get no answer."""
+    end; messages to nobody, broken off or with a wrong sum get no answer.
+    A guard: it passes on the earlier versions of the machine too."""
     rnd = random.Random(3)
     vm.w(UART1 + 0x80, 1)
     vm.w(UART1 + 0x84, 0x6007)
@@ -1917,7 +2269,8 @@ t_emmc_erase_all.emmc = True
 
 def t_sdhc_adma_ring(vm):
     """A descriptor that points to itself, one in a ring with a piece of
-    memory, and an ordinary transfer after both."""
+    memory, and an ordinary transfer after both.
+    A guard: it passes on the earlier versions of the machine too."""
     a, data, to = RAM + 0x1000, RAM + 0x10000, RAM + 0x20000
     blocks = random.Random(9).randbytes(8 * 512)
     sd_start(vm)
@@ -2060,7 +2413,17 @@ def main():
             extra += ['-global', f'tlv320aic310x.capture={wav.name}']
         if hasattr(test, 'unit'):
             here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            extra += ['-global', f'cmu-vip.unit={here}/unit-us.ini']
+            path = here + '/unit-us.ini'
+            if test.unit is not True:
+                with open(path) as f:
+                    text = f.read()
+                for key, value in test.unit.items():
+                    text = re.sub(f'(?m)^{key} = .*$', f'{key} = {value}', text)
+                unit = tempfile.NamedTemporaryFile('w', dir=opts.work)
+                unit.write(text)
+                unit.flush()
+                path = unit.name
+            extra += ['-global', f'cmu-vip.unit={path}']
         vm = VM(opts, *extra)
         vm.nand = chip.name if hasattr(test, 'nand') else None
         vm.wav = wav.name if hasattr(test, 'wav') else None
