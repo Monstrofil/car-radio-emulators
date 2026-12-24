@@ -88,3 +88,20 @@ of `mtouch.conf`'s objects; the real panel's object table.
    logs a reaction. If its main thread is still blocked, look at the sync
    objects in `machine/vp4r_sgx.c` first.
 3. Only then try to reach the add-phone screen.
+
+## Dragging a list (2026-12-24, European build, Settings)
+
+`tap X Y --to X Y --hold S`, compared by the pixels of the list area:
+
+| way | moved the list | did nothing |
+|---|---|---|
+| 320 px | in 1.5 s | in 1.0, 0.8, 0.6, 0.3 s |
+| 150 px | in 1.0, 0.6 s | in 0.3 s |
+| 60 px | in 0.6, 0.2 s | - |
+
+Slower than about 250 px/s a list follows the finger, in both directions; faster
+moves of 150 px and more do nothing. One position every 5, 20 or 80 ms gives the same result, so
+the model's reports are not the reason. The scroll bar and its arrow work. The HMI's
+toolkit has a flick gesture with a longest time and a shortest way (`flickMaxTime`,
+`flickMinLength` in `GtfStatic`); that a fast drag is taken for a flick, for which
+this list has no reaction, is inferred. No change to the model was needed.
