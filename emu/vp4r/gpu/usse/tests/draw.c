@@ -447,6 +447,10 @@ int main(int argc, char **argv)
                          assemble("VPCK", "f5 t0 m15 h1 b1 i1 j2 o3 e1") }, 1,
           { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
           false, { 0, 0 }, 0 },
+        /* the texel as in the texture, U8x4 */
+        { "raw", { assemble("SMP", "d1 k1 i3 t1"), copy }, 1,
+          { { .slot = 0, .reg = 0, .components = 2, .format = USSE_F32 } },
+          false, { 0, 0 }, 0 },
         /* a colour mask: red, green and blue of the source, not its alpha */
         { "mask", { assemble("SOP2M", "t1 k2 g2 c3 a3 w14 e1") }, 1,
           { { .slot = USSE_SLOT_COLOUR, .reg = 0, .components = 4,

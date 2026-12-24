@@ -1606,10 +1606,6 @@ bool usse_supported(const Insn *in, char reason[160])
     case K_STORE:
         return refuse(reason, "memory access not done");
     case K_SAMPLE:
-        if (!in->smp.convert) {
-            return refuse(reason, "SMP: result in the format of the texture not "
-                                  "done");
-        }
         if (p->src[1].bank != USSE_SECONDARY_ATTR || p->src[1].index) {
             return refuse(reason, "SMP: texture state outside of the secondary "
                                   "attributes");

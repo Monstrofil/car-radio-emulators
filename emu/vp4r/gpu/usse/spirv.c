@@ -1214,9 +1214,14 @@ static void do_sample(Spv *s)
         level[c] = load_float(s, &p->src[2], c);
     }
     sample(s, unit, false, at, in->smp.lod, level, texel);
-    dst.type = in->smp.convert == 2 ? T_F16 : T_F32;
+    dst.type = !in->smp.convert ? T_U8 : in->smp.convert == 2 ? T_F16 : T_F32;
     for (unsigned c = 0; c < 4; c++) {
-        store_float(s, &dst, c, texel[c]);
+        if (dst.type == T_U8) {
+            store_int(s, &dst, c,
+                      bits(s, scaled_of_f32(s, texel[c], 0, 1, 255)));
+        } else {
+            store_float(s, &dst, c, texel[c]);
+        }
     }
 }
 

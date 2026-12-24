@@ -199,6 +199,19 @@ static void test_mipmaps(void)
           p.level[2].width == 2 && p.level[2].height == 1, "mipmaps");
 }
 
+/* Texels as in the texture: only unsigned channels of up to 8 bits */
+static void test_in_bytes(void)
+{
+    /* U8, U4444, U1555, U565, U8U8 and U8888 */
+    const uint32_t yes = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 12;
+
+    for (uint32_t f = 0; f < 32; f++) {
+        CHECK(texture_in_bytes((uint32_t[4]) { ONE_LEVEL, f << 24 }) ==
+              (yes >> f & 1), "format %u in bytes", f);
+    }
+    CHECK(texture_in_bytes((uint32_t[4]) { 1u << 31, 3 << 24 }), "compressed");
+}
+
 static void decode(uint32_t format, unsigned size, const uint8_t *memory,
                    uint8_t *out)
 {
@@ -330,6 +343,7 @@ int main(void)
     test_small_formats();
     test_layouts();
     test_mipmaps();
+    test_in_bytes();
     test_compressed();
     test_targets();
     printf("textures: %s\n", failures ? "FAILED" : "ok");

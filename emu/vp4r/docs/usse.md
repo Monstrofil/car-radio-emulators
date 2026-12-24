@@ -169,11 +169,18 @@ nothing sensible can be said about the result: a primary attribute that is read 
 neither loaded nor written, a vertex program that can end without EMIT, a test mask
 or more than one component written to an index register.
 
+SMP with a result "as in the texture" (conversion 0) gives U8x4 in one register, x, y,
+z, w after the texture's channel order, as the PDS program's iterated texels do.
+Seen in one program (Ford SYNC 3), with a U8888 texture; the next instruction takes the
+register as four bytes. What the chip gives for channels that are signed or wider than
+8 bits is not known: the renderer refuses such textures there, iterated or not
+(`UsseTexture.raw`, `texture_in_bytes`).
+
 ## Not done
 
 Errors, in the interpreter as in the translator: I8MAD; VPCK with O8; VMOV of 8
 and 16 bits and by U8 test; loads and stores of memory; DEPTHF; SMP other than 2D
-with an F16 or F32 result (an input may be a cube, see `UsseInput.cube`); VDP to
+(an input may be a cube, see `UsseInput.cube`); VDP to
 clip planes; saturating I16MAD and I32MAD; tests of bytes, but for "is the sum, or
 difference, 0"; procedure calls; global registers; indexed access outside of the
 secondary attributes; a predicate for each channel on an instruction without channels. The interpreter does no derivatives.

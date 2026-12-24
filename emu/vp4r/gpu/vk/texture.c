@@ -153,6 +153,15 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
     return true;
 }
 
+bool texture_in_bytes(const uint32_t word[4])
+{
+    HostFormat h = formats[word[1] >> 24 & 31].host_format;
+
+    return word[0] >> 31 ||         /* compressed */
+           (formats[word[1] >> 24 & 31].components &&
+            (h == HOST_R8 || h == HOST_RG8 || h == HOST_RGBA8));
+}
+
 /*
  * The bits of x and y take turns, y first; what the longer side has more goes
  * on top. (public knowledge of PowerVR's twiddled order)

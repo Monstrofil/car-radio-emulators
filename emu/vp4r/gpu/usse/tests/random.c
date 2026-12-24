@@ -92,8 +92,10 @@ static uint64_t random_code(Format f)
             v &= ~UINT64_C(1);          /* too few of all are done */
         }
     }
-    return f == FMT_SMP ? v | assemble("SMP", rnd() & 1 ? "d1 f2 i3"
-                                                       : "d1 f3 i3 g1") : v;
+    static const char *const samples[4] = { "d1 f2 i3", "d1 f3 i3 g1", "d1 i3",
+                                            "d1 i3 g1" };
+
+    return f == FMT_SMP ? v | assemble("SMP", samples[rnd() % 4]) : v;
 }
 
 static bool approximate(const Insn *in)
