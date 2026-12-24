@@ -76,9 +76,21 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   `nw_phone_book` never do and log an error on every boot; that is how the
   firmware is written. See
   [docs/secure-storage.md](docs/secure-storage.md).
-- **An "App Update Failed" window appears** some minutes into the boot and can come
-  back; Cancel closes it. The app manager reports an internal error for two of
-  the apps it installs on every start; not looked into.
+- **An "App Update Failed" window can appear** some minutes into the boot; Cancel
+  closes it. Two different things lead there:
+  - **An installation takes more than the 2 minutes the app manager allows**
+    ("InstallUpgrade TimedOut", seen with the largest file, 20 MB). The Java service
+    `af_ams` is bound to CPU 0, which it keeps fully busy; smaller files took 53 to
+    125 s. Probably the speed of the emulation. Not explained: twice its log
+    stood still for 76 s.
+  - **`af_ams` ends at its start** (all 7 boots logged early on 2026-12-24, 1 of 16 later) and
+    the app manager then clears its cache. It ends like that when
+    `/fs/tmpfs/Logs/Appfw`, its log folder, is missing: removing only the folder in
+    the VM gave the same end. The start script makes the folder after `waitfor
+    /dev/rpmsg-dce`, a device of the IPU2 link, and **the missing IPU2 model makes
+    that wait run its full 5 s**. That this delay was the cause in the
+    boots that failed by themselves is inferred. The remedy is a model of the IPU2
+    that runs its own program, not a made-up device.
 - **Most of the RH850's protocol is missing.** Requests from `vs_can`,
   `ss_logger`, diagnostics and others are logged as `UNKNOWN` and not answered.
 - **Early boot can miss its answer on a heavily loaded host**: `UpdateRTC` and
@@ -88,7 +100,7 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
   consecutive `test` boots completed it).
 - **The console went silent in one `--shell` run** while the guest went on
   running; the cause is not known.
-- No Wi-Fi, sound, DAB or NOR flash. USB has only the Ethernet adapter
+- No Wi-Fi, sound ([docs/sound.md](docs/sound.md)), DAB or NOR flash. USB has only the Ethernet adapter
   and what QEMU itself offers; device (gadget) mode is not modelled. The tuner is
   the only device on the I2C buses besides the touch controller; `devices.log`
   names the addresses that nothing answers.
@@ -110,14 +122,14 @@ pictures, nothing else of them.
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
 | Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
-| Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound, HD Radio, DAB, traffic messages |
+| Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound (see [docs/sound.md](docs/sound.md)), HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Others | - | Wi-Fi, audio DSP (`ipc` crashes), NOR flash, dumps other than these two |
 
 Suggested order:
 
-1. Sound: the audio DSP's programs, or at least the tuner's signal.
+1. Sound: the SoC's serial audio ports first, see [docs/sound.md](docs/sound.md).
 2. Pair the virtual phone through the HMI (Phone, "Do you want to pair a phone?").
 
 How secure storage works: `docs/secure-storage.md`.
@@ -233,6 +245,7 @@ finger:
 ```sh
 ./vp4r-vm tap 512 600            # pixels of the VM's picture, of a running VM
 ./vp4r-vm tap 512 600 --hold 1.5 # a long press
+./vp4r-vm tap 480 560 --to 480 240 --hold 2   # drag a list, 2 s for the way
 ./vp4r-vm run --vnc              # the left mouse button is the finger (also --sdl)
 ```
 
@@ -387,7 +400,8 @@ to back, several times. The first boot of a new `VP4R_VM_NAME` also fills the bl
 cache (about 6 s more). LTO was tried: no clear gain, and every relink took 9 minutes.
 
 `ipc`, the link to the DSP and IPU cores, now gets past its mailbox reset and then
-dies with `SIGBUS`; before, it spun. Those cores are not modelled.
+dies with `SIGBUS`; before, it spun. Those cores are not modelled. They decode video,
+HD Radio and DAB; normal sound does not need them.
 
 ## The virtual RH850
 

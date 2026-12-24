@@ -21,7 +21,6 @@ import argparse
 import collections
 import datetime
 import json
-import math
 import os
 import selectors
 import socket
@@ -175,6 +174,9 @@ VEHICLE_CONFIGURATION = 0x2B
 # to vs_vp4_diag (ReceiveCfgCompleteNotification), at most one byte, not used:
 # vs_cal saves what the frames before it said
 CONFIGURATION_COMPLETE = 0xC2
+# from vs_vp4_diag (SendServiceReadyNotification): it has its session with
+# vs_cal; what comes earlier is lost ("Session is not yet ready")
+DIAG_SERVICE_READY = 0xB3
 # to vs_can (OnRecvDateTimeIPCMessageCB, registered at 0x809522a)
 CLOCK = 0x350
 
@@ -353,6 +355,17 @@ def on_clock_setting(rh850, payload):
     rh850.send_clock(answer)
 
 
+def on_diag_ready(rh850, payload):
+    """The car's configuration, once; the unit uses it from its next start."""
+    for can_id, data in rh850.configuration:
+        rh850.log("vehicle configuration, CAN 0x%x: %s"
+                  % (can_id, hexdump(data)))
+        rh850.send(MODULE_DIAG, VEHICLE_CONFIGURATION,
+                   struct.pack("<H", can_id) + data)
+    if rh850.configuration:
+        rh850.send(MODULE_DIAG, CONFIGURATION_COMPLETE, b"\0")
+
+
 # (sender module, message id) -> (name, handler or None: noted, no answer known
 # or needed)
 IPC_REPLIES = {
@@ -363,6 +376,7 @@ IPC_REPLIES = {
     (MODULE_POWER, 0xFF): ("reset request", on_reset_request),
     (MODULE_CAN, 0x96): ("vehicle service", on_vehicle_service),
     (MODULE_CAN, 0x310): ("clock setting", on_clock_setting),
+    (MODULE_DIAG, DIAG_SERVICE_READY): ("service ready", on_diag_ready),
 }
 
 
@@ -450,7 +464,6 @@ class Rh850:
         self.clock_wanted = False       # vs_can is up
         self.clock_minute = None        # the last one sent
         self.signal_at = None           # when to (re)send the vs_can signals
-        self.configuration_at = None    # when to send the car's configuration
         self.send_init = True
         self.sequence = FIRST_DATA_SEQUENCE
         self.last_j6_sequence = None
@@ -547,8 +560,6 @@ class Rh850:
         if module == MODULE_CAN and self.signal_at is None and self.signals:
             # vs_can is talking, but registers its handlers later
             self.signal_at = time.monotonic() + SIGNAL_PERIOD
-        if module == MODULE_DIAG and self.configuration_at is None:
-            self.configuration_at = time.monotonic() + SIGNAL_PERIOD
         entry = IPC_REPLIES.get((module, message_id))
         sender = MODULE_NAMES.get(module, "module")
         if not entry:
@@ -570,15 +581,6 @@ class Rh850:
                 self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
                 self.send(MODULE_CAN, VEHICLE_SIGNAL,
                           struct.pack("<HB", signal, len(data)) + data)
-        if self.configuration_at is not None and now >= self.configuration_at:
-            self.configuration_at = math.inf            # once is enough
-            for can_id, data in self.configuration:
-                self.log("vehicle configuration, CAN 0x%x: %s"
-                         % (can_id, hexdump(data)))
-                self.send(MODULE_DIAG, VEHICLE_CONFIGURATION,
-                          struct.pack("<H", can_id) + data)
-            if self.configuration:
-                self.send(MODULE_DIAG, CONFIGURATION_COMPLETE, b"\0")
         # The HMI shows what the last message said until the next one comes
         if (self.clock_wanted and
                 self.wall_clock.shown().minute != self.clock_minute):

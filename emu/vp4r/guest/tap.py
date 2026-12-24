@@ -11,6 +11,7 @@ import time
 from boot import INPUT_QMP, Qmp
 
 SCREEN = "/tmp/tap-screen.ppm"
+STEP = 0.02                 # seconds between two positions of a drag
 ABS_MAX = 0x7fff            # QEMU's range for an absolute pointer axis
 
 
@@ -29,10 +30,14 @@ def main():
     parser.add_argument("y", type=int)
     parser.add_argument("--hold", type=float, default=0.2,
                         help="seconds the finger stays down (default 0.2)")
+    parser.add_argument("--to", type=int, nargs=2, metavar=("X", "Y"),
+                        help="drag there; --hold is the time of the way")
     args = parser.parse_args()
     qmp = Qmp(INPUT_QMP)
     width, height = screen_size(qmp)
-    if not (0 <= args.x < width and 0 <= args.y < height):
+    end_x, end_y = args.to or (args.x, args.y)
+    if not (0 <= args.x < width and 0 <= args.y < height and
+            0 <= end_x < width and 0 <= end_y < height):
         sys.exit("vp4r-vm: the screen is %d x %d" % (width, height))
 
     def axis(name, pixel, size):
@@ -44,9 +49,18 @@ def main():
 
     qmp("input-send-event", events=[axis("x", args.x, width),
                                     axis("y", args.y, height), button(True)])
-    time.sleep(args.hold)
+    steps = max(1, round(args.hold / STEP)) if args.to else 1
+    for step in range(1, steps + 1):
+        time.sleep(args.hold / steps)
+        if args.to:
+            qmp("input-send-event", events=[
+                axis("x", args.x + (end_x - args.x) * step / steps, width),
+                axis("y", args.y + (end_y - args.y) * step / steps, height)])
+    if args.to:
+        time.sleep(STEP)
     qmp("input-send-event", events=[button(False)])
-    print("tapped %d,%d of %d x %d" % (args.x, args.y, width, height))
+    print("%s %d,%d of %d x %d" % ("dragged from" if args.to else "tapped",
+                                   args.x, args.y, width, height))
 
 
 if __name__ == "__main__":
