@@ -179,7 +179,7 @@ static void scan(Scan *s, unsigned i)
         uint32_t which = 0;
 
         if (in->kind == K_SAMPLE) {
-            which = in->smp.convert == 2 ? 0xff : 0xffff;
+            which = !in->smp.convert ? 0xf : in->smp.convert == 2 ? 0xff : 0xffff;
         } else if (in->kind == K_TESTMASK) {
             which = in->tst.mask_type == 0 ? 0xf
                     : o->type == T_F16 ? 0xff : 0xffff;
@@ -270,8 +270,9 @@ bool usse_reflect(const Program *p, UsseReflection *r, UsseError *error)
             }
             if (t == r->textures) {
                 r->texture[r->textures++] = (UsseTexture) {
-                    0, USSE_SECONDARY_ATTR, reg };
+                    0, USSE_SECONDARY_ATTR, reg, false };
             }
+            r->texture[t].raw |= !in->smp.convert;
         }
     }
     for (int n = 0; n < 2 && p->branches; n++) {

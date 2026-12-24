@@ -142,7 +142,7 @@ typedef struct {
 
     struct {                /* K_SAMPLE */
         uint8_t dim, lod, mode;
-        uint8_t convert;    /* 0 as the texture, 2 F16, 3 F32 */
+        uint8_t convert;    /* 0 as the texture: U8x4, 2 F16, 3 F32 */
     } smp;
 
     struct {                /* K_LOAD, K_STORE */
