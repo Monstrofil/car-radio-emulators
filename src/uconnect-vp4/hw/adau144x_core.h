@@ -64,6 +64,7 @@ typedef struct AdauCore {
     int32_t dp, cp, cp_saved, co, lin;
     uint32_t frame_off, loop_count, loop_reg, loop_start, loop_end;
     int pointer_mode;
+    bool started;                               /* the program has reached its start address once */
     bool f_zero, f_neg, f_a0_above;
     uint32_t pc, peak;
     uint64_t frames, instructions, overflows, overruns;
@@ -92,6 +93,7 @@ static void adau_core_reset(AdauCore *s)
     s->dp = s->cp = s->cp_saved = s->co = s->lin = 0;
     s->frame_off = s->loop_count = s->loop_reg = s->loop_start = s->loop_end = 0;
     s->pointer_mode = 0;
+    s->started = false;
     memset(s->acc, 0, sizeof(s->acc));
     memset(&s->data[ADAU_OUT], 0, 24 * sizeof(s->data[0]));
     s->f_zero = s->f_neg = s->f_a0_above = false;
@@ -447,17 +449,14 @@ static void adau_frame(AdauCore *s)
             s->pc = pc;                         /* waits here for the start pulse, data sheet */
             break;
         }
-        if (n >= ADAU_FRAME && s->frames) {     /* the first run also clears the memories */
-            s->overruns++;
-            s->pc = ADAU_START;
-            break;
-        }
-        if (n >= 8 * ADAU_FRAME) {
+        /* before its first sample the program clears the memories, which takes longer than a sample */
+        if (n >= (s->started ? 1 : 8) * ADAU_FRAME) {
             s->overruns++;
             s->pc = ADAU_START;
             break;
         }
     }
+    s->started = true;
     s->peak = n;
     s->instructions += n;
     s->frames++;
