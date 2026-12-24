@@ -25,6 +25,7 @@
 #define TYPE_SYNC3_WLAN   "sync3-wlan"
 #define TYPE_OMAP5_MCBSP  "omap5-mcbsp"
 #define TYPE_SYNC3_CODEC  "sync3-codec"
+#define TYPE_SYNC3_APPLEIC "sync3-appleic"
 
 #define OMAP5_REGS_BASE   0x40000000u
 #define OMAP5_REGS_SIZE   0x20000000u

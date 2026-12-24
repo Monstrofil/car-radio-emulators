@@ -409,6 +409,7 @@ static void sync3_init(MachineState *machine)
             sync3_wlan_attach(wlan, dev);
         }
     }
+    sync3_i2c_slave(i2c[3], TYPE_SYNC3_APPLEIC, 0x10);
     sync3_create_sound(s, mp, sdma, i2c, gpio[7]);
     sync3_usb_create(get_system_memory(), 0x4a030000, qdev_get_gpio_in(mp, 92));
     cpld = sync3_create_display(i2c, gpio[7], sync3_create_graphics(mp));
