@@ -578,6 +578,9 @@ static bool can_draw(Imx6GcState *s, const Surface *src, const Surface *dst,
     if ((key & 3) == 1 || (key & 0x30) || (key & 0x300) == 0x100) {
         return gc_missing(s, "transparency by a mask or pattern, 0x%x", key);
     }
+    if ((key & 3) == 2 && src->format > A8R8G8B8 && src->format != A8) {
+        return gc_missing(s, "colour key for source format %u", src->format);
+    }
     if (use_pattern && (pattern & 0x10) && (pattern & 15) != MONOCHROME) {
         return gc_missing(s, "colour pattern, 0x%x", pattern);
     }
@@ -621,10 +624,18 @@ static bool clip(Imx6GcState *s, const Rect *r, Rect *c)
     return c->left < c->right && c->top < c->bottom;
 }
 
-static void mix_line(Imx6GcState *s, const Surface *dst, int x, int y, int n,
-                     uint32_t *src)
+/*
+ * The colour keys are in the format of their surface: the stock driver takes
+ * them so from its caller, or packs an ARGB colour into that format first.
+ */
+static void mix_line(Imx6GcState *s, const Surface *from, const Surface *dst,
+                     int x, int y, int n, uint32_t *src)
 {
     uint32_t rop = reg(s, ROP), key = reg(s, TRANSPARENCY);
+    uint32_t src_low = unpack(s, from, reg(s, SRC_COLOR_BG));
+    uint32_t src_high = unpack(s, from, reg(s, SRC_KEY_HIGH));
+    uint32_t dst_low = unpack(s, dst, reg(s, DST_KEY));
+    uint32_t dst_high = unpack(s, dst, reg(s, DST_KEY_HIGH));
     bool alpha = reg(s, ALPHA_CONTROL) & 1;
     unsigned type = rop >> 20 & 3;
     uint8_t fg = rop, bg = type == 3 ? rop >> 8 : rop;
@@ -645,12 +656,10 @@ static void mix_line(Imx6GcState *s, const Surface *dst, int x, int y, int n,
             uint32_t c;
 
             if ((key & 3) == 2) {
-                hidden |= in_key(src[i], reg(s, SRC_COLOR_BG),
-                                 reg(s, SRC_KEY_HIGH));
+                hidden |= in_key(src[i], src_low, src_high);
             }
             if ((key >> 8 & 3) == 2) {
-                hidden |= !in_key(old[i], reg(s, DST_KEY),
-                                  reg(s, DST_KEY_HIGH));
+                hidden |= !in_key(old[i], dst_low, dst_high);
             }
             c = rop3(hidden ? bg : fg, old[i], src[i], pattern(s, x + i, y));
             src[i] = alpha && !hidden ? blend(s, c, old[i]) : c;
@@ -719,7 +728,7 @@ static void blit(Imx6GcState *s, const Surface *src, const Surface *dst,
                 line[i] = in[((x0 + i * fx) >> 16) - first];
             }
         }
-        mix_line(s, dst, r->left, y, n, line);
+        mix_line(s, src, dst, r->left, y, n, line);
     }
 }
 
@@ -795,6 +804,33 @@ static uint32_t filter(Imx6GcState *s, unsigned table, unsigned pos,
     return r;
 }
 
+/*
+ * What a filter blit does besides filtering. It blends, says the manual of the
+ * GC320; it does not say what a key is compared with, the pixels before or
+ * after the filter. The stock driver sets no key and always the same raster
+ * operation. The clip rectangle: "N/A" in one table of the manual, "supported"
+ * in its summary, "always on (except with filter blits)" in rnndb. The driver
+ * does not set it for a filter blit, so what is there is from another drawing.
+ */
+static bool can_filter(Imx6GcState *s, const Rect *win)
+{
+    uint32_t rop = reg(s, ROP), key = reg(s, TRANSPARENCY);
+    unsigned type = rop >> 20 & 3;
+    Rect c;
+
+    if (key & 0x333) {
+        return gc_missing(s, "filter blit with transparency, 0x%x", key);
+    }
+    if (type == 0 || (type == 1 ? (rop & 15) != 0xc : (rop & 0xff) != 0xcc)) {
+        return gc_missing(s, "filter blit with raster operation 0x%x", rop);
+    }
+    if (!clip(s, win, &c) || c.left != win->left || c.top != win->top ||
+        c.right != win->right || c.bottom != win->bottom) {
+        gc_missing(s, "clipping of a filter blit, drawn as a whole");
+    }
+    return true;
+}
+
 static void filter_blit(Imx6GcState *s, unsigned mode)
 {
     uint32_t lo = reg(s, VR_SRC_LOW), hi = reg(s, VR_SRC_HIGH);
@@ -829,6 +865,9 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
     if (win.left < 0 || win.top < 0) {
         qemu_log_mask(LOG_GUEST_ERROR, "gc2d: filter blit to %d,%d\n",
                       win.left, win.top);
+        return;
+    }
+    if (!can_filter(s, &win)) {
         return;
     }
     in = g_try_new0(uint32_t, (size_t)w * h);
@@ -876,9 +915,7 @@ static void filter_blit(Imx6GcState *s, unsigned mode)
                 line[i] = column[0];
             }
         }
-        if (!store_line(s, &dst, win.left, y, n, line)) {
-            return;
-        }
+        mix_line(s, &src, &dst, win.left, y, n, line);
     }
 }
 
