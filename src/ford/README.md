@@ -7,8 +7,8 @@ file is changed and no code is hooked. The only stand-in for code is the SoC's
 boot ROM, which is not part of an update package.
 
 **On a busy host, or for a first start, use the counted clock: `ICOUNT=0
-./run.sh`.** It is slower than real time, but the starts tried with it reached
-the home screen. It is not the default. In real time a start on a busy host can
+./run.sh`.** It is slower than real time, but the few starts tried with it all
+reached the home screen. It is not the default. In real time a start on a busy host can
 end with a black screen for good (see "Black screen in real time").
 
 No firmware is in this repository. You need an update package of your own with
@@ -171,11 +171,14 @@ ACM (`docs/acm.md`).
 ### Black screen in real time
 
 Open. With the build host at a load of 17 to 55 (20 processors, fast and slow
-ones), no real-time start from an untouched image reached the home screen; the
-longest was watched for 15 minutes. The guest is not slow then but idle: it waits
-for something that does not come any more. Older versions of the machine do the
-same, so it is not a recent fault. A start with a `STATE` from earlier did reach
-the HMI at a load of 23 to 27. Three things are known:
+ones), no real-time start from an untouched image reached the home screen; most
+were watched for a few minutes, the longest for more than ten. The guest waits
+then for something that does not come any more. Whether that is a fault of this
+machine is not decided. With a `STATE` from earlier the display came on alike in
+this version and two older ones, 15 of 15 times at a load of 22 to 32; whether the
+older ones get further in a first start is not known. With the counted clock, one
+first start at such a load and two with a `STATE` from earlier reached the home
+screen. Three things are known:
 
 - `SS_SCM_IPC`, the firmware's program for the link to the vehicle
   microcontroller, had ended in the two failed starts whose memory was examined,
