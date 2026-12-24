@@ -136,7 +136,7 @@ enum { PASS_OPAQUE, PASS_BLEND, PASS_BLEND_DISCARD, PASS_MASK, PASS_DISCARD };
 typedef struct {
     Isp front, back;            /* back: valid if two-sided */
     uint32_t secondary, primary;
-    bool has_pixel;             /* the last block selected a program */
+    bool has_pixel;             /* a block has selected a program */
     unsigned clip[4];           /* pixels: left, top, right, bottom; the last
                                  * two not included */
     float view[6];

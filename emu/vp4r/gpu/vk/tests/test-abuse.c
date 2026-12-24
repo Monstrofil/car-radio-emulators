@@ -222,6 +222,46 @@ static void fault(const char *what)
 
 /* ---- the translator and the renderer together ---- */
 
+/*
+ * "if (red + n == 0) discard;" and the same with -, on bytes: a sum stays at 255
+ * and a difference at 0.
+ */
+static void test_bytes(const Surface *t)
+{
+    static const struct {
+        const char *test;
+        unsigned red;
+        bool drawn;
+    } cases[] = {
+        { "l2 u7 z1 m1 e1 f2 q0", 0, false }, { "l2 u7 z1 m1 e1 f2 q0", 1, true },
+        { "l2 u7 z1 m1 e1 f2 q1", 0, true }, { "l2 u7 z1 m1 e1 f2 q1", 255, true },
+        { "l2 u7 z1 m1", 128, true },           /* red + red */
+        { "l2 u8 z1 m1 e1 f2 q2", 1, false }, { "l2 u8 z1 m1 e1 f2 q2", 2, false },
+        { "l2 u8 z1 m1 e1 f2 q2", 3, true },
+    };
+    uint32_t mark[64];
+
+    for (int i = 0; i < 64; i++) {
+        mark[i] = 0x12345678;
+    }
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        float colour[4] = { cases[i].red / 255.0f, 1, 0, 1 };
+
+        begin();
+        CODE_AT(PROGRAM(SOLID), assemble("VPCK", "f5 t0 m15 h1 k2 i1 j2 o3"),
+                assemble("VTST", cases[i].test),
+                /* bits that the driver of an SGX544MP2 sets */
+                assemble("KILL", "p3 w1 o0x184"),
+                assemble("VMOV", "l1 u0 o2 h1 w4 m0 e1"));
+        for (int y = 0; y < 64; y++) {
+            guest_write(NULL, t->address + y * sizeof(mark), mark, sizeof(mark));
+        }
+        CHECK(simple(t, 3, colour, true, true), "bytes %u", i);
+        EXPECT(t, 20, 30, cases[i].drawn ? 0xff00ff00 | cases[i].red : mark[0]);
+    }
+    programs();
+}
+
 static void test_programs(void)
 {
     static const float colour[4] = { 0x11 / 255.0f, 0x22 / 255.0f,
@@ -247,6 +287,7 @@ static void test_programs(void)
               "pixel %d,%d has the position %08x", i, 63 - i, got);
     }
     CHECK(!unexpected, "%u messages", unexpected);
+    test_bytes(&t);
 }
 
 /* A transfer whose program reads the pixel gets the target's, not what another

@@ -230,15 +230,17 @@ to bring:
 One thread owns the renderer, so take `worker.h` and not `sgx_gpu.h`: the process
 ends with the thread that has started it.
 
+**The Ford SYNC 3** (OMAP5432, SGX544MP2, another build of the driver) draws its
+pages with this directory unchanged: 746 captured commands of 17 folders, none left
+out. Nothing in its commands speaks of the second core.
+
 **Check first on another unit.** The offsets in `SGXMKIF_CMDTA` and `_TRANSFERCMD` are
 of DDK 1.9 build 2291151; another driver may have others. The same goes for what the
 driver generates (pixel event programs, state blocks, vertex fetch programs): what
 differs is logged with its words. Captures in the format of
 [graphics.md](graphics.md#capturing-command-streams) can be drawn offline with
-`sgx-replay` before the machine is ready for it. **Not tried:** any other driver, and
-a chip with more than one core such as the OMAP5432's SGX544MP2. One core is all the
-renderer knows; how that driver divides a scene, and whether its commands say so, has
-to be looked up in its captures.
+`sgx-replay` before the machine is ready for it. **Not tried:** any
+third driver.
 
 ## Licences
 

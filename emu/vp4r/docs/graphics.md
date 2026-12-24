@@ -190,7 +190,8 @@ kick; it holds the target's size in tiles and is skipped.
 - State block: `{state words address, count - 1}`. Bits of the first word select
   the groups that follow: ISP A, B and C (0x1, 0x2, 0x4), PDS data (0x40:
   secondary, size, primary), clip (0x80), viewport (0x100: x centre, x scale,
-  y centre, y scale).
+  y centre, y scale). What a block leaves out stays as it was, the programs too:
+  the driver of the SGX544MP2 changes the ISP word alone between two draws.
 - Clip: `{enable << 31 | first x << 16 | last x, first y << 16 | last y}` in tiles
   of 32 pixels. It can only be coarser than the scissor.
 - Scissor: mask draws (ISP A 0x07e00100) that shade nothing. With ISP C 0 they
