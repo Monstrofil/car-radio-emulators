@@ -214,7 +214,7 @@ def main():
     if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
     log = Log(sys.argv[2])
-    link = Link(sys.argv[1], 1, log.note)
+    link = Link(sys.argv[1], 1, 255, log.note)
     ioc = Ioc(link, log.note, sys.argv[3], int((sys.argv + ["2"])[4]))
     panel = datagrams(sys.argv[1] + ".panel")
     link.run(lambda message: ioc.receive(message[0], message[1:]), panel,

@@ -86,7 +86,7 @@ AUDIO = {
 CONFIGURE = (0x1a, 0x1b, 0x35, 0x38, 0x45, 0x48, 0x50, 0x68, 0x78, 0x90, 0x92, 0x93,
              0x96, 0xa0, 0xa2)
 RDS_GROUPS = 1187.5 / 104       # a second
-REPLY_MAX = 4096                # of the VM's chip
+REPLY_MAX, COMMAND_MAX = 4096, 8192     # of the VM's chip
 # shortest commands, where it is more than the command byte
 LEAST = {0x13: 6, 0x14: 4, 0x15: 2, 0x2f: 2, 0x30: 4, 0x32: 2, 0x34: 2, 0x40: 4, 0x42: 2,
          0x70: 4, 0x80: 4, 0x81: 4, 0x82: 4, 0x83: 4}
@@ -272,7 +272,7 @@ def main():
     args.add_argument("state", nargs="?", choices=["running"])
     args = args.parse_args()
     log = Log(args.log)
-    link = Link(args.socket, 2, log.note)
+    link = Link(args.socket, 2, COMMAND_MAX, log.note)
     link.run(Tuner(link, log.note, RUNNING if args.state else OFF, args.air).receive)
 
 

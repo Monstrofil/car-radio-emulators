@@ -45,7 +45,7 @@ UART3, copies it to on-chip RAM and starts it with the ROM's parameter block.
 | `host/tuner.py` | one Si479xx tuner chip: start-up, tuning, signal, RDS, audio set-up |
 | `host/air.py` | the stations that the tuners receive, from a file as for the VP4R |
 
-`SUBARU_HOME` (default `/srv/subaru-build`) holds `cache` (build), `vm`,
+`SUBARU_HOME` (default `~/.cache/subaru-gen3`) holds `cache` (build), `vm`,
 `scratch` (logs) and `media` with, all from the package:
 `mlo`, `ifs-dra74x-subaru.bin`, `factory.ifs` and `usb.img`, a FAT32 stick with
 the package's files in `update/KaliSWDL/`.
@@ -101,7 +101,7 @@ For a bench image on a unit that already has a boot loader add `--uart-first`.
 
 The VM has no network: `subaru-vm` gives QEMU `-nic none` and the sandbox a network
 namespace of its own, so a WLAN or USB network model cannot reach the host by
-accident (`tests/network.py`). A display after `--` therefore needs a UNIX socket
+accident (`tests/sandbox.py`). A display after `--` therefore needs a UNIX socket
 too, such as `-vnc unix:/vm/vnc`; a TCP port would not be reachable.
 
 `tests/links.py` checks that a program ending at the other side of a tuner or RH850

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Is the VM without any network, also one that a later model could get by accident?
+"""What could a guest reach that has taken over QEMU? Not much, and no network.
 
-network.py [PATH_OF_SUBARU_VM]
+sandbox.py [PATH_OF_SUBARU_VM]
 
 1. QEMU itself has no network back end (its default would be a user network that
    reaches the host and the Internet).
 2. The process has a network namespace of its own with nothing but loopback.
+3. It has no capabilities and cannot get any.
+4. Of /etc it sees only what libraries read.
+5. It cannot change its own program.
+6. Its memory and tasks are limited (only with root and systemd).
 Starts the machine without a processor (-accel qtest), no firmware.
 """
+import atexit
 import json
 import os
 import socket
@@ -17,8 +22,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
-VM = os.path.join(HOME, "vm", "network")
+HOME = os.path.abspath(os.environ.get("SUBARU_HOME") or
+                       os.path.expanduser("~/.cache/subaru-gen3"))
+VM = os.path.join(HOME, "vm", "sandbox")
 
 
 def qmp_link():
@@ -47,8 +53,9 @@ def main():
     if os.path.exists(os.path.join(VM, "qmp")):
         os.remove(os.path.join(VM, "qmp"))
     process = subprocess.Popen(
-        [program, "run", "--name", "network", "--host-time", "--monitor", "--seconds", "60",
+        [program, "run", "--name", "sandbox", "--host-time", "--monitor", "--seconds", "60",
          "--", "-accel", "qtest"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    atexit.register(process.terminate)
     link = qmp_link()
     link.settimeout(20)
     lines = link.makefile("r")
@@ -59,12 +66,34 @@ def main():
     with open("/proc/%d/net/dev" % pid) as devices:
         devices = [line.split(":")[0].strip() for line in devices if ":" in line]
     own = os.readlink("/proc/%d/ns/net" % pid) != os.readlink("/proc/self/ns/net")
+    status = dict(line.rstrip("\n").split(":\t", 1) for line in open("/proc/%d/status" % pid)
+                  if ":\t" in line)
+    caps = [status[c] for c in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")]
+    etc = "/proc/%d/root/etc" % pid
+    etc = set(os.listdir(etc) if os.path.exists(etc) else ()) - {
+        "ld.so.cache", "alternatives", "vulkan", "glvnd", "drirc", "fonts", "localtime"}
+    source = [line.split()[5] for line in open("/proc/%d/mountinfo" % pid)
+              if line.split()[4] == "/src"]
+    group = "/sys/fs/cgroup" + open("/proc/%d/cgroup" % pid).read().split("::")[-1].strip()
+    limits = []
+    for name in ("memory.max", "pids.max"):
+        try:
+            limits.append(open(os.path.join(group, name)).read().strip())
+        except OSError:
+            limits.append("max")
     ask(link, lines, "quit")
     process.wait(20)
 
     results = [("QEMU has no network back end", not nets.strip(), nets.strip()),
                ("its namespace has only loopback", own and devices == ["lo"],
-                "%s, %d devices" % ("own" if own else "the host's", len(devices)))]
+                "%s, %d devices" % ("own" if own else "the host's", len(devices))),
+               ("no capabilities", not any(int(c, 16) for c in caps) and
+                status["NoNewPrivs"] == "1", " ".join(caps)),
+               ("/etc holds nothing else", not etc, "%d names" % len(etc)),
+               ("the program is read-only", len(source) == 1 and
+                "ro" in source[0].split(","), str(source))]
+    if os.getuid() == 0 and os.path.isdir("/run/systemd/system"):
+        results.append(("memory and tasks are limited", "max" not in limits, str(limits)))
     for name, good, seen in results:
         print("%-6s %s%s" % ("ok" if good else "FAIL", name, "" if good else ": " + seen))
     sys.exit(not all(good for _, good, _ in results))

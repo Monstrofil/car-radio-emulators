@@ -3,7 +3,9 @@
 A message is its length (HEADER bytes, low byte first) and as many bytes. Sending
 never waits: a program that waits for QEMU does not read, and QEMU would then have
 nobody to talk to. What QEMU does not take is queued up to QUEUE_BYTES; further
-messages are dropped as a whole. The log ends at LOG_BYTES.
+messages are dropped as a whole. A message longer than the device behind the VM's
+end can make is an error of the framing, after which nothing can be trusted: it ends
+the link. The log ends at LOG_BYTES.
 """
 import collections
 import os
@@ -29,9 +31,13 @@ class Log:
         self.file.flush()
 
 
+class TooLong(Exception):
+    pass
+
+
 class Link:
-    def __init__(self, path, header, note):
-        self.header, self.note = header, note
+    def __init__(self, path, header, longest, note):
+        self.header, self.longest, self.note = header, longest, note
         self.received, self.waiting = bytearray(), collections.deque()
         self.queued, self.dropped = 0, 0
         self.socket = socket.socket(socket.AF_UNIX)
@@ -76,7 +82,10 @@ class Link:
         """A complete one, or None"""
         if len(self.received) < self.header:
             return None
-        end = self.header + int.from_bytes(self.received[:self.header], "little")
+        length = int.from_bytes(self.received[:self.header], "little")
+        if length > self.longest:
+            raise TooLong(length)
+        end = self.header + length
         if len(self.received) < end:
             return None
         message = bytes(self.received[self.header:end])
@@ -106,6 +115,11 @@ class Link:
                     self.received += data
         except ConnectionError:
             pass
+        except TooLong as e:
+            self.note("message of %s bytes, at most %d are possible: the link ends" %
+                      (e, self.longest))
+            self.socket.close()
+            return
         self.note("VM closed the link")
 
 

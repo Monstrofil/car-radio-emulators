@@ -4,15 +4,20 @@
 usage: subaru-vm run [options] [-- QEMU ARGS]
 
 QEMU is the build of ../vp4r (machine "subaru-gen3"). It runs in a bubblewrap
-sandbox that shows it the disks, the logs and its libraries, nothing else, and
-has no network: everything is connected by UNIX sockets in the VM's directory.
+sandbox that shows it the disks, the logs and its libraries, nothing else: no
+network (everything is connected by UNIX sockets in the VM's directory), no
+capabilities, of /etc only what the libraries read, and a QEMU that it cannot
+change. With root and systemd it also has limits for memory (SUBARU_VM_MEMORY) and
+tasks. It is the same as "cage" in ../vp4r/vp4r-vm.
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
-HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
+HOME = os.path.abspath(os.environ.get("SUBARU_HOME") or
+                       os.path.expanduser("~/.cache/subaru-gen3"))
 TREE = os.path.join(HOME, "cache/build/subaru")
 SYSROOT = os.environ.get("VP4R_VM_SYSROOT", os.path.join(HOME, "cache/sysroot"))
 LIBS = os.path.join(SYSROOT, "usr/lib/x86_64-linux-gnu")
@@ -20,9 +25,26 @@ SOCKETS = ("console", "ioc", "tuner0", "tuner1", "tuner2", "qmp", "hmp")
 EMMC_SIZE = "32G"           # with both boot partitions; QEMU needs a power of two
 
 
+def limits():
+    """For the memory of all the VM's processes together, where systemd can set them"""
+    if os.getuid() or not os.path.isdir("/run/systemd/system") or \
+            not shutil.which("systemd-run"):
+        return []
+    return ["systemd-run", "--quiet", "--scope", "--collect",
+            "-p", "MemoryMax=" + os.environ.get("SUBARU_VM_MEMORY", "10G"),
+            "-p", "MemorySwapMax=0", "-p", "TasksMax=500", "--"]
+
+
 def sandbox(vm, logs, media, command):
-    return [os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
-            "--die-with-parent", "--tmpfs", "/", "--ro-bind", "/usr", "/usr",
+    etc = []
+    for name in ("ld.so.cache", "alternatives", "vulkan", "glvnd", "drirc", "fonts",
+                 "localtime"):
+        etc += ["--ro-bind-try", "/etc/" + name, "/etc/" + name]
+    return limits() + [
+            os.path.join(SYSROOT, "usr/bin/bwrap"), "--unshare-all",
+            "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--uid", "1000", "--gid", "1000", "--hostname", "subaru",
+            "--tmpfs", "/", "--ro-bind", "/usr", "/usr", *etc,
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
             "--ro-bind", SYSROOT, SYSROOT, "--ro-bind", TREE, "/src",

@@ -13,7 +13,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.environ.get("SUBARU_HOME", "/srv/subaru-build")
+HOME = os.path.abspath(os.environ.get("SUBARU_HOME") or
+                       os.path.expanduser("~/.cache/subaru-gen3"))
 SPI1, SPI2, EDMA, RAM = 0x48098000, 0x4809a000, 0x43300000, 0x80000000
 CONF, CTRL, TX, RX = 0x12c, 0x134, 0x138, 0x13c
 BYTES, TX_ONLY, DMAW, SELECT = 7 << 7, 2 << 12, 1 << 14, 1 << 20
@@ -148,11 +149,35 @@ def reset_lets_go(m):
     assert program.recv(2) == b"\x01\x04"
 
 
+def program_does_not_read(m):
+    """QEMU must not wait for it; it gets whole messages afterwards."""
+    program = m.connect("ioc")
+    program.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    message = bytes([6]) + bytes(range(200))
+    for _ in range(1500):               # 300 KB: more than the socket and QEMU take
+        m.transfer(bytes([0xa2, len(message)]))
+        m.transfer(message)
+    program.settimeout(2)
+    got = b""
+    try:
+        while True:
+            part = program.recv(65536)
+            if not part:
+                break
+            got += part
+    except socket.timeout:
+        pass
+    whole = bytes([len(message)]) + message
+    count = len(got) // len(whole)
+    assert 0 < count < 1500 and got == whole * count, "%d messages" % count
+
+
 def main():
     program = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../subaru-vm")
     failed = 0
     for case in (whole_message, part_of_a_message, program_goes, empty_message,
-                 endless_dma, reset_lets_go):
+                 endless_dma, reset_lets_go,
+                 program_does_not_read):
         m = Machine(program)
         try:
             case(m)
