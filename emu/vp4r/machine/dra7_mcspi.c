@@ -47,6 +47,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Dra7McspiMasterState, DRA7_MCSPI)
 #define CONF_FFER       (1u << 28)
 #define FIFO_BYTES      64
 #define BURST_NS        1000000         /* see spi_send() */
+#define DMA_ROUNDS      16384           /* see spi_dma() */
+#define DMA_PAUSE_NS    1000000
 
 struct Dra7McspiMasterState {
     SysBusDevice parent_obj;
@@ -57,7 +59,7 @@ struct Dra7McspiMasterState {
     bool in_dma, sent;
     SSIBus *bus;
     Fifo32 tx, rx;
-    QEMUTimer *timer;
+    QEMUTimer *timer, *dma_timer;
     uint32_t left;              /* words until end of word count */
     uint32_t channel;           /* the one that was enabled last */
     uint32_t regs[0x200 / 4];
@@ -121,12 +123,14 @@ static void spi_flush(void *opaque)
 
 /*
  * Serve the channel's DMA requests until the EDMA takes no more. Transfers are
- * done at once, so this ends with the EDMA's parameter sets.
+ * done at once, so this ends with the EDMA's parameter sets. Sets that link in a
+ * circle have no end: after DMA_ROUNDS, more than the drivers' longest message
+ * takes, the rest waits for a timer, so that the guest cannot hold up QEMU.
  */
 static void spi_dma(Dra7McspiMasterState *s)
 {
     unsigned line = s->first_dma + 2 * s->channel;
-    uint32_t used;
+    uint32_t used, rounds = 0;
     bool more;
 
     if (s->in_dma || !s->edma) {
@@ -148,8 +152,28 @@ static void spi_dma(Dra7McspiMasterState *s)
             dra7_edma_event(s->edma, line + 1);
             more |= fifo32_num_used(&s->rx) < used;
         }
-    } while (more);
+    } while (more && ++rounds < DMA_ROUNDS);
     s->in_dma = false;
+    if (more) {
+        timer_mod(s->dma_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DMA_PAUSE_NS);
+    }
+}
+
+static void spi_dma_tick(void *opaque)
+{
+    Dra7McspiMasterState *s = opaque;
+
+    spi_dma(s);
+    spi_update(s);
+}
+
+/* The EDMA served a request later than it was made: there may be a next one. */
+static void spi_dma_late(Dra7McspiMasterState *s, uint32_t enable)
+{
+    if (!s->in_dma && s->edma && (*spi_reg(s, SPI_CHCONF) & enable)) {
+        timer_mod(s->dma_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
 }
 
 /*
@@ -179,6 +203,7 @@ static void spi_send(Dra7McspiMasterState *s, uint32_t word)
     }
     fifo32_push(&s->tx, word);
     s->sent = true;
+    spi_dma_late(s, CONF_DMAW);
     if (timer_pending(s->timer)) {
         return;
     }
@@ -204,6 +229,7 @@ static uint64_t spi_read(void *opaque, hwaddr offset, unsigned size)
                    (fifo32_is_empty(&s->rx) ? 0x20 : 0x01);
         case SPI_RX:
             value = fifo32_is_empty(&s->rx) ? 0 : fifo32_pop(&s->rx);
+            spi_dma_late(s, CONF_DMAR);
             spi_update(s);
             return value;
         default:
@@ -221,10 +247,14 @@ static uint64_t spi_read(void *opaque, hwaddr offset, unsigned size)
 static void spi_clear(Dra7McspiMasterState *s)
 {
     timer_del(s->timer);
+    timer_del(s->dma_timer);
     fifo32_reset(&s->tx);
     fifo32_reset(&s->rx);
     s->left = s->channel = 0;
     memset(s->regs, 0, sizeof(s->regs));
+    for (unsigned n = 0; n < CHANNELS; n++) {
+        qemu_set_irq(s->cs[n], 1);
+    }
 }
 
 static void spi_write_channel(Dra7McspiMasterState *s, unsigned n,
@@ -299,19 +329,17 @@ static void spi_reset(DeviceState *dev)
 
     spi_clear(s);
     qemu_set_irq(s->irq, 0);
-    for (unsigned n = 0; n < CHANNELS; n++) {
-        qemu_set_irq(s->cs[n], 1);
-    }
 }
 
 static const VMStateDescription spi_vmstate = {
     .name = TYPE_DRA7_MCSPI,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_FIFO32(tx, Dra7McspiMasterState),
         VMSTATE_FIFO32(rx, Dra7McspiMasterState),
         VMSTATE_TIMER_PTR(timer, Dra7McspiMasterState),
+        VMSTATE_TIMER_PTR(dma_timer, Dra7McspiMasterState),
         VMSTATE_UINT32(left, Dra7McspiMasterState),
         VMSTATE_UINT32(channel, Dra7McspiMasterState),
         VMSTATE_UINT32_ARRAY(regs, Dra7McspiMasterState, 0x200 / 4),
@@ -333,6 +361,7 @@ static void spi_init(Object *obj)
     fifo32_create(&s->tx, FIFO_BYTES);
     fifo32_create(&s->rx, FIFO_BYTES);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_flush, s);
+    s->dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi_dma_tick, s);
 }
 
 static void spi_finalize(Object *obj)
@@ -340,6 +369,7 @@ static void spi_finalize(Object *obj)
     Dra7McspiMasterState *s = DRA7_MCSPI(obj);
 
     timer_free(s->timer);
+    timer_free(s->dma_timer);
     fifo32_destroy(&s->tx);
     fifo32_destroy(&s->rx);
 }

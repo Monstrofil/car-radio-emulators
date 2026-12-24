@@ -55,9 +55,22 @@ struct SubaruIocState {
     Fifo8 queue;                /* messages for the host: n, then n bytes */
 };
 
+/*
+ * The queue has the chardev's format; a message counts when it is complete.
+ * One without a channel byte is none and is dropped.
+ */
+static bool ioc_message_complete(SubaruIocState *s)
+{
+    while (!fifo8_is_empty(&s->queue) && !fifo8_peek(&s->queue)) {
+        fifo8_pop(&s->queue);
+    }
+    return !fifo8_is_empty(&s->queue) &&
+           fifo8_num_used(&s->queue) > fifo8_peek(&s->queue);
+}
+
 static void ioc_schedule_req(SubaruIocState *s, int64_t us)
 {
-    if (!fifo8_is_empty(&s->queue)) {
+    if (ioc_message_complete(s)) {
         timer_mod(s->req_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + us);
     }
 }
@@ -109,9 +122,13 @@ static void ioc_end_of_transfer(SubaruIocState *s)
         break;
     case IOC_READ_HEAD:
         if (s->out[1]) {
-            s->out_length = fifo8_pop(&s->queue);
-            for (unsigned i = 0; i < s->out_length; i++) {
-                s->out[i] = fifo8_pop(&s->queue);
+            /* the program may have gone since: then the host reads zeros */
+            if (ioc_message_complete(s) &&
+                fifo8_peek(&s->queue) == s->out[1]) {
+                s->out_length = fifo8_pop(&s->queue);
+                for (unsigned i = 0; i < s->out_length; i++) {
+                    s->out[i] = fifo8_pop(&s->queue);
+                }
             }
             s->state = IOC_READ_BODY;
         } else {
@@ -128,7 +145,7 @@ static void ioc_end_of_transfer(SubaruIocState *s)
             s->state = IOC_WRITE_BODY;
         } else if (s->in_length == 2 && s->in[0] == CMD_READ) {
             s->out[0] = CMD_READ;
-            s->out[1] = fifo8_is_empty(&s->queue) ? 0 : fifo8_peek(&s->queue);
+            s->out[1] = ioc_message_complete(s) ? fifo8_peek(&s->queue) : 0;
             s->out_length = 2;
             s->state = IOC_READ_HEAD;
         } else if (s->in_length != 1 || s->in[0] != CMD_SYNC) {
@@ -173,19 +190,12 @@ static int ioc_can_receive(void *opaque)
     return MIN(fifo8_num_free(&s->queue), 4096);
 }
 
-/* The queue has the chardev's format; REQ waits until a message is complete. */
-static bool ioc_message_complete(SubaruIocState *s)
-{
-    return !fifo8_is_empty(&s->queue) &&
-           fifo8_num_used(&s->queue) > fifo8_peek(&s->queue);
-}
-
 static void ioc_receive(void *opaque, const uint8_t *buf, int size)
 {
     SubaruIocState *s = opaque;
 
     fifo8_push_all(&s->queue, buf, size);
-    if (ioc_message_complete(s) && !timer_pending(s->req_timer)) {
+    if (!timer_pending(s->req_timer)) {
         ioc_schedule_req(s, 0);
     }
 }

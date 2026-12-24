@@ -49,8 +49,8 @@ def main():
                              "host makes drivers of the guest time out")
     parser.add_argument("--snapshot", action="store_true", help="discard all writes")
     parser.add_argument("--seconds", type=float, help="stop after this time")
-    parser.add_argument("qemu_args", nargs="*")
-    args = parser.parse_args()
+    end = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    args = parser.parse_args(sys.argv[1:end])
 
     vm = os.path.join(HOME, "vm", args.name)
     logs = os.path.join(HOME, "scratch", "run-" + args.name)
@@ -95,7 +95,7 @@ def main():
         command += ["-monitor", "none"]
     if args.snapshot:
         command += ["-snapshot"]
-    command += args.qemu_args
+    command += sys.argv[end + 1:]
     for name in SOCKETS:       # left by a killed run
         if os.path.exists(os.path.join(vm, name)):
             os.remove(os.path.join(vm, name))
