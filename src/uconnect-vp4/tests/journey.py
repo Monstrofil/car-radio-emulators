@@ -55,6 +55,7 @@ class Car:
         self.out, self.cropped, self.early = os.path.abspath(out), cropped, early
         self.app = self.link = self.radio = None
         self.count, self.lost, self.problems = 0, 0, []
+        self.options = []                                   # more for the stand-in app
         os.makedirs(self.out, exist_ok=True)
 
     # ---- the radio ----
@@ -99,14 +100,14 @@ class Car:
 
     # ---- the telephone ----
 
-    def plug(self):
+    def plug(self, *port):
         """Plugs it in. Its app is started once, and finds the cable by itself later"""
-        path = self.vm("phone", "plug").rpartition(": ")[2].strip()
+        path = self.vm("phone", "plug", *port).rpartition(": ")[2].strip()
         if self.app:
             return
         self.app = subprocess.Popen(
             [os.path.join(VP4, "android-auto/stand_in_app.py"), path, "--control", self.file("app"), "--events", self.file("events"),
-             "--log", self.file("app.log")], stdin=subprocess.DEVNULL)
+             "--log", self.file("app.log"), *self.options], stdin=subprocess.DEVNULL)
         for _ in range(50):
             try:
                 self.link = socket.socket(socket.AF_UNIX)
