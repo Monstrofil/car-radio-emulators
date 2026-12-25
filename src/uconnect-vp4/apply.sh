@@ -11,6 +11,10 @@ done
 for f in "$here"/gpu/usse/*.[ch]; do
     cmp -s "$f" "$1/hw/arm/cmc/usse/$(basename "$f")" || cp "$f" "$1/hw/arm/cmc/usse/"
 done
+# shared with the VP4R's emulator: the Android telephone on USB, and the queue for programs that read slowly
+for f in usb_accessory_phone.c phone_mtp.c phone_mtp.h chr_queue.c chr_queue.h; do
+    cmp -s "$here/../../emu/vp4r/machine/$f" "$1/hw/arm/cmc/$f" || cp "$here/../../emu/vp4r/machine/$f" "$1/hw/arm/cmc/"
+done
 grep -q HARMAN_CMC "$1/hw/arm/Kconfig" || cat >> "$1/hw/arm/Kconfig" <<'EOF'
 
 config HARMAN_CMC
