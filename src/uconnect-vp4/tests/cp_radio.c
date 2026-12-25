@@ -53,7 +53,8 @@ static const char *hex(SHA_CTX sum)                 /* a copy: it goes on */
     return text;
 }
 
-static void sums(void)
+/* cp_profile.c counts from one call of this to the next: it must stay a function */
+static void __attribute__((noinline)) sums(void)
 {
     pthread_mutex_lock(&v.lock);
     while (v.count || v.busy) {
@@ -170,10 +171,11 @@ static void *decode(void *unused)
     return NULL;
 }
 
-/* A file that grows becomes the standard input */
+/* A file that grows becomes the standard input. A new line may not be whole yet */
 static void *lines(void *name)
 {
     int pipes[2], f = -1, n;
+    off_t at = 0;
     char b[500];
 
     if (pipe(pipes) || dup2(pipes[0], 0) < 0) {
@@ -181,8 +183,9 @@ static void *lines(void *name)
     }
     for (;; usleep(50000)) {
         f = f < 0 ? open(name, O_RDONLY) : f;
-        while (f >= 0 && (n = read(f, b, sizeof(b) - 1)) > 0) {
+        while (f >= 0 && (n = pread(f, b, sizeof(b) - 1, at)) > 0 && b[n - 1] == '\n' && !memchr(b, 0, n)) {
             b[n] = 0;
+            at += n;
             if (strstr(b, "sums\n")) {              /* alone */
                 sums();
             } else if (write(pipes[1], b, n) < 0) {
