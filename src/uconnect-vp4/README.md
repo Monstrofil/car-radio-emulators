@@ -100,6 +100,8 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | SiriusXM, HD Radio | no reception |
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
 
+**Android Auto** can be added to a copy of the firmware: [ANDROID-AUTO.md](ANDROID-AUTO.md).
+
 Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
 
 ## Speed

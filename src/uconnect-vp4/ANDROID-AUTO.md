@@ -1,9 +1,43 @@
 # Android Auto on the Uconnect VP4
 
-The study and the design for an Android Auto receiver on this radio. Seen with firmware 18.45.01 NA in the emulator, not
-on a real radio. "Guess" marks what was not measured.
+An Android Auto receiver for this radio, by cable: its state, how to build it, and the study behind it. Seen with firmware
+18.45.01 NA in the emulator, not on a real radio. "Guess" marks what was not measured.
 
 The stock firmware image stays as it is. Android Auto goes on a copy, as added files.
+
+## State
+
+Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py`) with a self-signed certificate. **Google's app was
+not tried.** It may refuse such a certificate, and there will be no way around its check.
+
+| Part | State |
+|---|---|
+| Start | by itself with the radio. With the phone plugged in from the beginning the picture came 45 to 55 s after the start |
+| Cable | the phone is switched to accessory mode; pulled out and plugged in again: works |
+| Security | TLS 1.2. The phone's certificate is only checked with `--phone-ca` |
+| Video | 800x480 H.264, the middle 640x480 fill the screen. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
+| Touch | works, one finger |
+| Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it |
+| Microphone | the way to the phone works at the right rate, but the emulated microphone is silent, so **no voice was ever heard** |
+| Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
+| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
+| Phone calls, navigation in the instrument cluster, day and night, wireless | missing. The radio always reports daylight and a parked car |
+
+**Before use in a car** the last line has to change: the phone must know that the car drives, or it does not lock what it should.
+
+## Build and run
+
+    android-auto/build.sh BUILD                                  # needs QNX_SDK; downloads ffmpeg
+    android-auto/make-test-cert.sh CERT                          # or your own certificate and key
+    android-auto/overlay.sh UPDATE BUILD/aa-receiver CERT/radio.pem CERT/radio.key OVERLAY
+    CMC_VM=NEW_FOLDER ./cmc-vm create UPDATE --overlay OVERLAY   # a second radio beside the stock one
+    CMC_VM=NEW_FOLDER ./cmc-vm run
+    CMC_VM=NEW_FOLDER ./cmc-vm phone plug                        # prints a socket
+    android-auto/stand_in_app.py SOCKET --video FILE.h264 --sound FILE.raw
+
+The video is a raw H.264 stream with access unit delimiters, the sound 48 kHz stereo with 16 bits. OVERLAY and the new image
+contain the maker's files and your key: do not pass them on. The receiver writes to `/tmp/aa.log` in the radio.
+`tests/test_android_auto.py` tests the protocol on a PC.
 
 ## What the radio has
 
@@ -43,11 +77,18 @@ As an overlay it goes to a video layer of the display chip, which this radio's s
 **A gap in the emulator was found and closed**: the display chip's interrupt for a chosen line was missing. The
 radio's display driver waits for it, and ran into a time-out with every picture.
 
-Not tried yet: sound, microphone, the USB library, and how the interface reacts to a window above it.
+**A crash of the emulator** when the radio asked the virtual phone in accessory mode for a Microsoft descriptor was removed.
+
+**USB.** `usbd_io` of this radio waits for the end of a transfer only on the control pipe. On other pipes it returns at once,
+also without a callback, while the buffer is still in use.
+
+**Sound.** After its start the radio is silent until a source is active. If the last one was a Bluetooth phone that is not there,
+it stays silent for good; Android Auto as a source of its own ends that. Setting the input of the mixer directly while the radio
+changes its source leaves it stuck: even the FM button does nothing then.
 
 ## Design
 
-One program of our own, `aa-receiver`, and a small Lua script that starts it.
+One program of our own, `aa-receiver`, and a small Lua script between it and the radio's services.
 
     phone --USB--> libusbdi --> frames --> TLS --> channels --+-- video --> H.264 decoder --> window
                                                               +-- sound --> io-audio
@@ -59,22 +100,25 @@ One program of our own, `aa-receiver`, and a small Lua script that starts it.
    repository, and the program has none built in.
 3. Video: 800x480 at 30 pictures a second, the smallest that Android Auto offers. The radio's screen is narrower, 4:3.
    The receiver tells the phone about a margin of 160 columns, so that the middle 640x480 fit the screen 1:1. If an app
-   version ignores the margin, the compositor scales the whole picture, as in the test above.
+   version ignores the margin, 80 columns are missing on each side; the window could then show the whole picture, scaled.
 4. Sound: Android Auto also sends plain PCM, so no decoder is needed.
-5. The reversing camera must stay above the video. The window's place in the order is chosen for that, and tested.
+5. The radio shows the reversing camera *below* its interface, which becomes transparent there. So the window of Android Auto would
+   cover it, and has to go away. The Lua script listens for this. The window is only shown while the script runs and has said
+   that the screen is free: if it dies, there is no picture. A script that hangs without dying is not noticed.
 
 ### Which code
 
 | | For | Against |
 |---|---|---|
-| **A. Own receiver in C, with ffmpeg's decoder** (recommended) | small, fits the radio's old compiler and libraries, licence as this repository (GPL-2.0-or-later); ffmpeg's decoder is LGPL-2.1-or-later | the protocol part is written anew |
+| **A. Own receiver in C, with ffmpeg's decoder** (chosen) | small, fits the radio's old compiler and libraries, licence as this repository (GPL-2.0-or-later); ffmpeg's decoder is LGPL-2.1-or-later | the protocol part is written anew |
 | B. aasdk and openauto | known to work with phones | GPL version 3; needs Boost, Protocol Buffers and Qt and a newer C++ than the radio's compiler (gcc 4.7) has |
 | C. The Android Auto programs of a newer radio | complete | they belong to the maker and may not be passed on. Excluded |
 
-A is what is being built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it was not tried.
+A is what was built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it was not tried.
 
 ### For a release
 
 - a genuine certificate and key, from the owner of this project. The phone's app may refuse a self-signed one; there will be no way around its check;
 - H.264 is covered by patents in some countries. Whether passing on a decoder needs a licence has to be cleared;
+- the driving state and the light sensor from the car's data, see above;
 - a test on a real radio: memory, processor time, USB current for charging.
