@@ -103,20 +103,10 @@ static void identify(void)
     tell(&m);
 }
 
-static void answer(const uint8_t *data, int size)
+static void answer(void *user, const uint8_t *signature, int n)
 {
-    uint8_t signature[128];
-    const uint8_t *at = data;
-    Parameter p;
     Message m;
-    int n = 0;
 
-    while (message_next(&at, data + size, &p)) {
-        if (p.number == 0) {
-            n = chip_sign(&chip, p.data, p.size, signature);
-            break;                                  /* one challenge a message: each may take seconds */
-        }
-    }
     if (!n) {
         say("the phone's challenge gets no answer");
         return;
@@ -124,6 +114,19 @@ static void answer(const uint8_t *data, int size)
     message_start(&m, RESPONSE);
     message_add(&m, 0, signature, n);
     tell(&m);
+}
+
+static void challenged(const uint8_t *data, int size)
+{
+    const uint8_t *at = data;
+    Parameter p = { .size = 0 };
+
+    while (message_next(&at, data + size, &p) && p.number) {
+        p.size = 0;                                 /* one challenge a message: each may take seconds */
+    }
+    if (!p.size || !chip_ask(&chip, p.data, p.size, answer, &l)) {
+        answer(NULL, NULL, 0);
+    }
 }
 
 static void took(Iap2 *l, int number, const uint8_t *data, int size)
@@ -150,7 +153,7 @@ static void took(Iap2 *l, int number, const uint8_t *data, int size)
         tell(&m);
         break;
     case CHALLENGE:
-        answer(data, size);
+        challenged(data, size);
         break;
     case GENUINE:
         say("the phone takes the radio for genuine");
@@ -179,6 +182,7 @@ static void link_up(Iap2 *l) { say("iAP2 link: %d packets of %d bytes", l->windo
 static void link_down(Iap2 *l, const char *why)
 {
     say("iAP2 link: %s", why);
+    chip_forget(l);
     genuine = false;
     over = true;                                    /* accessory_poll() begins again: here iap2.c is still at work */
 }
@@ -190,6 +194,7 @@ static void closed(Conn *c)
     say("the phone is gone");
     phone = NULL;
     genuine = over = false;
+    chip_forget(&l);
     iap2_stop(&l);
     session_close();
 }

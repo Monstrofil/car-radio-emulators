@@ -367,55 +367,58 @@ void pair_free(Pair *p)
 
 /* ---- the chip signs a key exchange ---- */
 
-int auth_setup(const uint8_t *in, int size, uint8_t *out, int room)
+int auth_begin(Exchange *x, const uint8_t *in, int size, uint8_t digest[32])
 {
-    uint8_t mine[32], shared[32], both[64], digest[32], signature[128], key[20], counter[20], text[7 + 32];
-    EVP_CIPHER_CTX *c;
-    int n, done = 0, at = 0;
+    uint8_t mine[32], both[64];
 
-    if (size != 33 || in[0] != 1 || room < 32 + 8 + chip.size + 128 || !random_bytes(mine, 32)) {
+    if (size != 33 || in[0] != 1 || !random_bytes(mine, 32)) {
         say("auth-setup: %d bytes, kind %d", size, size ? in[0] : -1);
         return -1;
     }
-    crypto_x25519_public_key(both, mine);
-    crypto_x25519(shared, mine, in + 1);
+    crypto_x25519_public_key(x->ours, mine);
+    crypto_x25519(x->shared, mine, in + 1);
     crypto_wipe(mine, 32);
+    memcpy(both, x->ours, 32);
     memcpy(both + 32, in + 1, 32);
     if (chip.protocol == 2) {
         SHA1(both, 64, digest);
-    } else {
-        SHA256(both, 64, digest);
+        return 20;
     }
-    if (!(n = chip_sign(&chip, digest, chip.protocol == 2 ? 20 : 32, signature))) {
+    SHA256(both, 64, digest);
+    return 32;
+}
+
+int auth_finish(const Exchange *x, const uint8_t *signature, int length, uint8_t *out, int room)
+{
+    uint8_t sealed[128], key[20], counter[20], text[7 + 32];
+    EVP_CIPHER_CTX *c;
+    int done = 0, at = 32;
+    bool ok;
+
+    if (length < 1 || length > (int)sizeof(sealed) || room < 32 + 8 + chip.size + length || !(c = EVP_CIPHER_CTX_new())) {
         return -1;
     }
     memcpy(text, "AES-KEY", 7);
-    memcpy(text + 7, shared, 32);
+    memcpy(text + 7, x->shared, 32);
     SHA1(text, 39, key);
     memcpy(text, "AES-IV", 6);
-    memcpy(text + 6, shared, 32);
+    memcpy(text + 6, x->shared, 32);
     SHA1(text, 38, counter);
-    if (!(c = EVP_CIPHER_CTX_new())) {
-        return -1;
-    }
-    if (EVP_EncryptInit_ex(c, EVP_aes_128_ctr(), NULL, key, counter) != 1 ||
-        EVP_EncryptUpdate(c, signature, &done, signature, n) != 1 || done != n) {
-        n = 0;
-    }
+    ok = EVP_EncryptInit_ex(c, EVP_aes_128_ctr(), NULL, key, counter) == 1 &&
+         EVP_EncryptUpdate(c, sealed, &done, signature, length) == 1 && done == length;
     EVP_CIPHER_CTX_free(c);
-    if (!n) {
+    if (!ok) {
         return -1;
     }
-    memcpy(out, both, 32);
-    at = 32;
+    memcpy(out, x->ours, 32);
     for (int i = 0; i < 2; i++) {
-        int length = i ? n : chip.size;
-        out[at++] = length >> 24;
-        out[at++] = length >> 16;
-        out[at++] = length >> 8;
-        out[at++] = length;
-        memcpy(out + at, i ? signature : chip.certificate, length);
-        at += length;
+        int size = i ? length : chip.size;
+        out[at++] = size >> 24;
+        out[at++] = size >> 16;
+        out[at++] = size >> 8;
+        out[at++] = size;
+        memcpy(out + at, i ? sealed : chip.certificate, size);
+        at += size;
     }
     return at;
 }

@@ -46,13 +46,15 @@ static bool bus_write(Bus *b, const uint8_t *data, int size)
 static bool bus_read(Bus *b, uint8_t *data, int size) { return transfer(DCMD_I2C_MASTER_RECV, data, size); }
 static void bus_wait(Bus *b, int milliseconds) { usleep(milliseconds * 1000); }
 
-static void bus_lock(Bus *b, bool on)
+/* Without the lock the stock driver may be between its challenge and its signature: then the bus is not touched at all */
+static bool bus_lock(Bus *b, bool on)
 {
     int e = devctl(bus, on ? DCMD_I2C_LOCK : DCMD_I2C_UNLOCK, NULL, 0, NULL);
 
     if (e != EOK) {
-        say("%s: lock: %s", config.i2c, strerror(e));
+        say("%s: %s: %s", config.i2c, on ? "lock" : "unlock", strerror(e));
     }
+    return e == EOK;
 }
 
 Bus *bus_open(void)

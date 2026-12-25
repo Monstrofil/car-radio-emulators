@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -224,6 +225,46 @@ class CarPlay(unittest.TestCase):
         chip.check(bytes(20), signature)
         with self.assertRaisesRegex(phone.Wrong, "signature is wrong"):
             chip.check(b"\1" + bytes(19), signature)
+
+    def test_a_slow_chip(self):
+        """It works for two seconds: pictures go on meanwhile, and nobody minds if the phone does not wait for it"""
+        shutil.copytree(self.path("ec"), self.path("ec-slow"))
+        with open(self.path("ec-slow/slow"), "w") as f:
+            f.write("36")
+        r = self.radio("ec-slow")
+        link = self.genuine(r, "ec-slow")
+        s = self.paired(r, "ec-slow")
+        s.setup()
+        got = s.stream(110)
+        p = phone.Picture(s, got["dataPort"], got["id"])
+        self.addCleanup(p.sock.close)
+        p.settings(SPS, PPS, 640, 480)
+        times = []
+        asked = threading.Thread(target=lambda: times.append(time.monotonic()) or s.auth_setup() or times.append(time.monotonic()))
+        asked.start()
+        size = len(r.read("video.h264"))
+        worst = 0
+        while len(times) < 2 and asked.is_alive():
+            began = time.monotonic()
+            p.picture(bytes(1000))
+            size += 1004
+            self.until(lambda: len(r.read("video.h264")) >= size)
+            worst = max(worst, time.monotonic() - began)
+        asked.join()
+        self.assertEqual(len(times), 2)                 # it was signed, and rightly
+        self.assertGreater(times[1] - times[0], 1.5)
+        self.assertLess(worst, 0.7)
+        # requests that wait behind it are answered in their order; then gone in the middle, on both ways
+        s.control.send(b"POST /auth-setup RTSP/1.0\r\nCSeq: 90\r\nContent-Length: 33\r\n\r\n\1" + os.urandom(32) +
+                       b"POST /feedback RTSP/1.0\r\nCSeq: 91\r\n\r\n")
+        self.assertEqual([s.control.read()[1]["CSeq"] for _ in range(2)], ["90", "91"])
+        link.send(phone.message(0xaa02, (0, bytes(32))))
+        s.control.send(b"POST /auth-setup RTSP/1.0\r\nCSeq: 92\r\nContent-Length: 33\r\n\r\n\1" + os.urandom(32))
+        time.sleep(0.2)
+        s.close()
+        link.sock.close()
+        time.sleep(4)
+        self.genuine(r, "ec-slow")
 
     def test_refused_by_the_phone(self):
         r = self.radio()

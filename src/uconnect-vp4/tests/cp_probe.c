@@ -7,6 +7,7 @@
  *   cp_probe speed             how fast this machine opens sealed pictures
  *   cp_probe fuzz ROUNDS SEED  nonsense, and sense with mistakes in it, for every part that reads what a phone sends
  */
+#include <sched.h>
 #include "../carplay/session.c"
 #include "../carplay/monocypher/monocypher.h"
 #include "../carplay/monocypher/monocypher-ed25519.h"
@@ -104,15 +105,19 @@ void net_wake(void) { }
 void net_announce(int port) { }
 
 /* A bus with anything on it */
-static bool odd_write(Bus *b, const uint8_t *data, int size) { heard += data[size - 1]; return rnd(40); }
+static uint64_t seed;
+static bool deny;                                   /* somebody else has it */
+static int transfers;
+static bool odd_write(Bus *b, const uint8_t *data, int size) { transfers++; heard += data[size - 1]; return rnd(40); }
 static bool odd_read(Bus *b, uint8_t *data, int size)
 {
+    transfers++;
     for (int i = 0; i < size; i++) {
         data[i] = rnd(3) ? (const uint8_t[]){ 0, 2, 3, 0x10, 64, 128 }[rnd(6)] : rnd(256);
     }
     return rnd(40);
 }
-static void odd_lock(Bus *b, bool on) { }
+static bool odd_lock(Bus *b, bool on) { return !deny; }
 static void odd_wait(Bus *b, int milliseconds) { }
 Bus *bus_open(void)
 {
@@ -220,6 +225,23 @@ static void vectors(void)
 }
 
 /* An iPhone and a car, from "Won et al., USENIX VehicleSec 2025", tables 4 and 5: the parts without serial numbers */
+/* A bus that belongs to somebody else at this moment stays untouched */
+static void denied(void)
+{
+    static const uint8_t challenge[20];
+    uint8_t signature[128];
+    Chip c = { .size = 900, .protocol = 2, .bus = bus_open() };
+
+    seed = 1;
+    deny = true;
+    is("no signature without the bus's lock", chip_sign(&c, challenge, 20, signature) == 0 && transfers == 0);
+    is("no look at the chip without the bus's lock", !chip_open(&c, bus_open()) && transfers == 0);
+    deny = false;
+    c.size = 900;
+    chip_sign(&c, challenge, 20, signature);
+    is("with it there is", transfers > 0);
+}
+
 static int numbers[8], number_count, challenge_size;
 static bool to_nobody(Iap2 *l, const uint8_t *data, int size) { return conn_send(NULL, data, size); }
 static void nothing(Iap2 *l) { }
@@ -331,7 +353,6 @@ static void speed(void)
 
 /* ---- nonsense ---- */
 
-static uint64_t seed;
 static unsigned rnd(unsigned below)
 {
     seed ^= seed << 13;
@@ -661,6 +682,16 @@ static void fuzz_pair_inside(void)
     pair_free(&p);
 }
 
+/* The chip's thread has its turn */
+static void let_chip(void)
+{
+    session_lock(false);
+    while (chip_waiting()) {
+        sched_yield();
+    }
+    session_lock(true);
+}
+
 /* The phone's messages up to the chip, through the link */
 static void fuzz_accessory(void)
 {
@@ -706,6 +737,9 @@ static void fuzz_accessory(void)
         }
         c->data(c, b, n + 10);
         skipped += rnd(200);
+        if (rnd(3)) {                               /* else its answer comes when nobody waits for it any more */
+            let_chip();
+        }
         accessory_poll();
     }
     c->closed(c);
@@ -730,7 +764,7 @@ static void fuzz_session(void)
     static const char *const LINES[] = {
         "SETUP /setup RTSP/1.0", "SETUP rtsp://1/2 RTSP/1.0", "TEARDOWN /setup RTSP/1.0", "POST /command RTSP/1.0", "RECORD x RTSP/1.0",
         "GET /info RTSP/1.0", "POST /feedback RTSP/1.0", "POST /pair-verify RTSP/1.0", "POST /pair-setup HTTP/1.1", "GET / RTSP/1.0",
-        "SETUP /setup RTSP/1.0", "SETUP /setup RTSP/1.0", "POST /command RTSP/1.0",
+        "SETUP /setup RTSP/1.0", "SETUP /setup RTSP/1.0", "POST /command RTSP/1.0", "POST /auth-setup RTSP/1.0",
     };
     static const char *const TYPES[] = { "modesChanged", "duckAudio", "disableBluetooth", "\xe2\x82\xac" };
     uint8_t b[6000], body[4096];
@@ -757,6 +791,10 @@ static void fuzz_session(void)
     }
     line = rnd(sizeof(LINES) / sizeof(*LINES));
     size = rnd(8) ? plist_with_mistakes(body, sizeof(body), strstr(LINES[line], "command") ? TYPES[rnd(4)] : NULL) : 0;
+    if (strstr(LINES[line], "auth") && rnd(4)) {
+        noise(body, size = 33);
+        body[0] = 1;
+    }
     n = snprintf((char *)b, 1000, "%s\r\nCSeq: %d\r\nContent-Length: %d\r\n\r\n", LINES[line], rnd(100), size);
     if (rnd(10) == 0) {
         n = spoil(b, n, 1000);
@@ -807,6 +845,9 @@ static void fuzz_session(void)
     }
     if (rnd(60) == 0) {
         session_close();
+    }
+    if (rnd(3)) {
+        let_chip();
     }
     sweep();
 }
@@ -908,11 +949,13 @@ int main(int argc, char **argv)
 
     if (!strcmp(what, "vectors")) {
         vectors();
+        denied();
     } else if (!strcmp(what, "recorded")) {
         recorded();
     } else if (!strcmp(what, "speed")) {
         speed();
     } else if (!strcmp(what, "fuzz") && argc == 4) {
+        session_lock(true);                         /* as the platform does it: the chip's thread takes it for its answers */
         loud = false;
         refuse_sends = 300;
         seed = strtoull(argv[3], NULL, 10) * 0x9e3779b97f4a7c15ULL + 1;

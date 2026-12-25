@@ -31,7 +31,11 @@ typedef struct Text {
     char head[HEAD_MAX + 1];
 } Text;
 
-typedef struct Control { Text t; Pair pair; int number; bool commanded; } Control;
+typedef struct Control {
+    Text t; Pair pair; int number;
+    bool commanded;
+    bool waits; Exchange exchange;                  /* for the chip: its answer comes first, then the next request */
+} Control;
 
 static struct {
     Conn *listener;
@@ -588,6 +592,7 @@ static void control_end(Control *k)
             s.control[i] = NULL;
         }
     }
+    chip_forget(k);
     text_free(&k->t);
     pair_free(&k->pair);
     free(k);
@@ -700,6 +705,21 @@ static bool from_phone(Control *k, const Plist *p)
     return answer(k, 200, NULL, NULL, 0);
 }
 
+static bool control_plain(void *user, const uint8_t *data, int size);
+
+/* The chip has signed, or not. What the phone sent meanwhile is next */
+static void signed_by_chip(void *user, const uint8_t *signature, int length)
+{
+    Control *k = user;
+    uint8_t out[32 + 8 + sizeof(chip.certificate) + 128];
+    int n = auth_finish(&k->exchange, signature, length, out, sizeof(out));
+
+    k->waits = k->t.c->paused = false;
+    if (!(n < 0 ? answer(k, 400, NULL, NULL, 0) : answer(k, 200, BYTES, out, n)) || !control_plain(k, NULL, 0)) {
+        control_end(k);
+    }
+}
+
 static bool request(Control *k, const uint8_t *body, int size)
 {
     static uint8_t out[2048];
@@ -745,8 +765,12 @@ static bool request(Control *k, const uint8_t *body, int size)
         return answer(k, 470, NULL, NULL, 0);
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/auth-setup")) {
-        n = auth_setup(body, size, out, sizeof(out));
-        return n < 0 ? answer(k, 400, NULL, NULL, 0) : answer(k, 200, BYTES, out, n);
+        n = auth_begin(&k->exchange, body, size, out);
+        if (n < 0 || !chip_ask(&chip, out, n, signed_by_chip, k)) {
+            return answer(k, 400, NULL, NULL, 0);
+        }
+        k->waits = k->t.c->paused = true;           /* its answer takes the CSeq from t.head, which stays until then */
+        return true;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/feedback")) {
         return answer(k, 200, NULL, NULL, 0);
@@ -775,10 +799,10 @@ static bool control_plain(void *user, const uint8_t *data, int size)
     int head, body, n = 0;
     bool sealed = k->t.sealed.on;
 
-    if (!keep(&k->t, data, size)) {
+    if (size && !keep(&k->t, data, size)) {
         return false;
     }
-    while (sealed == k->t.sealed.on && (n = whole(&k->t, &head, &body)) > 0) {
+    while (!k->waits && sealed == k->t.sealed.on && (n = whole(&k->t, &head, &body)) > 0) {
         if (!request(k, k->t.in + head, body)) {
             return false;
         }

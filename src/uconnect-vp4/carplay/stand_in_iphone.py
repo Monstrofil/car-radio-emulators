@@ -426,7 +426,10 @@ class Session:
             if len(data) == 32 and data[:4] == b"\x80\xd2\0\x07":
                 now = int((time.time() + 2208988800 + 3600) * 2 ** 32)
                 self.asked += 1
-                self.timing.sendto(b"\x80\xd3\0\x07" + bytes(4) + data[24:32] + struct.pack(">QQ", now, now), whom)
+                try:
+                    self.timing.sendto(b"\x80\xd3\0\x07" + bytes(4) + data[24:32] + struct.pack(">QQ", now, now), whom)
+                except (OSError, ValueError):
+                    return
 
     def request(self, method, url, body=b"", kind=PLIST, status=200):
         if isinstance(body, dict):

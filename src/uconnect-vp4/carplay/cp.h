@@ -88,12 +88,17 @@ struct Bus {
     /* One transfer to or from the chip; false if it did not answer, which is normal while it works */
     bool (*write)(Bus *, const uint8_t *, int);
     bool (*read)(Bus *, uint8_t *, int);
-    void (*lock)(Bus *, bool on);                   /* nobody else may use the bus meanwhile */
+    bool (*lock)(Bus *, bool on);                   /* nobody else may use the bus meanwhile; false: not ours, hands off */
     void (*wait)(Bus *, int milliseconds);
 };
 typedef struct Chip { Bus *bus; bool test; int version, protocol; uint8_t certificate[1280]; int size; } Chip;
 bool chip_open(Chip *c, Bus *bus);                  /* also reads the certificate */
-int chip_sign(Chip *c, const uint8_t *challenge, int size, uint8_t signature[128]);     /* its size, 0 on failure */
+int chip_sign(Chip *c, const uint8_t *challenge, int size, uint8_t signature[128]);     /* its size, 0 on failure. Waits */
+/* The same by a thread of the chip's own: @done comes later under session_lock(). False: too many are waiting */
+typedef void ChipDone(void *user, const uint8_t *signature, int size);
+bool chip_ask(Chip *c, const uint8_t *challenge, int size, ChipDone *done, void *user);
+int chip_waiting(void);                             /* so many questions have no answer yet */
+void chip_forget(void *user);                       /* it is not there any more: no @done for it */
 Bus *bus_open(void);                                /* chip_qnx.c, or chip_test.c; NULL if there is none */
 
 /* ---- accessory.c: who the radio is, and that it is genuine ---- */
@@ -128,7 +133,10 @@ typedef struct Pair {
 } Pair;
 int pair_setup(Pair *p, const uint8_t *in, int size, uint8_t *out, int room);   /* size of the answer, -1: nonsense */
 int pair_verify(Pair *p, const uint8_t *in, int size, uint8_t *out, int room);
-int auth_setup(const uint8_t *in, int size, uint8_t *out, int room);
+/* The second proof with the chip: the phone's request gives 20 or 32 bytes to sign (their number, -1: nonsense), then comes the answer */
+typedef struct Exchange { uint8_t ours[32], shared[32]; } Exchange;
+int auth_begin(Exchange *x, const uint8_t *in, int size, uint8_t digest[32]);
+int auth_finish(const Exchange *x, const uint8_t *signature, int length, uint8_t *out, int room);
 void pair_free(Pair *p);
 const char *pair_device(void);                      /* this radio's name for the phone, like 02:11:22:33:44:55 */
 

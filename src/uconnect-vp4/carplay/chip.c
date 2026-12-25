@@ -5,7 +5,10 @@
  * Registers and order as in Apple's own open HomeKitADK (HAPMFiHWAuth.c, Apache-2.0); no code is from there. That
  * code knows protocol 2 (RSA, SHA-1) and 3 (ECDSA, SHA-256). The radio's stock iPod driver accepts protocol 1 and 2.
  * Protocol 1 has other registers and is refused here. Which one a VP4 has is not known.
+ *
+ * A signature may take a second or more, and a dead chip many seconds. So during a session only a thread of its own waits here.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include "cp.h"
@@ -75,7 +78,9 @@ bool chip_open(Chip *c, Bus *bus)
 
     c->bus = bus;
     c->size = 0;
-    bus->lock(bus, true);
+    if (!bus->lock(bus, true)) {
+        return false;                               /* somebody else is at work with the chip: not a byte from us */
+    }
     c->version = get_number(c, DEVICE_VERSION, 1);
     c->protocol = c->version < 0 ? -1 : get_number(c, PROTOCOL, 1);
     if (c->protocol < 0) {
@@ -141,8 +146,86 @@ int chip_sign(Chip *c, const uint8_t *challenge, int size, uint8_t signature[128
         say("Apple chip: a challenge of %d bytes does not suit protocol %d", size, c->protocol);
         return 0;
     }
-    c->bus->lock(c->bus, true);
+    if (!c->bus->lock(c->bus, true)) {
+        return 0;
+    }
     n = sign(c, challenge, size, signature);
     c->bus->lock(c->bus, false);
     return n;
+}
+
+/* ---- the thread ---- */
+
+enum { JOBS = 8 };                                  /* the phone's own question, and one for each control connection */
+static struct Job { Chip *chip; uint8_t challenge[32]; int size; ChipDone *done; void *user; } jobs[JOBS];
+static int waiting;                                 /* so many; jobs[0] may be under way */
+static bool runs;
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;   /* taken behind session_lock(), never the other way round */
+static pthread_cond_t more = PTHREAD_COND_INITIALIZER;
+
+static void *work(void *none)
+{
+    for (;;) {
+        struct Job job;
+        uint8_t signature[128];
+        int n;
+
+        pthread_mutex_lock(&mutex);
+        while (!waiting) {
+            pthread_cond_wait(&more, &mutex);
+        }
+        job = jobs[0];
+        pthread_mutex_unlock(&mutex);
+        n = job.done ? chip_sign(job.chip, job.challenge, job.size, signature) : 0;
+        session_lock(true);
+        pthread_mutex_lock(&mutex);
+        job = jobs[0];                              /* it may have been forgotten meanwhile */
+        memmove(jobs, jobs + 1, --waiting * sizeof(*jobs));
+        pthread_mutex_unlock(&mutex);
+        if (job.done) {
+            job.done(job.user, signature, n);
+        }
+        session_lock(false);
+        net_wake();
+    }
+    return NULL;
+}
+
+bool chip_ask(Chip *c, const uint8_t *challenge, int size, ChipDone *done, void *user)
+{
+    pthread_t t;
+    bool ok;
+
+    pthread_mutex_lock(&mutex);
+    if (!runs && !pthread_create(&t, NULL, work, NULL)) {
+        pthread_detach(t);
+        runs = true;
+    }
+    if ((ok = runs && waiting < JOBS && size >= 0 && size <= (int)sizeof(jobs->challenge))) {
+        struct Job *j = &jobs[waiting++];
+        *j = (struct Job){ .chip = c, .size = size, .done = done, .user = user };
+        memcpy(j->challenge, challenge, size);
+        pthread_cond_signal(&more);
+    }
+    pthread_mutex_unlock(&mutex);
+    return ok;
+}
+
+int chip_waiting(void)
+{
+    pthread_mutex_lock(&mutex);
+    int n = waiting;
+    pthread_mutex_unlock(&mutex);
+    return n;
+}
+
+void chip_forget(void *user)
+{
+    pthread_mutex_lock(&mutex);
+    for (int i = 0; i < waiting; i++) {
+        if (jobs[i].user == user) {
+            jobs[i].done = NULL;
+        }
+    }
+    pthread_mutex_unlock(&mutex);
 }

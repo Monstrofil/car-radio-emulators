@@ -17,6 +17,7 @@
 #include <openssl/rsa.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "cp.h"
 
 #define MARK "TEST CHIP - NOT APPLE"
@@ -27,6 +28,7 @@ static struct {
     int protocol, number, busy;
     uint8_t certificate[1280], challenge[128], signature[128], control, error;
     int size, challenge_size, signature_size;
+    int slow;                                       /* so many refusals after each challenge, with a wait after each */
 } t;
 
 static bool named(X509_NAME *name)
@@ -55,6 +57,11 @@ static bool load(const char *folder)
     snprintf(path, sizeof(path), "%s/test.key", folder);
     if ((f = fopen(path, "r"))) {
         t.key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "%s/slow", folder);    /* for tests of what waits for the chip: a number, 1 for 50 ms */
+    if ((f = fopen(path, "r"))) {
+        t.slow = fscanf(f, "%d", &n) == 1 && n > 0 && n < 40 ? n : 0;
         fclose(f);
     }
     if (!x || !t.key || !p) {
@@ -135,14 +142,16 @@ static bool chip_write(Bus *b, const uint8_t *data, int size)
             t.challenge_size = size;
         }
     } else if (t.number == 0x10 && *data == 1) {
-        t.busy = 3;                                 /* it does not answer for a while */
+        t.busy = t.slow ? t.slow : 3;               /* it does not answer for a while */
         t.control = 0x80;
         t.error = 0;
+        session_lock(true);                         /* OpenSSL 1.0 takes one thread at a time */
         if (t.challenge_size != (t.protocol == 2 ? 20 : 32) || !sign()) {
             t.error = 1;
         } else {
             t.control = 0x10;
         }
+        session_lock(false);
     }
     return true;
 }
@@ -184,8 +193,14 @@ static bool chip_read(Bus *b, uint8_t *data, int size)
     return true;
 }
 
-static void chip_lock(Bus *b, bool on) { }
-static void chip_wait(Bus *b, int milliseconds) { }
+static bool chip_lock(Bus *b, bool on) { return true; }
+
+static void chip_wait(Bus *b, int milliseconds)
+{
+    if (t.slow) {
+        usleep(milliseconds * 1000);
+    }
+}
 
 Bus *bus_open(void)
 {
