@@ -2078,6 +2078,7 @@ def test_iva_circle():
         for _ in range(20):
             m.step(10000)
         took = time.monotonic() - start
+        equal("nobody asks the programs", m.read(ICONT1_IRQ), 0)
         assert took < 3, "%.1f s for 0.2 ms" % took
         m.write(IVA_RESET, 3)
         m.write(IVA_RESET, 7)

@@ -469,7 +469,7 @@ static void icont_task(Dra7IvaState *s, int number, int task)
     uint32_t config = *reg(s, base + ICONT_TASK_CONFIG + task * 4);
     uint32_t *count = reg(s, base + ICONT_TASK_COUNT + ((config >> 24) & 3) * 4);
     int mode = config & 7;
-    bool ask = mode != 0;
+    bool ask = mode && mode != 2;
 
     if (config & (1u << 22)) {
         ask = *count == 0;
