@@ -138,7 +138,7 @@ class Link:
             self.buffer += got
 
     def open(self):
-        need(self.read(3) == MARKER, "the radio begins without the marker")
+        need(self.read(20) == MARKER, "the radio begins without the marker")
         self.sock.sendall(MARKER)
         while True:
             p = self.read(5)

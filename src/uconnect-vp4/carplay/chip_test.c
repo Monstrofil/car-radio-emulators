@@ -46,6 +46,7 @@ static bool load(const char *folder)
     uint8_t *at = t.certificate;
     int n;
 
+    OpenSSL_add_all_digests();                      /* 1.0 needs that to check a certificate */
     snprintf(path, sizeof(path), "%s/test.pem", folder);
     if ((f = fopen(path, "r"))) {
         x = PEM_read_X509(f, NULL, NULL, NULL);
@@ -87,8 +88,9 @@ static bool sign(void)
     const uint8_t *at = der;
     size_t n = sizeof(der);
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(t.key, NULL);
+    const EVP_MD *hash = t.protocol == 2 ? EVP_sha1() : EVP_sha256();   /* the macro below is a trap in OpenSSL 1.0 */
     bool ok = EVP_PKEY_sign_init(c) == 1 &&
-              EVP_PKEY_CTX_set_signature_md(c, t.protocol == 2 ? EVP_sha1() : EVP_sha256()) == 1 &&
+              EVP_PKEY_CTX_set_signature_md(c, (void *)hash) == 1 &&
               EVP_PKEY_sign(c, der, &n, t.challenge, t.challenge_size) == 1;
 
     EVP_PKEY_CTX_free(c);

@@ -78,8 +78,11 @@ static bool store(const uint8_t *seed)
     }
     fputc('\n', f);
     ok = !ferror(f);
-    ok = !fclose(f) && ok;
-    return ok && !rename(new, path);
+    ok = !fclose(f) && ok && !rename(new, path);    /* not on the radio's /tmp: it has neither folders nor rename() */
+    if (!ok) {
+        say("%s cannot be kept", path);
+    }
+    return ok;
 }
 
 bool pair_init(void)

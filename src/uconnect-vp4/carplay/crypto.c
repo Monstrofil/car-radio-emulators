@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <openssl/bn.h>
-#include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <stdlib.h>
@@ -178,7 +177,7 @@ bool srp_check(Srp *s, const char *user, const uint8_t *peer, int size, const ui
         /* Zeroes in front count in the first proof's keys not, in the second's they do: as in Apple's HomeKitADK */
         hash(h, (Part[]){ { mix, 64 }, { h, 64 }, { s->salt, sizeof(s->salt) }, without_zeroes(wide_a, WIDE),
                           without_zeroes(s->public, WIDE), { s->key, 64 } }, 6);
-        ok = CRYPTO_memcmp(h, proof, 64) == 0;
+        ok = crypto_verify64(h, proof) == 0;
         HASH(answer, { wide_a, WIDE }, { h, 64 }, { s->key, 64 });
     }
     crypto_wipe(n, sizeof(n));
