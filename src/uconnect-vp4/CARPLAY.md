@@ -77,11 +77,11 @@ Done by the stand-in iPhone, which plays the phone's end of the cable, at a prog
 | Touch | yes | the report arrives at the phone | the glass |
 | Reversing camera | on the protocol's side | on the protocol's side | the camera's own signal |
 | Pulled out at each stage | 16 stages | 13 stages, each with a whole session after it | bounce of a real plug |
-| Plugged in again and again | yes | 20 times; one pairing | the same |
+| Plugged in again and again | yes | 20 times in the usual run, 75 times once (`CP_TIMES=75`); one pairing | the same |
 | Phone refuses, does not answer, stays, vanishes | yes | yes; other programs of the radio keep the phone | |
 | No chip; a chip that never signs | chips that are broken in other ways | yes: without one the program ends before it touches the port | a chip that is broken otherwise |
 | Hub in between | no | yes: the phone is not asked and stays an ordinary device; a stick at the hub works | the hub of a car |
-| Nonsense at the cable | fuzzed, with sanitizers | 1500 requests, transfers and resets, then a session | |
+| Nonsense at the cable | fuzzed, with sanitizers | 1500 requests, transfers and resets, then a session. Once, with scripts that are not here: 7000 blocks and iAP2 packets that were nearly right, a flood of blocks for 25 s, 40 phones of all kinds pulled at any moment | |
 | The port given back: sticks | | yes | a real stick |
 
 ### Measured in the emulated radio
@@ -95,7 +95,7 @@ nothing waits needlessly. The numbers of instructions are the radio's own.
 | From pulling the plug to the stock driver back at the port | 0.1 s; 10 s if the phone is pulled in the middle of the change |
 | Sealed pictures through USB, NCM, TCP and the seal, not decoded | 4.1 MB a second; a stream at 3 Mbit/s has 0.4 |
 | 600 pictures of 800x480, High Profile, 3 Mbit/s, sent at 30 a second with 48 kHz stereo sound | all decoded at that pace, all bytes and pixels right |
-| Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 20 sessions later 5.4 MB. `io-usb` grew from 432 to 440 KB by 20 changes of the driver |
+| Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 75 sessions later the same. `io-usb`, a stock program, grows by about half a KB with each change of the driver |
 | Waiting for a phone | 0.1 million instructions a second |
 | From the plug to a session, new phone | 560 million instructions, 96 % in libraries of the radio: that is nearly all the long numbers of the first pairing in OpenSSL (judged by what the program calls, not counted) |
 
@@ -215,7 +215,7 @@ Ten minutes at the pace of a phone (18000 pictures, 81819 packets of sound, touc
 - **Its limits are ours**, no source gives an iPhone's: 3 s to leave the bus after its "yes", 10 s to come and choose the configuration, 3 s of
   silence of the bus count as unplugged (the radio feeds the cable, so it cannot see the plug itself), three tries. Each way out leads back
   to the host role. A phone that says no stays an ordinary device for the radio's other programs, and is asked again when it was
-  unplugged. If somebody pulls the plug in the middle of the change, the next phone may have to wait those 10 s.
+  unplugged. If somebody pulls the plug in the middle of the change, or right after such a "no", the next phone may have to wait those 10 s.
 - **As a device** the radio has an interface FF/F0/00 with two bulk endpoints for iAP2, and an NCM card (02/0D/00 and 0A/00/01), both as seen
   on a real car [7]. NCM has blocks with 16-bit numbers and no checksum; what an iPhone sends is of that kind [7]. The number 1209:0001 is one for
   private tests ([pid.codes](https://pid.codes/1209/0001/)). Which maker and product numbers an iPhone wants, and whether interfaces must have names: open.

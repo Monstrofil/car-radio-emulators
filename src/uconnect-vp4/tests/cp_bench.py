@@ -9,6 +9,7 @@ CP_BENCH   what carplay/build.sh made; the program is taken from there
 CMC_QEMU   as for cmc-vm
 FFMPEG     an ffmpeg with x264 (ffmpeg): makes the test picture, and decodes it to compare
 CP_PROFILE the QEMU plugin made from cp_profile.c: counts the radio's instructions by function; without it that is left out
+CP_TIMES   how often test_twenty_times plugs in (20)
 CP_KEEP    a folder for the logs of the radio's console. They hold texts of the firmware: not for publishing
 
 Real here: the radio's kernel and USB programs, our driver and receiver, all bytes on the cable. Not real: the phone, its key and
@@ -39,6 +40,7 @@ PROGRAM = os.path.join(os.environ.get("CP_BENCH", "."), "cp-bench")
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 PLUGIN, PACE = os.environ.get("CP_PROFILE"), 4      # counting makes the emulator slower: the phone sends at a quarter of its pace
 W, H = 800, 480
+TIMES = int(os.environ.get("CP_TIMES", 20))
 OURS, BACK = "USB: the port is ours", "USB: the port is io-usb's again"
 numbers = []                                        # what was measured, printed at the end
 
@@ -381,6 +383,18 @@ class Cable(Bench):
         time.sleep(1)
         self.works()
 
+    def test_the_next_phone_after_a_refusal(self):
+        """The first one is pulled out before the stock program has found it again. The next one is asked all the same"""
+        for wait in 0, 0.3:
+            at = self.con.mark()
+            c = self.cable("refuses")
+            c.plug()
+            self.con.wait("does not want to become the host", 25, at)
+            time.sleep(wait)
+            c.close()
+            time.sleep(12)                          # after 10 s it is no longer waited for
+            self.works()
+
     def test_unplugged_at_each_stage(self):
         for at_stage in ("plugged in", "asked for CarPlay", "asked to change", "off the bus", "attached", "reset", "looked at", "configured",
                          "network card on", "authenticated", "found by Bonjour", "paired", "signed for the network"):
@@ -420,10 +434,10 @@ class Cable(Bench):
         identity, times = None, []
         first, usb_first = self.memory(), self.memory("io-usb")
         other = self.con.sh("cksum /fs/usb*/cp-bench")
-        for i in range(20):
+        for i in range(TIMES):
             took, identity = self.works(identity)
             times.append(took)
-        note("20 times: first picture %.1f to %.1f s after the plug", min(times), max(times))
+        note("%d times: first picture %.1f to %.1f s after the plug", TIMES, min(times), max(times))
         note("memory before: %s; after: %s", first, self.memory())
         note("memory of io-usb before: %s; after: %s", usb_first, self.memory("io-usb"))
         self.assertIn("cp-bench", other)

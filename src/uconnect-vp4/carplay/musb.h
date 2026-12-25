@@ -16,5 +16,5 @@ int musb_request(const uint8_t setup[8], uint8_t *data, bool leaves);   /* as ho
 bool musb_device(void);                             /* becomes the device, also from the host's role */
 
 void musb_interrupt(void);                          /* from the interrupt's thread: does all that is due */
-void musb_report(void);                             /* from port_poll(): what happened, to role.c and gadget.c */
+bool musb_report(void);                             /* from port_poll(): what happened, to role.c and gadget.c. True: call it again */
 #endif

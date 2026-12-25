@@ -53,11 +53,16 @@ def symbols(name):
 
 
 def parts(name):
-    """For each mark: ({address: instructions}, others, kernel for us, kernel else)"""
+    """For each mark: ({address: instructions}, others, kernel for us, kernel else). One that QEMU is still writing does not count"""
     out = []
     with open(name) as f:
-        for line in f:
+        text = f.read()
+    whole = text.rfind("\nend\n")
+    if whole >= 0:
+        for line in text[:whole].split("\n"):
             w = line.split()
+            if w[0] == "end":
+                continue
             if w[0] == "mark":
                 out.append([collections.Counter(), 0, 0, 0])
             elif w[0] == "other":

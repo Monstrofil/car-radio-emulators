@@ -55,7 +55,7 @@ static volatile uint8_t *regs;                      /* NULL: the controller is n
 #define R32(a) (*(volatile uint32_t *)(regs + (a)))
 
 enum { ENDS = 8, ROOM = 1024 };                     /* memory for two packets of 512 bytes for each */
-enum { CONNECT_MS = 3000, REQUEST_MS = 700, LEAVE_ID_MS = 20 };
+enum { CONNECT_MS = 3000, REQUEST_MS = 700, LEAVE_ID_MS = 20, REPORTS = 64 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t event;                        /* as host */
@@ -549,10 +549,13 @@ void musb_interrupt(void)
     net_wake();
 }
 
-/* One thing at a time: what is called may close and open everything. The order: what makes the rest worthless comes first */
-void musb_report(void)
+/*
+ * One thing at a time: what is called may close and open everything. The order: what makes the rest worthless comes first. Not for
+ * ever: a phone can send as fast as this takes it, and then nothing else in the program would have its turn. True: there may be more
+ */
+bool musb_report(void)
 {
-    for (;;) {
+    for (int i = 0; i < REPORTS; i++) {
         enum { NONE, LEFT, GONE, RESET, IDLES, DONE_IN, DONE_OUT, DONE_ZERO, SETUP } what = NONE;
         uint8_t setup[8];
         int n = 0, size = 0;
@@ -594,7 +597,7 @@ void musb_report(void)
         }
         pthread_mutex_unlock(&lock);
         switch (what) {
-        case NONE: return;
+        case NONE: return false;
         case LEFT: role_left(); break;
         case GONE: role_bus(BUS_GONE); break;
         case RESET: role_bus(BUS_RESET); break;
@@ -605,6 +608,7 @@ void musb_report(void)
         case SETUP: gadget_setup(setup); break;
         }
     }
+    return true;
 }
 
 /* ---- the roles ---- */

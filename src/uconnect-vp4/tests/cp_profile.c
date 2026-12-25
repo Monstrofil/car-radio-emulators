@@ -88,6 +88,7 @@ static void write_counts(const char *what)
             }
         }
     }
+    fprintf(f, "end\n");                            /* a reader may come while this is written */
     fclose(f);
 }
 

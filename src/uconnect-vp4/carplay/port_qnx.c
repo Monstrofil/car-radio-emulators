@@ -74,8 +74,7 @@ int port_poll(void)
         case CANNOT: role_bus(BUS_GONE); break;
         }
     }
-    musb_report();
-    return -1;
+    return musb_report() ? 0 : -1;
 }
 
 /* ---- what the main loop wants ---- */
@@ -104,7 +103,7 @@ void port_ask(const uint8_t setup[8])
 
 static struct usbd_connection *usb;
 static bool taken;                                  /* the port is ours, or about to be: what io-usb says of it is no news */
-static struct { bool there; usbd_device_instance_t at; } phone;
+static struct { bool there; int count; usbd_device_instance_t at; } phone;      /* @count: so many came; the next may come unseen */
 
 /* These two come from a thread of libusbdi, which must not wait */
 static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
@@ -114,6 +113,7 @@ static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
     }
     pthread_mutex_lock(&lock);
     phone.there = true;
+    phone.count++;
     phone.at = *i;
     pthread_cond_signal(&change);
     pthread_mutex_unlock(&lock);
@@ -298,20 +298,23 @@ static void answer(const uint8_t setup[8], usbd_device_instance_t *at, bool ther
 
 static void *owner(void *unused)
 {
-    bool device = false, seen = false;              /* our role; the phone was looked at */
+    bool device = false;                            /* our role */
+    int seen = 0;                                   /* the number of the phone that was looked at last */
 
     for (;;) {
         typeof(wish) w;
         usbd_device_instance_t at;
         bool there;
+        int number;
 
         pthread_mutex_lock(&lock);
-        while (!wish.ask && !wish.turn && !wish.end && (taken || phone.there == seen)) {
+        while (!wish.ask && !wish.turn && !wish.end && (taken || !phone.there || phone.count == seen)) {
             pthread_cond_wait(&change, &lock);
         }
         w = wish;
         wish.ask = wish.turn = false;
         there = phone.there;
+        number = phone.count;
         at = phone.at;
         pthread_mutex_unlock(&lock);
         if (w.end) {
@@ -332,10 +335,10 @@ static void *owner(void *unused)
         if (w.ask) {
             answer(w.setup, &at, there);
         }
-        if (there && !seen && !taken) {
+        if (there && number != seen && !taken) {
             look_at(&at);
+            seen = number;
         }
-        seen = there && !taken;
     }
     return NULL;
 }

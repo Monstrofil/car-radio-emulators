@@ -14,7 +14,7 @@
 #include <string.h>
 #include "usb.h"
 
-enum { LEAVE_MS = 3000, COME_MS = 10000, IDLE_MS = 3000, EMPTY_MS = 5000, TRIES = 3 };
+enum { LEAVE_MS = 3000, COME_MS = 10000, IDLE_MS = 3000, EMPTY_MS = 5000, BACK_MS = 10000, TRIES = 3 };
 enum { APPLE = 0x05ac, IPHONE = 0x1200 };           /* 12xx */
 
 static enum {
@@ -54,12 +54,13 @@ static void be_host(void)
     enter(EMPTY, EMPTY_MS);
 }
 
+/* It is found once more when the port has gone back to the stock driver. If not, it was pulled out before that: nobody tells */
 static void leave_alone(const char *why)
 {
     say("USB: %s: the phone stays an ordinary device", why);
     done_with = true;
     port_turn(false);
-    enter(EMPTY, -1);
+    enter(EMPTY, BACK_MS);
 }
 
 void role_start(bool device)
@@ -78,8 +79,12 @@ void role_start(bool device)
 
 void role_found(int vendor, int product)
 {
-    if (state != EMPTY || only_device || vendor != APPLE || (product & 0xff00) != IPHONE || done_with) {
+    if (state != EMPTY || only_device || vendor != APPLE || (product & 0xff00) != IPHONE) {
         return;                                     /* a stick, a hub: not ours */
+    }
+    if (done_with) {
+        due = -1;                                   /* here it is again, and its end will be told */
+        return;
     }
     if (++tries > TRIES) {
         leave_alone("too many changes of roles in vain");
@@ -162,6 +167,7 @@ int role_poll(void)
         due = -1;
         if (was == EMPTY) {
             tries = 0;                              /* nothing came for so long: the next one is a new one */
+            done_with = false;
         } else if (was == LEAVING) {
             leave_alone("it said yes and does not go");
         } else if (was == COMING) {

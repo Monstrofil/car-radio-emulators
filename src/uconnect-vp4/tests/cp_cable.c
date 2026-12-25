@@ -659,6 +659,27 @@ static bool says(const char *what, int size)
     return false;
 }
 
+static bool asks(void)                              /* a phone is plugged in */
+{
+    asked = 0;
+    role_found(0x05ac, 0x12a8);
+    return asked;
+}
+
+/* A phone that says no to the change, when the port was taken for it already */
+static void refuses(void)
+{
+    static const uint8_t yes[4] = { 1 };
+    role_start(false);
+    asks();
+    asked = 0;
+    role_answer(yes, 4);
+    asked = 0;
+    role_answer(yes, 0);
+    asked = 0;
+    role_answer(NULL, -1);
+}
+
 static void known(void)
 {
     static const uint8_t block[] = {
@@ -690,6 +711,21 @@ static void known(void)
     memcpy(b, block, sizeof(b));
     b[8] = 0;
     is("a block that ends with the transfer", ncm_read(b, sizeof(b), count) == 1);
+
+    /* Who is asked about CarPlay */
+    refuses();
+    is("a phone that said no and is found again", !asks());
+    now += 60000;
+    role_poll();
+    is("the same a minute later", !asks());
+    role_left();
+    is("the next one", asks());
+    refuses();
+    now += 11000;
+    role_poll();
+    is("a phone that said no and was gone before it was found again: the next one", asks());
+    asked = 0;
+    role_left();
 
     /* Bonjour: three questions, then the service; what others ask */
     static const Mdns calls = { sent_name, found };
