@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "../android-auto")
 HOOK = """#!/bin/sh
 case $1 in
-listen) echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
+listen) echo page yes; echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo page no; echo bar yes; sleep .3; echo page yes; echo bar no; sleep 2; echo source; echo key 88
         echo rubbish; sleep 20 ;;
 *) echo "$@" >> told ;;
 esac
@@ -31,7 +31,7 @@ class AndroidAuto(unittest.TestCase):
         cls.dir = cls.tmp.name
         subprocess.run(["gcc", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-o", cls.path("rx")] +
-                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "control.c", "host.c")] +
+                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "control.c", "show.c", "host.c")] +
                        ["-lssl", "-lcrypto", "-lpthread"], check=True)
         for name in ("cert", "other"):
             subprocess.run([os.path.join(SRC, "make-test-cert.sh"), cls.path(name)], check=True, stdout=subprocess.DEVNULL)
@@ -98,7 +98,10 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(focus, ["1", "2", "1"])                    # left, and came back
         focus = [line.split(":")[1].strip() for line in app.splitlines() if "sound focus" in line]
         self.assertEqual(focus, ["1", "3"])
-        self.assertEqual(self.read("told").split("\n"), ["sound on", "sound off", ""])
+        told = self.read("told").splitlines()
+        self.assertEqual([line for line in told if "sound" in line], ["sound on", "sound off"])
+        self.assertEqual([line for line in told if "sound" not in line][-3:], ["state connecting", "state running", "state ended"])
+        self.assertLess(rx.index("the bar is seen"), rx.index("the bar is covered"))
         self.assertIn('"rubbish" is not known', rx)
         told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
         # Parked and day when the app asks; then driving (all but voice is limited) and night, each once
@@ -111,9 +114,18 @@ class AndroidAuto(unittest.TestCase):
         self.assertIn("no picture until it runs again", rx)
         self.assertIn("sensor: driving 27", app)
 
+    def test_other_page(self):
+        """While the user is at another page of the radio the phone is told so from the start"""
+        with open(self.path("away"), "w") as f:
+            f.write(HOOK.replace("echo page yes;", "echo page no;"))
+        os.chmod(self.path("away"), 0o755)
+        _, app = self.session("cert", "--hook", "./away")
+        self.assertEqual([line.split(":")[1].strip() for line in app.splitlines() if "video focus" in line], ["2"])
+
     def test_unknown_certificate(self):
         """An app that does not trust the radio ends the session, and gets no picture channel"""
-        _, app = self.session("other")
+        _, app = self.session("other", "--hook", "./hook")
+        self.assertEqual(self.read("told").splitlines()[-1], "state refused")
         self.assertNotIn("is offered", app)
         self.assertFalse(os.path.exists(self.path("video.h264")) and self.read("video.h264", "rb"))
 

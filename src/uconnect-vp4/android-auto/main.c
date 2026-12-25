@@ -76,7 +76,7 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    status = video_init() && control_init() ? link_loop(where) : 1;
+    status = video_init() && show_init() && control_init() ? link_loop(where) : 1;
     control_end();
     fflush(stdout);
     _exit(status);                                  /* exit() would wait for the file that the listener's thread reads */

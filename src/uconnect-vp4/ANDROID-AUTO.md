@@ -3,7 +3,8 @@
 An Android Auto receiver for this radio, by cable: its state, how to build it, and the study behind it. Seen with firmware
 18.45.01 NA in the emulator, not on a real radio. "Guess" marks what was not measured.
 
-The stock firmware image stays as it is. Android Auto goes on a copy, as added files.
+The stock firmware image stays as it is. Android Auto goes on a copy, as added files and changes to three films (Flash files) of the
+radio's interface, which are made on the user's own copy.
 
 ## State
 
@@ -20,14 +21,15 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Start | by itself with the radio. With the phone plugged in from the beginning the picture came 45 to 55 s after the start |
 | Cable | the phone is switched to accessory mode; pulled out and plugged in again: works |
 | Security | TLS 1.2. The receiver checks the phone's certificate against `--phone-ca`, and does not start without it. `--insecure` (`SSL_VERIFY_NONE`) turns that check off, only for tests; the log says so. The phone's own check of the radio is another matter: nothing here changes it |
-| Video | 800x480 H.264, the middle 640x480 fill the screen. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
+| In the radio's interface | an entry among the apps, a page of its own, a source of the media page. See below |
+| Video | 800x480 H.264, of which the middle 640x396 are seen, above the radio's bar with the apps. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
 | Touch | works, one finger |
 | Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it |
 | Microphone | works: the phone opens it, and what is said into the car's microphone (`cmc-vm mic FILE.wav`, or `CMC_MIC=live`) arrives at the phone. A 5 s voice-like test came back with a correlation of 0.99 and the right level |
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
-| Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
-| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
+| Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long opens Android Auto's page, or leaves it |
+| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times, with the older window over the whole screen), and came back when it was over. Asked over D-Bus, since the emulator has no camera; its picture is black there |
 | Phone calls, navigation in the instrument cluster, wireless | missing |
 
 ## Build and run
@@ -42,7 +44,46 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 
 The video is a raw H.264 stream with access unit delimiters, the sound 48 kHz stereo with 16 bits. OVERLAY and the new image
 contain the maker's files and your key: do not pass them on. The receiver writes to `/tmp/aa.log` in the radio.
-`tests/test_android_auto.py` tests the protocol on a PC.
+`tests/test_android_auto.py` tests the protocol on a PC, `tests/test_flash.py` the changes to the interface; neither needs a file of
+the radio.
+
+## In the radio's interface
+
+Seen in the emulator with the stand-in, from a cold start.
+
+| | |
+|---|---|
+| The way in | "Android Auto" on the page of the apps, with a neutral sign of our own (a telephone with a steering wheel). It can be dragged into the bar below like the others (not tried). Without a phone it is grey, and pressing it opens the page, which says what to do. When a phone comes, the page opens by itself, once; not while the user has the screen off |
+| The way back | the picture ends above the radio's bar with Radio, Media, Settings, Apps, Climate, Off and Phone, so each is one touch away. The back button beside the screen, the phone's own "exit" and the wheel's phone button held long go to the screen from before |
+| Buttons beside the screen | back, screen off and on, mute: as on the radio's other pages. This firmware also knows names for hard keys like RADIO or PHONE, but only its other main menu, which this radio does not show, does something with them |
+| Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. Five seconds after the phone was unplugged the radio goes back to the screen from before. In English only |
+| Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s |
+| Reversing camera | goes before everything |
+| Source | on the media page Android Auto is the first source, with its sign, the name and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. Title and artist are shown if somebody tells them (`song`, below); nobody does yet |
+| When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
+
+### How the films are changed
+
+`overlay.sh` runs `android-auto/flash/build.py`. It knows one version of each file by its SHA-256 and stops with a message at another.
+
+| File | |
+|---|---|
+| `swf.py` | reads and writes Flash files and the code in them. All 610 films of this firmware come out as they went in, byte for byte before packing |
+| `compiler.py` | a small compiler from a language that looks like Python to the code of the Flash player. It can replace a method of a class of the radio and call the old one from the new |
+| `android_auto.py` | the middle of it: decides what is seen. The entry among the apps |
+| `page.py` | the page with the texts, a film of its own |
+| `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources), `MediaHomeScreen.swf` and `StatusBar.swf` |
+
+The interface and `radio.lua` talk over the D-Bus service of the interface. It passes a call that it does not know on to the films, but
+never answers it. So the calls are asynchronous:
+
+    to the films, the call "androidAuto"        {state = "running"}  {song = {title, artist, album}}  {leave = true}  {turn = true}  {ask = true}
+    from the films, the signal "androidAuto"    {page, free, bar}  {key = N}  {hello = true}
+
+`page`: Android Auto's page is open; `free`: and no popup is above it. The receiver shows its window only when the page is open, `free`
+is true and no camera is on, and tells the phone whether it is seen (video focus). `show.c` has the list of the states.
+
+The interface writes its errors to `/fs/etfs/hmierror.txt`. An error in a page makes it go back to the page before.
 
 ## What the radio has
 
@@ -116,11 +157,12 @@ One program of our own, `aa-receiver`, and a small Lua script between it and the
    player's file system driver, which then loses the phone, as it would if the cable was pulled.
 2. TLS with the radio's OpenSSL. **Certificate and key are two files that are named at the start.** They are not in this
    repository, and the program has none built in.
-3. Video: 800x480 at 30 pictures a second, the smallest that Android Auto offers. The radio's screen is narrower, 4:3.
-   The receiver tells the phone about a margin of 160 columns, so that the middle 640x480 fit the screen 1:1. If an app
-   version ignores the margin, 80 columns are missing on each side; the window could then show the whole picture, scaled.
+3. Video: 800x480 at 30 pictures a second, the smallest that Android Auto offers. The window is 640x396.
+   The receiver tells the phone about a margin of 160 columns and 84 rows, so that the middle fits the window 1:1. If an app
+   version ignores the margin, 80 columns are missing on each side and 42 rows at the top and bottom; the window could then show the whole picture, scaled.
 4. Sound: Android Auto also sends plain PCM, so no decoder is needed.
-5. The radio shows the reversing camera *below* its interface, which becomes transparent there. So the window of Android Auto would
+5. The radio's interface decides who is seen: see above.
+6. The radio shows the reversing camera *below* its interface, which becomes transparent there. So the window of Android Auto would
    cover it, and has to go away. The Lua script listens for this. The window is only shown while the script runs and has said
    that the screen is free: if it dies, there is no picture. A script that hangs without dying is not noticed.
 

@@ -80,6 +80,23 @@ static void set(int property, int a, int b)
     }
 }
 
+/* The picture keeps its place, only its upper edge moves */
+static void place(int top)
+{
+    set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - SCREEN_W) / 2, (PICTURE_H - SCREEN_H) / 2 + top);
+    set(SCREEN_PROPERTY_SOURCE_SIZE, SCREEN_W, SCREEN_H - top);
+    set(SCREEN_PROPERTY_POSITION, 0, top);
+    set(SCREEN_PROPERTY_SIZE, SCREEN_W, SCREEN_H - top);
+}
+
+void video_bar(bool on)
+{
+    pthread_mutex_lock(&v.lock);
+    place(on ? BAR_H : 0);
+    screen_flush_context(v.context, 0);
+    pthread_mutex_unlock(&v.lock);
+}
+
 static void change(bool *what, bool on)
 {
     pthread_mutex_lock(&v.lock);
@@ -236,10 +253,7 @@ bool video_init(void)
     set(SCREEN_PROPERTY_USAGE, SCREEN_USAGE_WRITE, 0);
     set(SCREEN_PROPERTY_TRANSPARENCY, SCREEN_TRANSPARENCY_NONE, 0);
     set(SCREEN_PROPERTY_BUFFER_SIZE, PICTURE_W, PICTURE_H);
-    set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - SCREEN_W) / 2, (PICTURE_H - SCREEN_H) / 2);
-    set(SCREEN_PROPERTY_SOURCE_SIZE, SCREEN_W, SCREEN_H);
-    set(SCREEN_PROPERTY_POSITION, 0, 0);
-    set(SCREEN_PROPERTY_SIZE, SCREEN_W, SCREEN_H);
+    place(0);
     set(SCREEN_PROPERTY_ZORDER, ORDER, 0);
     if (screen_create_window_buffers(v.window, BUFFERS)) {
         say("no memory for the window: %s", strerror(errno));

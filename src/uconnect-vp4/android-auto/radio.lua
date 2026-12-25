@@ -1,10 +1,13 @@
 -- Between aa-receiver and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
+-- "state STATE", "leave": to the radio's interface, see show.c and flash/android_auto.py.
 -- "sound on": the radio's source is ours, "sound off": what it was before.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
+-- The radio's interface. It passes any call on to its Flash part, as changed by flash/build.py, and nobody answers it
+local SHOW, STATE = "com.harman.service.HMIGateWay", "/tmp/aa-state"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
 
@@ -38,13 +41,35 @@ local function sound(on)
     end
 end
 
+local function tell(what) service.asyncInvoke(SHOW, "androidAuto", what, function() end) end
+
+local function state(now)
+    local f = io.open(STATE, "w")               -- for an interface that starts later
+    if f then f:write(now); f:close() end
+    tell {state = now}
+end
+
 local function write(line)
     if not (io.stdout:write(line, "\n") and io.stdout:flush()) then os.exit(1) end     -- aa-receiver is no more
 end
 
 local function listen()
     local layers = {}                           -- of the reversing camera and other video of the car
-    local function screen() write(next(layers) and "screen taken" or "screen free") end
+    local shown = {}                            -- what the interface says: page, free, bar
+    local function screen() write(shown.free and not next(layers) and "screen free" or "screen taken") end
+
+    service.subscribe(SHOW, "androidAuto", function(_, d)
+        if d.hello then
+            local f = io.open(STATE)
+            if f then tell {state = f:read("*l")}; f:close() end
+        end
+        if d.key then write("key " .. d.key) end
+        if d.page == nil then return end
+        shown = d
+        write(d.page and "page yes" or "page no")
+        write(d.bar and "bar yes" or "bar no")
+        screen()
+    end)
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen() end)
@@ -53,7 +78,7 @@ local function listen()
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
     service.subscribe(WHEEL, "PTT_Press", function(_, d) if d.press == "long" then write("key 84") end end)
-    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") end end)
+    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then tell {turn = true} end end)
 
     -- What the radio itself goes by. In P and at rest, all else is driving, also what is not known
     local car = {}
@@ -74,6 +99,8 @@ local function listen()
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
+    tell {ask = true}                           -- the interface says again what is shown
 end
 
-if arg[1] == "sound" then sound(arg[2] == "on") elseif arg[1] == "listen" then listen() end
+if arg[1] == "sound" then sound(arg[2] == "on") elseif arg[1] == "listen" then listen()
+elseif arg[1] == "state" then state(arg[2]) elseif arg[1] == "leave" then tell {leave = true} end

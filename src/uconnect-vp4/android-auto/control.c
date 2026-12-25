@@ -4,13 +4,15 @@
  *
  * "HOOK sound on|off" has the radio play our sound or its own again. "HOOK listen" runs all the time and writes what the
  * radio has to say, a line each:
- *   screen free     Android Auto may be seen
+ *   screen free     Android Auto may be seen: its page is open and nothing of the radio is above it
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   source          the user chose another source of sound
  *   key N           a button, by Android's key codes, was pressed
- *   leave           from Android Auto to the radio's own interface, or back
+ *   page yes|no     the user has opened Android Auto's page in the radio's interface, or another one
+ *   bar yes|no      yes: the radio shows something in its bar at the top, like the volume
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
+ * More of the hook: see show.c.
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
  * screen is free: without the listener, no picture.
  */
@@ -66,11 +68,18 @@ static pid_t start(const char *what, const char *how, int out)
     return pid;
 }
 
+void control_run(const char *what, const char *how)
+{
+    pid_t pid = start(what, how, -1);
+
+    while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
 static void *tell_radio(void *unused)
 {
     for (;;) {
         bool on, grant;
-        pid_t pid;
 
         pthread_mutex_lock(&c.lock);
         while (c.wanted == c.told && !c.granting) {
@@ -79,9 +88,7 @@ static void *tell_radio(void *unused)
         if (c.wanted != c.told) {
             on = c.told = c.wanted;
             pthread_mutex_unlock(&c.lock);
-            pid = start("sound", on ? "on" : "off", -1);
-            while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
-            }
+            control_run("sound", on ? "on" : "off");
             pthread_mutex_lock(&c.lock);
         }
         grant = c.granting && c.wanted && c.told;
@@ -124,8 +131,10 @@ static void heard(char *line)
         video_allow(false);
     } else if (!strcmp(line, "source")) {
         session_sound_lost();
-    } else if (!strcmp(line, "leave")) {
-        session_leave();
+    } else if (!strcmp(line, "page yes") || !strcmp(line, "page no")) {
+        session_page(line[5] == 'y');
+    } else if (!strcmp(line, "bar yes") || !strcmp(line, "bar no")) {
+        video_bar(line[4] == 'y');
     } else if (!strcmp(line, "driving yes") || !strcmp(line, "driving no")) {
         session_driving(line[8] == 'y');
     } else if (!strcmp(line, "night yes") || !strcmp(line, "night no")) {
@@ -173,6 +182,7 @@ bool control_init(void)
 
     if (!config.hook) {
         video_allow(true);
+        session_page(true);
         return true;
     }
     session_driving(true);                          /* until the radio says that it is not so */

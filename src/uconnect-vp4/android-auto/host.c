@@ -38,8 +38,11 @@ int link_loop(const char *where)
         perror(a.sun_path);
         return 1;
     }
+    show_state("connecting");
     session_run(&link);
     close(phone);
+    show_over(false);
+    sleep(1);                                       /* for the hook */
     return 0;
 }
 
@@ -61,6 +64,7 @@ void video_data(const uint8_t *data, int size)
     }
 }
 
+void video_bar(bool on) { say("the bar is %s", on ? "seen" : "covered"); }
 void video_show(bool on) { say("video %s", on ? "shown" : "hidden"); }
 void video_allow(bool on) { say("the screen is %s", on ? "free" : "taken"); }
 void video_end(void) { fflush(video); }

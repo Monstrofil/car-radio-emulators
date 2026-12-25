@@ -25,6 +25,7 @@ static struct {
     int waiting;
     usbd_device_instance_t phone;       /* in the session */
     struct usbd_pipe *in, *out;
+    bool here;                          /* it is plugged in */
     bool running, gone;
 } u = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
@@ -56,6 +57,12 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
     for (int k = u.waiting; k-- > 0; ) {
         if (same(&u.wait[k], i)) {
             memmove(u.wait + k, u.wait + k + 1, (--u.waiting - k) * sizeof(*u.wait));
+        }
+    }
+    if (u.here && same(&u.phone, i)) {
+        u.here = false;
+        if (!u.running) {                               /* otherwise accessory_session() says it when all is closed */
+            show_state("unplugged");
         }
     }
     if (u.running && !u.gone && same(&u.phone, i)) {
@@ -148,11 +155,15 @@ static void ask_for_accessory(struct usbd_device *dev)
             say("no Android phone, or one without accessory mode: %s", strerror(e));
         } else {
             say("the phone knows accessory protocol %d", version[0] | version[1] << 8);
+            show_state("found");
             for (int i = 0; !e && i < 6; i++) {
                 e = request(pipe, urb, AOA_STRING, i, names[i], NULL);
             }
             e = e ? e : request(pipe, urb, AOA_START, 0, NULL, NULL);
             say("asked for accessory mode: %s", strerror(e));
+            if (e) {
+                show_state("refused");
+            }
         }
         usbd_close_pipe(pipe);
     }
@@ -223,6 +234,11 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
     usbd_descriptors_t *d;
     struct usbd_desc_node *node = NULL;
 
+    show_state("connecting");
+    pthread_mutex_lock(&u.lock);
+    u.phone = *i;
+    u.here = true;
+    pthread_mutex_unlock(&u.lock);
     if (usbd_select_config(dev, i->config) || usbd_select_interface(dev, i->iface, i->alternate)) {
         say("the accessory's configuration: %s", strerror(errno));
     }
@@ -241,7 +257,6 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
     l.to = usbd_alloc(WRITE_SIZE);
     if (in && out && l.in && l.out && l.from && l.to) {
         pthread_mutex_lock(&u.lock);
-        u.phone = *i;
         u.in = in;
         u.out = out;
         u.gone = false;
@@ -249,11 +264,16 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
         pthread_mutex_unlock(&u.lock);
         say("a phone in accessory mode");
         session_run(&l.link);
+        for (int n = 0; n < 10 && !u.gone; n++) {       /* a transfer fails a little before removed() is called */
+            usleep(100000);
+        }
         pthread_mutex_lock(&u.lock);
         u.running = false;
+        show_over(!u.here);
         pthread_mutex_unlock(&u.lock);
     } else {
         say("the accessory has no pair of bulk pipes, or there is no memory for them");
+        show_over(false);
     }
     if (in) {
         usbd_abort_pipe(in);

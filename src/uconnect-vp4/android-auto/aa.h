@@ -8,8 +8,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The picture of Android Auto, and the part of it that fits the 4:3 screen */
-enum { PICTURE_W = 800, PICTURE_H = 480, SCREEN_W = 640, SCREEN_H = 480 };
+/*
+ * The picture of Android Auto, and the part of it that is seen: as wide as the 4:3 screen, and above the radio's bar with
+ * the buttons to its own pages. BAR_H: the radio's bar at the top, which the picture covers most of the time.
+ */
+enum { PICTURE_W = 800, PICTURE_H = 480, SCREEN_W = 640, SCREEN_H = 396, BAR_H = 42 };
 
 /* Channels, as the receiver announces them to the phone */
 enum { CH_CONTROL, CH_VIDEO, CH_INPUT, CH_SENSOR, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC, CH_COUNT };
@@ -46,7 +49,7 @@ void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in
 void session_key(int code, bool down);
 void session_mic(const int16_t *samples, int count);
 void session_press(int code);                       /* a button of the car, pressed and released */
-void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
+void session_page(bool on);                         /* the user has Android Auto's page before him, or another one */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
 void session_driving(bool on);                      /* the phone limits what a driver could be distracted by */
@@ -57,6 +60,7 @@ bool video_init(void);
 void video_data(const uint8_t *data, int size);     /* answer with session_ack(CH_VIDEO) when it is decoded */
 void video_show(bool on);                           /* Android Auto has something to show */
 void video_allow(bool on);                          /* the radio does not need the screen: at first it does */
+void video_bar(bool on);                            /* leave the radio's bar at the top free */
 void video_end(void);                               /* the session is over */
 void sound_start(int ch);
 void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch) */
@@ -67,5 +71,12 @@ void mic_open(bool on);
 bool control_init(void);
 void control_end(void);
 void control_sound(bool on);                        /* on: answers with session_sound_ready() */
+void control_run(const char *what, const char *how);    /* the hook with these arguments, until it has ended */
+
+/* ---- show.c: from any thread, at once ---- */
+bool show_init(void);
+void show_state(const char *state);                 /* one of the constants there */
+void show_over(bool gone);                          /* the session is; @gone: the phone is unplugged */
+void show_leave(void);
 
 #endif
