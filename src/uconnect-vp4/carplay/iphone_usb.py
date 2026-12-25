@@ -43,7 +43,9 @@ class Cable:
 
     def __init__(self, path, mood="willing", stage=lambda name: None, high=True, delay=0, leave=0.02):
         self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)                    # another phone may still be plugged in
         self.sock.connect(path)
+        self.sock.settimeout(None)
         self.mood, self.stage, self.high, self.delay, self.leave = mood, stage, high, delay, leave
         self.packet = 512 if high else 64
         self.lock = threading.Condition()

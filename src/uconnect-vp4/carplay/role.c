@@ -121,7 +121,10 @@ void role_left(void)
         if (state != EMPTY) {
             say("USB: unplugged");
         }
-        done_with = false;
+        if (done_with) {                            /* that was the end with this one; the next may be another */
+            done_with = false;
+            tries = 0;
+        }
         port_turn(false);
         enter(EMPTY, EMPTY_MS);
     }
