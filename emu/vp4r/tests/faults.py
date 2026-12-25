@@ -2008,6 +2008,424 @@ def test_icount_turns():
         assert ahead <= 2000 + 20, "%d instructions ahead" % ahead
 
 
+# Each CPU does the steps of its list, at RAM + 0x10010 + 0x10000 * number: four words
+# for each, which are its number in "table", two values, and room for a result. The word
+# before the list starts it. A step that ends in an abort has 0xab000000 and the fault
+# status as its result.
+SPACES_PROGRAM = bytes.fromhex(
+    "b09f10ee039019e20900001a000801e3280844e310108fe2041080e52010a0e3001080e54ff07ff5"
+    "04f020e3b09f10ee039009e264008fe2100f0cee0241a0e3014884e2094884e0000094e5000050e3"
+    "fcffff0a105084e20e00b5e8000051e30800000a74608fe2016286e00210a0e10320a0e10000a0e3"
+    "00e08fe216ff2fe1040085e4f3ffffea4ff07ff5001084e5ecffffea00f020e300f020e300f020e3"
+    "feffffeafeffffeafeffffea050000ea020000eafeffffeafeffffeafeffffea100f15ee000000ea"
+    "300f15eeab0480e358e04fe20ef0b0e100f020e300f020e300f020e36ff07ff51eff2fe100f020e3"
+    "000091e56ff07ff51eff2fe100f020e3002081e56ff07ff51eff2fe100f020e311ff2fe100f020e3"
+    "00f020e300f020e3301f0dee6ff07ff51eff2fe100f020e3101f02ee6ff07ff51eff2fe100f020e3"
+    "101f03ee6ff07ff51eff2fe100f020e3101f01ee6ff07ff51eff2fe100f020e3171f08ee6ff07ff5"
+    "1eff2fe100f020e3571f08ee6ff07ff51eff2fe100f020e3371f08ee6ff07ff51eff2fe100f020e3"
+    "771f08ee6ff07ff51eff2fe100f020e3131f08ee6ff07ff51eff2fe100f020e3531f08ee6ff07ff5"
+    "1eff2fe100f020e3331f08ee6ff07ff51eff2fe100f020e3731f08ee6ff07ff51eff2fe100f020e3"
+    "100f11ee6ff07ff51eff2fe1")
+(LOAD, STORE, CALL, CONTEXTIDR, TTBR0, DACR, SCTLR, TLBIALL, TLBIASID, TLBIMVA,
+ TLBIMVAA, TLBIALLIS, TLBIASIDIS, TLBIMVAIS, TLBIMVAAIS, READ_SCTLR) = range(1, 17)
+MANAGER, CLIENT, NOBODY = 3, 1, 0
+
+
+def movw(value):
+    return 0xe3000000 | value >> 12 << 16 | value & 0xfff       # movw r0, #value
+
+
+class Spaces:
+    """A guest with address spaces, each with a number of its own. All see the RAM
+    at its address, and from 4 MiB on an area for each kind of page. SHARED ones are
+    the same in all spaces. Every 4 KiB of the memory behind has a function that
+    returns the number of its piece, and the number itself."""
+    SMALL, LARGE, SHARED, SHARED_LARGE, SECTION = range(4 * MIB, 9 * MIB, MIB)
+    TABLES, MEMORY = RAM + 0x100000, RAM + 0x4000000
+    SIZES = {SMALL: 0x1000, LARGE: 0x10000, SHARED: 0x1000, SHARED_LARGE: 0x10000,
+             SECTION: MIB}
+
+    def __init__(self, count, *options):
+        self.m = Machine("vp4r", *options, program=SPACES_PROGRAM)
+        self.count = count
+        ram = b"".join(struct.pack("<I", RAM + i * MIB | 3 << 10 | 1 << 5 | 2)
+                       for i in range(256))
+        for space in range(count):
+            table = self.table(space)
+            self.m.store(table + 4 * (RAM >> 20), ram)
+            for area in range(self.SMALL, self.SECTION, MIB):
+                self.m.write(table + (area >> 18), self.entries(space, area) | 1)
+        for cpu in range(2):
+            self.run(cpu, (DACR, 1 << 2 | CLIENT), (TTBR0, self.table(0)),
+                     (CONTEXTIDR, 0), (TLBIALL,), (READ_SCTLR,))
+            self.run(cpu, (SCTLR, self.results[-1] | 1))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.m.close()
+
+    def shared(self, address):
+        return self.SHARED <= address < self.SECTION
+
+    def table(self, space):
+        return self.TABLES + 0x8000 * space
+
+    def entries(self, space, area):
+        if self.shared(area):
+            space = 0
+        return self.table(space) + 0x4000 + (area - self.SMALL >> 10)
+
+    def piece(self, area, number):
+        """the memory behind: 16 pieces for each kind of page"""
+        return self.MEMORY + (area - self.SMALL << 4) + number * self.SIZES[area]
+
+    def fill(self, area, number, value):
+        for page in range(0, self.SIZES[area], 0x1000):
+            self.m.store(self.piece(area, number) + page, struct.pack(
+                "<4I", movw(value), 0xe12fff1e, 0, value))              # bx lr
+
+    def mapping(self, space, address, number, rights=3):
+        """the words of the page table that map a piece there: (address, value)s"""
+        area = address & -MIB
+        piece = self.piece(area, number)
+        if area == self.SECTION:
+            return [(self.table(space) + (address >> 18),
+                     piece | 1 << 17 | rights << 10 | 2)]
+        entry = self.entries(space, area) + (address - area >> 12) * 4
+        piece |= (not self.shared(area)) << 11 | rights << 4
+        if self.SIZES[area] == 0x10000:
+            return [(entry + 4 * i, piece | 1) for i in range(16)]
+        return [(entry, piece | 2)]
+
+    def map(self, *mapping):
+        for address, value in self.mapping(*mapping):
+            self.m.write(address, value)
+
+    def run(self, cpu, *steps):
+        """do the steps, return the last result"""
+        base = RAM + 0x10000 + 0x10000 * cpu
+        self.m.store(base + 0x10, b"".join(
+            struct.pack("<4I", *step, *[0] * (4 - len(step)))
+            for step in steps) + bytes(16))
+        self.m.write(base, 1)
+        wait_for("CPU %d's steps" % cpu, lambda: self.m.read(base) == 0)
+        self.results = [struct.unpack_from("<I", self.m.load(
+            base + 0x10, 16 * len(steps)), 16 * i + 12)[0]
+            for i in range(len(steps))]
+        return self.results[-1]
+
+    def enter(self, space):
+        """as a kernel does it: never a number with another space's table"""
+        return ((CONTEXTIDR, 0xff), (TTBR0, self.table(space)),
+                (CONTEXTIDR, space + 1), (TLBIASID, 0xff))
+
+
+CLOCKS = (), ("-icount", "shift=1")
+
+
+def test_tlb_spaces():
+    """the same addresses in more spaces than the emulator keeps"""
+    for clock in CLOCKS:
+        with Spaces(40, *clock) as s:
+            for space in range(40):
+                s.fill(s.SMALL, space, 0x100 + space)
+                s.map(space, s.SMALL, space)
+            for turns in range(3):
+                for cpu in range(2):
+                    steps = [step for space in range(40) for step in (
+                        *s.enter(space), (LOAD, s.SMALL + 12), (CALL, s.SMALL))]
+                    s.run(cpu, *steps)
+                    for space in range(40):
+                        equal("space %d" % space, s.results[6 * space + 4:][:2],
+                              [0x100 + space] * 2)
+
+
+def test_tlb_invalidation():
+    """Every invalidation reaches the entries of a space that is not in use. Without
+    one they are still there: else this would not test anything."""
+    names = dict(TLBIALL="", TLBIASID="n", TLBIMVA="n", TLBIMVAA="", TLBIALLIS="",
+                 TLBIASIDIS="n", TLBIMVAIS="n", TLBIMVAAIS="", nothing="")
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            for area in s.SIZES:
+                far = s.SIZES[area] - 0x1000    # another part of the same page
+                for number in range(2):
+                    s.fill(area, number, 0x100 + number)
+                for name in names:
+                    if s.shared(area) and "ASID" in name:
+                        continue                # does not concern it
+                    for user in range(2):
+                        for by in range(2) if name.endswith("IS") else (user,):
+                            what = "%s of %x by CPU %d for CPU %d" % (
+                                name, area, by, user)
+                            s.map(1, area, 0)
+                            s.run(user, *s.enter(1), (TLBIALL,), (LOAD, area + 12),
+                                  (CALL, area), *s.enter(2))
+                            equal(what + ", first", s.results[5:7], [0x100] * 2)
+                            s.map(1, area, 1)
+                            # a shared page goes with any space's number
+                            number = 3 if s.shared(area) else 2
+                            value = (number if "ASID" in name else
+                                     area + far + (number if names[name] else 0))
+                            if name != "nothing":
+                                s.run(by, (globals()[name], value))
+                            s.run(user, *s.enter(1), (LOAD, area + 12), (CALL, area))
+                            equal(what, s.results[4:],
+                                  [0x100 + (name != "nothing")] * 2)
+
+
+def test_tlb_many_invalidations():
+    """The first of many is not forgotten, also if none of the others matters."""
+    with Spaces(3) as s:
+        for number in range(2):
+            s.fill(s.SMALL, number, 0x100 + number)
+        for others in 0, 30, 31, 32, 33, 200:
+            s.map(1, s.SMALL, 0)
+            s.run(0, *s.enter(1), (TLBIALL,), (LOAD, s.SMALL + 12), *s.enter(2))
+            equal("before", s.results[5], 0x100)
+            s.map(1, s.SMALL, 1)
+            s.run(0, *[(TLBIMVAA, s.SMALL + 0x1000 * i) for i in range(1 + others)])
+            equal("with %d others" % others,
+                  s.run(0, *s.enter(1), (LOAD, s.SMALL + 12)), 0x101)
+
+
+def test_tlb_domains():
+    """An entry has the rights of the domain at that time."""
+    # what a load of 0x100 and a store give: 0xd permission, 0x9 domain (+ 2: of a
+    # page), 0x800 a write
+    results = ((CLIENT, 0x100, 0xab00080f), (MANAGER, 0x100, 0),
+               (NOBODY, 0xab00000b, 0xab00080b))
+    for clock in CLOCKS:
+        with Spaces(2, *clock) as s:
+            page = s.SMALL
+            for number in range(2):
+                s.fill(page, number, 0x100 + number)
+            s.map(1, page, 0, 1 | 1 << 5)       # privileged code may read
+            steps = *s.enter(1), (LOAD, page + 12), (STORE, page + 8, 1)
+            for turn in range(3):
+                for rights, *expected in results:
+                    s.run(0, (DACR, 1 << 2 | rights), *steps)
+                    equal("rights %d" % rights, s.results[-2:], expected)
+            # an invalidation concerns the entries of all rights
+            s.run(0, (DACR, 1 << 2 | CLIENT), (LOAD, page + 12),
+                  (DACR, 1 << 2 | MANAGER))
+            s.map(1, page, 1)
+            s.run(0, (TLBIMVA, page | 2), (DACR, 1 << 2 | CLIENT), (LOAD, page + 12))
+            equal("the new page", s.results[-1], 0x101)
+
+
+def test_tlb_code_written():
+    """Writes to code reach the blocks made of it, whatever space has them."""
+    new = movw(0x222)
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            page = s.SMALL
+            for writer in range(2):
+                # the code of a space that is not in use is changed
+                s.fill(page, 0, 0x100)
+                s.map(1, page, 0)
+                s.map(2, page, 0)
+                s.run(0, (TLBIALL,), *s.enter(1), (CALL, page), *s.enter(2))
+                equal("before", s.results[5], 0x100)
+                s.run(writer, *s.enter(2), (STORE, page, new))
+                equal("after a write by CPU %d" % writer,
+                      s.run(0, *s.enter(1), (CALL, page)), 0x222)
+                # a space that is not in use has written to the page before it
+                # became code of the other
+                s.fill(page, 1, 0x100)
+                s.map(1, page, 1)
+                s.map(2, page, 1)
+                s.run(0, (TLBIALL,), *s.enter(1), (STORE, page + 8, 1),
+                      (STORE, page + 8, 2), *s.enter(2))
+                s.run(writer, (TLBIALL,), *s.enter(2), (CALL, page), (CALL, page))
+                equal("the code", s.results[-1], 0x100)
+                s.run(0, *s.enter(1), (STORE, page, new))
+                equal("after a write with an old entry, by CPU %d" % writer,
+                      s.run(writer, *s.enter(2), (CALL, page)), 0x222)
+
+
+def test_code_beside_data():
+    """Data and code in the same pages: each write to code changes what runs."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    base = Spaces.MEMORY + 0x1000 - 0x400       # the middle is a page's start
+    for clock in CLOCKS:
+        with Spaces(1, *clock) as s:
+            words, functions = [], []
+            while len(words) < 512:
+                start = len(words)
+                words += [r.randrange(256) for _ in range(r.randrange(1, 60))]
+                functions.append((start, len(words)))
+                words += [None] * r.randrange(1, 40)        # bx lr, data
+            ends = {end for _, end in functions}
+            s.m.store(base, struct.pack("<%dI" % len(words), *(
+                0xe12fff1e if i in ends else 0xe2800000 | (value or 0)
+                for i, value in enumerate(words))))         # add r0, r0, #value
+            for turn in range(60):
+                steps, expected = [], {}
+                for _ in range(100):
+                    if r.random() < 0.5:
+                        start, end = r.choice(functions)
+                        if r.random() < 0.3:
+                            start = r.randrange(start, end)
+                        expected[len(steps)] = sum(words[start:end])
+                        steps.append((CALL, base + 4 * start))
+                    else:
+                        i, value = r.randrange(len(words)), r.randrange(256)
+                        if i in ends:
+                            continue
+                        if words[i] is not None:
+                            words[i] = value
+                        steps.append((STORE, base + 4 * i, 0xe2800000 | value))
+                s.run(turn % 2, *steps)
+                for i, value in expected.items():
+                    equal("seed %d, turn %d, step %d" % (seed, turn, i),
+                          s.results[i], value)
+            # Thumb: only the second half of a branch is in this part of a page
+            page = Spaces.MEMORY + 0x10000
+            s.m.store(page - 4, struct.pack("<2H", 0xbf00, 0xf000))     # nop, b.w
+            for value in 1, 2:                  # movs r0, #value; bx lr
+                s.m.store(page + 0x100 * value,
+                          struct.pack("<2H", 0x2000 | value, 0x4770))
+            for turn in range(8):
+                value = 1 + turn % 2
+                s.run(turn // 2 % 2, (STORE, page, 0xb800 | (0x100 * value - 2) // 2))
+                equal("branch %d" % turn, s.run(0, (CALL, page - 4 | 1)), value)
+
+
+# Thumb: reads two registers of timer 2, one of them twice: in an IT block, and with
+# a new value for the base register. Returns their sum.
+IO_PROGRAM = bytes.fromhex(
+    "42f20003c4f6030300220bbf196c01304018023053f8401f0844d96808447047")
+
+
+def test_io_in_a_block():
+    """An access to a device in the middle of a block is done once, and so is what is
+    before it; the first time, when QEMU does not expect it, and later."""
+    timer = 0x48032000
+    for clock in CLOCKS:
+        with Spaces(1, *clock) as s:
+            s.m.write(s.table(0) + (timer >> 20) * 4,
+                      timer & -MIB | 3 << 10 | 1 << 5 | 2)
+            s.run(0, (TLBIALLIS,))
+            # at a page's end, each instruction once as the first of the next page
+            for n in range(20):
+                code = s.MEMORY + 0x2000 * (n + 1) - 2 * n
+                s.m.store(code, IO_PROGRAM)
+                for value in range(3):
+                    s.m.write(timer + 0x40, 0x1000 * value + n)
+                    s.m.write(timer + 0x4c, 0x100000 + value)
+                    s.run(n % 2, *[(CALL, code | 1)] * 4)
+                    equal("from %x" % code, s.results,
+                          [2 * (0x1000 * value + n) + 0x100000 + value] * 4)
+
+
+def test_tlb_other_devices():
+    """The DMM's page view changes under a space that is not in use."""
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            m = s.m
+            m.store(RAM + 0x1000, struct.pack("<2I", s.piece(s.SMALL, 1),
+                                              s.piece(s.SMALL, 2)))
+            for number in range(3):
+                s.fill(s.SMALL, number, 0x100 + number)
+            refill(m, PAGES, RAM + 0x1000)
+            (entry, value), = s.mapping(1, s.SMALL, 0)
+            m.write(entry, VIEW | value & 0xfff)
+            s.run(0, *s.enter(1), (LOAD, s.SMALL + 12), *s.enter(2))
+            equal("before", s.results[4], 0x101)
+            refill(m, PAGES, RAM + 0x1004)
+            equal("after a refill", s.run(0, *s.enter(1), (LOAD, s.SMALL + 12)),
+                  0x102)
+
+
+def test_tlb_random():
+    """Random steps on both CPUs. What a page shows must be what the page table says
+    now, or has said since the last invalidation that concerns it."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    spaces, places = 20, 4
+    for clock in CLOCKS:
+        with Spaces(spaces, *clock) as s:
+            values = {(area, n): 0x1000 + 16 * i + n
+                      for i, area in enumerate(s.SIZES) for n in range(16)}
+            for (area, n), value in values.items():
+                s.fill(area, n, value)
+            pages = [(area, area + i * s.SIZES[area]) for area in s.SIZES
+                     for i in range(1 if area == s.SECTION else places)]
+            now, old = {}, {}       # page table; what else a CPU may still have
+
+            def key(space, area, address):
+                return (0 if s.shared(area) else space), address
+
+            def new_mapping(space, area, address):
+                n = r.randrange(16)
+                where = key(space, area, address)
+                for cpu in range(2):
+                    if where in now:
+                        old.setdefault((cpu, *where), set()).add(now[where])
+                now[where] = n
+                return s.mapping(space, address, n)
+            for space in range(spaces):
+                for area, address in pages:
+                    for word in new_mapping(space, area, address):
+                        s.m.write(*word)
+            old.clear()
+            current = [None, None]
+            for turn in range(120):
+                cpu = r.randrange(2)
+                steps, expected = [], {}
+                for _ in range(150):
+                    kind = r.random()
+                    space = r.randrange(spaces)
+                    area, address = r.choice(pages)
+                    if kind < 0.3 or current[cpu] is None:
+                        steps += s.enter(space)
+                        current[cpu] = space
+                    elif kind < 0.8:
+                        where = key(current[cpu], area, address)
+                        allowed = {now[where]} | old.get((cpu, *where), set())
+                        expected[len(steps)] = {values[area, n] for n in allowed}
+                        inside = r.choice((0, s.SIZES[area] - 0x1000))
+                        steps.append(r.choice(((LOAD, address + inside + 12),
+                                               (CALL, address + inside))))
+                    elif kind < 0.9:
+                        steps += [(STORE, *word) for word in
+                                  new_mapping(space, area, address)]
+                    elif kind < 0.92:           # new code, through the RAM's address
+                        n = r.randrange(16)
+                        value = values[area, n] = r.randrange(0x1000, 0x10000)
+                        for page in {0, s.SIZES[area] - 0x1000}:
+                            start = s.piece(area, n) + page
+                            steps += (STORE, start, movw(value)), (
+                                STORE, start + 12, value)
+                    else:
+                        shared = r.random() < 0.5
+                        what = r.choice((TLBIALL, TLBIASID, TLBIMVA, TLBIMVAA))
+                        value = (space + 1 if what in (TLBIASID, TLBIMVA) else 0) | (
+                            address if what in (TLBIMVA, TLBIMVAA) else 0)
+                        steps.append((what + (TLBIALLIS - TLBIALL) * shared, value))
+                        for one in (0, 1) if shared else (cpu,):
+                            for name in list(old):
+                                _, its_space, its_address = name
+                                common = s.shared(its_address)
+                                if name[0] == one and {
+                                        TLBIALL: True,
+                                        TLBIASID: its_space == space and not common,
+                                        TLBIMVA: its_address == address and (
+                                            its_space == space or common),
+                                        TLBIMVAA: its_address == address}[what]:
+                                    del old[name]
+                s.run(cpu, *steps)
+                for i, allowed in expected.items():
+                    assert s.results[i] in allowed, (
+                        "seed %d, turn %d, step %d %s: 0x%x, allowed %s" % (
+                            seed, turn, i, steps[i], s.results[i],
+                            ", ".join("0x%x" % value for value in allowed)))
+
+
 def test_masters_and_gic():
     """DMA into the interrupt controller, from the main loop: an error"""
     gic, dispc = 0x48212000, 0x58001000

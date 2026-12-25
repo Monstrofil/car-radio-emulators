@@ -1,0 +1,89 @@
+Look at the next timer without a lock
+
+With -icount each turn of a CPU asks several times when the next timer is due, which
+took a mutex for each list of timers. Each list now also has the time of its first timer
+in an atomic variable.
+
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -67,6 +67,8 @@
+     QEMUClock *clock;
+     QemuMutex active_timers_lock;
+     QEMUTimer *active_timers;
++    /* expire_time of the first, for a look without the lock */
++    int64_t first_expire_time;
+     QLIST_ENTRY(QEMUTimerList) list;
+     QEMUTimerListNotifyCB *notify_cb;
+     void *notify_opaque;
+@@ -88,6 +90,15 @@
+     return &qemu_clocks[type];
+ }
+ 
++/* Called with the lock held after each change of the list. */
++static void timerlist_note_first(QEMUTimerList *timer_list)
++{
++    QEMUTimer *first = timer_list->active_timers;
++
++    qatomic_set_i64(&timer_list->first_expire_time,
++                    first ? first->expire_time : INT64_MAX);
++}
++
+ static bool timer_expired_ns(QEMUTimer *timer_head, int64_t current_time)
+ {
+     return timer_head && (timer_head->expire_time <= current_time);
+@@ -105,6 +116,7 @@
+     timer_list->clock = clock;
+     timer_list->notify_cb = cb;
+     timer_list->notify_opaque = opaque;
++    timer_list->first_expire_time = INT64_MAX;
+     qemu_mutex_init(&timer_list->active_timers_lock);
+     QLIST_INSERT_HEAD(&clock->timerlists, timer_list, list);
+     return timer_list;
+@@ -260,6 +272,23 @@
+         return -1;
+     }
+ 
++    if (attr_mask == QEMU_TIMER_ATTR_ALL) {
++        /*
++         * With -icount this comes twice for each turn of a CPU. A change of the
++         * lists after this look is made known by ->notify_cb(), as below.
++         */
++        expire_time = INT64_MAX;
++        QLIST_FOREACH(timer_list, &clock->timerlists, list) {
++            int64_t first = qatomic_read_i64(&timer_list->first_expire_time);
++
++            expire_time = MIN(expire_time, first);
++        }
++        if (expire_time == INT64_MAX) {
++            return -1;
++        }
++        return MAX(expire_time - qemu_clock_get_ns(type), 0);
++    }
++
+     QLIST_FOREACH(timer_list, &clock->timerlists, list) {
+         if (!qatomic_read(&timer_list->active_timers)) {
+             continue;
+@@ -384,6 +413,7 @@
+         }
+         pt = &t->next;
+     }
++    timerlist_note_first(timer_list);
+ }
+ 
+ static bool timer_mod_ns_locked(QEMUTimerList *timer_list,
+@@ -403,6 +433,7 @@
+     ts->expire_time = MAX(expire_time, 0);
+     ts->next = *pt;
+     qatomic_set(pt, ts);
++    timerlist_note_first(timer_list);
+ 
+     return pt == &timer_list->active_timers;
+ }
+@@ -552,6 +583,7 @@
+ 
+         /* remove timer from the list before calling the callback */
+         timer_list->active_timers = ts->next;
++        timerlist_note_first(timer_list);
+         ts->next = NULL;
+         ts->expire_time = -1;
+         cb = ts->cb;
