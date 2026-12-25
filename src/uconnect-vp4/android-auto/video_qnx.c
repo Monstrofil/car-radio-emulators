@@ -16,7 +16,7 @@
  * The interface has order 5. The reversing camera is *below* it, and the interface becomes transparent there: so this
  * window covers the camera, and has to be hidden for it: video_allow().
  */
-enum { ORDER = 6, QUEUE = 16, BUFFERS = 3 };
+enum { ORDER = 6, QUEUE = 16, QUEUE_BYTES = 4 << 20, BUFFERS = 3 };
 
 /*
  * The whole picture is shown as 640x384: the compositor makes 4 dots of 5, both ways. The window is 12 rows higher, so its
@@ -32,12 +32,12 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t news;
     Part queue[QUEUE];
-    int first, count;
+    int first, count, bytes;
     bool restart, wanted, allowed;
     screen_context_t context;
     screen_window_t window;
     AVCodecContext *decoder;
-    int pictures, shown;
+    int pictures, shown, bad;
     double busy;
 } v = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
@@ -53,7 +53,7 @@ void video_data(const uint8_t *data, int size)
     uint8_t *copy = malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
 
     pthread_mutex_lock(&v.lock);
-    if (!copy || v.count == QUEUE) {                /* the phone sends more than it may */
+    if (!copy || v.count == QUEUE || (v.count && size > QUEUE_BYTES - v.bytes)) {   /* the phone sends more than it may */
         pthread_mutex_unlock(&v.lock);
         free(copy);
         say("a part of the video is lost");
@@ -63,6 +63,7 @@ void video_data(const uint8_t *data, int size)
     memcpy(copy, data, size);
     memset(copy + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     v.queue[(v.first + v.count++) % QUEUE] = (Part) { copy, size };
+    v.bytes += size;
     pthread_cond_signal(&v.news);
     pthread_mutex_unlock(&v.lock);
 }
@@ -75,6 +76,7 @@ void video_end(void)
         v.first = (v.first + 1) % QUEUE;
         v.count--;
     }
+    v.bytes = 0;
     v.restart = true;
     v.shown = 0;                                    /* the next session, perhaps of another phone, does not begin with this picture */
     pthread_mutex_unlock(&v.lock);
@@ -158,7 +160,14 @@ static void show(const AVFrame *f)
     void *to;
 
     if (f->width != PICTURE_W || f->height != PICTURE_H || f->format != AV_PIX_FMT_YUV420P) {
-        say("a picture of %dx%d, format %d: not shown", f->width, f->height, f->format);
+        static int last[3];
+
+        if (f->width != last[0] || f->height != last[1] || f->format != last[2]) {
+            last[0] = f->width;
+            last[1] = f->height;
+            last[2] = f->format;
+            say("pictures of %dx%d, format %d: not shown", f->width, f->height, f->format);
+        }
         return;
     }
     if (screen_get_window_property_pv(v.window, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)buffer) ||
@@ -191,6 +200,7 @@ static bool open_decoder(void)
     }
     v.decoder->thread_count = 1;
     v.decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    v.decoder->max_pixels = PICTURE_W * PICTURE_H;  /* larger ones would not be shown, and need much memory */
     return avcodec_open2(v.decoder, NULL, NULL) == 0;
 }
 
@@ -211,10 +221,11 @@ static void *decode(void *unused)
         part = v.queue[v.first];
         v.first = (v.first + 1) % QUEUE;
         newest = --v.count == 0;
+        v.bytes -= part.size;
         restart = v.restart;
         v.restart = false;
         if (restart) {
-            v.shown = v.pictures = 0;
+            v.shown = v.pictures = v.bad = 0;
         }
         pthread_mutex_unlock(&v.lock);
         if (restart && !open_decoder()) {
@@ -222,8 +233,8 @@ static void *decode(void *unused)
         }
         packet->data = part.data;
         packet->size = part.size;
-        if (avcodec_send_packet(v.decoder, packet)) {
-            say("a part of the video that is no H.264");
+        if (avcodec_send_packet(v.decoder, packet) && !v.bad++) {
+            say("a part of the video that is no H.264, or pictures larger than ours");
         }
         while (!avcodec_receive_frame(v.decoder, frame)) {
             v.pictures++;
@@ -237,7 +248,7 @@ static void *decode(void *unused)
         session_ack(CH_VIDEO);
         if (seconds(CLOCK_MONOTONIC) - since >= 10) {
             double now = seconds(CLOCK_MONOTONIC), cpu = seconds(CLOCK_THREAD_CPUTIME_ID);
-            say("video: %d pictures, %d of them shown, %.0f %% processor time", v.pictures, v.shown,
+            say("video: %d pictures, %d of them shown, %d parts not decoded, %.0f %% processor time", v.pictures, v.shown, v.bad,
                 100 * (cpu - used) / (now - since));
             since = now;
             used = cpu;

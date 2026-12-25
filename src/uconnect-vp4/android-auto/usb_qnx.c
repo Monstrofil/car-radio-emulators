@@ -47,6 +47,14 @@ static struct {
     time_t left_at;
 } u = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
+/* Seconds. Not the time of day, which the radio sets some time after its start */
+static time_t now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec;
+}
+
 static bool same(const usbd_device_instance_t *a, const usbd_device_instance_t *b)
 {
     return a->path == b->path && a->devno == b->devno && a->generation == b->generation;
@@ -83,13 +91,13 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
         pthread_cond_signal(&u.news);
     }
     if (!u.gone && same(&u.phone, i)) {
-        u.gone_at = time(NULL);
+        u.gone_at = now();
         u.gone = true;                  /* perhaps a little after a transfer has failed, and the session is over */
         u.left = u.again = false;
         if (u.running) {
             usbd_abort_pipe(u.in);
             usbd_abort_pipe(u.out);
-        } else if (u.trying || (u.tries && time(NULL) - u.left_at < SAME_PHONE_SECONDS)) {
+        } else if (u.trying || (u.tries && now() - u.left_at < SAME_PHONE_SECONDS)) {
             u.missing = 1;              /* by itself, after a session that went wrong: see went() */
         } else if (!u.missing) {        /* otherwise accessory_session() says it when all is closed */
             show_state("unplugged");
@@ -299,7 +307,7 @@ static void leave(const usbd_device_instance_t *i, const char *state, bool again
     u.again = u.left && (again || u.later);
     u.later = false;
     u.left_path = i->path;
-    u.left_at = time(NULL);
+    u.left_at = now();
     if (u.gone) {
         show_state("unplugged");
     } else if (!u.again) {                          /* else begin_again() says so */
@@ -363,7 +371,7 @@ void link_again(void)
 static void accessory_session(struct usbd_device *dev, const usbd_device_instance_t *i)
 {
     UsbLink l = { .link = { usb_read, usb_write, usb_stop } };
-    time_t since = time(NULL);
+    time_t since = now();
     End end = END_BROKEN;
     bool gone = false;
     struct usbd_pipe *in = NULL, *out = NULL;
@@ -427,13 +435,13 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
     if (l.from) usbd_free(l.from);
     if (l.to) usbd_free(l.to);
     if (!gone) {
-        after_session(i, end, show_runs(), time(NULL) - since > LONG_SESSION);
+        after_session(i, end, show_runs(), now() - since > LONG_SESSION);
     }
 }
 
 static bool just_left(const usbd_device_instance_t *i)
 {
-    return u.said_goodbye && i->path == u.left_path && time(NULL) - u.left_at < SAME_PHONE_SECONDS;
+    return u.said_goodbye && i->path == u.left_path && now() - u.left_at < SAME_PHONE_SECONDS;
 }
 
 /* Has this telephone been tried often enough? One that the user has plugged in begins anew: it was not awaited, and was away longer
@@ -443,7 +451,7 @@ static bool enough(const usbd_device_instance_t *i)
     bool so;
 
     pthread_mutex_lock(&u.lock);
-    if (!u.missing && !same(&u.asked, i) && !(i->path == u.phone.path && time(NULL) - u.gone_at < SAME_PHONE_SECONDS)) {
+    if (!u.missing && !same(&u.asked, i) && !(i->path == u.phone.path && now() - u.gone_at < SAME_PHONE_SECONDS)) {
         u.tries = 0;
     }
     so = u.tries > BROKEN_MOST;

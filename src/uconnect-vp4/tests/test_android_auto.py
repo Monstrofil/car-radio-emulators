@@ -414,6 +414,14 @@ echo page yes; echo screen free; sleep 1; touch stall; echo page no; echo screen
         self.assertLess(when["the screen is taken"] - when["the radio: page no"], 0.5, rx)
         self.assertLess(when["video hidden"] - when["the radio: page no"], 0.5, rx)
 
+    def test_log_is_bounded(self):
+        """It lies in the radio's memory. A phone that causes lines without end does not fill that"""
+        self.session("cert", seconds=9, say=[(1, 1, "99 99")] * 12000)
+        log = self.read("rx.log")
+        self.assertLess(len(log), 600000)
+        self.assertTrue(log.startswith("the log was full and begins anew\n"), log[:200])
+        self.assertIn("the session is over", log)                   # it goes on after that
+
     def test_scaled_or_cropped(self):
         """What the phone is told of the margins, and how large it should draw"""
         for options, words in ((), "margins 0 and 0, 175 dots"), (("--cropped",), "margins 160 and 84, 140 dots"):

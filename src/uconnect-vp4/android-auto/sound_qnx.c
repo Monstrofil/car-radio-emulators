@@ -14,7 +14,7 @@
 #include <sys/asoundlib.h>
 #include "aa.h"
 
-enum { QUEUE = 16, FRAMES = 768, IDLE_MS = 500, MIC_RATE = 16000, MIC_FRAMES = 320 };
+enum { QUEUE = 16, MOST_SECONDS = 2, FRAMES = 768, IDLE_MS = 500, MIC_RATE = 16000, MIC_FRAMES = 320 };
 
 typedef struct Part { uint8_t *data; int size; } Part;
 
@@ -23,7 +23,7 @@ typedef struct Player {
     pthread_mutex_t lock;
     pthread_cond_t news;
     Part queue[QUEUE];
-    int first, count;
+    int first, count, bytes;
     bool running, stop;
 } Player;
 
@@ -110,7 +110,7 @@ static void *play(void *player)
         struct timespec until;
 
         pthread_mutex_lock(&p->lock);
-        clock_gettime(CLOCK_REALTIME, &until);
+        clock_gettime(CLOCK_MONOTONIC, &until);
         until.tv_nsec += IDLE_MS * 1000000;
         until.tv_sec += until.tv_nsec / 1000000000;
         until.tv_nsec %= 1000000000;
@@ -125,6 +125,7 @@ static void *play(void *player)
             part = p->queue[p->first];
             p->first = (p->first + 1) % QUEUE;
             p->count--;
+            p->bytes -= part.size;
         } else {
             p->stop = false;
         }
@@ -169,9 +170,13 @@ void sound_start(int ch)
     Player *p = &players[ch];
 
     if (!p->running) {
+        pthread_condattr_t a;
+
         p->ch = ch;
         pthread_mutex_init(&p->lock, NULL);
-        pthread_cond_init(&p->news, NULL);
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);     /* the radio sets the other one now and then */
+        pthread_cond_init(&p->news, &a);
         p->running = start_urgent(play, p);
     }
 }
@@ -183,9 +188,10 @@ void sound_data(int ch, const uint8_t *data, int size)
 
     if (copy) {
         pthread_mutex_lock(&p->lock);
-        if (p->count < QUEUE) {
+        if (p->count < QUEUE && (!p->count || p->bytes + size <= MOST_SECONDS * sound_rate(ch) * sound_voices(ch) * 2)) {
             memcpy(copy, data, size);
             p->queue[(p->first + p->count++) % QUEUE] = (Part) { copy, size };
+            p->bytes += size;
             copy = NULL;
             pthread_cond_signal(&p->news);
         }

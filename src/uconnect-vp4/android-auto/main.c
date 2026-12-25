@@ -9,11 +9,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "aa.h"
 
 Config config;
+
+/* The log lies in the radio's memory, and a phone can cause lines without end: a file that is full begins anew */
+enum { LOG_MOST = 512 << 10 };
+
+static void bound_log(void)
+{
+    struct stat s;
+
+    if (!fstat(STDOUT_FILENO, &s) && S_ISREG(s.st_mode) && s.st_size > LOG_MOST && !ftruncate(STDOUT_FILENO, 0)) {
+        lseek(STDOUT_FILENO, 0, SEEK_SET);
+        puts("the log was full and begins anew");
+    }
+}
 
 void say(const char *format, ...)
 {
@@ -24,6 +38,7 @@ void say(const char *format, ...)
     clock_gettime(CLOCK_MONOTONIC, &t);
     va_start(args, format);
     pthread_mutex_lock(&lock);
+    bound_log();
     printf("aa %ld.%03ld ", (long)t.tv_sec, t.tv_nsec / 1000000);
     vprintf(format, args);
     putchar('\n');
