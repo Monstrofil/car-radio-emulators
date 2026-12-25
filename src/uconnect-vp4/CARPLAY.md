@@ -100,10 +100,10 @@ the picture's size. Nothing in `android-auto/` was changed yet.
 Here the work stopped on purpose. The rest is in Apple's confidential papers, or only in projects that seem to go back to them.
 
 1. **Identification, parameters 10, 11, 14, 16 (hex)**: how the phone and the car are joined, and what the car knows. The member that
-   names the USB interface for CarPlay is known to exist [4], its number is not. `--components FILE` takes such parameters as bytes
+   names the USB interface for CarPlay is known to exist [7][10], its number is not. `--components FILE` takes such parameters as bytes
    from somebody who may have them. Without them an iPhone will hardly start CarPlay.
 2. **Message 4301**, the answer to 4300 ("CarPlay is available"): its form by cable. The log says when a phone asks. The older way needs
-   no answer (guess: whether a present iPhone still takes it is not known).
+   no answer, as measured on a real car with a stand-in phone [7]; whether a present iPhone still takes it is not known.
 3. **"Never"** as a limit when the radio borrows the screen: the number was not found. "Only if the user asks" (500) is sent.
 4. **Commands for night, limited interface and Siri**: seen only in programs of unknown origin.
 5. **Extended acknowledgement (EAK)** of the link: no recording holds one. None is sent; the phone repeats what is missing.
