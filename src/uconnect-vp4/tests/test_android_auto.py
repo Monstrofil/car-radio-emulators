@@ -418,7 +418,8 @@ echo page yes; echo screen free; sleep 1; touch stall; echo page no; echo screen
         """What the phone is told of the margins, and how large it should draw"""
         for options, words in ((), "margins 0 and 0, 175 dots"), (("--cropped",), "margins 160 and 84, 140 dots"):
             _, app = self.session("cert", *options, seconds=2, app=("--once", "--deaf", ".5"))
-            self.assertIn("the picture: size 1, " + words, app)
+            self.assertIn("the picture: size 1, rate 2, " + words, app)
+            self.assertIn("radio, field 6: 0", app)                 # the driver on the left
 
     def test_unknown_certificate(self):
         """An app that does not trust the radio ends the session, and gets no picture channel"""

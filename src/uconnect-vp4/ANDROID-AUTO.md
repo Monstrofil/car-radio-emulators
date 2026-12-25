@@ -354,8 +354,9 @@ A is what was built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it w
 ## Open
 
 - Never tried: a genuine phone after the handshake, a real radio, wireless.
-- Two numbers of the announcement to the phone on which public descriptions contradict each other: pictures a second (we send 1, meant as
-  30) and the driver's side (we send 1, meant as left). The stand-in reads neither, so it cannot tell.
+- Two numbers of the announcement to the phone on which public descriptions contradict each other: pictures a second (we send 2, meant as
+  30) and the driver's side (we send 0, meant as left), both as in the definitions of Google's that are public. Other receivers send 1 and 1,
+  which there means 60 and right. The stand-in only writes them down, so it cannot tell.
 - The voices of a call, and the radio's own hands-free: the emulator has no Bluetooth.
 - The camera's real trigger, the front camera and the emergency call over Android Auto.
 - If the listener hangs, the picture can cover the camera for up to 6 s.

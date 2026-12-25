@@ -285,6 +285,8 @@ class Session(aa_phone.Session):
                 self.log("channel %d is offered: kind %d, %s" % (channel, kind, unpack(what)))
             elif isinstance(v, bytes):
                 self.log("radio, field %d: %s" % (n, v.decode(errors="replace")))
+            else:
+                self.log("radio, field %d: %d" % (n, v))
         self.user.begun(self)
         for channel, (kind, _) in self.kinds.items():
             if KINDS.get(kind) not in self.leave_out:
@@ -306,7 +308,7 @@ class Session(aa_phone.Session):
         if kind == SINK:
             mode = unpack(first(what, 4, b""))
             if mode:
-                self.log("the picture: size %d, margins %d and %d, %d dots an inch" % tuple(first(mode, n) for n in (1, 3, 4, 5)))
+                self.log("the picture: size %d, rate %d, margins %d and %d, %d dots an inch" % tuple(first(mode, n) for n in (1, 2, 3, 4, 5)))
             self.say(channel, SETUP, pack((1, first(what, 1, 1))))      # the kind of code: 1 plain sound, 3 H.264
         elif kind == MIC:
             self.say(channel, SETUP, pack((1, 1)))

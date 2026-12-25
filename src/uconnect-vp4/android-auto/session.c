@@ -472,7 +472,7 @@ static void send_discovery(void)
     char address[18];
 
     put_number(&mode, 1, 1);                        /* 800x480 */
-    put_number(&mode, 2, 1);                        /* 30 a second */
+    put_number(&mode, 2, 2);                        /* 30 a second; 1 would be 60 */
     /* Columns and rows that nobody sees, half on each side. And dots an inch, which say how large things are drawn: more of
        them if the picture is made smaller, so that things are as large as before */
     put_number(&mode, 3, platform.cropped ? PICTURE_W - WINDOW_W : 0);
@@ -525,7 +525,7 @@ static void send_discovery(void)
     put_text(&all, 3, "Car");
     put_text(&all, 4, "2018");
     put_text(&all, 5, "0");
-    put_number(&all, 6, 1);                         /* the driver sits on the left */
+    put_number(&all, 6, 0);                         /* the driver sits on the left; 1 would be the right */
     put_text(&all, 7, "car-radio-emulator");
     put_text(&all, 8, "aa-receiver");
     put_text(&all, 9, "1");
