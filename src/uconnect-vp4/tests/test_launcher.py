@@ -128,7 +128,7 @@ class Launcher(unittest.TestCase):
         arguments = self.report(first)["arguments"]
         sockets = [part.split(":")[-1].split("=")[-1] for a in arguments for part in a.split(",")
                    if part.startswith(("unix:", "path=", "vnc="))]
-        self.assertEqual(len(sockets), 3, arguments)
+        self.assertEqual(len(sockets), 4, arguments)          # screen, monitor, V850, OTG port
         for s in sockets:
             folder = os.stat(os.path.dirname(s))
             self.assertEqual((stat.S_IMODE(folder.st_mode), folder.st_uid), (0o700, os.getuid()), s)
@@ -137,6 +137,17 @@ class Launcher(unittest.TestCase):
         self.assertNotEqual(second.wait(30), 0)
         self.assertIn(b"runs already", second.stderr.read())
         self.assertIsNone(first.poll())
+
+    def test_usb_and_chip(self):
+        """The chip's folder may have a comma in its name"""
+        os.mkdir(self.path("a,chip"))
+        a = self.report(self.start(CMC_OTG_ID="high", CMC_HUB="yes", CMC_CHIP=self.path("a,chip")))["arguments"]
+        self.assertTrue(a[1].endswith(",otg-id=high,test-chip=" + self.path("a,,chip")), a[1])
+        self.assertIn("cmc-usb-hub,bus=otg.0,port=otg", a)
+
+    def test_usb_and_chip_off(self):
+        a = self.report(self.start(CMC_SANDBOX="no"))["arguments"]
+        self.assertEqual([x for x in a if "otg-id" in x or "chip" in x or "hub" in x], [])
 
     def test_sound_file(self):
         """A link in the place of the sound file, which the sandbox could have left, is not followed"""

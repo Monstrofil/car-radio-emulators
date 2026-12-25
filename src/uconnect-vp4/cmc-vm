@@ -15,8 +15,10 @@
 #   cmc-vm car speed KMH
 #   cmc-vm car light day|night
 #   cmc-vm mic FILE.wav                         say this into the car's microphone (16 bit, 48 kHz)
-#   cmc-vm phone plug | unplug                  a telephone with Android Auto at the USB socket; its app is a program of
-#                                               yours at the socket this prints (android-auto/stand_in_app.py)
+#   cmc-vm phone plug [PORT] | unplug           a telephone with Android Auto at the USB socket; its app is a program of
+#                                               yours at the socket this prints (android-auto/stand_in_app.py).
+#                                               PORT otg: at the OTG controller, otg.1 to otg.4: at the hub of CMC_HUB
+#   cmc-vm otg                                  the socket for a program that is the USB host of the OTG port, see HARDWARE.md
 #   cmc-vm shutdown                             let the radio save everything and switch it off (about 40 s)
 #   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
 #   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
@@ -34,6 +36,9 @@
 # CMC_LOG      QEMU log items for qemu.log   (guest_errors; unimp,guest_errors for work on hw/, much slower)
 # CMC_FILES    more files or folders for the radio to read and write, with : between them, e.g. the image of a USB stick
 # CMC_MEMORY   memory limit             (3G; needs systemd)
+# CMC_OTG_ID   low, high or open: the ID pin of the OTG port   (low: host)
+# CMC_HUB      yes: a USB hub at the OTG port, as some cars have
+# CMC_CHIP     folder of test.key and test.pem: an authentication chip made for tests   (none), see carplay/make-test-chip.sh
 # CMC_SANDBOX  no: run QEMU without bubblewrap. Whatever takes the radio over can then do what you can
 #
 # QEMU runs in a sandbox: no network, no capabilities, and of your files only the images and CMC_FILES. But whoever
@@ -251,10 +256,14 @@ run)
     for f in nand.img fram.img emmc.qcow2; do view+=($bind "$vm/$f" "$vm/$f"); done
     IFS=: read -ra files <<<"$CMC_FILES"
     for f in "${files[@]}"; do f=$(realpath -e "$f"); view+=(--bind "$f" "$f"); done
+    otg=${CMC_OTG_ID:+,otg-id=$CMC_OTG_ID}
+    if [ -n "$CMC_CHIP" ]; then
+        chip=$(realpath -e "$CMC_CHIP"); otg+=,test-chip=${chip//,/,,}; view+=(--ro-bind "$chip" "$chip")
+    fi
     desktop
     echo "screen: $CMC_DISPLAY   audio: ${audio:-none}   console: this terminal, Ctrl-A X quits" >&2
     exec 7> >(log "$vm/ioc.log" 9>&-) 8> >(log "$vm/qemu.log" 9>&-)
-    cage "${view[@]}" -- "$program" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd} \
+    cage "${view[@]}" -- "$program" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd}"$otg" \
         ${air:+-global "si476x.air=$air"} ${mic:+-global cmc-mic.live=on} -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
@@ -262,6 +271,8 @@ run)
         -name "Uconnect VP4" -display "$CMC_DISPLAY" -serial mon:stdio -parallel none \
         -monitor unix:"$sock.mon",server=on,wait=off \
         -chardev socket,id=ioc,path="$sock.ioc",server=on,wait=off,logfile=/dev/fd/7 \
+        -chardev socket,id=otg,path="$sock.otg",server=on,wait=off \
+        $([ "$CMC_HUB" != yes ] || echo -device cmc-usb-hub,bus=otg.0,port=otg) \
         -rtc base=localtime -accel tcg,tb-size=512 -d "${CMC_LOG:-guest_errors}" -D /dev/fd/8 \
         -nic none ${audio:+-audiodev "$audio"} "$@" 9>&- ;;
 shot)           # the sandbox has a folder for it. Take a file from there, not a link
@@ -327,11 +338,12 @@ mic)            # QEMU sees only the folder of the sockets
 phone)          # the virtual telephone of ../../emu/vp4r/machine/usb_accessory_phone.c, its app at a socket
     case $1 in
     plug)   monitor "chardev-add socket,id=phone,path=$sock.phone,server=on,wait=off"
-            monitor "device_add accessory-phone,id=phone,chardev=phone"
+            monitor "device_add accessory-phone,id=phone,chardev=phone${2:+,bus=otg.0,port=$2}"
             echo "the app's socket: $sock.phone" ;;
     unplug) monitor "device_del phone"; sleep 1; monitor "chardev-remove phone" ;;
     *) echo "plug or unplug" >&2; exit 1 ;;
     esac ;;
+otg) echo "$sock.otg" ;;
 ipc) talk "$sock.ioc" "$1" ;;
 monitor) monitor "$1" ;;
 *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
