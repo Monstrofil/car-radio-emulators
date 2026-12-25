@@ -76,6 +76,7 @@ void video_end(void)
         v.count--;
     }
     v.restart = true;
+    v.shown = 0;                                    /* the next session, perhaps of another phone, does not begin with this picture */
     pthread_mutex_unlock(&v.lock);
     video_show(false);
 }
