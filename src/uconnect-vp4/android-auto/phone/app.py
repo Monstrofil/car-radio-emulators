@@ -61,6 +61,7 @@ class Phone(User):
         self.canvas = Canvas(self.width, self.height)
         self.dirty, self.focus, self.sink, self.fresh = True, False, None, False
         self.frames, self.touched, self.waiting = 0, None, []
+        self.coding = {}                                # more options of the encoder
         self.stats = {"frames": 0, "rate": 0.0, "kilobits": 0, "shown_ms": 0, "reaction_ms": 0, "late": 0}
         self.counted = [time.monotonic(), 0, 0]
         # the car
@@ -234,7 +235,7 @@ class Phone(User):
                 if whole:
                     if encoder:
                         encoder.close()
-                    encoder = Encoder(self.ffmpeg, *size, self.rate)
+                    encoder = Encoder(self.ffmpeg, *size, self.rate, **self.coding)
                 data = encoder.encode(pixels)
                 coded = time.monotonic()
                 with self.lock:

@@ -650,6 +650,9 @@ int net_poll(void)
             nets[i] = NULL;
         }
     }
+    if (session_runs()) {
+        control.due = -1;                           /* it came. When it leaves again, it knows why: only net_invite() asks then */
+    }
     if (talks && control.port && control.due >= 0) {
         int64_t left = control.due - clock_ms();
         if (left <= 0) {

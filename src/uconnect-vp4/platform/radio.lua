@@ -15,6 +15,7 @@ local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.Vehicle
 local OURS = "audioApp1"
 -- Android phones and iPhones have a receiver each, and both use this script. The interface shows one phone at a time
 local PHONE = os.getenv("PHONE") or "android"
+local OTHER = STATE .. (PHONE == "apple" and "android" or "apple")
 STATE = STATE .. PHONE
 
 local function get(name, property)
@@ -78,7 +79,7 @@ local function sound(how)
 end
 
 local function tell(what)
-    what.phone = PHONE
+    what.phone = what.phone or PHONE
     service.asyncInvoke(HMI, "smartphone", what, function() end)
 end
 
@@ -114,6 +115,11 @@ local function listen()
         if d.hello then                         -- it has started
             local f = io.open(STATE)
             if f then tell {state = f:read("*l")}; f:close() end
+            f = io.open(OTHER)                  -- without the chip its receiver has ended, and cannot answer
+            if f then
+                if f:read("*l") == "nochip" then tell {phone = "apple", state = "nochip"} end
+                f:close()
+            end
             write("again")
         end
         if not ours then return end

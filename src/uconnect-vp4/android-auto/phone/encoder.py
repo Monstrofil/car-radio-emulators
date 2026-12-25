@@ -33,12 +33,14 @@ def find(command=None):
 class Encoder:
     """One stream. It starts with parameter sets and a whole picture; for the next such start make a new Encoder"""
 
-    def __init__(self, words, width, height, rate=30, kilobits=4000):
+    def __init__(self, words, width, height, rate=30, kilobits=4000, profile="baseline", full=False):
+        """@full: with the full range of values, otherwise with that of television"""
+        form = ["-vf", "scale=out_range=full", "-pix_fmt", "yuvj420p", "-color_range", "pc"] if full else ["-pix_fmt", "yuv420p"]
         options = "aud=1:keyint=900:scenecut=0:sliced-threads=0:vbv-maxrate=%d:vbv-bufsize=%d" % (kilobits, kilobits // 2)
         self.process = subprocess.Popen(
             [*words, "-v", "error", "-nostdin", "-probesize", "32", "-f", "rawvideo", "-pix_fmt", "bgr0",
              "-s", "%dx%d" % (width, height), "-r", str(rate), "-i", "-", "-an", "-c:v", "libx264",
-             "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-crf", "21",
+             "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", profile, *form, "-crf", "21",
              "-threads", "1", "-x264-params", options, "-flush_packets", "1", "-flvflags", "no_duration_filesize",
              "-f", "flv", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         try:

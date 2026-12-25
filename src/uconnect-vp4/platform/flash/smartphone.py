@@ -31,6 +31,7 @@ package("smartphone")
 class Smartphone(EventDispatcher):
     shared = static(None)
     NAME = static("Smartphone")
+    ENTRY = static("Smart Phone")             # of the apps: in two lines, one is too narrow for it
     PAGE = static("Smartphone.swf")                # beside the radio's screens
     SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
     CHANGE = static("Smartphone.change")           # the phone's state or its song
@@ -353,7 +354,7 @@ class AppSmartphone(App):
     @override
     @property
     def label(self) -> String:
-        return Smartphone.NAME
+        return Smartphone.ENTRY
 
     @override
     @property
@@ -414,7 +415,7 @@ class AppSmartphone(App):
 
     @override
     def updateLocale(self) -> void:
-        Text.format(self.button.label, Smartphone.NAME)
+        Text.format(self.button.label, Smartphone.ENTRY)
 
     @override
     def updateHighlight(self) -> void:

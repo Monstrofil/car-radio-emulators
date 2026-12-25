@@ -22,6 +22,7 @@ int64_t clock_ms(void) { return now; }
 void say(const char *format, ...) { }
 void net_wake(void) { }
 void session_lock(bool on) { }
+bool session_runs(void) { return false; }
 void radio_state(const char *state) { }
 
 static int bad;

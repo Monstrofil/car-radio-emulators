@@ -131,6 +131,10 @@ void radio_screen(bool on, bool by_phone)
 {
     say("screen is %s%s", on ? "the phone's" : "the radio's", by_phone ? "" : ", as the radio wants");
     r.screen = on;
+    if (by_phone) {                                 /* the page follows, and needs a moment for it */
+        r.show_due = 0;
+        r.page_due = r.page_due ? clock_ms() + PAGE_MS : 0;
+    }
     if (!on && by_phone && r.page && session_runs()) {
         show_leave();
     }

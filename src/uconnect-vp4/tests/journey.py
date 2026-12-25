@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One drive with Android Auto in the emulated radio, from a cold start on, with a picture of each step.
+"""One drive with Android Auto or CarPlay in the emulated radio, from a cold start on, with a picture of each step.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 It starts the image that CMC_VM names (made with ../android-auto/overlay.sh --insecure) without keeping its changes, touches
@@ -7,6 +7,8 @@ its screen, turns its knobs and drives its car with "cmc-vm", and presses things
 telephone notices, how loud the radio is, and whether the radio's screen shows the telephone's picture. What else is on the
 pictures is for somebody to look at. They show the maker's interface: do not publish them. It takes about 6 minutes.
 Needs what cmc-vm and the stand-in need, see STAND-IN-PHONE.md.
+With --carplay the telephone is ../carplay/stand_in_app.py at the radio's OTG port, and the radio has the stand-in for Apple's chip; the
+image is one of "overlay.sh --carplay". What has no public description is left out: night and driving, the wheel's button for the assistant.
 """
 import argparse
 import ctypes
@@ -25,9 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VP4 = os.path.join(HERE, "..")
 BAR = 396                                               # rows above the radio's bar with the buttons to its pages
 RADIO, MEDIA, APPS = (51, 435), (140, 435), (319, 435)
-ENTRY = 116, 110                                        # Android Auto's on the page of the apps
+ENTRY = 382, 208                                        # the telephone's on the page of the apps
 MIDDLE, RIGHT = (320, 352), (445, 352)                  # below a song: pause or play, next
-AGAIN = 320, 350                                        # the button on Android Auto's page after its end
+AGAIN = 320, 350                                        # the button on the telephone's page after its end
 
 
 def pixels(path):
@@ -51,8 +53,8 @@ class Wrong(Exception):
 class Car:
     """The radio, which "cmc-vm" runs, and the telephone, which is the stand-in app"""
 
-    def __init__(self, out, cropped, early=False):
-        self.out, self.cropped, self.early = os.path.abspath(out), cropped, early
+    def __init__(self, out, cropped, early=False, carplay=False):
+        self.out, self.cropped, self.early, self.carplay = os.path.abspath(out), cropped, early, carplay
         self.app = self.link = self.radio = None
         self.count, self.lost, self.problems = 0, 0, []
         os.makedirs(self.out, exist_ok=True)
@@ -66,10 +68,14 @@ class Car:
         return r.stdout
 
     def start(self):
+        more = {}
+        if self.carplay:
+            subprocess.run([os.path.join(VP4, "carplay/make-test-chip.sh"), self.file("chip")], check=True, stdout=subprocess.DEVNULL)
+            more = {"CMC_CHIP": self.file("chip"), "CMC_OTG_ID": "low"}
         self.radio = subprocess.Popen(
             [os.path.join(VP4, "cmc-vm"), "run", "-n"], stdin=subprocess.PIPE, stdout=open(self.file("console.log"), "w"),
             stderr=subprocess.STDOUT, start_new_session=True,
-            env={**os.environ, "CMC_FILES": self.out, "CMC_DISPLAY": "none", "CMC_AUDIO": "wav,path=" + self.file("sound.wav")})
+            env={**os.environ, **more, "CMC_FILES": self.out, "CMC_DISPLAY": "none", "CMC_AUDIO": "wav,path=" + self.file("sound.wav")})
 
     def stop(self):
         if self.app:
@@ -101,11 +107,15 @@ class Car:
 
     def plug(self):
         """Plugs it in. Its app is started once, and finds the cable by itself later"""
-        path = self.vm("phone", "plug").rpartition(": ")[2].strip()
+        if self.carplay and self.app:
+            self.tell("connect")
+            return
+        path = (self.vm("otg") if self.carplay else self.vm("phone", "plug")).rpartition(": ")[2].strip()
         if self.app:
             return
+        app = ["carplay/stand_in_app.py", path, "--trust", self.file("chip/test.pem")] if self.carplay else ["android-auto/stand_in_app.py", path]
         self.app = subprocess.Popen(
-            [os.path.join(VP4, "android-auto/stand_in_app.py"), path, "--control", self.file("app"), "--events", self.file("events"),
+            [os.path.join(VP4, app[0]), *app[1:], "--control", self.file("app"), "--events", self.file("events"),
              "--log", self.file("app.log")], stdin=subprocess.DEVNULL)
         for _ in range(50):
             try:
@@ -116,6 +126,12 @@ class Car:
             except OSError:
                 time.sleep(.1)
         raise Wrong("the app does not start")
+
+    def unplug(self):
+        if self.carplay:
+            self.tell("cut")
+        else:
+            self.vm("phone", "unplug")
 
     def tell(self, line):
         self.link.sendall(line.encode() + b"\n")
@@ -248,13 +264,20 @@ class Car:
         self.picture("start")
 
     def no_phone(self):
-        """Android Auto's page without a telephone"""
+        """The telephone's page without a telephone"""
         self.touch(APPS)
         time.sleep(2)
         self.picture("apps")
         self.touch(ENTRY)
         time.sleep(2)
         self.picture("no-phone")
+        self.our_page()
+
+    def our_page(self):
+        """Its symbol, a telephone with a white edge, is where only our page has something white"""
+        edge = self.screen()[75:170, 288:352]
+        if (edge[:, :12].min(axis=2) > 150).sum() < 100 or (edge[:, -12:].min(axis=2) > 150).sum() < 100:
+            raise Wrong("this is not the telephone's page")
 
     def plug_in(self):
         """The telephone is plugged in, and its picture comes by itself"""
@@ -391,7 +414,8 @@ class Car:
         self.press("where")
         time.sleep(.5)
         self.press("place_2")
-        self.expect("guidance focus=2")
+        if not self.carplay:
+            self.expect("guidance focus=2")
         time.sleep(3)
         self.picture("route")
         self.touch(RADIO)
@@ -421,6 +445,8 @@ class Car:
         time.sleep(1.5)
         self.picture("call")
         silent = self.sound()
+        if self.carplay:                                    # it brings the voice too
+            silent = "that of the call, %s" % self.hears(220, "a voice")
         self.vm("wheel", "phone")
         self.expect("call state=ended")
         self.expect("video_focus focus=2")
@@ -428,10 +454,13 @@ class Car:
         self.picture("after-the-call")
         self.tell("call Ben")
         self.expect("video_focus focus=1")
-        self.vm("wheel", "phone", "long")
+        if self.carplay:
+            self.press("refuse")                            # it does not tell the radio of calls: a long press leads out of the page
+        else:
+            self.vm("wheel", "phone", "long")
         self.expect("call state=refused")
         self.expect("video_focus focus=2")
-        return "during the call FM's level was %d; %s; a second call was refused" % (silent, self.hears(30, "FM"))
+        return "during the call FM's level was %s; %s; a second call was refused" % (silent, self.hears(30, "FM"))
 
     def assistant(self):
         """The assistant: the steering wheel's button, the car's microphone, and the answer"""
@@ -439,7 +468,11 @@ class Car:
             w.setparams((1, 2, 48000, 0, "NONE", ""))
             t = numpy.arange(96000) / 48000
             w.writeframes((9000 * numpy.sin(2 * numpy.pi * 300 * t) * (t % .3 > .1)).astype("<i2").tobytes())
-        self.hold("voice", "assistant state=listening", 8)
+        if self.carplay:
+            self.tell("talk")                               # as by its own button, or by a word
+            self.expect("assistant state=listening", 8)
+        else:
+            self.hold("voice", "assistant state=listening", 8)
         self.vm("mic", self.file("words.wav"))
         time.sleep(1)
         self.seen()
@@ -479,7 +512,7 @@ class Car:
         self.expect("sensor name=night value=0", 8)
 
     def camera(self):
-        """The reversing camera goes before Android Auto, and the picture comes back after it"""
+        """The reversing camera goes before the telephone, and the picture comes back after it"""
         self.tell("show home")
         self.seen()
         start = time.time()
@@ -515,7 +548,7 @@ class Car:
         time.sleep(.5)
         self.press("play_bar")
         self.expect("sound_focus state=1")
-        self.vm("phone", "unplug")
+        self.unplug()
         self.expect("session state=ended")
         time.sleep(1.5)
         self.picture("unplugged")
@@ -527,7 +560,7 @@ class Car:
         return "picture after %.1f s" % (time.time() - start)
 
     def goodbye(self):
-        """The telephone ends Android Auto; the radio's button starts it again"""
+        """The telephone ends the session; the radio's button starts it again"""
         self.tell("show test")
         time.sleep(1)
         old = self.screen()[:BAR]
@@ -573,6 +606,8 @@ class Car:
             self.expect("reaction")
             touches.append(self.state_of("reaction")["shown_ms"])
         assert since
+        if self.carplay:                                    # which does not say when a picture is shown
+            return "%.1f pictures a second" % numpy.mean([s["rate"] for s in seconds])
         return "%.1f pictures a second, each shown %.0f ms after it was drawn; a touch seen after %.0f ms (%.0f to %.0f)" % (
             numpy.mean([s["rate"] for s in seconds]), numpy.median([s["shown_ms"] for s in seconds]), numpy.median(touches),
             min(touches), max(touches))
@@ -605,6 +640,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", help="folder for the pictures and logs")
     p.add_argument("--cropped", action="store_true", help="the image was made with overlay.sh --cropped")
+    p.add_argument("--carplay", action="store_true", help="an iPhone's stand-in; the image was made with overlay.sh --carplay")
     p.add_argument("--camera", action="store_true", help="the image has the stand-in for the camera's trigger")
     p.add_argument("--early", action="store_true", help="the telephone is plugged in from the start on, and nobody waits for the "
                    "radio's last services: they make it slow for a while")
@@ -615,7 +651,7 @@ def main():
         return prepare(args.overlay)
     if not args.out:
         p.error("a folder for the pictures is needed")
-    car = Car(args.out, args.cropped, args.early)
+    car = Car(args.out, args.cropped, args.early, args.carplay)
     steps = [car.no_phone, car.plug_in, car.corners, car.music, car.now_playing, car.fm, car.volume, car.guidance, car.incoming_call,
              car.assistant, car.night_and_driving, car.camera, car.out_and_in, car.replug, car.goodbye, car.key, car.speed]
     if args.steps:
@@ -623,6 +659,8 @@ def main():
         if set(chosen) - {s.__name__ for s in steps}:
             p.error("the steps are " + " ".join(s.__name__ for s in steps))
         steps = [car.plug_in] + [s for s in steps if s.__name__ in chosen]
+    if args.carplay:
+        steps = [s for s in steps if s != car.night_and_driving]
     if args.early:
         steps = [s for s in steps if s != car.no_phone]
     if not args.camera:

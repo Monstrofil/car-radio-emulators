@@ -35,13 +35,37 @@ class Unplugged(EOFError):
     pass
 
 
+def ipod():
+    """The configurations of a phone that is also an iPod for a radio, by the documents of the USB classes: a camera (Still Image), and
+    sound with control (Audio 1.0) and HID. That an iPhone has these kinds is known from what drivers look for (Linux, usbmuxd);
+    the numbers are ours. Only a radio's choice of its driver can be tried with them: nobody answers its iPod messages"""
+    def interface(number, other, ends, *kind):
+        return bytes([9, 4, number, other, ends, *kind, 0])
+
+    def configuration(number, count, body):
+        return struct.pack("<BBHBBBBB", 9, 2, 9 + len(body), count, number, 0, 0xc0, 250) + body
+    camera = interface(0, 0, 3, 6, 1, 1) + b"".join(struct.pack("<BBBBHB", 7, 5, *e) for e in ((0x81, 2, 512, 0), (1, 2, 512, 0), (0x82, 3, 64, 10)))
+    units = bytes([12, 0x24, 2, 1, 1, 2, 0, 2, 3, 0, 0, 0, 9, 0x24, 3, 2, 1, 1, 0, 1, 0])      # a line in, and USB out
+    control = bytes([9, 0x24, 1, 0, 1, 9 + len(units), 0, 1, 1]) + units
+    stream = bytes([7, 0x24, 1, 2, 1, 1, 0, 14, 0x24, 2, 1, 2, 2, 16, 2]) + (44100).to_bytes(3, "little") + (48000).to_bytes(3, "little")
+    stream += bytes([9, 5, 0x83, 1, 192, 0, 4, 0, 0, 7, 0x25, 1, 1, 0, 0, 0])
+    hid = struct.pack("<BBHBBBH", 9, 0x21, 0x111, 0, 1, 0x22, len(REPORT)) + struct.pack("<BBBBHB", 7, 5, 0x84, 3, 64, 4)
+    sound = interface(0, 0, 0, 1, 1, 0) + control + interface(1, 0, 0, 1, 2, 0) + interface(1, 1, 1, 1, 2, 0) + stream + interface(2, 0, 1, 3, 0, 0) + hid
+    return configuration(1, 1, camera), configuration(2, 3, sound)
+
+
+REPORT = bytes([6, 0, 0xff, 9, 1, 0xa1, 1, 0x15, 0, 0x26, 0xff, 0, 0x75, 8, 0x95, 63, 0x85, 1, 9, 1, 0x81, 2, 0x85, 2, 9, 1, 0x91, 2, 0xc0])     # made up
+
+
 class Cable:
     """The socket, and the phone's USB port in both roles. @mood: how it takes the wish to change roles, one of MOODS.
-    @stage: called with the name of each step; it may raise, or close the cable. @leave: seconds from its yes until it is off the
+    @stage: called with the name of each step; it may raise, or close the cable. @ipod: it has the interfaces of one, see
+    ipod(). @leave: seconds from its yes until it is off the
     bus; what an iPhone takes is not known"""
     MOODS = "willing", "cannot", "dumb", "refuses", "stays", "vanishes", "stick"
 
-    def __init__(self, path, mood="willing", stage=lambda name: None, high=True, delay=0, leave=0.02):
+    def __init__(self, path, mood="willing", stage=lambda name: None, high=True, delay=0, leave=0.02, ipod=False):
+        self.ipod = ipod
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.settimeout(10)                    # another phone may still be plugged in
         self.sock.connect(path)
@@ -141,8 +165,14 @@ class Cable:
         self.asked.append(setup.hex())
         vendor = 0x0951 if self.mood == "stick" else 0x05ac
         if (kind, request, value) == (0x80, 6, 0x100):
-            return DONE, struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 0, 0, 0, 64, vendor, 0x12a8, 0x100, 0, 0, 0, 1)[:length]
+            return DONE, struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 0, 0, 0, 64, vendor, 0x12a8, 0x100, 0, 0, 0, 2 if self.ipod else 1)[:length]
         if (kind, request) in ((0, 5), (0, 9)):
+            return DONE, b""
+        if self.ipod and (kind, request, value & 0xfffe) == (0x80, 6, 0x200):
+            return DONE, ipod()[value & 1][:length]
+        if self.ipod and (kind, request, value) == (0x81, 6, 0x2200):
+            return DONE, REPORT[:length]
+        if self.ipod and (kind, request) in ((1, 11), (0x21, 10)):      # another setting of an interface; HID without repetition
             return DONE, b""
         if (kind, request, value) == (0x80, 6, 0x200):  # one interface that says nothing; an iPhone has more
             return DONE, (struct.pack("<BBHBBBBB", 9, 2, 32, 1, 1, 0, 0xc0, 250) + struct.pack("<BBBBBBBBB", 9, 4, 0, 0, 2, 0xff, 0, 0, 0) +
