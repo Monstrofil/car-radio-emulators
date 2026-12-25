@@ -322,7 +322,7 @@ class Car:
         return facts + "; " + self.hears(500, "music again")
 
     def volume(self):
-        """The volume's bar at the top: the picture keeps its place, and a touch its aim"""
+        """The volume's bar at the top: the picture keeps its place, and a touch its aim. And mute"""
         self.vm("volume", 6)                                # the radio shows it only after five steps or more, on its own pages too
         time.sleep(.8)
         self.picture("volume")
@@ -338,6 +338,18 @@ class Car:
             raise Wrong("the picture has moved (difference %.1f)" % d)
         time.sleep(3)
         self.seen()
+        self.vm("button", "mute")
+        time.sleep(1.5)
+        self.picture("muted")
+        if self.screen()[:42].mean() > 60:
+            raise Wrong("the radio's sign for mute is not seen")
+        silent = self.sound()
+        self.vm("button", "mute")
+        if silent > 20:
+            raise Wrong("not mute: %d" % silent)
+        time.sleep(4)
+        self.seen()
+        return self.hears(500, "after mute, music")
 
     def aim(self, places):
         """Touches the radio, and compares where the telephone says that was in the picture of 800x480"""
@@ -516,13 +528,19 @@ class Car:
 
     def goodbye(self):
         """The telephone ends Android Auto; the radio's button starts it again"""
+        self.tell("show test")
+        time.sleep(1)
+        old = self.screen()[:BAR]
         self.tell("end 1")
         self.expect("session state=ended")
+        self.tell("show home")
         time.sleep(2)
         self.picture("ended")
         start = time.time()
         self.touch(AGAIN)
-        self.expect("session state=begun", 25)
+        while self.difference() > 6 and time.time() < start + 25:
+            if numpy.abs(self.screen()[:BAR] - old).mean() < 6:     # it may have been another telephone's
+                raise Wrong("the picture from before the end is seen again")
         self.seen()
         self.picture("started-again")
         return "picture after %.1f s" % (time.time() - start)

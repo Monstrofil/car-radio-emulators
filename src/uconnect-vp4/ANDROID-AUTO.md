@@ -20,7 +20,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Part | State |
 |---|---|
 | Start | by itself with the radio. With the phone plugged in from the beginning the picture came 45 to 55 s after the start |
-| Cable | the phone is switched to accessory mode; pulled out and plugged in again: works, the picture is back after about 5 s |
+| Cable | the phone is switched to accessory mode; pulled out and plugged in again: works, the picture is back after 5 to 7 s |
 | Security | TLS 1.2. The receiver checks the phone's certificate against `--phone-ca`, and does not start without it. `--insecure` (`SSL_VERIFY_NONE`) turns that check off, only for tests; the log says so. The phone's own check of the radio is another matter: nothing here changes it |
 | In the radio's interface | an entry among the apps, a page of its own, a source of the media page with what plays. See below |
 | Video | 800x480 H.264, all of it shown at 80 % above the radio's bar with the apps; or its middle dot by dot (`overlay.sh --cropped`). See "The picture". In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
@@ -71,8 +71,8 @@ Seen in the emulator with the stand-in, from a cold start.
 | A call, the assistant | the phone shows them itself. If another page is seen, ours opens for a call that comes in and when the assistant listens, and goes back when they are over. Not over the camera, an emergency call or a dark screen, and not if the radio's hands-free has the call. If the user opens our page himself meanwhile, it stays |
 | Buttons beside the screen | back, screen off and on, mute: as on the radio's other pages. This firmware also knows names for hard keys like RADIO or PHONE, but only its other main menu, which this radio does not show, does something with them |
 | Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. The radio goes back to the screen from before after 30 s if a phone was found and never came back in the accessory mode, and five seconds after it was unplugged. In English only |
-| Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 4 to 5 s later |
-| Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages |
+| Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 3 to 5 s later. A new session shows nothing of the one before it |
+| Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages. At mute the radio's own window with the sign for it is seen for a moment, then the picture again. A line of text that the radio shows right above its bar with the apps, like the one that hands-free is still loading, is covered but for its lowest dots |
 | Source | on the media page Android Auto is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
@@ -132,8 +132,14 @@ Android Auto's smallest picture is 800x480, the radio's screen has 640x480, and 
 
 ## What the radio has
 
-**No Android Auto of its own**: no trace of Android Auto, CarPlay, a phone's accessory mode or an H.264 decoder in its programs,
-and nothing uses the signal processor (DSP) inside the OMAP. So the receiver has to be brought along.
+**No Android Auto of its own**: in its programs no trace of a phone's accessory mode or of an H.264 decoder was found, and nothing uses the
+signal processor (DSP) inside the OMAP. So the receiver has to be brought along.
+
+**The interface knows of it, though.** `MainSupplement.swf` has the user's side of a service for "phone projection", for Android Auto and
+CarPlay: a list of phones, start, state, what plays, calls, error messages, sources of sound of its own. There are texts for it in
+most languages, also for the instrument cluster. What it talks to is not in this firmware: no program that offers the service, and the film of its page
+(`DeviceProjection.swf`) is missing. So nothing of it ever shows. Probably the code is shared with a later radio (guess). It was read, not
+used: whether our receiver could stand in for that service was not tried.
 
 | Part | Finding |
 |---|---|
@@ -176,7 +182,8 @@ speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
 - `audioApp1` is the media player's input of the mixer. The media player mutes it when USB is chosen and has nothing to play, and does not
   open it for others: after USB as the source Android Auto was silent, also with FM in between, until the radio's next start. So `radio.lua` opens it, with
   the media player's number among those who may mute (`getDebugInfo`, `setEntertainmentSrcMute`). Not seen: a stick that plays.
-- If the source from before is gone at the end (tried with a Bluetooth phone that is not there), the radio gets FM. It stayed with ours, silent.
+- If the radio does not take back the source from before at the end, it gets FM: else it would stay with ours, silent. If it does take it
+  back, but nothing plays there, it is silent as it was before; seen with Bluetooth as that source and no Bluetooth phone.
 - A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause its music, and to go on after it; seen in
   the radio, with the call to the mixer made by hand. A short sound or an announcement is "lost" then, not to be said later.
 
@@ -258,6 +265,7 @@ the phone unchanged.
 | The phone ends it | its goodbye is answered, picture and sound stop, the reason is in the log, the page says so and has the button to start again |
 | Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s, the sound after about 14 s. The words `idle` and `partial_mode` are taken for off too: read, not seen |
 | Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
+| Phone and radio do not agree on the version or the certificates | four tries, 25 to 30 s with the stand-in, then the page says "refused" and has the button for four more. Also with a phone that goes from the cable each time and comes back as a telephone: it is then left alone, and the page does not open again by itself. Seen with the stand-in that refuses the radio, and with an image that trusts nobody's phone (`--phone-ca`, so that check works in the radio too). What a genuine phone does is not known |
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
 | Phone stays plugged in, but takes nothing | a message to it waits up to 10 s, and then the session is over. The camera does not wait for that: with 4000 presses of a button before it (made by hand, as the word for the camera), the picture was gone about half a second after the listener's "screen taken", 5 s before the time-out. A thread of its own does what the listener says about the screen |
 | Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |
