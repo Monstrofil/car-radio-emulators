@@ -38,6 +38,7 @@
 #include "ui/input.h"
 #include "chr_queue.h"
 #include "panel_draw.h"
+#include "vp4r_dss.h"
 #include "vp4r_panel.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Vp4rPanelState, VP4R_PANEL)
@@ -537,7 +538,7 @@ static void panel_update(void *opaque)
 {
     Vp4rPanelState *s = opaque;
     DisplaySurface *radio, *surface;
-    int width, height;
+    int width, height, first = 0, end = 0, lines;
 
     graphic_hw_update(s->radio);
     radio = qemu_console_surface(s->radio);
@@ -555,10 +556,23 @@ static void panel_update(void *opaque)
         s->radio_width = surface_width(radio);
         s->radio_height = surface_height(radio);
         memset(surface_data(surface), 0, surface_stride(surface) * height);
+        end = height;
     }
-    pixman_image_composite(PIXMAN_OP_SRC, radio->image, NULL, surface->image,
-                           0, 0, 0, 0, (width - surface_width(radio)) / 2, 0,
-                           surface_width(radio), surface_height(radio));
+    /* the lines that are new: a window is slow to show, so not more than these */
+    lines = surface_height(radio);
+    for (int y = 0; y < lines; y++) {
+        const uint8_t *from = (uint8_t *)surface_data(radio) +
+                              y * surface_stride(radio);
+        uint8_t *to = (uint8_t *)surface_data(surface) +
+                      y * surface_stride(surface) +
+                      (width - surface_width(radio)) / 2 * 4;
+
+        if (memcmp(to, from, surface_width(radio) * 4)) {
+            memcpy(to, from, surface_width(radio) * 4);
+            first = end ? first : y;
+            end = MAX(end, y + 1);
+        }
+    }
     if (s->redraw) {
         Canvas canvas = {
             .pixels = (uint32_t *)((uint8_t *)surface_data(surface) +
@@ -570,9 +584,12 @@ static void panel_update(void *opaque)
 
         panel_draw(s, &canvas);
         s->redraw = false;
-        height += PANEL_HEIGHT;
+        first = 0;
+        end = height + PANEL_HEIGHT;
     }
-    dpy_gfx_update(s->console, 0, 0, width, height);
+    if (first < end) {
+        vp4r_show(s->console, first, end - first);
+    }
 }
 
 static void panel_invalidate(void *opaque)
