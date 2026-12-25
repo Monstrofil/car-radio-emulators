@@ -1,0 +1,101 @@
+/*
+ * The receiver on a PC, for tests of session.c: the phone is a program at a UNIX socket, video and sound go to files
+ * in the current directory, and the first picture is answered with a touch and a key.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "aa.h"
+
+static FILE *video, *sound[CH_COUNT];
+static int phone;
+
+static int host_read(Link *l, uint8_t *data, int size) { (void)l; return read(phone, data, size); }
+
+static bool host_write(Link *l, const uint8_t *data, int size)
+{
+    (void)l;
+    for (int n; size > 0; data += n, size -= n) {
+        if ((n = write(phone, data, size)) <= 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int link_loop(const char *where)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    Link link = { host_read, host_write };
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    strncpy(a.sun_path, where ? where : "phone", sizeof(a.sun_path) - 1);
+    unlink(a.sun_path);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) || listen(s, 1) || (phone = accept(s, NULL, NULL)) < 0) {
+        perror(a.sun_path);
+        return 1;
+    }
+    session_run(&link);
+    close(phone);
+    return 0;
+}
+
+bool video_init(void) { return (video = fopen("video.h264", "wb")) != NULL; }
+
+void video_data(const uint8_t *data, int size)
+{
+    static bool touched;
+
+    fwrite(data, 1, size, video);
+    session_ack(CH_VIDEO);
+    if (!touched) {
+        touched = true;
+        session_touch(0, 400, 240);
+        session_touch(2, 410, 250);
+        session_touch(1, 410, 250);
+        session_key(3, true);
+        session_key(3, false);
+    }
+}
+
+void video_show(bool on) { say("video %s", on ? "shown" : "hidden"); }
+void video_end(void) { fflush(video); }
+
+void sound_start(int ch)
+{
+    char name[] = "sound0.raw";
+    name[5] += ch;
+    if (!sound[ch]) {
+        sound[ch] = fopen(name, "wb");
+    }
+}
+
+void sound_data(int ch, const uint8_t *data, int size)
+{
+    if (sound[ch]) {
+        fwrite(data, 1, size, sound[ch]);
+    }
+    session_ack(ch);
+}
+
+void sound_stop(int ch)
+{
+    if (sound[ch]) {
+        fflush(sound[ch]);
+    }
+}
+
+void mic_open(bool on)
+{
+    static int16_t ramp[320];
+
+    if (on) {
+        for (int i = 0; i < 320; i++) {
+            ramp[i] = i;
+        }
+        session_mic(ramp, 320);
+    }
+}

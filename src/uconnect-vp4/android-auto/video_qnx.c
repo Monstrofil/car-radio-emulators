@@ -1,0 +1,245 @@
+/*
+ * Video: H.264 to a window above the radio's interface, and the touches on it.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <arm_neon.h>
+#include <errno.h>
+#include <pthread.h>
+#include <screen/screen.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <libavcodec/avcodec.h>
+#include "aa.h"
+
+/*
+ * The interface has order 5. The reversing camera is *below* it, and the interface becomes transparent there: so this
+ * window covers the camera, and has to be hidden for it. See control_qnx.c.
+ */
+enum { ORDER = 6, QUEUE = 16, BUFFERS = 3 };
+
+typedef struct Part { uint8_t *data; int size; } Part;
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t news;
+    Part queue[QUEUE];
+    int first, count;
+    bool restart, visible;
+    screen_context_t context;
+    screen_window_t window;
+    AVCodecContext *decoder;
+    int pictures, shown;
+    double busy;
+} v = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
+
+static double seconds(clockid_t clock)
+{
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+void video_data(const uint8_t *data, int size)
+{
+    uint8_t *copy = malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+
+    pthread_mutex_lock(&v.lock);
+    if (!copy || v.count == QUEUE) {                /* the phone sends more than it may */
+        pthread_mutex_unlock(&v.lock);
+        free(copy);
+        say("a part of the video is lost");
+        session_ack(CH_VIDEO);
+        return;
+    }
+    memcpy(copy, data, size);
+    memset(copy + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    v.queue[(v.first + v.count++) % QUEUE] = (Part) { copy, size };
+    pthread_cond_signal(&v.news);
+    pthread_mutex_unlock(&v.lock);
+}
+
+void video_end(void)
+{
+    pthread_mutex_lock(&v.lock);
+    while (v.count) {
+        free(v.queue[v.first].data);
+        v.first = (v.first + 1) % QUEUE;
+        v.count--;
+    }
+    v.restart = true;
+    pthread_mutex_unlock(&v.lock);
+    video_show(false);
+}
+
+static void set(int property, int a, int b)
+{
+    int value[2] = { a, b };
+    if (screen_set_window_property_iv(v.window, property, value)) {
+        say("window property %d: %s", property, strerror(errno));
+    }
+}
+
+void video_show(bool on)
+{
+    pthread_mutex_lock(&v.lock);
+    if (on != v.visible) {
+        v.visible = on;
+        set(SCREEN_PROPERTY_VISIBLE, on && v.shown, 0);     /* the first picture shows it */
+        screen_flush_context(v.context, 0);
+    }
+    pthread_mutex_unlock(&v.lock);
+}
+
+/* Planar YUV 4:2:0 to UYVY, 16 pixels at a time; the width is a multiple of 16 */
+static void convert(uint8_t *to, int stride, const AVFrame *f)
+{
+    for (int y = 0; y < f->height; y++, to += stride) {
+        const uint8_t *Y = f->data[0] + y * f->linesize[0];
+        const uint8_t *U = f->data[1] + y / 2 * f->linesize[1], *V = f->data[2] + y / 2 * f->linesize[2];
+        for (int x = 0; x < f->width; x += 16) {
+            uint8x8x2_t luma = vld2_u8(Y + x);
+            uint8x8x4_t out = { { vld1_u8(U + x / 2), luma.val[0], vld1_u8(V + x / 2), luma.val[1] } };
+            vst4_u8(to + 2 * x, out);
+        }
+    }
+}
+
+static void show(const AVFrame *f)
+{
+    screen_buffer_t buffer[BUFFERS];
+    int stride, all[4] = { 0, 0, PICTURE_W, PICTURE_H };
+    void *to;
+
+    if (f->width != PICTURE_W || f->height != PICTURE_H || f->format != AV_PIX_FMT_YUV420P) {
+        say("a picture of %dx%d, format %d: not shown", f->width, f->height, f->format);
+        return;
+    }
+    if (screen_get_window_property_pv(v.window, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)buffer) ||
+        screen_get_buffer_property_pv(buffer[0], SCREEN_PROPERTY_POINTER, &to) ||
+        screen_get_buffer_property_iv(buffer[0], SCREEN_PROPERTY_STRIDE, &stride)) {
+        say("no buffer for a picture: %s", strerror(errno));
+        return;
+    }
+    convert(to, stride, f);
+    pthread_mutex_lock(&v.lock);
+    if (v.visible) {
+        if (!v.shown++) {
+            set(SCREEN_PROPERTY_VISIBLE, 1, 0);
+            say("the first picture");
+        }
+        screen_post_window(v.window, buffer[0], 1, all, 0);
+    }
+    pthread_mutex_unlock(&v.lock);
+}
+
+static bool open_decoder(void)
+{
+    avcodec_free_context(&v.decoder);
+    v.decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
+    if (!v.decoder) {
+        return false;
+    }
+    v.decoder->thread_count = 1;
+    v.decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    return avcodec_open2(v.decoder, NULL, NULL) == 0;
+}
+
+static void *decode(void *unused)
+{
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    double since = seconds(CLOCK_MONOTONIC), used = seconds(CLOCK_THREAD_CPUTIME_ID);
+
+    for (;;) {
+        Part part;
+        bool newest, restart;
+
+        pthread_mutex_lock(&v.lock);
+        while (!v.count) {
+            pthread_cond_wait(&v.news, &v.lock);
+        }
+        part = v.queue[v.first];
+        v.first = (v.first + 1) % QUEUE;
+        newest = --v.count == 0;
+        restart = v.restart;
+        v.restart = false;
+        if (restart) {
+            v.shown = v.pictures = 0;
+        }
+        pthread_mutex_unlock(&v.lock);
+        if (restart && !open_decoder()) {
+            say("the H.264 decoder does not start");
+        }
+        packet->data = part.data;
+        packet->size = part.size;
+        if (avcodec_send_packet(v.decoder, packet)) {
+            say("a part of the video that is no H.264");
+        }
+        while (!avcodec_receive_frame(v.decoder, frame)) {
+            v.pictures++;
+            if (newest) {                           /* late: decode, but do not show */
+                show(frame);
+            }
+        }
+        free(part.data);
+        session_ack(CH_VIDEO);
+        if (seconds(CLOCK_MONOTONIC) - since >= 10) {
+            double now = seconds(CLOCK_MONOTONIC), cpu = seconds(CLOCK_THREAD_CPUTIME_ID);
+            say("video: %d pictures, %d of them shown, %.0f %% processor time", v.pictures, v.shown,
+                100 * (cpu - used) / (now - since));
+            since = now;
+            used = cpu;
+        }
+    }
+    return NULL;
+}
+
+static void *touch(void *unused)
+{
+    screen_event_t event;
+
+    screen_create_event(&event);
+    while (!screen_get_event(v.context, event, ~0ull)) {
+        static const int action[3] = { 0, 2, 1 };   /* touched, moved, released */
+        int type, at[2], id = 0;
+        screen_get_event_property_iv(event, SCREEN_PROPERTY_TYPE, &type);
+        if (type >= SCREEN_EVENT_MTOUCH_TOUCH && type <= SCREEN_EVENT_MTOUCH_RELEASE) {
+            screen_get_event_property_iv(event, SCREEN_PROPERTY_SOURCE_POSITION, at);
+            screen_get_event_property_iv(event, SCREEN_PROPERTY_TOUCH_ID, &id);
+            if (id == 0) {                          /* the panel knows one finger */
+                session_touch(action[type - SCREEN_EVENT_MTOUCH_TOUCH], at[0], at[1]);
+            }
+        }
+    }
+    say("no more touches: %s", strerror(errno));
+    return NULL;
+}
+
+bool video_init(void)
+{
+    static const char name[] = "android-auto";
+    pthread_t thread;
+
+    if (screen_create_context(&v.context, 0) || screen_create_window(&v.window, v.context)) {
+        say("no window: %s", strerror(errno));
+        return false;
+    }
+    screen_set_window_property_cv(v.window, SCREEN_PROPERTY_ID_STRING, sizeof(name) - 1, name);
+    set(SCREEN_PROPERTY_VISIBLE, 0, 0);
+    set(SCREEN_PROPERTY_FORMAT, SCREEN_FORMAT_UYVY, 0);
+    set(SCREEN_PROPERTY_USAGE, SCREEN_USAGE_WRITE, 0);
+    set(SCREEN_PROPERTY_TRANSPARENCY, SCREEN_TRANSPARENCY_NONE, 0);
+    set(SCREEN_PROPERTY_BUFFER_SIZE, PICTURE_W, PICTURE_H);
+    set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - SCREEN_W) / 2, (PICTURE_H - SCREEN_H) / 2);
+    set(SCREEN_PROPERTY_SOURCE_SIZE, SCREEN_W, SCREEN_H);
+    set(SCREEN_PROPERTY_POSITION, 0, 0);
+    set(SCREEN_PROPERTY_SIZE, SCREEN_W, SCREEN_H);
+    set(SCREEN_PROPERTY_ZORDER, ORDER, 0);
+    if (screen_create_window_buffers(v.window, BUFFERS)) {
+        say("no memory for the window: %s", strerror(errno));
+        return false;
+    }
+    v.restart = true;
+    return !pthread_create(&thread, NULL, decode, NULL) && !pthread_create(&thread, NULL, touch, NULL);
+}
