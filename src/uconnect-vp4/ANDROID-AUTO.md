@@ -30,7 +30,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving. After a cold start the radio knows about 11 s later than Android Auto that the car stands; until then it counts as driving. With the phone plugged in from the start, it had been told "parked" when its picture was looked at first, 45 s after the start |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The stand-in changes its colours |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone takes and ends a call; held long it refuses a call, or opens Android Auto's page, or leaves it |
-| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times, with the older window over the whole screen), and came back when it was over. It does not wait for the phone, see "The end of a session". From 80 to 200 s after a start, 19 times, `radio.lua` heard of it 0.07 to 0.17 s after the request. Asked over D-Bus: the emulator has no camera (its picture is black), and `cmc-vm car gear R` alone does not make the radio ask for one. The front camera, another page of the radio, was not tried |
+| Reversing camera | goes before Android Auto: the radio puts its picture above ours by itself, so nothing of ours can cover it, see "The camera". Asked over D-Bus: the emulator has no camera (its picture is black), and `cmc-vm car gear R` alone does not make the radio ask for one. The front camera, another page of the radio, was not tried |
 | Now playing | title, artist, album, how far the song is and whether it plays are on the radio's media page, the title in the bar at the top. Title, artist and album also go to the instrument cluster's text display: seen in the emulated V850's log; what a car shows is a guess |
 | Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
 | Phone calls | **shown, not heard**: the radio knows of a call and who calls, keeps quiet, and takes or ends it with the phone button. The voices do not come over the cable, see below |
@@ -59,6 +59,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
+| `tests/bench_android_auto.py FOLDER --parts camera,refused,...` | the long and hard ones: `freeze`, `camera`, `refused`, `odd`, `hostile`, `replug`, `long`; each from a cold start. `--minutes` and `--plugs` say how long. The image needs `--overlay` and `--watch`, `--help` says how |
 
 ## In the radio's interface
 
@@ -269,14 +270,52 @@ the phone unchanged.
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
 | Phone stays plugged in, but takes nothing | a message to it waits up to 10 s, and then the session is over. The camera does not wait for that: with 4000 presses of a button before it (made by hand, as the word for the camera), the picture was gone about half a second after the listener's "screen taken", 5 s before the time-out. A thread of its own does what the listener says about the screen |
 | Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |
-| Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture would cover the camera: that is the gap that is left |
+| Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture stays over a page or popup that the radio opens; not over the camera |
 | `hook.sh sound` hangs or fails | ended after 20 s (not tested). If it could not give the radio its own sound back, it is started again, three times in all (only tested on a PC); a line for `hook.sh car` has 8 s |
 | Broken and hostile messages | `tests/fuzz_android_auto.c` makes frames and messages that are nearly right and gives them to the code behind TLS, with gcc's address and undefined-behaviour sanitizers. The first run found a `memcpy` of nothing to a null pointer, which does no harm in practice; it is gone. After that 28 million frames in two runs, no finding. `FUZZ_SECONDS` and `FUZZ_SEED` for the test make it longer, or do it again. ffmpeg's decoder and OpenSSL are not part of this |
 
-**The radio is slow for a while after a start.** Its speech service (`natp`) and others come 40 to 100 s after its interface. In the emulator
-the processor is full for up to 10 s at a time then: the pictures stop, the radio's own pages too, short touches get lost, a button that is
-held at the wheel counts as a short press, the phone may wait too long for the sound, and FM was back only 5 to 6 s after the assistant (two of three starts). It happened in every start that was long enough. The
-receiver has little part in it (0 to 1 % of the time); how it is on a real radio is not known.
+**The camera.** In the radio's own order of windows the interface has 5, Android Auto 6, the reversing camera 7 and its lines 8. That
+is what the interface's layer manager says, and what was seen: with our window put at 20 by hand it covers the camera, at 6 it does not.
+An earlier text here said that the camera is below the interface; that is true for other video (order 3) only.
+`tests/bench_android_auto.py --parts camera` asks for the camera in every state: page at rest and busy, a call, the assistant, the telephone
+hanging, `radio.lua` stopped, `aa-receiver` stopped or killed, no telephone, session ended, a new one. In
+four runs, one of them with `--cropped`, the screen was free of our picture 0.04 to 0.16 s after the radio was asked, also with the
+listener or the receiver stopped; but once of 48 times in the first 170 s it took 1.41 s. Then the radio's flash driver and speech service had
+the whole processor and `aa-receiver` 2 % of it, so it was the radio's layer manager that came late; it would be as late over a page of the radio
+(a conclusion, not measured). The request comes from a stand-in for the camera's trigger, over D-Bus; that one was itself late by up to 9 s in
+those minutes, which is not counted here.
+
+**The radio is slow for a while after a start.** `tests/aa_watch.c`, which runs in the radio above all others, says who has the
+processor. It is full from 30 to 150 s after a start, by turns: the radio's Lua services, its speech service (`natp`, at 90 to 104 s, which
+reads much from the eMMC; the driver of that takes 40 to 85 % then), the Java machine, the copying of files. Our decoder takes 10 to 25 %.
+All of them had our priority, 10, or one more, so the picture stood still for 3 to 4 s in a row. `start.sh` now starts `aa-receiver`
+with 11. In 110 s with a moving map from the start on:
+
+| | priority 10, two runs | priority 11, two runs |
+|---|---|---|
+| seconds with fewer than 8 pictures | 8 and 8, up to 4 in a row | 3 and 5, none in a row; most of them when the test changes the page |
+| short touches, 144 in each case | none lost, the slowest after 0.28 and 1.01 s | none lost, the slowest after 0.24 and 0.25 s |
+| a wheel button held for 1.5 s, 37 times | 1 taken as short | 1 taken as short |
+
+A run with `--cropped` and 11: 3 seconds, none in a row; of 64 touches none lost, the slowest after 0.61 s; the wheel button right 16 times.
+
+The wheel button is not ours to mend: the radio's own service starts a clock of 1 s when it gets to the message "pressed", and if that is
+late the button is released before the second is over. How all this is on a real radio is not known.
+
+**Long and hard tests.** `tests/bench_android_auto.py FOLDER --parts ...`, in the emulated radio with the stand-in:
+
+| Part | What was seen |
+|---|---|
+| `long` | 47 minutes with a moving map, music, 157 spoken directions, 1672 touches, the camera and other pages in between. `aa-receiver`: 5.3 MB of memory of its own, 12 threads, 11 open files, the same from the 10th minute to the end; the radio's `lua`, `io-audio`, `io-usb`, `screen` and `dbus-daemon` did not grow either; `adl`, the interface, grew from 33.3 to 34.6 MB. 21 pictures a second in half of the seconds, 19 or more in 95 % of them. No touch lost, 99 % at the phone within 52 ms, the slowest 349 ms. A steady tone was listened to for 2244 s: 10 gaps of up to 98 ms. Each came when the whole emulator stood still for 0.1 to 0.2 s, also for a program that goes before all others in the radio; the load of the PC is the likely cause. One more piece of the tone was missing, at such a moment too. When the phone pauses, the picture changes after 0.12 s; the sound ends after 0.34 to 0.38 s, of which 0.25 s is what the stand-in sends ahead. The log had 37 kB |
+| `replug` | 50 times unplugged and plugged in again, from 0 to 12 s after the picture came, during music, a route, a call, the camera, another page, ignition off for 1 to 15 s, goodbye, a hanging app, a USB that stalls for 3 or 14 s or is slow; 7 times the app was killed; in between a device with files only or a USB stick; at the USB socket or the OTG port. A session came each time, half of them within 5.5 s, the slowest after 7.3 s. The same 25 times with a hub at the OTG port, the phone at each of its four sockets or at the USB socket: a session each time, the slowest after 8.1 s. The memory of `aa-receiver` went up and down between 4.9 and 7.1 MB and did not grow with the number of sessions |
+| `hostile` | pictures of 320x240 to 3840x2160 in place of 800x480: not shown, said once in the log. 25 damaged streams, 25 times 400 random messages, sound four times as fast as it is played, wrong frames: the same `aa-receiver` ran on, and its picture was back |
+| `odd` | a phone that ignores the margins, or sends up to 60 or 5 pictures a second, or opens no sensors, calls or microphone: map and touch work. With a phone that opens no channel for touch only the picture was looked at |
+| `refused` | a phone that refuses certificate or version: "refused" after 30 s and 4 tries, then it is left alone, and the button starts it again. A phone that says nothing: "The phone does not answer". A radio that does not trust the phone: "refused" after 4 tries |
+
+What they led to (found by reading the code and mended; the version before was not run through these tests): the log
+in the radio's memory begins anew at 512 kB; the queues hold 4 MB of video and 2 s of sound at most; the decoder refuses pictures larger
+than ours; time-outs go by a clock that the radio does not set. A finger that is down when the camera comes
+or the page closes is released at the phone too: no fault there.
 
 **Who gets the phone.** For a phone that offers its files (MTP) the radio starts a driver for them, `io-fs-media`, and that keeps the phone for
 itself. Plugged in the first time the receiver was faster. Later the driver was, as its program was in memory: "Resource busy", and Android Auto
@@ -327,8 +366,8 @@ One program of our own, `aa-receiver`, and a small Lua script between it and the
 3. Video: 800x480 at 30 pictures a second, the smallest that Android Auto offers, scaled into a window of 640x396: see "The picture".
 4. Sound: Android Auto also sends plain PCM, so no decoder is needed.
 5. The radio's interface decides who is seen: see "In the radio's interface".
-6. The radio shows the reversing camera *below* its interface, which becomes transparent there. So the window of Android Auto would
-   cover it, and has to go away. The Lua script listens for this. The window is only shown while the script runs and has said
+6. The radio shows the reversing camera above our window, but its popups, other pages and other video below it. So our window has
+   to go away for those. The Lua script listens for this. The window is only shown while the script runs and has said
    that the screen is free: if it dies, there is no picture. It also has to say each second that it is alive. After 6 s
    without a word it counts as hanging: the picture goes, the car counts as driving, and a new one is started.
 
@@ -358,5 +397,5 @@ A is what was built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it w
   30) and the driver's side (we send 1, meant as left). The stand-in reads neither, so it cannot tell.
 - The voices of a call, and the radio's own hands-free: the emulator has no Bluetooth.
 - The camera's real trigger, the front camera and the emergency call over Android Auto.
-- If the listener hangs, the picture can cover the camera for up to 6 s.
+- If the listener hangs, the picture can cover a page or a popup of the radio for up to 6 s.
 - The page opens for every phone that knows the accessory mode, also one without Android Auto.

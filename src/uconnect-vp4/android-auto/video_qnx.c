@@ -13,8 +13,9 @@
 #include "aa.h"
 
 /*
- * The interface has order 5. The reversing camera is *below* it, and the interface becomes transparent there: so this
- * window covers the camera, and has to be hidden for it: video_allow().
+ * The interface has order 5, the reversing camera 7: it is above this window by itself. Other video of the radio has 3, and
+ * the interface becomes transparent there: that would be covered, so this window is hidden while the radio needs the screen:
+ * video_allow().
  */
 enum { ORDER = 6, QUEUE = 16, QUEUE_BYTES = 4 << 20, BUFFERS = 3 };
 

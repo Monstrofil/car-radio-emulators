@@ -22,7 +22,7 @@
  *   guidance        the radio's own navigation begins to guide
  *   again           tell the car all once more
  *   alive           once a second at least, from its first time on. A listener that says nothing for LISTEN_MS hangs, and
- *                   is replaced: it could not say that the camera needs the screen
+ *                   is replaced: it could not say that the radio needs the screen
  * "HOOK car" runs all the time too. It reads lines, does what they say and answers each with "done":
  *   focus phone|radio|nobody                            who shows the way. phone: the radio's own navigation has to stop
  *   guide on|off|rerouting                              does the phone show a way? If not, the next three are empty
@@ -41,8 +41,9 @@
  * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
  * the latest of each kind is told; a hook that starts anew is told all of them.
  *
- * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
- * screen is free: without the listener, no picture. Its first line may take START_MS, before that there is no picture either.
+ * The reversing camera lies above the window of Android Auto, the radio's own pages and other video below it. So it is seen
+ * only while the listener lives and has said that the screen is free: without the listener, no picture. Its first line may
+ * take START_MS, before that there is no picture either.
  * And the thread that reads the listener does nothing that waits: with a phone that takes nothing, each message to it takes
  * seconds. All but the screen goes to another thread.
  */
