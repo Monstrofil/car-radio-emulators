@@ -34,11 +34,13 @@ void say(const char *format, ...)
 
 static int usage(void)
 {
-    fputs("usage: aa-receiver --cert PEM --key PEM (--phone-ca PEM | --insecure) [--hook PROGRAM] [--verbose] [WHERE]\n"
+    fputs("usage: aa-receiver --cert PEM --key PEM (--phone-ca PEM | --insecure) [--hook PROGRAM] [--bluetooth ADDRESS|FILE]\n"
+          "                   [--verbose] [WHERE]\n"
           "  --cert, --key  certificate (with its chain) and key of this radio. None are built in\n"
           "  --phone-ca     whom to trust with a phone's certificate\n"
           "  --insecure     only for tests: take every phone, its certificate is not checked\n"
-          "  --hook         path of the program between this one and the radio: see control.c\n", stderr);
+          "  --hook         path of the program between this one and the radio: see control.c\n"
+          "  --bluetooth    the radio's Bluetooth address, AA:BB:CC:DD:EE:FF, or the path of a file with the digits\n", stderr);
     return 2;
 }
 
@@ -49,7 +51,8 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         const char **value = !strcmp(argv[i], "--cert") ? &config.cert : !strcmp(argv[i], "--key") ? &config.key :
-                             !strcmp(argv[i], "--phone-ca") ? &config.phone_ca : !strcmp(argv[i], "--hook") ? &config.hook : NULL;
+                             !strcmp(argv[i], "--phone-ca") ? &config.phone_ca : !strcmp(argv[i], "--hook") ? &config.hook :
+                             !strcmp(argv[i], "--bluetooth") ? &config.bluetooth : NULL;
         if (value) {
             if (++i == argc) {
                 return usage();

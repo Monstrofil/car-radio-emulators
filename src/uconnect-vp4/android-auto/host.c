@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "aa.h"
@@ -26,20 +27,42 @@ static bool host_write(Link *l, const uint8_t *data, int size)
     return true;
 }
 
+static void host_stop(Link *l) { (void)l; shutdown(phone, SHUT_RDWR); }
+
+static volatile bool again;
+void link_again(void) { again = true; }
+
 int link_loop(const char *where)
 {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    Link link = { host_read, host_write };
+    struct timeval most = { .tv_sec = 2 };
+    int room = 4096;                                /* a phone that takes nothing is noticed soon, as with USB */
+    Link link = { host_read, host_write, host_stop };
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
 
     strncpy(a.sun_path, where ? where : "phone", sizeof(a.sun_path) - 1);
     unlink(a.sun_path);
-    if (bind(s, (struct sockaddr *)&a, sizeof(a)) || listen(s, 1) || (phone = accept(s, NULL, NULL)) < 0) {
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) || listen(s, 1)) {
         perror(a.sun_path);
         return 1;
     }
-    session_run(&link);
-    close(phone);
+    /* One session. Another one only if the radio asks for it within a second after a goodbye */
+    do {
+        End end;
+
+        again = false;
+        if ((phone = accept(s, NULL, NULL)) < 0) {
+            return 1;
+        }
+        setsockopt(phone, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof(most));
+        setsockopt(phone, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
+        end = session_run(&link);
+        say("the end: %s", end == END_GONE ? "gone" : end == END_GOODBYE ? "goodbye" : "broken");
+        close(phone);
+        for (int i = 0; i < 10 && end == END_GOODBYE && !again; i++) {
+            usleep(100000);
+        }
+    } while (again);
     return 0;
 }
 

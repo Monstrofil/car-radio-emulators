@@ -1,9 +1,13 @@
 -- Between aa-receiver and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
--- "sound on": the radio's source is ours, "sound off": what it was before.
+-- "sound on": the radio's source is ours, "sound off": what it was before. "sound beside|alone": ours for a short while.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
+local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
+local MIXER = "com.harman.service.AudioMixerManager"
+local BLUETOOTH = "com.harman.service.BluetoothService"
+local HMI, POWER = "com.harman.service.HMIGateWay", "com.harman.service.onOff"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
@@ -19,23 +23,53 @@ local function source() return (service.invoke(MANAGER, "getAudioSource", {}, 30
 local function change(to)
     service.invoke(MANAGER, "setAudioSource", {source = to}, 3000)
     for _ = 1, 20 do
-        if source() == to then return end
+        if source() == to then return true end
         os.execute("sleep 0.2")
     end
     io.stderr:write("the radio does not change its source to ", to, "\n")
 end
 
-local function sound(on)
-    local now = source()
-    if on and now ~= OURS then
-        local f = io.open(BEFORE, "w")
-        if f then f:write(now or "fm"); f:close() end
-        change(OURS)
-    elseif not on and now == OURS then          -- otherwise the user chose another source
-        local f = io.open(BEFORE)
-        change(f and f:read("*l") or "fm")
-        if f then f:close() end
+-- Our source shares its input of the mixer with the media player, which mutes it when it stops, and only opens it when it plays
+-- again itself. After USB as the source we would be silent for good. So open it in the player's name
+local function open_input()
+    local all = service.invoke(MIXER, "getDebugInfo", {}, 3000)
+    for _, who in pairs(type(all) == "table" and all.muteClientTable or {}) do
+        if who.serviceName == "MediaService" and who.muxMuteMask ~= 0 then
+            service.invoke(MIXER, "setEntertainmentSrcMute", {id = who.id, input = "MME", mute = false}, 3000)
+        end
     end
+end
+
+-- Other sounds than the radio's source are on a stack of its mixer, the most urgent one is heard. Seen with FM:
+--   nav            ours comes from the left side only, FM goes on at the right. So the radio's own navigation speaks
+--   app_high_tts   ours comes from all sides at the volume of the radio's own voice, FM is silent
+-- To take away what is not there does no harm
+local SHORT = {beside = "nav", alone = "app_high_tts"}
+
+local function remember(what)
+    if what == "poweroff" then return end       -- the radio's word while it is off; nobody can go back to that
+    local f = io.open(BEFORE, "w")
+    if f then f:write(what or "fm"); f:close() end
+end
+
+local function sound(how)
+    local now, done = source(), true
+    if SHORT[how] then service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
+    for name, input in pairs(SHORT) do
+        if name ~= how then done = service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) and done end
+    end
+    if how == "on" then
+        if now ~= OURS then remember(now) end
+        done = now == OURS or change(OURS)
+        if done then open_input() end
+    elseif how == "off" and now == OURS then    -- otherwise the user chose another source
+        local f = io.open(BEFORE)
+        local before = f and f:read("*l") or "fm"
+        if f then f:close() end
+        -- What it played before may be gone, like a Bluetooth phone: then it would stay with ours, silent
+        done = change(before) or before ~= "fm" and change("fm")
+    end
+    if not done then os.exit(1) end             -- aa-receiver tries again, or tells the phone
 end
 
 local function write(line)
@@ -48,12 +82,47 @@ local function listen()
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen() end)
-    service.subscribe(MANAGER, "audioSource", function(_, d) if d.source ~= OURS then write("source") end end)
+    -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
+    local again = timer.new(function() write("again") end)
+    local function soon() again:stop(); again:start(1000, 1) end
+    service.subscribe(MANAGER, "audioSource", function(_, d)
+        if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
+    end)
+    -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
+    local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true}, {}
+    service.subscribe(MIXER, "interruptSrc", function(_, d)
+        if urgent[d.source] then
+            sounds[d.source] = d.action == "added" or nil
+            write(next(sounds) and "busy yes" or "busy no")
+        end
+    end)
+    service.subscribe(MANAGER, "userMuteState", soon)
+    service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
+    service.subscribe(HMI, "androidAuto", function(_, d)
+        if d.hello then write("again") end          -- it has started
+        if d.stop then write("end") end             -- the user wants so
+        if d.start then write("start") end
+    end)
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
     service.subscribe(WHEEL, "PTT_Press", function(_, d) if d.press == "long" then write("key 84") end end)
-    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") end end)
+    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") else write("phone") end end)
+    service.subscribe(WHEEL, "phonePickUp", function() write("phone accept") end)
+    service.subscribe(WHEEL, "phoneHangUp", function() write("phone end") end)
+
+    -- The radio's own hands-free. Written from what its interface expects; in the emulator there is no Bluetooth, and this was never seen
+    local function bluetooth(here) write(here and "handsfree here" or "handsfree none") end
+    service.subscribeOwnerChanged(BLUETOOTH, function(_, _, new) bluetooth(new and new ~= "") end)
+    service.subscribe(BLUETOOTH, "serviceConnected", function(_, d) if d.service == "HFPGW" then write("handsfree linked") end end)
+    service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
+    bluetooth(service.nameHasOwner(BLUETOOTH))
+
+    -- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
+    local OFF = {standby = true, idle = true, partial_mode = true}
+    local function power(state) write(OFF[state] and "power no" or "power yes") end
+    service.subscribe(POWER, "powerModeState", function(_, d) power(d.value) end)
+    power(get(POWER, "powerModeState"))
 
     -- What the radio itself goes by. In P and at rest, all else is driving, also what is not known
     local car = {}
@@ -65,7 +134,8 @@ local function listen()
             write(car.vehicleInPark == "true" and car.vehicleInMotion == false and "driving no" or "driving yes")
         end
     end
-    for _, name in ipairs {"vehicleInMotion", "vehicleInPark", "headlightsOn"} do
+    local KNOWN = {"vehicleInMotion", "vehicleInPark", "headlightsOn"}
+    for _, name in ipairs(KNOWN) do
         service.subscribe(CAR, name, function(_, d) heard(name, d[name]) end)
         heard(name, get(CAR, name))
     end
@@ -74,6 +144,17 @@ local function listen()
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
+    -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
+    timer.new(function()
+        write("alive")
+        for _, name in ipairs(KNOWN) do
+            if car[name] == nil then
+                service.asyncInvoke(CAR, "getProperties", {props = {name}}, function(r)
+                    if type(r) == "table" and r[name] ~= nil and car[name] == nil then heard(name, r[name]) end
+                end)
+            end
+        end
+    end):start(1000)
 end
 
-if arg[1] == "sound" then sound(arg[2] == "on") elseif arg[1] == "listen" then listen() end
+if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen() end

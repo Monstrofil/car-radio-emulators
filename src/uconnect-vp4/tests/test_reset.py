@@ -147,6 +147,25 @@ class Reset(Test):
         m.reset()
         self.assertEqual(opened(m), form(1500000005))
 
+    def test_companion_cluster(self):
+        """Channel 18: texts for the instrument cluster; a wrong length is found, the boot loader says nothing"""
+        m = self.machine("-no-shutdown")
+        self.link(m)
+        self.send(m, 0, 1, 18, *[0x81] * 18)
+        for message, answer in (([0x4A], 5), ([0x49, 1, 3, 0, 65], 1), ([0x49, 0, 3], 1), ([0x49, 2, 3, 0, 65], 3),
+                                ([0x49, 1, 3, 0, 65, 0], 3)):
+            self.send(m, 18, *message)
+            self.assertEqual(self.message(m, 18), [0x80, 1, answer], message)
+        for other in [], [0x49], [0x49, 0], [0x4A, 0], [0x4B]:
+            self.send(m, 18, *other)
+            self.assertIsNone(self.message(m, 18), other)
+        self.send(m, 4, 0x21, 0xFD)
+        time.sleep(.3)
+        self.link(m)
+        self.send(m, 0, 1, 18, *[0x81] * 18)
+        self.send(m, 18, 0x4A)
+        self.assertIsNone(self.message(m, 18))
+
     def test_gpio_module(self):
         """SYSCONFIG bit 1, and all registers"""
         for how in "machine", "module":

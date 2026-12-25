@@ -50,6 +50,13 @@
  * is sent when the channel is opened. A message of the radio in the same form sets the V850's clock. All
  * ff would be a clock that was never set. Here the clock starts as QEMU's (-rtc) and a setting is lost with QEMU.
  *
+ * Channel 18 is the text display of the instrument cluster (platform/platform_repetition.lua). The radio:
+ *   4a              may texts be sent? -> 80 01 05, yes (06: not yet). Until then the radio sends none
+ *   49 N line text  N characters of UTF-16, high byte first, for one line: 1 to 4 sound, 5 to 8 telephone,
+ *                   0 clears. -> 80 01 and 01 taken, 02 send it again, 03 the length is wrong, 04 no such line
+ * The real V850 hands the text to the cluster on CAN; here it only goes to the log, like all else. A cluster that has
+ * no such line cannot be told from the emulator: every line is taken.
+ *
  * chardev: text, one message per line, "<channel> <hex bytes>". Lines starting with ">" are what
  * the radio sent; a line without it, written by the host, is delivered to the radio, or is a "car" line.
  *
@@ -240,6 +247,25 @@ static void ioc_can(CmcIoc *s, const uint8_t *d, int len)
     }
 }
 
+/* Channel 18 */
+static void ioc_cluster(CmcIoc *s, const uint8_t *d, int len)
+{
+    int answer;
+
+    if (s->boot_loader) {
+        return;
+    }
+    if (len == 1 && d[0] == 0x4a) {
+        answer = 5;
+    } else if (len >= 3 && d[0] == 0x49) {
+        answer = len == 3 + 2 * d[1] ? 1 : 3;
+    } else {
+        qemu_log_mask(LOG_UNIMP, "cmc-ioc: message on channel 18 not known\n");
+        return;
+    }
+    ioc_send(s, (uint8_t[]){ 18, 0x80, 1, answer }, 4);
+}
+
 /* "car gear D" and so on, from the host */
 static void ioc_set_car(CmcIoc *s, const char *line)
 {
@@ -316,6 +342,8 @@ static void ioc_message(CmcIoc *s)
         ioc_set_clock(s, s->buf + 1, s->need - 1);
     } else if (s->buf[0] == 6) {
         ioc_can(s, s->buf + 1, s->need - 1);
+    } else if (s->buf[0] == 18) {
+        ioc_cluster(s, s->buf + 1, s->need - 1);
     }
 }
 
