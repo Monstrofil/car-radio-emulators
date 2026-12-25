@@ -19,6 +19,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm run --display external-10     # another screen, with its own touch driver
 ./vp4r-vm run --android-auto stand-in   # an Android telephone in the car's USB socket
 ./vp4r-vm car speed 50                  # second terminal: drive; also gear, light and the telephone's cable
+./vp4r-vm mic hello.wav                 # second terminal: say it into the microphone; also run --mic
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
@@ -108,7 +109,7 @@ are there because a program wants them, and tell nothing about a real radio:
 | General purpose timers, with `--clock host` | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
 | GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
 | Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
-| Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
+| Sound clock, only with `--audio` or, for the microphone, `--mic` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
 | Climate unit, ESC and stop-start buttons | a stand-in that follows the buttons and the Climate page; there is no air and no engine, see [docs/front-panel.md](docs/front-panel.md) |
 | Reset request of an IPU2 core | starts that core again; how far it reaches in the chip is not known |
 
@@ -193,7 +194,7 @@ pictures, nothing else of them.
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
 | Android Auto | by cable, a session with the genuine app 18.1 on a virtual telephone, see [docs/android-auto.md](docs/android-auto.md) | slow with the counted clock, breaks off under load with `--clock host`; Google Maps, calls and everything that needs an account; without a cable |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
-| Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
+| Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI; `run --mic`: a WAV file for the microphone, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation; `--mic` was not tried with the genuine Android Auto app |
 | IPU2 | its two Cortex-M4 cores run the stock program, which decodes H.264 with IVA-HD, see [docs/video-decoder.md](docs/video-decoder.md) | codecs other than H.264, the encoder |
 | Others | - | Wi-Fi, DSP1, NOR flash, dumps other than these two |
 
@@ -218,7 +219,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
 | `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md`; its approximated sound |
-| `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
+| `machine/dra7_mcasp.c`, `wav_file.c`, `wav_sound.c` | the serial audio ports, the files they write, and the one that the microphone hears: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
 | `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`) |
@@ -231,6 +232,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_panel.c`, `panel_draw.c` | the front panel: picture, buttons, knobs, lamps |
 | `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
 | `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
+| `guest/mic.py` | `vp4r-vm mic` |
 | `guest/drive.py` | `vp4r-vm car`: gear, speed, day or night, the telephone's cable |
 | `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
 | `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |

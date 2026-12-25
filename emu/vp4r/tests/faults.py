@@ -8,6 +8,7 @@ qtest): all data and programs here are made up.
 Usage: ./vp4r-vm check [NAME...]
 """
 import json
+import math
 import os
 import random
 import signal
@@ -1495,6 +1496,256 @@ def test_mcasp_restart():
             assert len(piece) - len(whole) in (0, 2), "wrong filling"
             odd += len(whole) % 4 == 2
         assert odd, "no stop within a frame: nothing tested"
+
+
+def wav(data, channels=1, rate=48000, bits=16, form=1, frame=None, size=None,
+        before=b""):
+    """A WAV file, also one that is wrong"""
+    if frame is None:
+        frame = channels * bits // 8
+    header = struct.pack("<HHIIHH", form, channels, rate, rate * frame & 0xffffffff,
+                         frame, bits)
+    if size is None:
+        size = len(data)
+    return (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE" + before +
+            b"fmt " + struct.pack("<I", 16) + header +
+            b"data" + struct.pack("<I", size) + data)
+
+
+def pcm(values):
+    return struct.pack("<%dh" % len(values), *values)
+
+
+class Ear:
+    """McASP3 as the radio uses it for the microphone: I2S, 16 bits in two slots
+    of 32, in blocks of 256 frames"""
+
+    def __init__(self, m):
+        self.m, self.half = m, 0
+        ring(m, 59, 132, 1 << 2 | 1 << 20 | 59 << 12, RAM + 0x20000, False)
+        set_frame_steps(m, 59, 0, 64)
+        for offset, value in ((0x64, 0xffff), (0x68, 0x180f4), (0x6c, 0x111),
+                              (0x78, 3)):
+            m.write(MCASP3 + offset, value)
+        m.write(EDMA + 0x1064, 1 << 27)
+        m.write(EDMA + 0x1034, 1 << 27)
+
+    def open(self, on=True):
+        for offset, value in ((0x1008, 1 << 16 | 32 << 8 | 1), (0x184, 2),
+                              (0x60, 0xc)) if on else ((0x60, 0), (0x1008, 0)):
+            self.m.write(MCASP3 + offset, value)
+
+    def block(self):
+        """The next block, which has to come within the time of two"""
+        for _ in range(110):
+            if self.m.read(EDMA + 0x106c) & 1 << 27:
+                break
+            self.m.step(100000)
+        else:
+            raise AssertionError("no block in 11 ms")
+        self.m.write(EDMA + 0x1074, 1 << 27)
+        data = self.m.load(RAM + 0x20000 + self.half * 1024, 1024)
+        self.half ^= 1
+        return struct.unpack("<512h", data)
+
+    def hear(self, blocks):
+        """left and right"""
+        heard = sum((self.block() for _ in range(blocks)), ())
+        return heard[::2], heard[1::2]
+
+
+def say(m, name):
+    return m.qmp("qom-set", path="/machine", property="microphone", value=name)
+
+
+def test_microphone():
+    """the port receives the file's own samples, from the first one on, in time and
+    without a gap; then silence, and at the next opening the file again"""
+    sound = [n * 7 % 60001 - 30000 for n in range(2000)]
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm(sound)))
+        with open(path + "/b.wav", "wb") as f:
+            f.write(wav(pcm(sound), channels=2))
+        with Machine("vp4r", "-machine", "microphone=%s/a.wav" % path) as m:
+            ear = Ear(m)
+            m.step(100000000)
+            equal("listens", m.qmp("qom-get", path="/machine",
+                                   property="microphone-listens")["return"], False)
+            ear.open()
+            start = int(m.commands("clock_step 1"))
+            left, right = ear.hear(12)
+            took = int(m.commands("clock_step 1")) - start
+            assert abs(took - 3072 * 1e9 / 48000) < 2e6, "takes %d ns" % took
+            equal("listens", m.qmp("qom-get", path="/machine",
+                                   property="microphone-listens")["return"], True)
+            for name, heard in (("left", left), ("right", right)):
+                equal(name, list(heard), sound + [0] * 1072)
+            equal("no overrun", m.read(MCASP3 + 0x80) & 1, 0)
+
+            say(m, path + "/b.wav")             # now, and with two channels
+            left, right = ear.hear(6)
+            begin = left.index(sound[0])
+            assert begin <= 288, "begins after %d frames" % begin
+            equal("left", list(left[begin:begin + 1000]), sound[::2])
+            equal("right", list(right[begin:begin + 1000]), sound[1::2])
+            assert not any(left[:begin] + left[begin + 1000:]), "no silence"
+
+            for pause, first in ((100000, None), (1500000000, sound[0])):
+                say(m, path + "/a.wav")
+                ear.hear(3)
+                ear.open(False)                 # in a short break time goes on
+                m.step(pause)
+                ear = Ear(m)
+                ear.open()
+                left, _ = ear.hear(1)
+                equal("in one piece", list(left), sound[sound.index(left[0]):][:256])
+                if first is None:
+                    assert left[0] > sound[400], "begins again"
+                else:
+                    equal("begins again", left[0], first)
+            say(m, "")
+            ear.hear(2)
+            assert not any(ear.hear(4)[0]), "not silent"
+
+
+def test_microphone_rates():
+    """files with another rate and format: the right pitch and level, no gaps"""
+    def tone(rate, scale, offset=0):
+        return [offset + scale * math.sin(2 * math.pi * 1000 * n / rate)
+                for n in range(rate // 5)]
+
+    def packed(form, values):
+        return struct.pack("<%d%s" % (len(values), form), *values)
+
+    files = [
+        (1, 16, 44100, packed("h", [round(v) for v in tone(44100, 8192)])),
+        (1, 16, 8000, packed("h", [round(v) for v in tone(8000, 8192)])),
+        (1, 8, 16000, packed("B", [round(v) for v in tone(16000, 32, 128)])),
+        (1, 24, 96000, b"".join(packed("i", [round(v)])[:3]
+                                for v in tone(96000, 1 << 21))),
+        (1, 32, 192000, packed("i", [round(v) for v in tone(192000, 1 << 29)])),
+        (3, 32, 48000, packed("f", tone(48000, 0.25))),
+    ]
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        ear = Ear(m)
+        ear.open()
+        for form, bits, rate, data in files:
+            with open(path + "/a.wav", "wb") as f:
+                f.write(wav(data, rate=rate, bits=bits, form=form))
+            assert "return" in say(m, path + "/a.wav"), "refused"
+            heard = ear.hear(24)[0][1024:]      # past the start, 107 ms
+            real, imaginary = (2 / len(heard) * sum(
+                v * wave(2 * math.pi * n / 48) for n, v in enumerate(heard))
+                for wave in (math.cos, math.sin))
+            level = math.hypot(real, imaginary)
+            assert abs(level - 8192) < 200, "%d Hz: level %.0f" % (rate, level)
+            rest = max(abs(v - real * math.cos(2 * math.pi * n / 48) -
+                           imaginary * math.sin(2 * math.pi * n / 48))
+                       for n, v in enumerate(heard))
+            assert rest < (200 if bits == 8 else 20), "%d Hz: %.0f is no tone" % (
+                rate, rest)
+
+
+def test_microphone_bad_files():
+    """a wrong file is refused with a reason, and what plays goes on"""
+    good = pcm([1000] * 48000)
+    extensible = (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 40) +
+                  struct.pack("<HHIIHHHHIH14x", 0xfffe, 1, 48000, 96000, 2, 16,
+                              22, 16, 4, 1) + b"data" + struct.pack("<I", 4) +
+                  pcm([5, 6]))
+    refused = {
+        "empty": b"", "short": b"RIFF", "text": b"no sound at all, only text",
+        "no chunks": wav(good)[:12], "half a chunk header": wav(good)[:15],
+        "format cut off": wav(good)[:30], "no samples": wav(good)[:44],
+        "no data chunk": wav(good)[:36], "half a sample": wav(good)[:45],
+        "no channels": wav(good, channels=0),
+        "no channels, some bytes": wav(good, channels=0, frame=2),
+        "no bytes": wav(good, frame=0), "wrong bytes": wav(good, frame=4),
+        "many channels": wav(good, channels=65535, frame=65534),
+        "no bits": wav(good, bits=0), "12 bits": wav(good, bits=12),
+        "65535 bits": wav(good, bits=65535, frame=2),
+        "no rate": wav(good, rate=0), "rate": wav(good, rate=0xffffffff),
+        "compressed": wav(good, form=2), "float of 16 bits": wav(good, form=3),
+        "extensible, too short": wav(good, form=0xfffe),
+        "samples first": b"RIFF\0\0\0\0WAVEdata" + struct.pack("<I", 4) + good[:4],
+        "endless chunk": wav(good, before=b"LIST\xff\xff\xff\xff"),
+        "endless chunks": b"RIFF\0\0\0\0WAVE" + b"junk\0\0\0\0" * 100000,
+    }
+    taken = {
+        "cut off": wav(good)[:1044], "size unknown": wav(good, size=0xffffffff),
+        "size too small": wav(good, size=1001),
+        "a chunk before": wav(good, before=b"LIST\3\0\0\0abc\0"),
+        "extensible": extensible,
+        "not numbers": wav(b"\0\0\xc0\x7f\0\0\x80\xff\0\0\x80\x7f" * 500, bits=32,
+                           form=3),
+    }
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        ear = Ear(m)
+        ear.open()
+        name = path + "/sound.wav"
+
+        def write(data):
+            with open(name, "wb") as f:
+                f.write(data)
+            return say(m, name)
+
+        for what, data in taken.items():
+            assert "return" in write(data), what + " is refused"
+            ear.hear(6)
+        assert "return" in write(wav(good)), "refused"
+        for what, data in refused.items():
+            assert "error" in write(data), what + " is taken"
+        os.mkfifo(path + "/pipe")
+        with open(path + "/large", "wb") as f:
+            f.truncate(1 << 40)
+        for other in ("/pipe", "/large", "/nothing", ""):
+            assert "error" in say(m, path + other), other + " is taken"
+        ear.hear(2)
+        equal("the good one", set(ear.hear(2)[0]), {1000})
+        for seed in range(400):                 # and headers of any kind
+            random.seed(seed)
+            data = bytearray(random.choice(list(taken.values()))[:4096])
+            for _ in range(random.randint(1, 6)):
+                data[random.randrange(80 if len(data) > 80 else len(data))] = \
+                    random.choice((0, 1, 2, 0x7f, 0x80, 0xff, random.randrange(256)))
+            if "return" in write(data):
+                ear.hear(1)
+    with tempfile.TemporaryDirectory() as path:     # at the start: no VM
+        with open(path + "/a.wav", "wb") as f:
+            f.write(b"nothing")
+        with open(path + "/ifs", "wb") as f:
+            f.write(struct.pack("<3I", 0xea00003e, 0, 0x00ff7eeb).ljust(0x1000, b"\0"))
+        done = subprocess.run([QEMU, "-M", "vp4r,microphone=%s/a.wav" % path,
+                               "-kernel", path + "/ifs", "-display", "none",
+                               "-nic", "none"], timeout=20,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        equal("exit status", done.returncode, 1)
+        assert b"not a WAV file" in done.stdout, done.stdout
+
+
+def test_microphone_snapshot():
+    """a snapshot in the middle of the sound: it goes on there"""
+    sound = [n * 3 - 9000 for n in range(6000)]
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm(sound)))
+        last = []
+
+        def before(m):
+            ear = Ear(m)
+            ear.open()
+            last.append(ear.hear(4)[0][-1])
+            last.append(int(m.commands("clock_step 1")))
+
+        def after(m):
+            m.step(last[1] - int(m.commands("clock_step 1")))   # it starts at 0
+            ear = Ear.__new__(Ear)
+            ear.m, ear.half = m, 0
+            equal("goes on", list(ear.hear(4)[0]),
+                  sound[sound.index(last[0]) + 1:][:1024])
+
+        snapshot(("-machine", "microphone=%s/a.wav" % path), before, after)
 
 
 def tuner_write(m, *data):

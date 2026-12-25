@@ -61,6 +61,7 @@ PHONE = ["-device", "vp4r-media-hub,bus=usb-bus.0,port=1,ports=4",
          "-device", "accessory-phone,id=telephone,bus=usb-bus.0,port=1.3,"
                     "vendorid=0x18d1,chardev=phone"]
 TELEPHONE = "/machine/peripheral/telephone"     # for drive.py
+MICROPHONE_FILE = "/mic/sound.wav"      # where vp4r-vm puts the file of --mic
 # to the second request of this run: a resumed guest may still answer an old one
 HEARTBEAT_ANSWER = r"heartbeat answered \(\d+ of (?!1\))[1-9]"
 SETTLE_TIME = 30            # QEMU must survive this long after the last stage
@@ -184,6 +185,8 @@ def qemu_command(args, disk=STATE, discard=False):
     if args.audio:
         os.makedirs("/work/audio", exist_ok=True)
         machine += ",audio=/work/audio"
+    if args.mic:
+        machine += ",microphone=" + MICROPHONE_FILE
     command = [
         "qemu-system-arm", "-M", machine, "-display", "none",
         # else QEMU makes a user network that reaches the outside. Nothing is
@@ -627,6 +630,8 @@ def main():
                         help="the stations that the radio receives")
     parser.add_argument("--audio", action="store_true",
                         help="write what the audio ports send to /work/audio")
+    parser.add_argument("--mic", action="store_true",
+                        help="the microphone hears " + MICROPHONE_FILE)
     parser.add_argument("--boot-mode", type=int, default=0)
     parser.add_argument("--fresh-secrets", action="store_true",
                         help="forget the VM's keys, disk and snapshots, and exit")

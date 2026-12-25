@@ -69,7 +69,7 @@ zero: its `mcasp=6` is McASP7. All ports are clocked from outside
 | port | driver | format | use |
 |---|---|---|---|
 | McASP2 | `mcasp=1` | TDM, 48 kHz, 8 slots, 16-bit samples, both ways | the preferred device for programs that name none; shared with DSP1 |
-| McASP3 | `mcasp=2` | I2S, 48 kHz, 2 channels, both ways | main sound |
+| McASP3 | `mcasp=2` | I2S, 48 kHz, 2 channels, both ways | main sound; in: [the microphone](#the-microphone) |
 | McASP5 | `mcasp=4` | PCM, 8 or 16 kHz, 2 channels | phone, Bluetooth |
 | McASP6 | `mcasp=5` | PCM, 8 kHz, mono | phone |
 | McASP7 | `mcasp=6` | TDM, 48 kHz, 8 slots of 32 bits, out | media from the HMI, in slots 0 and 1 [seen]; `RadioApp` names it the output for the radio board |
@@ -92,11 +92,73 @@ content again, gaps where it stopped, and the ends of the file.
 one before. With `--clock host` a busy host can stop a virtual CPU for longer. The driver then loses count
 of its interrupts and repeats old blocks for good. So the port's clock waits, up to
 250 ms, until the interrupt was handled; a real clock would not. This is so only
-with `--audio`, and QEMU prints at its end how often it happened. The files have no
+with `--audio` or `--mic`, and QEMU prints at its end how often it happened. The files have no
 gap from this, only the unit's own time passes more slowly for the sound. Without
-`--audio` the clock never waits, and the driver can lose count as described.
+them the clock never waits, and the driver can lose count as described.
 
-What the ports receive is silence.
+What the ports receive is silence, except for the microphone:
+
+## The microphone
+
+```sh
+./vp4r-vm run --mic FILE.wav    # the radio hears it each time it starts to listen
+./vp4r-vm mic FILE.wav          # second terminal: this one from now on; at once, if it listens
+./vp4r-vm mic off               # silence again
+```
+
+A file has 1 to 16 channels of 8, 16, 24 or 32 bits or float, 4 to 192 kHz, and at most
+64 MiB. Another rate than the port's 48 kHz is interpolated. The first channel goes into the
+left slot, the second into the right one, a single one into both. The level stays as it is.
+Before the file and after it there is silence. When the radio stops listening for a second or
+more, the file begins again at the next time; a shorter break, as after an overrun, does not
+stop its time.
+
+**For Android Auto keep the peaks below -12 dB of the full scale.** The radio's service
+multiplies each sample by 4 and lets it wrap around, so a louder sound is distorted. That is
+in the firmware (read from `mm_gal_service`, not measured), and the emulator leaves it so.
+QEMU prints the peak of the file.
+
+### How the radio records
+
+Seen in the registers of the running, unmodified driver while a test program recorded, unless
+it says otherwise:
+
+| | |
+|---|---|
+| device | `pcmC2D0c`, McASP3's receiver. Read from the programs: Android Auto, CarPlay, the voice control and a line test of `as_audio_service` name it |
+| port | I2S: 2 slots of 32 bits, the sample in the upper 16; serializer 1, clocked from outside at 48 kHz (from the driver's command line). The receiver runs only while a program records |
+| Android Auto | asks for 16 kHz, mono, 16 bits, in blocks of 10 ms (read from the program) |
+| from 48 to 16 kHz | done by the stock sound library: the mean of left and right; level even up to 6 kHz, -3 dB at 7, -14 dB at 8 and -32 dB at 8.5 kHz (measured) |
+| echo cancelling, noise reduction | none found in the code of Android Auto's service: only the factor 4 |
+
+The way there: `as_audio_service` writes the address of the cell `AIN45INL` into the
+Dirana3's cell `HIIS1OUTPNTR` (0xb2 to f402af), seen in a start. By these names the
+microphone is at the chip's analog input 4/5, and leaves it by the serial output "host I2S 1".
+That this output leads to McASP3 is inferred. We have no model of that way, neither its level
+nor its filters: the file enters at the port. Whether the real right slot has the same sound as
+the left one, another microphone's or none is not known.
+
+### Measured
+
+2026-12-25, with a small program of ours in a diagnostic start (`--shell`). It makes the
+calls that Android Auto's service makes, with the same values; driver, sound library and the
+rest are the unit's own.
+
+| file | recorded |
+|---|---|
+| 600 Hz left, 1700 Hz right, 48 kHz; taken as 48 kHz stereo | 288,000 frames, all equal bit for bit, then zeros |
+| the same, taken as Android Auto does | both, each at half its level |
+| 437 and 2503 Hz, -20 dB each, 48 kHz mono, taken as Android Auto does | 6.00 of 6 s, both pitches and levels right (0.0001 Hz, 0.01 %), the rest at -100 dB: no gap. The same with both clocks |
+| the same at 44.1 kHz | the same, the rest at -94 dB |
+| a sweep from 100 Hz to 20 kHz, said by `vp4r-vm mic` while the program recorded | right pitches at the right times, levels as in the table above |
+
+**Not tested:** the last step, through Android Auto's service to a telephone. The stand-in
+cannot open the microphone's channel: the radio refuses its certificate before that, see
+[android-auto.md](android-auto.md). With the genuine app the channel worked before there was
+`--mic`, and carried silence.
+
+With a file McASP3's receiver waits for a late guest as described above, also without
+`--audio`.
 
 ## Playing from a USB stick
 

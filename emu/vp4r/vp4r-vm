@@ -27,7 +27,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
        vp4r-vm run [--net] [--shell] [--snapshot] [--gdb]
                    [--vnc [--panel]] [--sdl [--no-panel]]
                    [--dump NAME] [--board-info WORD] [--boot-mode N] [--rh850=OPTION]
-                   [--air FILE] [--audio] [--clock counted|host] [--display NAME]
+                   [--air FILE] [--audio] [--mic FILE.wav] [--clock counted|host]
+                   [--display NAME]
                    [--android-auto HOST:PORT|stand-in]
                    [--resume [--settle SECONDS]] [-- QEMU ARGS]
        vp4r-vm test [--net | --resume] [--shell] [--dump NAME] [--clock counted|host]
@@ -47,6 +48,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
        vp4r-vm car light day|night    and whether it is dark outside
        vp4r-vm car cable out|in       pull out the cable of --android-auto's telephone,
                                       and put it in again
+       vp4r-vm mic FILE.wav|off       say the file into the radio's microphone, now if
+                                      it listens, or else when it does
        vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
        vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
                                       /tmp (sockets), /work (logs) and /src (QEMU)
@@ -63,6 +66,9 @@ writes to the same file instead of replacing it
 --display: the screen that is connected, built-in (default), external-10 or
 external-12; with --shell also mobis and melco. See docs/displays.md
 --audio: a WAV file for each serial audio port, in the folder audio beside the logs
+--mic: what the microphone hears, from the beginning each time the radio starts to
+listen. Keep the sound below a quarter of the full scale for Android Auto; see
+docs/sound.md
 --clock counted (default): the radio's time follows what its processors have done, so
 that a slow or busy computer only makes it slower. --clock host: the computer's time;
 faster on a fast, idle computer, on others the firmware gives up on its programs
@@ -217,7 +223,11 @@ build() {
 
 command=${1:-}; [ $# -gt 0 ] && shift
 dump=$default_dump
-air=
+air= mic=
+sound() {                       # a file for the microphone
+    [ -f "$1" ] || { echo "vp4r-vm: no sound file $1" >&2; exit 1; }
+    mic=$(realpath "$1")
+}
 if [ "$command" != exec ] && [ "$command" != build ] && [ "$command" != check ]; then
     n=$#
     while [ "$n" -gt 0 ]; do        # take --dump out, pass the rest on
@@ -228,6 +238,7 @@ if [ "$command" != exec ] && [ "$command" != build ] && [ "$command" != check ];
                 [ -f "$1" ] || { echo "vp4r-vm: no air file $1" >&2; exit 1; }
                 air=$(realpath "$1"); shift; n=$((n - 1))
                 set -- "$@" --air=/air/stations.ini ;;
+            --mic) sound "$1"; shift; n=$((n - 1)); set -- "$@" --mic ;;
             *) set -- "$@" "$arg" ;;
         esac
     done
@@ -301,6 +312,7 @@ enter() {
         --ro-bind "$bt" /opt/bt \
         --ro-bind-try "$VP4R_DUMPS/$dump/die-id" /unit/die-id \
         ${air:+--ro-bind "$air" /air/stations.ini} \
+        ${mic:+--ro-bind "$mic" /mic/sound.wav} \
         --ro-bind "$VP4R_DUMPS/$dump/raw" /dump --bind "$disks" /disks \
         --bind "$logs" /work \
         "$@"
@@ -315,6 +327,10 @@ case "$command" in
     tap) enter python3 /vm/guest/tap.py "$@" ;;
     key|knob) enter python3 /vm/guest/panel.py "$command" "$@" ;;
     car) enter python3 /vm/guest/drive.py "$@" ;;
+    mic)
+        [ $# -eq 1 ] || usage
+        [ "$1" = off ] || sound "$1"
+        enter python3 /vm/guest/mic.py "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
     fresh-secrets)
         [ $# -eq 0 ] || usage

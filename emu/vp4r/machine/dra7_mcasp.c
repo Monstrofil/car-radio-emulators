@@ -1,8 +1,8 @@
 /*
  * TI DRA74x multichannel audio serial port (McASP) with its FIFO: TDM and I2S,
  * both directions, data by EDMA. What the port sends goes into a WAV file, bit
- * for bit as it would be on the line; what it receives is zero, as nothing here
- * drives those lines.
+ * for bit as it would be on the line. What it receives is zero, or a sound from a
+ * WAV file: that begins when software starts the receiver, or at once if it runs.
  *
  * Bit clock and frame sync come from outside: the port runs as soon as software
  * lets it, at the rate that the board gives. If the emulator falls behind, the
@@ -11,7 +11,7 @@
  * to handle the end of a block before the next block ends: a real CPU has many
  * milliseconds for that, the emulated one can stand still for longer.
  * Not modelled: DIT (S/PDIF) mode, transfers without the FIFO, clock failures,
- * the pins as GPIOs.
+ * the pins as GPIOs, the least significant bit first.
  *
  * Register layout from the public AM572x manual and Linux' davinci-mcasp.h.
  *
@@ -33,6 +33,7 @@
 #include "dra7_edma.h"
 #include "dra7_mcasp.h"
 #include "wav_file.h"
+#include "wav_sound.h"
 
 #define R_GBLCTL    0x044
 #define R_RGBLCTL   0x060       /* the receiver's part of GBLCTL */
@@ -70,6 +71,12 @@
 
 #define HOLD_NS       (250 * SCALE_MS)
 
+/*
+ * After a shorter break, as a driver makes one when it has lost data, the sound goes
+ * on where it would be by now. After a longer one it begins again.
+ */
+#define BREAK_NS      NANOSECONDS_PER_SECOND
+
 OBJECT_DECLARE_SIMPLE_TYPE(Dra7McaspState, DRA7_MCASP)
 
 typedef struct Stream {
@@ -100,6 +107,11 @@ struct Dra7McaspState {
     void *listener_opaque;
     uint32_t sent;              /* words of this frame */
     bool advancing, disturbed;  /* ... and a register was written meanwhile */
+
+    WavSound *sound;            /* what the port hears, or NULL */
+    uint64_t heard;             /* frames of it */
+    int64_t stopped;            /* when the receiver was */
+    uint32_t received;          /* words of this frame */
     Notifier exit;
 };
 
@@ -175,16 +187,48 @@ static bool running(Dra7McaspState *s, Stream *t)
            (fifo_control(s, t) & FIFO_ENABLE);
 }
 
-/* Words in a frame: active slots times serializers of this direction */
-static int frame_words(Dra7McaspState *s, Stream *t)
+static uint32_t active_slots(Dra7McaspState *s, Stream *t)
 {
     int slots = MIN((*half(s, t, R_FRAMESYNC) >> 7) & 0x1ff, 32);
+
+    return *half(s, t, R_TDM) & ((1ull << slots) - 1);
+}
+
+static int active_serializers(Dra7McaspState *s, Stream *t)
+{
     int serializers = 0;
 
     for (int i = 0; i < SERIALIZERS; i++) {
         serializers += (s->regs[R_SRCTL / 4 + i] & 3) == (t->sends ? 1 : 2);
     }
-    return serializers * ctpop32(*half(s, t, R_TDM) & ((1ull << slots) - 1));
+    return serializers;
+}
+
+static int frame_words(Dra7McaspState *s, Stream *t)
+{
+    return active_serializers(s, t) * ctpop32(active_slots(s, t));
+}
+
+/* The next word from the line, the same on every serializer */
+static uint32_t receive(Dra7McaspState *s)
+{
+    uint32_t slots = active_slots(s, &s->rx), word = 0;
+    int slot = s->received / active_serializers(s, &s->rx);
+    int bits = (extract32(*half(s, &s->rx, R_FORMAT), 4, 4) + 1) * 2;
+
+    if (s->sound) {
+        while (slot-- > 0) {
+            slots &= slots - 1;
+        }
+        /* a slot's last bit arrives in bit 0 */
+        word = (uint32_t)wav_sound_sample(s->sound, s->heard, ctz32(slots)) >>
+               (32 - bits);
+    }
+    if (++s->received >= frame_words(s, &s->rx)) {
+        s->received = 0;
+        s->heard++;
+    }
+    return word;
 }
 
 static uint32_t status(Dra7McaspState *s, Stream *t)
@@ -217,8 +261,8 @@ static bool held(Dra7McaspState *s, Stream *t)
     if (!dra7_edma_unserved(s->edma, mcasp_event[s->number][t->sends], &ends)) {
         t->held = 0;
     }
-    if (!ends || !s->directory) {       /* without a recording: a real clock */
-        return false;
+    if (!ends || !(s->directory || (!t->sends && s->sound))) {
+        return false;                   /* neither records nor plays: a real clock */
     }
     if (!t->held) {
         t->held = now;
@@ -270,6 +314,7 @@ static void push(Stream *t, uint32_t word)
 static bool clock_word(Dra7McaspState *s, Stream *t)
 {
     uint32_t word = 0, limit = t->sends ? 0 : FIFO_WORDS;
+    bool lost = false;
 
     if (t->level == limit) {
         request(s, t);
@@ -282,10 +327,15 @@ static bool clock_word(Dra7McaspState *s, Stream *t)
             return false;
         }
         *half(s, t, R_STATUS) |= STATUS_ERROR;
+        lost = true;
     } else if (t->sends) {
         word = pop(t);
-    } else {
-        push(t, 0);
+    }
+    if (!t->sends) {
+        word = receive(s);
+        if (!lost) {
+            push(t, word);
+        }
     }
     if (t->sends) {
         word = ror32(word & *half(s, t, R_MASK), (*half(s, t, R_FORMAT) & 7) * 4);
@@ -378,7 +428,17 @@ static void changed(Dra7McaspState *s, bool sent, bool received)
         }
     }
     if (running(s, &s->rx) && !received) {
+        int64_t pause = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->stopped;
+
         start_clock(&s->rx);
+        s->received = 0;
+        if (pause < 0 || pause >= BREAK_NS) {
+            s->heard = 0;
+        } else if (s->heard) {
+            s->heard += muldiv64(pause, s->frame_rate, NANOSECONDS_PER_SECOND);
+        }
+    } else if (received && !running(s, &s->rx)) {
+        s->stopped = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
     request(s, &s->tx);
     request(s, &s->rx);
@@ -509,6 +569,7 @@ static void mcasp_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     empty_fifo(&s->tx);
     empty_fifo(&s->rx);
+    s->heard = s->received = 0;
     timer_del(s->timer);
     update_irq(s, &s->tx);
     update_irq(s, &s->rx);
@@ -519,7 +580,8 @@ static int mcasp_post_load(void *opaque, int version_id)
     Dra7McaspState *s = opaque;
 
     if (s->tx.first >= FIFO_WORDS || s->tx.level > FIFO_WORDS ||
-        s->rx.first >= FIFO_WORDS || s->rx.level > FIFO_WORDS) {
+        s->rx.first >= FIFO_WORDS || s->rx.level > FIFO_WORDS ||
+        s->received >= SERIALIZERS * 32) {
         return -EINVAL;
     }
     return 0;
@@ -544,7 +606,7 @@ static const VMStateDescription stream_vmstate = {
 
 static const VMStateDescription mcasp_vmstate = {
     .name = TYPE_DRA7_MCASP,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .post_load = mcasp_post_load,
     .fields = (const VMStateField[]) {
@@ -553,6 +615,9 @@ static const VMStateDescription mcasp_vmstate = {
         VMSTATE_STRUCT(tx, Dra7McaspState, 1, stream_vmstate, Stream),
         VMSTATE_STRUCT(rx, Dra7McaspState, 1, stream_vmstate, Stream),
         VMSTATE_TIMER_PTR(timer, Dra7McaspState),
+        VMSTATE_UINT64_V(heard, Dra7McaspState, 3),
+        VMSTATE_INT64_V(stopped, Dra7McaspState, 3),
+        VMSTATE_UINT32_V(received, Dra7McaspState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -635,6 +700,31 @@ void dra7_mcasp_listen(DeviceState *mcasp, McaspListener *listener, void *opaque
 
     s->listener = listener;
     s->listener_opaque = opaque;
+}
+
+bool dra7_mcasp_hear(DeviceState *mcasp, const char *name, Error **errp)
+{
+    Dra7McaspState *s = DRA7_MCASP(mcasp);
+    WavSound *sound = NULL;
+
+    if (*name) {
+        sound = wav_sound_load(name, s->frame_rate, errp);
+        if (!sound) {
+            return false;
+        }
+    }
+    advance_both(s);                    /* so far with the one before */
+    wav_sound_free(s->sound);
+    s->sound = sound;
+    s->heard = 0;
+    return true;
+}
+
+bool dra7_mcasp_listens(DeviceState *mcasp)
+{
+    Dra7McaspState *s = DRA7_MCASP(mcasp);
+
+    return running(s, &s->rx);
 }
 
 static const TypeInfo mcasp_types[] = {

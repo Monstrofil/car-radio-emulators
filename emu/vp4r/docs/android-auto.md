@@ -106,7 +106,7 @@ radio's clock and the telephone's both right:
 | to the radio's menu and back | seen: Apps, and the "Android" button brings the session back. The title that plays on the telephone stays in the radio's status bar |
 | sound of media | a test tone from VLC, 48 kHz: 140 s on McASP7 without a gap, both pitches right |
 | guidance | spoken instructions of Organic Maps, navigating on the telephone's own screen: they come out of McASP8, while the media goes on in McASP7. The media is not made quieter in there; whether the sound chip would do it is not known |
-| microphone | the Assistant listens ("Hi, how can I help?"): 848 packets of 10 ms, each confirmed by the app, until the Assistant closed it. They hold silence, as the port receives nothing |
+| microphone | the Assistant listens ("Hi, how can I help?"): 848 packets of 10 ms, each confirmed by the app, until the Assistant closed it. They held silence. Since then `run --mic FILE.wav` and `vp4r-vm mic FILE.wav` give the port a sound; not yet tried with the app. Peaks have to stay below -12 dB, see [sound.md](sound.md#the-microphone) |
 | `car light night`, `day` | the app notes night mode true and false within 0.1 s. Its own pages look the same in both; a map would not |
 | `car gear D`, `car speed 50` | seen: GameSnacks and "Customize" turn grey and do not open; with P and 0 they do. Which of the two signals counts was not tried |
 | `car cable out`, `in` | seen: the radio leaves the session for its page "Phone", without an error; after `vp4r-phone server` and `in` the next one comes up by itself. Six times in a row with `--clock host`, each with a picture |
@@ -160,7 +160,7 @@ Read from the packets' lengths and times in a relay; the content is encrypted.
 | 0 | control; a ping a second each way |
 | 1 | video |
 | 2 | input: touch, buttons, knob |
-| 3 | the microphone, 16 kHz mono |
+| 3 | the microphone, 16 kHz mono. The stand-in never gets so far: the radio refuses its certificate |
 | 4 | media, 48 kHz stereo |
 | 5 | guidance and the Assistant's sounds, 16 kHz mono |
 | 6 | sensors: day or night, driving, and others |
