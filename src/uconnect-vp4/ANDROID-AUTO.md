@@ -7,6 +7,11 @@ The stock firmware image stays as it is. Android Auto goes on a copy, as added f
 
 ## State
 
+**The genuine app refuses a self-signed certificate.** Android Auto 18.1 on the virtual telephone of `emu/vp4r/docs/android-phone.md`
+was tried once (2026-12-25), joined with `emu/vp4r/guest/aa_relay.py`. Accessory mode and the version (1.7) were agreed, then the app
+ended the TLS handshake: "Trust anchor for certification path not found". So it checks the radio's certificate against roots of its
+own, and `--insecure` on our side cannot change that. No picture came; everything after the handshake is untested with that app.
+
 Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py`). The certificate is a file the build reads
 (`overlay.sh`); the tests use a self-signed one.
 
@@ -131,8 +136,8 @@ A is what was built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it w
 
 ### For a release
 
-- a genuine certificate and key, from the owner of this project, read by `overlay.sh` as a file. The phone's app may refuse a
-  self-signed one; there is no way around its check. For a test the certificate is kept outside the repository and the image's sources;
+- a genuine certificate and key, from the owner of this project, read by `overlay.sh` as a file. The phone's app refuses a
+  self-signed one; we do not go around its check. For a test the certificate is kept outside the repository and the image's sources;
 - **H.264 patent licence.** For the tests here the patent licence does not matter. For a release it does: H.264 is covered by patents
   in some countries, and whether shipping a decoder (ffmpeg's, built by `build.sh`) needs a licence has to be cleared. OpenH264 under a
   BSD licence, whose patent fees Cisco pays, is an alternative that was not built;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # make-test-cert.sh DIR: a new key and a certificate signed with itself, for tests: DIR/radio.key, DIR/radio.pem.
-# Never commit them. Google's app will probably refuse them; the stand-in app takes them.
+# Never commit them. Google's app refuses them; the stand-in app takes them.
 set -e
 umask 077
 mkdir -p "$1"
