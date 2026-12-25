@@ -221,7 +221,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -569,14 +569,14 @@ VM ends.
 
 ### CAN
 
-`--rh850=--can=FILE` follows a candump-style file, which `can-emu` writes without
-any adapter. `FILE` is a path in the sandbox; the log folder is `/work` there.
+`--rh850=--can=FILE` follows a candump-style file: lines with a time, a name, the id, the
+length and the bytes. `FILE` is a path in the sandbox; the log folder is `/work` there.
 
 ```sh
 ./vp4r-vm run --rh850=--can=/work/can.log
-# second terminal
-cd ../can-emu
-python3 -m vp4r_canemu run --iface log:<log folder>/can.log --seconds 0
+# second terminal: the driver's door is open, and closed again
+echo '(0) can0 2FA [8] 01 00 00 00 00 00 00 00' >> <log folder>/can.log
+echo '(0) can0 2FA [8] 00 00 00 00 00 00 00 00' >> <log folder>/can.log
 ```
 
 Only two things are translated (`CAN_SIGNALS`): ignition (0x122 `CmdIgnStat`),
@@ -626,6 +626,8 @@ They looked like faults of the guest and came and went from boot to boot.
   same steps (`check ipu2_interrupt_before_access`) 7 to 10 % of the interrupts came in
   a gap of one instruction, now 0.3 %. The gap in the radio's program is longer and has two
   accesses to the core's own registers in it, so it can still happen, and did once.
+  Instructions with more than one access (LDM, STM) are left out, because they would be
+  repeated from their first access; there an interrupt still comes after the last one.
 
 The effect of the first two:
 
