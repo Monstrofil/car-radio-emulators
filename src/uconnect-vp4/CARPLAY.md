@@ -128,7 +128,7 @@ certain**, and a low bit rate matters. The decoder has its ARM and NEON assemble
 ## In the radio's interface
 
 Seen in the emulated radio with `carplay/stand_in_app.py`, from a cold start (`tests/journey.py --carplay`). The page, the entry among the apps
-and the source on the media page are the ones of [ANDROID-AUTO.md](ANDROID-AUTO.md), "In the radio's interface", under the name "Smartphone" with
+and the source on the media page are the ones of [ANDROID-AUTO.md](ANDROID-AUTO.md), "In the radio's interface", under the name "CarPlay" with
 the same neutral sign. The numbers are of a busy PC.
 
 | | |
@@ -136,7 +136,7 @@ the same neutral sign. The numbers are of a busy PC.
 | Plugged in | the page opens and says "connecting"; the picture was there after 6 to 8 s for a new phone, 5 s for one that is known. With the phone plugged in before the start too |
 | Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. How fast: see "Measured in the emulated radio" |
 | Touch | at most 2 dots of the picture off, also while the volume is shown. One finger |
-| The main sound for good (music) | the radio's source "Smartphone". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "Smartphone" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
+| The main sound for good (music) | the radio's source "CarPlay". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "CarPlay" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
 | The main sound for a while (a call, the assistant) | goes before the radio's source at the volume of the radio's own voice, FM comes back after it. The microphone is open meanwhile |
 | The second sound (directions) | beside FM on the left side, as the radio's own navigation. Only while it is not silent: the phone may keep it open |
 | Media page | play, next and previous go to the phone, and it shows whether something is heard. **No title**: it comes by iAP2, in messages without a lawful source |

@@ -32,13 +32,14 @@ local function cluster(line, text)
     os.sleep(0.06)                              -- faster, and that service loses some
 end
 
+local NAME = os.getenv("PHONE") == "apple" and "CarPlay" or "Android Auto"
 local song
 local function to_cluster()
     if not song or ask(MANAGER, "getAudioSource").source ~= OURS or ask(MANAGER, "getUserMuteStatus").state == "on" then
         return                                  -- the lines belong to another source, or say that the sound is off
     end
-    local lines = {"Smartphone", song.album, song.title, song.artist}
-    if year >= 16 then lines = {"Smartphone", song.artist, song.title, song.album} end
+    local lines = {NAME, song.album, song.title, song.artist}
+    if year >= 16 then lines = {NAME, song.artist, song.title, song.album} end
     for i, text in ipairs(lines) do cluster(i, text) end
 end
 

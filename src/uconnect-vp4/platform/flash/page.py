@@ -91,7 +91,7 @@ class SmartphoneScreen(ScreenEnhanced):
         state = Smartphone.shared.state
         texts = SmartphoneScreen.TEXTS[state + " slow"] if Smartphone.shared.slow else None
         texts = texts or SmartphoneScreen.TEXTS[state]
-        self.head.text = Smartphone.NAME
+        self.head.text = Smartphone.name()
         self.line.text = texts[0]
         self.hint.text = texts[1]
         if state == "none" or state == "nochip":    # which phones this radio takes
