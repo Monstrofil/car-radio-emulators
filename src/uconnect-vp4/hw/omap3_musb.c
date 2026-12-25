@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/iov.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -1345,7 +1346,14 @@ static void csr0_write(Omap3Musb *s, uint16_t v, uint16_t mask)
             fifo_flush(&e->tx);
             fifo_flush(&e->rx);
         } else {
-            if ((mask & CSR0_RXPKTRDY) && !(v & CSR0_RXPKTRDY)) {
+            /*
+             * The radio's own driver asks for the next packet of a long answer by writing back what it read, RXPKTRDY
+             * with it, and REQPKT. That one is empty then and makes room. No public text says so: it follows from
+             * the driver, which has no other way for an answer of more than one packet.
+             */
+            bool next = (v & mask) & CSR0H_REQPKT && e->rx.count && e->rx.pos == e->rx.len[e->rx.head];
+
+            if ((mask & CSR0_RXPKTRDY) && (!(v & CSR0_RXPKTRDY) || next)) {
                 rx_drop(s, 0);
             }
             if ((v & mask) & CSR0_TXPKTRDY) {
@@ -2217,7 +2225,7 @@ static void wire_input(Omap3Musb *s, uint8_t kind, uint8_t ep, uint16_t tag, con
         WIRE_PHONE(dev)->speed = len > 1 && d[1];
         s->phone = USB_DEVICE(dev);
         if (!s->port.dev) {
-            qdev_prop_set_string(dev, "port", "1");     /* else QEMU puts a hub of its own in between */
+            qdev_prop_set_string(dev, "port", "otg");     /* else QEMU puts a hub of its own in between */
         }
         if (!qdev_realize_and_unref(dev, BUS(&s->bus), &err)) {
             s->phone = NULL;
@@ -2319,6 +2327,8 @@ static void musb_realize(DeviceState *dev, Error **errp)
     usb_bus_new(&s->bus, sizeof(s->bus), &bus_ops, dev);
     usb_register_port(&s->bus, &s->port, s, 0, &port_ops,
                       USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL | USB_SPEED_MASK_HIGH);
+    /* Not "1": QEMU names a USB device's state after its port only, and stops if the EHCI has the same device there */
+    pstrcpy(s->port.path, sizeof(s->port.path), "otg");
     for (int i = 0; i < 2 * EPS; i++) {
         usb_packet_init(&s->packet[i].p);
         g_queue_init(&s->req[i]);

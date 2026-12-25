@@ -664,7 +664,7 @@ class Host(HostRole):
 
     def test_plug_and_enumerate(self):
         m = self.host()
-        self.assertFalse(m.qmp("device_add", driver="usb-kbd", bus="otg.0", port="1", id="k"))
+        self.assertFalse(m.qmp("device_add", driver="usb-kbd", bus="otg.0", port="otg", id="k"))
         self.step(3000)
         self.assertEqual(self.lines()[0], 1)
         self.assertEqual((self.r(INTRUSB) & ~SOF, self.r(DEVCTL)), (CONN, 0x5D))
@@ -704,7 +704,7 @@ class Host(HostRole):
         self.content = random.Random(1).randbytes(size)
         with open(path, "wb") as f:
             f.write(self.content)
-        self.host("-drive", "if=none,id=s,format=raw,file=" + path, "-device", "usb-storage,drive=s,bus=otg.0,port=1")
+        self.host("-drive", "if=none,id=s,format=raw,file=" + path, "-device", "usb-storage,drive=s,bus=otg.0,port=otg")
         self.step(3000)
         self.assertEqual(self.r(INTRUSB) & CONN, CONN)
         self.bus_reset()
@@ -822,6 +822,60 @@ class Host(HostRole):
             self.assertLess(n, 100)
         self.assertTrue(self.csr(1, 6) & 0x48)
 
+    def test_fast_hub(self):
+        m = self.host("-device", "cmc-usb-hub,bus=otg.0,port=otg", "-device", "usb-kbd,bus=otg.0,port=otg.2",
+                      "-device", "usb-mouse,usb_version=1,bus=otg.0,port=otg.3")
+        self.step(3000)
+        self.bus_reset()
+        self.assertEqual(self.r(POWER) & 0x10, 0x10)
+        d = self.request(setup(0x80, 6, 0x100, 0, 18))
+        self.assertEqual((d[4], d[6]), (9, 1))
+        self.assertEqual(self.request(setup(0x80, 6, 0x600, 0, 10))[:2], b"\x0a\6")     # device qualifier
+        self.request(setup(0, 5, 1))
+        self.request(setup(0, 9, 1), 1)
+        self.assertEqual(self.request(setup(0xA0, 6, 0x2900, 0, 9), 1)[:3], b"\x09\x29\4")
+        for port, status in ((1, 0x100), (2, 0x503), (3, 0x103)):
+            self.request(setup(0x23, 3, 4, port), 1)
+            self.assertEqual(self.request(setup(0xA3, 0, 0, port, 4), 1)[:2], struct.pack("<H", status))
+            if port == 2:
+                self.request(setup(0, 5, 2))
+        self.assertEqual(self.request(setup(0x80, 6, 0x100, 0, 18), 2)[:2], b"\x12\1")
+        m.qmp("qom-set", path="/machine/otg", property="id-pin", value="high")
+        p = Phone(m)
+        p.do(1, data=b"\1")
+        self.step(5000)
+        self.assertEqual((p.answers(), self.r(DEVCTL) & 0x19), ([], 0))
+
+    def test_long_answer_as_the_radio_reads_it(self):
+        """RXPKTRDY stays set in what the stock driver writes to ask for the next packet"""
+        self.host("-device", "usb-kbd,usb_version=1,bus=otg.0,port=otg")
+        self.step(3000)
+        self.bus_reset()
+        self.put(0, setup(0x80, 6, 0x100, 0, 18))
+        self.csr(0, 2, 0x0A)
+        self.step()
+        self.assertFalse(self.wait0())
+        got, v = b"", 0xA00
+        while len(got) < 18:
+            self.csr(0, 2, v | 0x20)
+            self.assertFalse(self.wait0())
+            v = self.csr(0, 2)
+            self.assertEqual(v & 1, 1)
+            k = self.csr(0, 8)
+            self.assertEqual(k, min(8, 18 - len(got)))
+            if not got:                 # one that is not read out yet stays
+                self.csr(0, 2, v | 0x20)
+                self.step()
+                self.assertEqual(self.csr(0, 8), 8)
+            got += self.take(0, k)
+        self.assertEqual(got[:8], b"\x12\1\0\2\0\0\0\x08")
+
+    def test_the_same_at_both_controllers(self):
+        """QEMU stopped at the second one"""
+        m = self.host("-drive", "if=none,id=a,format=raw,file=null-co://", "-drive", "if=none,id=b,format=raw,file=null-co://",
+                      "-device", "usb-storage,drive=a,bus=ehci.0,port=1", "-device", "usb-storage,drive=b,bus=otg.0,port=otg")
+        self.assertEqual(m.hmp("info usb").count("Product"), 2)
+
     def test_reset_while_it_reads(self):
         self.stick()
         self.ready()
@@ -840,7 +894,7 @@ class Host(HostRole):
 
     def test_hub(self):
         """A stick behind a hub works; the program outside, which wants to be the host, does not get through"""
-        m = self.host("-device", "usb-hub,bus=otg.0,port=1,id=h", "-device", "usb-kbd,bus=otg.0,port=1.2")
+        m = self.host("-device", "usb-hub,bus=otg.0,port=otg,id=h", "-device", "usb-kbd,bus=otg.0,port=otg.2")
         self.step(3000)
         self.assertEqual(self.r(INTRUSB) & CONN, CONN)
         self.bus_reset()
@@ -888,6 +942,21 @@ class Swap(HostRole):
         self.put(0, request[:8])
         self.csr(0, 2, 0x0A)
         self.step()
+
+    def test_behind_a_hub(self):
+        """The phone is seen as a device, and nothing of it arrives when it turns into the host"""
+        self.host("-device", "cmc-usb-hub,bus=otg.0,port=otg")
+        p = Phone(self.m)
+        p.do(0x91, data=b"\1\1")
+        self.assertIn("Port otg.1, Speed 480 Mb/s, Product Program outside", self.m.hmp("info usb"))
+        self.w(POWER, 0x62)
+        p.do(0x91, data=b"\0\0")
+        p.do(1, data=b"\1")
+        for id in "low", "high":
+            self.m.qmp("qom-set", path="/machine/otg", property="id-pin", value=id)
+            self.step(20000)
+            self.assertEqual(p.answers(), [])
+        self.assertNotIn("Program outside", self.m.hmp("info usb"))
 
     def test_as_a_device(self):
         p = self.phone()
@@ -1102,9 +1171,10 @@ class Nonsense(Otg):
 
     def test_host_role(self):
         for seed in range(10, 14):
-            self.start("low", "-device", "usb-hub,bus=otg.0", "-device", "usb-kbd,bus=otg.0", "-device", "usb-audio,bus=otg.0"
+            self.start("low", "-device", "usb-hub,bus=otg.0,port=otg", "-device", "usb-kbd,bus=otg.0",
+                       "-device", "usb-audio,bus=otg.0"
                        ) if seed & 1 else self.start("low", "-drive", "if=none,id=s,file=null-co://,format=raw",
-                                                     "-device", "usb-storage,drive=s,bus=otg.0,port=1")
+                                                     "-device", "usb-storage,drive=s,bus=otg.0,port=otg")
             self.nonsense(seed)
 
     def test_messages(self):

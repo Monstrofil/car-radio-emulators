@@ -86,7 +86,7 @@ read 0.
 `-M harman-cmc,otg-id=low` (the default: host), `high` (device), or `open` (reads high only while the software has switched on the
 PHY's pull-up `IdPullup`). In a running machine: `qom-set /machine/otg id-pin high`.
 
-**As a host** it is the QEMU bus `otg.0` with one port: `device_add usb-storage,drive=stick,bus=otg.0,port=1`. Always give the port: without
+**As a host** it is the QEMU bus `otg.0` with one port: `device_add usb-storage,drive=stick,bus=otg.0,port=otg`. Always give the port: without
 it QEMU puts a hub of its own in between. Devices without `bus=` go to the other controller (EHCI), as before.
 
 **As a device** its host is a program outside QEMU, at `-chardev socket,id=otg,path=FILE,server=on,wait=off`. One at a time; closing the
@@ -111,7 +111,37 @@ The same program can begin as an ordinary device, for a phone that changes its r
 0x91 (on or off, speed), which plugs a device into `otg.0`; it gets 0x13 reset, 0x14 SETUP, 0x15 OUT, 0x16 IN, 0x17 cancel, and answers 0x92 to
 0x94 as above.
 
-### Not state that can be saved
+**With a hub** between the port and the user's socket, which some cars are said to have: `-device cmc-usb-hub,bus=otg.0,port=otg`, and
+the devices then at `port=otg.1` to `otg.4`. It is a high speed hub with QEMU's own numbers; nothing is known of a real one. A program at the
+socket that begins as a device appears behind it, and the radio can use it. When it then turns into the host nothing reaches the
+radio, because a hub passes no host upwards: that is why a phone that changes its role does not work there. QEMU's `usb-hub` is full
+speed only, and the radio does not notice what is plugged into it later: it announces two bytes for a report of one, and the stock driver
+drops such reports.
+
+**Which port a user's socket is on** in a real radio is not known; probably this one, with the built-in modem at the EHCI. For it: the tool
+`usbPowerSwitch` switches the power of this controller's PHY only. In the emulator devices go to the EHCI unless `bus=otg.0` is given.
+
+**Tried with the stock software**, whose driver `devu-omap3530-mg` is a host only:
+
+- Sticks (also plugged and pulled while it runs, behind the hub too, read and written), a full speed keyboard, and the virtual Android phone in
+  accessory mode work. `usbPowerSwitch -p0` and `-p1` take the stick away and bring it back.
+- The stock driver never reads ID. With ID high and a stick nothing is found; a phone that attaches as a host gets a pull-up, since the
+  driver leaves SOFTCONN on, but no answer to its first request.
+- `umount /dev/io-usb/devu-omap3530-mg.so` ends the driver for this controller alone; the EHCI's goes on. It clears DEVCTL and POWER, and
+  other software can have the registers and interrupt. `mount` did not bring it back ("Invalid argument"; the reason was not found). What
+  does: end `io-usb` and start it again with its old arguments, which takes the EHCI's devices away for a moment too.
+
+**When software gets the device role** (its driver gone, written to the registers by hand):
+
+| ID | |
+|---|---|
+| high | at once: a session and SOFTCONN, and the host outside sees the pull-up |
+| open | the same, as long as `IdPullup` in the PHY is on. Without it ID reads low |
+| low | not by a session: that makes a host with VBUS on, and an attached host sees nothing. But by the role change of USB OTG: host first, the phone as a device; the radio suspends the bus (SUSPENDM), the phone lets go, and the core is the device with ID still low. When the phone detaches it is the host again |
+
+The last line is as the Linux driver describes the core. Whether a real phone and the real board do it is not known.
+
+### State that can not be saved
 
 Only the OTG controller describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
 
