@@ -58,18 +58,20 @@ the business of the firmware's program.
 
 | What | Result |
 |---|---|
-| `h264_mb.c` alone, 31 streams (baseline, main, high; CABAC and CAVLC, B pictures, weights, several slices) | each picture the same as ffmpeg's |
-| the same with damaged streams, address and undefined behaviour sanitizers | 1892 runs, no fault |
-| in the VM, stock player: 800x480 and 1280x720, 1 to 5 slices, weights, cropping | 570 pictures of 9 clips and the 144 of the start animation, each the same as ffmpeg's |
+| `h264_mb.c` alone, 36 streams (baseline, main, high; CABAC and CAVLC, B pictures, weights, many slices) | each picture the same as ffmpeg's |
+| the same with damaged streams, address and undefined behaviour sanitizers | 1946 runs, no fault |
+| in the VM, stock player: 470x262 to 1920x1080, 1 to 41 slices that start anywhere, weights, cropping, both direct modes, intra refresh | 810 pictures of 14 clips and the 144 of the start animation, each the same as ffmpeg's |
+| the border around the picture, in 240 of these pictures and the animation | copies of the edge |
+| the screen, an 800x480 clip in its own size | five pictures, each the same as ffmpeg's but for a rounding of 1 |
 | six seeks in a clip | 509 of 509 pictures right |
 | damaged clips | errors are reported, the player goes on, the next clip is right |
-| snapshot saved and loaded with two decoders at work; reset at work | right pictures afterwards |
+| snapshot saved and loaded in the middle of a slice, and with two decoders at work; reset at work | right pictures afterwards |
 
-The pictures were compared before the border was filled and the GPU learned YUV; since then
-the tests without firmware compare pictures and border, and the screen was looked at.
+The clips are made with ffmpeg's test pictures and x264. The start animation through the GPU
+and scaled video were only looked at.
 `./vp4r-vm check iva_pictures` and the other `iva_*` tests need no firmware: programs
 of their own on the ICONTs, made-up streams, damaged ones, random register
-accesses, reset and snapshot.
+accesses, a bitstream buffer at the end of SL2, reset and snapshot.
 
 ## Limits
 
