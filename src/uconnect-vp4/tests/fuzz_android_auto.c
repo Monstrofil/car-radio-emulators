@@ -56,6 +56,7 @@ static unsigned chance(unsigned below);
 #undef usleep
 
 Config config = { .bluetooth = "00:00:5E:00:53:01" };
+Platform platform;
 static unsigned long long state;
 static long frames, messages, sessions, told, sent;
 static uint8_t touched;

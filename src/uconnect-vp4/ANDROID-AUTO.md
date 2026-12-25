@@ -78,7 +78,7 @@ Seen in the emulator with the stand-in, from a cold start.
 
 ### How the films are changed
 
-`overlay.sh` runs `android-auto/flash/build.py`. It knows one version of each file by its SHA-256 and stops with a message at another.
+`overlay.sh` runs `platform/flash/build.py`. It knows one version of each file by its SHA-256 and stops with a message at another.
 
 | File | |
 |---|---|

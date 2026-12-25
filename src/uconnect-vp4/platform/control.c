@@ -1,5 +1,5 @@
 /*
- * The radio's own services and Android Auto know of each other through one program, config.hook.
+ * The radio's own services and Android Auto know of each other through one program, platform.hook.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
@@ -58,7 +58,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "aa.h"
+#include "platform.h"
 
 extern char **environ;
 
@@ -94,7 +94,7 @@ static pid_t start(const char *what, const char *how, int *in, int *out)
 {
     /* another thread's program must not get these pipes too, or they would not end with this one */
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
-    char *args[] = { (char *)config.hook, (char *)what, (char *)how, NULL };
+    char *args[] = { (char *)platform.hook, (char *)what, (char *)how, NULL };
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how_to;
     sigset_t defaults;
@@ -120,14 +120,14 @@ static pid_t start(const char *what, const char *how, int *in, int *out)
     if (out) {
         posix_spawn_file_actions_adddup2(&files, from[1], STDOUT_FILENO);
     }
-    e = e ? e : posix_spawn(&pid, config.hook, &files, &how_to, args, environ);
+    e = e ? e : posix_spawn(&pid, platform.hook, &files, &how_to, args, environ);
     close(to[0]);
     close(from[1]);
     pthread_mutex_unlock(&one);
     posix_spawnattr_destroy(&how_to);
     posix_spawn_file_actions_destroy(&files);
     if (e) {
-        say("%s: %s", config.hook, strerror(e));
+        say("%s: %s", platform.hook, strerror(e));
         close(to[1]);
         close(from[0]);
         return -1;
@@ -149,7 +149,7 @@ static int finish(pid_t pid)
 
     for (int ms = 0; waitpid(pid, &status, WNOHANG) != pid; ms += STEP_MS) {
         if (ms == SOUND_MS) {
-            say("%s hangs", config.hook);
+            say("%s hangs", platform.hook);
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
             break;
@@ -211,7 +211,7 @@ static void *tell_radio(void *unused)
 
 bool control_sound(Sound how)
 {
-    if (!config.hook) {
+    if (!platform.hook) {
         return how != SOUND_OFF;
     }
     pthread_mutex_lock(&c.lock);
@@ -247,7 +247,7 @@ static void heard(char *line)
     int key;
 
     line[strcspn(line, "\r\n")] = 0;
-    if (config.verbose) {
+    if (platform.verbose) {
         say("the radio: %s", line);
     }
     if (!strcmp(line, "screen free")) {
@@ -298,7 +298,7 @@ static void heard(char *line)
     } else if (sscanf(line, "key %d", &key) == 1) {
         session_press(key);
     } else {
-        say("%s: \"%s\" is not known", config.hook, line);
+        say("%s: \"%s\" is not known", platform.hook, line);
     }
 }
 
@@ -385,7 +385,7 @@ static void *listen_radio(void *unused)
             kill(pid, SIGKILL);
             waitpid(pid, NULL, 0);
         }
-        say("%s listen has ended or hangs: no picture until it runs again", config.hook);
+        say("%s listen has ended or hangs: no picture until it runs again", platform.hook);
         sleep(2);
     }
     return NULL;
@@ -401,7 +401,7 @@ void control_tell(int kind, const char *format, ...)
     va_end(args);
     pthread_mutex_lock(&car.lock);
     if (strcmp(car.line[kind], line)) {
-        if (config.verbose) {
+        if (platform.verbose) {
             say("to the car: %s", line);
         }
         strcpy(car.line[kind], line);
@@ -444,7 +444,7 @@ static void *tell_car(void *unused)
         }
         pthread_mutex_unlock(&car.lock);
         if (pid > 0) {
-            say("%s car has ended or hangs: it is started again", config.hook);
+            say("%s car has ended or hangs: it is started again", platform.hook);
             close(to);
             close(from);
             c.car = 0;
@@ -460,7 +460,7 @@ bool control_init(void)
 {
     pthread_t thread;
 
-    if (!config.hook) {
+    if (!platform.hook) {
         video_allow(true);
         session_page(true);
         return true;
@@ -473,7 +473,7 @@ bool control_init(void)
 void control_end(void)
 {
     /* at last the radio gets its own sound back, and the car hears that nothing plays any more */
-    for (int i = 0; config.hook && i < 40; i++) {
+    for (int i = 0; platform.hook && i < 40; i++) {
         bool done;
 
         pthread_mutex_lock(&c.lock);

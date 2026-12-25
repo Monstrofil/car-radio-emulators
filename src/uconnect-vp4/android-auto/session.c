@@ -451,6 +451,9 @@ static void put_channel(Out *all, int ch, int kind, const Out *what)
     put_message(all, 1, &o);
 }
 
+int sound_rate(int ch) { return ch == CH_MEDIA ? 48000 : 16000; }
+int sound_voices(int ch) { return ch == CH_MEDIA ? 2 : 1; }
+
 static void put_sound(Out *o, int number, int ch)
 {
     Out c = { .size = 0 };
@@ -472,9 +475,9 @@ static void send_discovery(void)
     put_number(&mode, 2, 1);                        /* 30 a second */
     /* Columns and rows that nobody sees, half on each side. And dots an inch, which say how large things are drawn: more of
        them if the picture is made smaller, so that things are as large as before */
-    put_number(&mode, 3, config.cropped ? PICTURE_W - WINDOW_W : 0);
-    put_number(&mode, 4, config.cropped ? PICTURE_H - WINDOW_H : 0);
-    put_number(&mode, 5, config.cropped ? DENSITY : DENSITY * PICTURE_W / WINDOW_W);
+    put_number(&mode, 3, platform.cropped ? PICTURE_W - WINDOW_W : 0);
+    put_number(&mode, 4, platform.cropped ? PICTURE_H - WINDOW_H : 0);
+    put_number(&mode, 5, platform.cropped ? DENSITY : DENSITY * PICTURE_W / WINDOW_W);
     put_number(&video, 1, 3);                       /* video */
     put_message(&video, 4, &mode);
     put_number(&video, 5, 1);                       /* also during a call */
@@ -868,7 +871,7 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         return false;
     }
     number = data[0] << 8 | data[1];
-    if (config.verbose) {
+    if (platform.verbose) {
         say("channel %d, flags %x, message %#x, %d bytes", ch, flags, number, size - 2);
     }
     if (ch == CH_CONTROL) {

@@ -37,7 +37,7 @@ class AndroidAuto(unittest.TestCase):
         cls.dir = cls.tmp.name
         subprocess.run(["gcc", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-o", cls.path("rx")] +
-                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "status.c", "control.c", "show.c", "host.c")] +
+                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "status.c", "../platform/control.c", "../platform/show.c", "host.c")] +
                        ["-lssl", "-lcrypto", "-lpthread"], check=True)
         for name in ("cert", "other"):
             subprocess.run([os.path.join(SRC, "make-test-cert.sh"), cls.path(name)], check=True, stdout=subprocess.DEVNULL)

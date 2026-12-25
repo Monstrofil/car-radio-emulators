@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * All three kinds of sound go to the input of the media player, where io-audio mixes them. Which input the radio plays is
- * decided over D-Bus: see the hook in main.c.
+ * decided over D-Bus: see control.c.
  */
 #include <errno.h>
 #include <pthread.h>
@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/asoundlib.h>
-#include "aa.h"
+#include "platform.h"
 
 enum { QUEUE = 16, FRAMES = 768, IDLE_MS = 500, MIC_RATE = 16000, MIC_FRAMES = 320 };
 
@@ -27,7 +27,7 @@ typedef struct Player {
     bool running, stop;
 } Player;
 
-static Player players[CH_COUNT];
+static Player players[CHANNELS];
 static struct { pthread_mutex_t lock; pthread_cond_t news; bool running, on; } mic = {
     .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER,
 };

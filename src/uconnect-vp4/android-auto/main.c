@@ -14,6 +14,7 @@
 #include "aa.h"
 
 Config config;
+Platform platform = { .name = "android-auto" };
 
 void say(const char *format, ...)
 {
@@ -52,7 +53,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         const char **value = !strcmp(argv[i], "--cert") ? &config.cert : !strcmp(argv[i], "--key") ? &config.key :
-                             !strcmp(argv[i], "--phone-ca") ? &config.phone_ca : !strcmp(argv[i], "--hook") ? &config.hook :
+                             !strcmp(argv[i], "--phone-ca") ? &config.phone_ca : !strcmp(argv[i], "--hook") ? &platform.hook :
                              !strcmp(argv[i], "--bluetooth") ? &config.bluetooth : NULL;
         if (value) {
             if (++i == argc) {
@@ -60,9 +61,9 @@ int main(int argc, char **argv)
             }
             *value = argv[i];
         } else if (!strcmp(argv[i], "--verbose")) {
-            config.verbose = true;
+            platform.verbose = true;
         } else if (!strcmp(argv[i], "--cropped")) {
-            config.cropped = true;
+            platform.cropped = true;
         } else if (!strcmp(argv[i], "--insecure")) {
             config.insecure = true;
         } else if (argv[i][0] != '-' && !where) {

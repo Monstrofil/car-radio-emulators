@@ -1,6 +1,6 @@
 /*
  * What becomes of picture and sound when the CarPlay receiver runs in the emulated radio for a test: the picture is decoded as the
- * Android Auto receiver does it (../android-auto/video_qnx.c), but goes to no window; everything is summed up, so that cp_bench.py can
+ * Android Auto receiver does it (../platform/video_qnx.c), but goes to no window; everything is summed up, so that cp_bench.py can
  * compare it with what the phone sent. The loop is that of ../carplay/host.c, its lines come from a file that grows.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

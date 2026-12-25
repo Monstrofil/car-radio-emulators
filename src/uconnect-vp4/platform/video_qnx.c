@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <libavcodec/avcodec.h>
-#include "aa.h"
+#include "platform.h"
 
 /*
  * The interface has order 5. The reversing camera is *below* it, and the interface becomes transparent there: so this
@@ -89,14 +89,14 @@ static void set(int property, int a, int b)
     }
 }
 
-static int black_rows(void) { return config.cropped ? 0 : BLACK; }
+static int black_rows(void) { return platform.cropped ? 0 : BLACK; }
 
 /* The picture keeps its place, only its upper edge moves */
 static void place(bool bar)
 {
-    int top = !bar ? 0 : config.cropped ? BAR_CROPPED : BAR_SCALED;
+    int top = !bar ? 0 : platform.cropped ? BAR_CROPPED : BAR_SCALED;
 
-    if (config.cropped) {
+    if (platform.cropped) {
         set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - WINDOW_W) / 2, (PICTURE_H - WINDOW_H) / 2 + top);
         set(SCREEN_PROPERTY_SOURCE_SIZE, WINDOW_W, WINDOW_H - top);
     } else {
@@ -275,14 +275,13 @@ static void *touch(void *unused)
 
 bool video_init(void)
 {
-    static const char name[] = "android-auto";
     pthread_t thread;
 
     if (screen_create_context(&v.context, 0) || screen_create_window(&v.window, v.context)) {
         say("no window: %s", strerror(errno));
         return false;
     }
-    screen_set_window_property_cv(v.window, SCREEN_PROPERTY_ID_STRING, sizeof(name) - 1, name);
+    screen_set_window_property_cv(v.window, SCREEN_PROPERTY_ID_STRING, strlen(platform.name), platform.name);
     set(SCREEN_PROPERTY_VISIBLE, 0, 0);
     set(SCREEN_PROPERTY_FORMAT, SCREEN_FORMAT_UYVY, 0);
     set(SCREEN_PROPERTY_USAGE, SCREEN_USAGE_WRITE, 0);

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The tool that changes the radio's Flash files: android-auto/flash. All films are made here, none is the maker's.
+"""The tool that changes the radio's Flash files: platform/flash. All films are made here, none is the maker's.
 
 Player runs the compiled code: only the instructions that compiler.py makes, and nothing of the Flash player's library.
 It also checks what the real one refuses: a stack that is deeper than the code says, or names from outside their class."""
@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FLASH = os.path.join(HERE, "../android-auto/flash")
+FLASH = os.path.join(HERE, "../platform/flash")
 sys.path.insert(0, FLASH)
 sys.dont_write_bytecode = True
 import build                                                                    # noqa: E402

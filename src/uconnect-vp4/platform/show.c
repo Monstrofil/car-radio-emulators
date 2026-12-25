@@ -1,5 +1,5 @@
 /*
- * What the radio's interface shows of Android Auto, for config.hook (see control.c).
+ * What the radio's interface shows of Android Auto, for platform.hook (see control.c).
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * "HOOK state STATE" says how far a phone is, for the words on the interface's page of Android Auto:
@@ -14,7 +14,7 @@
  */
 #include <pthread.h>
 #include <string.h>
-#include "aa.h"
+#include "platform.h"
 
 static struct {
     pthread_mutex_t lock;
@@ -54,7 +54,7 @@ bool show_init(void)
     pthread_t thread;
 
     w.state = "none";                               /* also after a receiver that ended in the middle of a session */
-    return !config.hook || !pthread_create(&thread, NULL, tell, NULL);
+    return !platform.hook || !pthread_create(&thread, NULL, tell, NULL);
 }
 
 void show_state(const char *state)

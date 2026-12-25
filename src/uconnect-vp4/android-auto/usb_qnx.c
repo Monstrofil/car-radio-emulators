@@ -55,7 +55,7 @@ static bool same(const usbd_device_instance_t *a, const usbd_device_instance_t *
 /* The two callbacks come from a thread of libusbdi, which must not wait */
 static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
 {
-    if (config.verbose) {
+    if (platform.verbose) {
         say("USB: %s %d:%d.%d %04x:%04x, interface %d", "came", i->path, i->devno, i->generation, i->ident.vendor, i->ident.device, i->iface);
     }
     pthread_mutex_lock(&u.lock);
@@ -68,7 +68,7 @@ static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
 
 static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
 {
-    if (config.verbose) {
+    if (platform.verbose) {
         say("USB: %s %d:%d.%d %04x:%04x, interface %d", "went", i->path, i->devno, i->generation, i->ident.vendor, i->ident.device, i->iface);
     }
     pthread_mutex_lock(&u.lock);
@@ -162,7 +162,7 @@ static bool may_be_phone(struct usbd_device *dev, const usbd_device_instance_t *
     usbd_interface_descriptor_t *d = usbd_interface_descriptor(dev, i->config, i->iface, i->alternate, NULL);
     int class = d ? d->bInterfaceClass : -1;
 
-    if (config.verbose) {
+    if (platform.verbose) {
         say("USB device %04x:%04x, configuration %d, interface class %d", i->ident.vendor, i->ident.device, i->config, class);
     }
     return i->ident.vendor == GOOGLE || class == 6 || class == 0xff;
