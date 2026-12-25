@@ -146,7 +146,7 @@ the same neutral sign. The numbers are of a busy PC.
 |---|---|
 | Told apart by | the maker's number: 05AC only by this receiver, all others only by Android Auto's. Neither opens the other's |
 | One at a time | the receivers have a file `/tmp/phone-turn-...` each with their process number. Whoever has a phone to ask takes the turn first; the other waits, asks nothing, and looks each second. A turn of a program that has died does not count. Two at the same moment: this receiver steps back |
-| The stock iPod programs | `io-fs-media` and `io-audio` would keep an iPhone for themselves. `start.sh` changes the radio's rule for them in memory, so that `ipod.sh` starts them: 3 s after the receiver is there to ask first |
+| The stock iPod programs | `io-fs-media` and `io-audio` would keep an iPhone for themselves. `start.sh` changes the radio's rule for them in memory, so that `platform/later.c` runs first and becomes them 3 s after the receiver is there to ask. An iPhone that waits for its turn, that knows no CarPlay, or after the ignition is off is an iPod so. When its turn comes the receiver takes the port, and for those programs it is unplugged |
 | No chip | the receiver ends after three tries with exit status 3, the page says so, and an iPhone gets the stock programs at once |
 
 `tests/which_phone.py`, with an iPhone's and an Android telephone's stand-in at the two ports:

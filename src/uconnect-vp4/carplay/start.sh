@@ -4,7 +4,8 @@
 here=${0%/*}
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/proc/boot:/lib:/usr/lib:/lib/dll}
 state=/fs/etfs/carplay                          # the radio's key and the phones it knows
-# The radio starts to look for USB devices right after this. ipod.sh is to come before its two programs for an iPod
+# The radio starts to look for USB devices right after this. ../platform/later.c, under their
+# names, is to come before its two programs for an iPod
 rules=/etc/system/enum/devices/usb/ipod driver="driver(io-"
 while IFS= read -r line; do
     case $line in *"$driver"*) line="${line%%$driver*}driver($here/io-${line#*$driver}" ;; esac

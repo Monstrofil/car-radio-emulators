@@ -37,5 +37,8 @@ cd "$dir"
 $QNX_RUN ${cross}gcc -std=gnu99 -O2 -Wall $flags -mcpu=cortex-a8 -Wno-parentheses -o aa-receiver \
     "$here"/{main,session,status,usb_qnx}.c "$here"/../platform/{control,show,turn,video_qnx,sound_qnx}.c -Iffmpeg -Idecoder \
     decoder/libavcodec/libavcodec.a decoder/libavutil/libavutil.a -lscreen -lusbdi -lasound -lssl -lcrypto -lm
+# A function that the radio's libc does not have comes from the newer SDK's static one, with this symbol: it would not start
+if $QNX_RUN ${cross}nm aa-receiver | grep -q " U __stack_chk"; then echo "aa-receiver: uses functions that the radio does not have" >&2; exit 1; fi
 $QNX_RUN ${cross}strip aa-receiver
+$QNX_RUN ${cross}gcc -std=gnu99 -O2 -Wall $flags -mcpu=cortex-a8 -s -o later "$here/../platform/later.c"
 echo "built $dir/aa-receiver"

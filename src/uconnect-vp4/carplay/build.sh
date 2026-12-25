@@ -25,6 +25,8 @@ build() {        # NAME FILES LIBRARIES
     $QNX_RUN ${cross}gcc $flags -Wall -Wno-parentheses -g -DCP_NO_FILES -Iffmpeg -Idecoder -o $1.debug $2 \
     "$here"/{main,loop,session,media,info,plist,pair,crypto,accessory,iap2,chip,chip_qnx,role,gadget,ncm,net_usb,mdns,musb,port_qnx}.c \
     "$here"/monocypher/*.c lwip/*.o decoder/libavcodec/libavcodec.a decoder/libavutil/libavutil.a -lusbdi -lsocket -lcrypto -lm $3
+    # see ../android-auto/build.sh
+    if $QNX_RUN ${cross}nm $1.debug | grep -q " U __stack_chk"; then echo "$1: uses functions that the radio does not have" >&2; exit 1; fi
     $QNX_RUN ${cross}strip -o $1 $1.debug
     echo "built $PWD/$1"
 }

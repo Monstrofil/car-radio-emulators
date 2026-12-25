@@ -284,10 +284,13 @@ receiver has little part in it (0 to 1 % of the time); how it is on a real radio
 
 **Who gets the phone.** For a phone that offers its files (MTP) the radio starts a driver for them, `io-fs-media`, and that keeps the phone for
 itself. Plugged in the first time the receiver was faster. Later the driver was, as its program was in memory: "Resource busy", and Android Auto
-could not begin again. So `start.sh` puts `files.sh` before that driver, in a copy of the radio's rule (`/etc/system/enum`) in memory: it waits
+could not begin again. So `start.sh` puts a small program (`platform/later.c`) before that driver, in a copy of the radio's rule (`/etc/system/enum`) in memory: it waits
 until the receiver runs, and 3 s more, and then starts the driver. A phone with Android Auto is gone from that address then. Tried: a
 device with files only (QEMU's `usb-mtp`) got its driver 5 to 10 s after it was plugged in, the radio offered it as USB, and our page stayed
 closed. After that the phone with Android Auto was plugged in seven times, 1 to 12 s apart, and got its picture each time after 4 to 8 s.
+It was a shell script first, and that did harm: if the phone was pulled out within its 3 s, the stock program `enum-devices`, which starts all
+drivers, ended for good, and no stick or phone got a driver until the radio's next start. `later` tells it at once that it runs, as the drivers do.
+Tried with `usb-mtp`, pulled after 2, 4, 6 and 12 s.
 A phone with Apple's maker number is never opened or asked by this receiver. With CarPlay in the image there is one session at a time, see
 CARPLAY.md, "Which phone".
 

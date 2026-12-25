@@ -7,7 +7,6 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -23,7 +22,7 @@ enum { SAME_PHONE_SECONDS = 3, BROKEN_MOST = 3, LONG_SESSION = 60 };
 /* How long a phone may take to come back in the accessory mode, or after a reset: 10 s is a guess, the stand-in needs half a second */
 enum { STEP_US = 200000, BACK_STEPS = 50 };
 enum { BUSY_STEPS = 25 };       /* how often to ask for a device that a program of the radio has just now */
-#define WAITS "/tmp/aa-waits"   /* for files.sh: we see each phone that comes */
+#define WAITS "/tmp/aa-waits"   /* for ../platform/later.c: we see each phone that comes */
 enum { READ_SIZE = 0x4000, WRITE_SIZE = 0x5000, CONTROL_MS = 2000, WRITE_MS = 10000 };
 
 static struct {
@@ -245,25 +244,13 @@ static bool knows_accessory(struct usbd_device *dev)
     return yes;
 }
 
-/* While a phone waited for its turn the radio has started its driver for the files of a phone (see files.sh), which keeps it */
+/* While a phone waited for its turn the radio has started its driver for the files of a phone (see ../platform/later.c), which keeps it */
 static void end_driver(const usbd_device_instance_t *i)
 {
-    static const char name[] = "io-fs-media -dpfs,device=";
-    FILE *f = popen("pidin ar", "r");
-    char line[500], *at;
-    unsigned bus, number;
-    int pid;
+    char device[16];
 
-    while (f && fgets(line, sizeof(line), f)) {
-        if ((at = strstr(line, name)) && sscanf(at + strlen(name), "%x:%x:", &bus, &number) == 2 && (int)bus == i->path &&
-            (int)number == i->devno && sscanf(line, "%d", &pid) == 1 && pid > 1) {
-            say("the radio's driver for the files of this phone ends");
-            kill(pid, SIGTERM);
-        }
-    }
-    if (f) {
-        pclose(f);
-    }
+    snprintf(device, sizeof(device), "%02x:%02x", i->path, i->devno);
+    control_run("free", device);
 }
 
 /* ---- the session's pipes ---- */

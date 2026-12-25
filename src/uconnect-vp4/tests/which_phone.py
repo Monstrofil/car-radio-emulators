@@ -172,6 +172,14 @@ class Radio(journey.Car):
         time.sleep(4)
         self.only(self.first, self.other)
 
+    def out_and_in(self):
+        """The one without the screen is pulled out and plugged in again: nothing changes"""
+        self.other.pull()
+        time.sleep(2)
+        self.other.start()
+        time.sleep(4)
+        self.only(self.first, self.other)
+
     def ends(self):
         """The one with the screen says goodbye, but stays plugged in: the other one gets it"""
         self.first.tell("end 1")
@@ -263,7 +271,7 @@ class Radio(journey.Car):
         time.sleep(2)
         self.picture("no-chip")
         self.our_page()
-        if "nochip" not in self.sh("cat /tmp/phone-state-apple"):
+        if "nochip" not in self.sh("cat /tmp/phone-state-apple; echo"):
             raise Wrong("the interface was not told")
 
     def android_too(self):
@@ -303,6 +311,7 @@ def main():
             f.write("hello\n")
         radio = Radio(out, True, ["-drive", "if=none,id=stick,format=raw,readonly=on,file=fat:16:" + os.path.join(out, "stick")])
         radio.drive([radio.both_from_the_start, radio.quiet, radio.swap, radio.back_in, radio.swap, radio.back_in, radio.ends,
+                     radio.out_and_in, radio.ends,
                      radio.quickly, radio.not_an_ipod, radio.stick, radio.ignition])
         problems += radio.problems
     if not args.stock and args.only != "chip":

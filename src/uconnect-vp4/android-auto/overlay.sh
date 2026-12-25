@@ -39,7 +39,9 @@ mkdir -p "$to/bin" "$to/android-auto" ${carplay:+"$to/carplay"}
     cat "$script"
 } > "$to/bin/enum_devices.lua"
 install -m 755 "$receiver" "$to/android-auto/aa-receiver"
-install -m 755 "$here"/{start,files}.sh "$here/../platform/hook.sh" "$to/android-auto"
+later=$(dirname "$receiver")/later                  # from the same build
+install -m 755 "$here/start.sh" "$here/../platform/hook.sh" "$to/android-auto"
+install -m 755 "$later" "$to/android-auto/io-fs-media"
 install -m 644 "$here"/../platform/{radio,car}.lua "$to/android-auto"
 install -m 644 "$cert" "$to/android-auto/radio.pem"
 install -m 600 "$key" "$to/android-auto/radio.key"
@@ -50,7 +52,7 @@ else install -m 644 "$ca" "$to/android-auto/phone-ca.pem"; fi
 if [ -n "$carplay" ]; then
     install -m 755 "$carplay" "$to/carplay/cp-receiver"
     install -m 755 "$here/../carplay/start.sh" "$to/carplay"
-    for name in io-fs-media io-audio; do install -m 755 "$here/../carplay/ipod.sh" "$to/carplay/$name"; done
+    for name in io-fs-media io-audio; do install -m 755 "$later" "$to/carplay/$name"; done
     [ -z "$components" ] || install -m 644 "$components" "$to/carplay/components"
 fi
 rm -f "$to/android-auto/cropped"

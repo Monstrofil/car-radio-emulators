@@ -3,10 +3,11 @@
 # Runs in the radio from its start on: keeps aa-receiver going. overlay.sh puts it there
 here=${0%/*}
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/proc/boot:/lib:/usr/lib:/lib/dll}
-# The radio starts to look for USB devices right after this. files.sh is to come before its driver for the files of a phone
+# The radio starts to look for USB devices right after this. ../platform/later.c, under the driver's name, is to come before
+# its driver for the files of a phone
 rules=/etc/system/enum/devices/usb/mtp
 while IFS= read -r line; do
-    case $line in *"driver(io-fs-media "*) line="${line%%io-fs-media *}$here/files.sh ${line#*io-fs-media }" ;; esac
+    case $line in *"driver(io-fs-media "*) line="${line%%io-fs-media *}$here/io-fs-media ${line#*io-fs-media }" ;; esac
     print -r -- "$line"
 done < $rules > /tmp/aa-mtp && ln -sP /tmp/aa-mtp $rules
 # overlay.sh puts one of the two there; without phone-ca.pem the receiver would not start by itself
