@@ -247,6 +247,8 @@ void radio_state(const char *state)
     }
 }
 
+bool radio_turn(void) { return turn_take(); }
+
 void radio_session(bool on)
 {
     if (on) {

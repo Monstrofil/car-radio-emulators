@@ -53,8 +53,8 @@ against something independent.
 | Touch, keys | one finger; play, next, previous, call, hang up. HID descriptors of our own, a public standard | |
 | Who has screen and sound | the radio takes, borrows and gives back; the phone's list decides. For the reversing camera the radio has the screen at once, and the phone cannot get it back before the radio gives it, whatever its list says | numbers seen on a real car [7] |
 | Clock | the radio asks the phone's clock. The result is not used yet: sound and picture play as they come | |
-| Lowering the main sound, night, limited interface, Siri button, the car's position | missing | |
-| Drawing, sound output, touch, wheel keys in the radio | missing: in the emulated radio the picture is decoded and the sound arrives, but both are only summed up and compared; the functions have the shape of those in `android-auto/aa.h`, see "To share" | |
+| Lowering the main sound, night, limited interface, Siri button, song titles, directions for the cluster, the car's position | missing | |
+| Picture, sound, microphone, touch, buttons, camera and pages in the radio | work in the emulated radio with the stand-in, see "In the radio's interface" | |
 | FairPlay | not here and not planned. No source reports that CarPlay asks for it; a phone that does gets "404" | |
 
 ### What was tested where
@@ -117,6 +117,52 @@ emulator, so the film was sent at a quarter of its pace; only the last number wa
 CABAC, the packing of High Profile, costs about half, and it grows with the bit rate. **So 30 pictures a second are possible, but not
 certain**, and a low bit rate matters. The decoder has its ARM and NEON assembler already.
 
+## In the radio's interface
+
+Seen in the emulated radio with `carplay/stand_in_app.py`, from a cold start (`tests/journey.py --carplay`). The page, the entry among the apps
+and the source on the media page are the ones of [ANDROID-AUTO.md](ANDROID-AUTO.md), "In the radio's interface", under the name "Smartphone" with
+the same neutral sign. The numbers are of a busy PC.
+
+| | |
+|---|---|
+| Plugged in | the page opens and says "connecting"; @PLUG@ |
+| Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. @RATE@ |
+| Touch | at most 2 dots of the picture off, also while the volume is shown. One finger |
+| The main sound for good (music) | the radio's source "Smartphone". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "Smartphone" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
+| The main sound for a while (a call, the assistant) | goes before the radio's source at the volume of the radio's own voice, FM comes back after it. The microphone is open meanwhile |
+| The second sound (directions) | beside FM on the left side, as the radio's own navigation. Only while it is not silent: the phone may keep it open |
+| Media page | play, next and previous go to the phone, and it shows whether something is heard. **No title**: it comes by iAP2, in messages without a lawful source |
+| The way out and back | the radio's bar, the phone's own button to the car, the entry among the apps, the wheel's phone button held long. If the phone wants to be seen while another page is open, as for a call, ours opens and closes with it |
+| Phone button at the wheel | takes a call that rings and ends one that runs. "Runs" is judged by the kind of the sound. If the radio's own hands-free is linked, it has the button |
+| Voice button at the wheel | nothing: how a phone is told is not known. The assistant starts from the phone's screen |
+| Reversing camera | the radio borrows the screen; the window goes without waiting for that |
+| Ignition off | the session ends, the port goes back to the radio; on again: the phone is asked anew |
+| Texts | those of Android Auto, and: "no chip" (the radio's chip does not answer: an iPhone only plays music here), and that the phone hangs at the wrong USB port or behind a hub |
+| Night, driving | the phone is not told, no lawful source. **So it does not limit itself while the car drives because of us** |
+
+### Which phone
+
+| | |
+|---|---|
+| Told apart by | the maker's number: 05AC only by this receiver, all others only by Android Auto's. Neither opens the other's |
+| One at a time | the receivers have a file `/tmp/phone-turn-...` each with their process number. Whoever has a phone to ask takes the turn first; the other waits, asks nothing, and looks each second. A turn of a program that has died does not count. Two at the same moment: this receiver steps back |
+| The stock iPod programs | `io-fs-media` and `io-audio` would keep an iPhone for themselves. `start.sh` changes the radio's rule for them in memory, so that `ipod.sh` starts them: 3 s after the receiver is there to ask first |
+| No chip | the receiver ends after three tries with exit status 3, the page says so, and an iPhone gets the stock programs at once |
+
+`tests/which_phone.py`, with an iPhone's and an Android telephone's stand-in at the two ports:
+
+@WHICH@
+
+### Build it into the radio
+
+    carplay/build.sh BUILD                       # needs QNX_SDK and the decoder of android-auto/build.sh BUILD
+    android-auto/overlay.sh UPDATE BUILD/aa-receiver CERT/radio.pem CERT/radio.key --insecure --carplay BUILD/cp-receiver OVERLAY
+    CMC_VM=NEW_FOLDER ./cmc-vm create UPDATE --overlay OVERLAY
+    CMC_VM=NEW_FOLDER CMC_CHIP=CHIP CMC_OTG_ID=low ./cmc-vm run      # CHIP: made by carplay/make-test-chip.sh
+    carplay/stand_in_app.py $(CMC_VM=NEW_FOLDER ./cmc-vm otg) --trust CHIP/test.pem      # commands: "help"
+
+`--components FILE` after `--carplay` puts the file for the missing members into the image, see "Where the sources end". The log is `/tmp/cp.log`.
+
 ## Build and test on a PC
 
     python3 tests/test_carplay.py                # 40 s; needs gcc, OpenSSL's headers, Python's cryptography
@@ -147,13 +193,12 @@ The messages on the socket are in `usb_wire.c`.
 
 `FOLDER` of `CMC_VM` has images of a radio with a root shell on its console ("Root shell" in the README); they are not changed. The script builds
 the receiver (`carplay/build.sh`, with the decoder of `android-auto/build.sh`), starts radios with the right options, plugs the stand-in in,
-compares, and prints the numbers above. The receiver there is `tests/cp_radio.c` with the parts of `carplay/`, `chip_qnx.c` for the chip, and
+compares, and prints the numbers above. The receiver there (`cp-bench`) is `tests/cp_radio.c` with the parts of `carplay/`, `chip_qnx.c` for the chip, and
 `port_qnx.c` and `musb.c` for the cable. By hand, with `CMC_CHIP=CHIP ./cmc-vm run`, the program in the radio, and `CARPLAY/iphone_usb.py $(./cmc-vm otg)
 --trust CHIP/test.pem` on the PC.
 
 `--state` needs a real folder there: the radio's `/tmp` has neither folders nor `rename()`.
 
-What is still missing for a radio is a platform with window, sound and touch; see "To share with Android Auto".
 `tests/cp_usb.c` is a small platform for tests: only iAP2, over Android's accessory mode.
 
 The tests: whole sessions with both chips, byte for byte; a wrong chip, a wrong signature and a phone that says no; lost, repeated and
@@ -229,12 +274,6 @@ Ten minutes at the pace of a phone (18000 pictures, 81819 packets of sound, touc
   the header's value is the radio's `deviceid` is a guess. A real car asked again after 18 to 20 s; so does this, five times. A phone may also come without it.
   The text `pi` of other receivers is left out: its meaning for a car is not known.
 
-### To share with Android Auto
-
-The decoder and its window (`video_qnx.c`), sound output and microphone (`sound_qnx.c`), touch, and `radio.lua` (source, wheel keys,
-camera, gear, light). To change for it: sample rates as functions, not constants; full-range colour (Apple's slides [1]);
-the picture's size. Nothing in `android-auto/` was changed yet.
-
 ## Where the sources end
 
 Here the work stopped on purpose. The rest is in Apple's confidential papers, or only in projects that seem to go back to them.
@@ -265,10 +304,10 @@ In the order in which a phone meets them; 1 and 2 only for way A:
    Whether an iPhone accepts the certificate of *this* radio for CarPlay, which it was never made for: open, nobody can say without trying.
 6. **`/info`**: an iPhone gives no reason when it leaves. The likeliest place for a long search (70 %).
 7. **640x480**: not among Apple's public sizes (800x480, 960x540, 1280x720, 1920x720 [1]). `--size 800x480` asks for a listed one; the
-   radio must then shrink the picture to 640x384. Which one an iPhone takes: open.
+   radio then shrinks the picture to 640x384, and that is what the receiver for the radio asks for. Which one an iPhone takes: open.
 8. **Speed**: Apple asks for H.264 High Profile with at least 30 pictures a second [1]. Counted in the emulator, 12 million instructions a
    picture at 3 Mbit/s: it may just fit (guess), 60 will not. See "Measured in the emulated radio".
-9. **Microphone**: Apple's slide asks for at least 24 kHz [1], the Android Auto receiver opens the VP4's at 16 kHz.
+9. **Microphone**: Apple's slide asks for at least 24 kHz [1]. The receiver opens the VP4's at the rate that the phone chooses, 16 or 24 kHz; the car's is only known at 16.
 10. **Rights**: Apple licenses CarPlay, and has patents on it. A decision for whoever wants to use this in a car.
 
 ### First look at a real radio

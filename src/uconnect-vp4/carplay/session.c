@@ -660,6 +660,11 @@ static bool setup(Control *k, const Plist *p)
         return false;
     }
     out = plist_dict();
+    if (!streams && !session_runs() && !radio_turn()) {     /* it may stay in our network after a session, and try again */
+        say("a session, but the other phone has the screen: closed");
+        plist_free(out);
+        return false;
+    }
     if (!streams) {                                 /* the session itself */
         end_session();
         s.active = k;

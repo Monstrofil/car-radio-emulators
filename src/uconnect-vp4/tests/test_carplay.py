@@ -309,6 +309,7 @@ class Sessions:
         self.genuine(r)
         s = self.paired(r)
         events = s.setup()["eventPort"]
+        s.request("POST", "/feedback")                  # after it the radio has seen the connection for commands
         r.tell("show")
         s.next_command()
         s.event.sock.close()

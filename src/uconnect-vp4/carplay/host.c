@@ -87,6 +87,7 @@ void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", mic_rate
 void radio_sound(bool on, bool lent) { say("sound is %s%s", on ? "the phone's" : "the radio's", lent ? " for a while" : ""); }
 void radio_screen(bool on, bool by_phone) { }
 void radio_heard(int ch, const uint8_t *data, int size) { }
+bool radio_turn(void) { return true; }
 void radio_session(bool on) { }
 void radio_state(const char *state) { }
 #endif

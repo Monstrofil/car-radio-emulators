@@ -65,6 +65,9 @@ message on a closed channel) the log says `MISTAKE of the radio`, and there is a
 in the clear where it must be encrypted ends it. What a genuine phone does then is not known.
 `--leave-out calls` does not open a kind of channel. `--navigation new` sends the newer form of the messages about turns.
 
+`../carplay/stand_in_app.py` is the same telephone over CarPlay by the OTG port: same screens and commands, `--trust` with the test
+chip's certificate, and a tone as the voice of a call. It is told neither night nor driving. See [CARPLAY.md](../CARPLAY.md).
+
 `--video FILE.h264 --sound FILE.raw --mic FILE.raw` plays files and writes down what the radio says, as before.
 
 ## What was measured

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -32,6 +33,7 @@ static struct {
     usbd_device_instance_t wait[8];     /* came, not looked at yet */
     int waiting;
     bool not_yet;                       /* they are phones, and the other receiver has one: see turn.c */
+    usbd_device_instance_t held;        /* the last one of them */
     usbd_device_instance_t phone;       /* in the session, or left after one */
     struct usbd_pipe *in, *out;
     bool running, gone;
@@ -223,6 +225,44 @@ static void ask_for_accessory(struct usbd_device *dev, const usbd_device_instanc
     }
     if (urb) {
         usbd_free_urb(urb);
+    }
+}
+
+static bool knows_accessory(struct usbd_device *dev)
+{
+    struct usbd_pipe *pipe;
+    struct usbd_urb *urb = usbd_alloc_urb(NULL);
+    uint8_t version[2] = { 0 };
+    bool yes = false;
+
+    if (urb && !usbd_open_pipe(dev, (usbd_descriptors_t *)usbd_device_descriptor(dev, NULL), &pipe)) {
+        yes = !request(pipe, urb, AOA_VERSION, 0, NULL, version) && (version[0] | version[1]);
+        usbd_close_pipe(pipe);
+    }
+    if (urb) {
+        usbd_free_urb(urb);
+    }
+    return yes;
+}
+
+/* While a phone waited for its turn the radio has started its driver for the files of a phone (see files.sh), which keeps it */
+static void end_driver(const usbd_device_instance_t *i)
+{
+    static const char name[] = "io-fs-media -dpfs,device=";
+    FILE *f = popen("pidin ar", "r");
+    char line[500], *at;
+    unsigned bus, number;
+    int pid;
+
+    while (f && fgets(line, sizeof(line), f)) {
+        if ((at = strstr(line, name)) && sscanf(at + strlen(name), "%x:%x:", &bus, &number) == 2 && (int)bus == i->path &&
+            (int)number == i->devno && sscanf(line, "%d", &pid) == 1 && pid > 1) {
+            say("the radio's driver for the files of this phone ends");
+            kill(pid, SIGTERM);
+        }
+    }
+    if (f) {
+        pclose(f);
     }
 }
 
@@ -464,9 +504,17 @@ static bool enough(const usbd_device_instance_t *i)
 /* False: it is a phone, and it is not our turn. Until then it is an ordinary device */
 static bool look_at(usbd_device_instance_t *i)
 {
-    bool ours = true;
+    bool ours = true, waited = same(&u.held, i);
     struct usbd_device *dev;
-    int e = usbd_attach(u.bus, i, 0, &dev);
+    int e;
+
+    if (waited) {
+        if (!turn_take()) {
+            return false;
+        }
+        end_driver(i);
+    }
+    e = usbd_attach(u.bus, i, 0, &dev);
 
     for (int n = 0; e == EBUSY && n < BUSY_STEPS; n++) {
         usleep(STEP_US);
@@ -474,7 +522,9 @@ static bool look_at(usbd_device_instance_t *i)
     }
     if (e) {
         say("USB device %04x:%04x: %s", i->ident.vendor, i->ident.device, strerror(e));
-        if (is_accessory(i) || same(&u.asked, i)) {     /* or the user wants it, but a driver of the radio has it */
+        if (waited && e != EBUSY) {
+            turn_leave();
+        } else if (waited || is_accessory(i) || same(&u.asked, i)) {    /* or the user wants it, but a driver of the radio has it */
             leave(i, "refused", false);
         }
         return true;
@@ -486,7 +536,9 @@ static bool look_at(usbd_device_instance_t *i)
     } else if (just_left(i)) {
         say("USB device %04x:%04x: the phone that has just said goodbye", i->ident.vendor, i->ident.device);
         leave(i, "ended", false);
-    } else if (may_be_phone(dev, i) && (ours = turn_take())) {
+    } else if (may_be_phone(dev, i) && !turn_take()) {
+        ours = !knows_accessory(dev);                   /* one with files only has nothing to wait for */
+    } else if (may_be_phone(dev, i)) {
         say("USB device %04x:%04x: is it a phone?", i->ident.vendor, i->ident.device);
         if (enough(i)) {
             leave(i, "refused", false);
@@ -597,6 +649,7 @@ int link_loop(const char *where)
             if (u.waiting < 8) {                    /* if it went just now, the next look says so */
                 u.wait[u.waiting++] = i;
             }
+            u.held = i;
             u.not_yet = u.waiting == 1;
             pthread_mutex_unlock(&u.lock);
         }

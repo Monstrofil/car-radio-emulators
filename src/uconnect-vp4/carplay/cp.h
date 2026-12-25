@@ -229,6 +229,7 @@ void video_size(int w, int h);                      /* the phone's picture, befo
 void radio_screen(bool on, bool by_phone);          /* the phone has the screen or not; who wanted that. After video_show() */
 void radio_sound(bool on, bool lent);               /* the phone has the main sound or not; @lent: for a while, as for a call */
 void radio_heard(int ch, const uint8_t *data, int size);    /* before sound_data() */
+bool radio_turn(void);                              /* no other phone has a session: see ../platform/turn.c */
 void radio_session(bool on);
 void radio_state(const char *state);                /* the phone at the cable: a word of ../platform/show.c. From role.c and port_qnx.c */
 

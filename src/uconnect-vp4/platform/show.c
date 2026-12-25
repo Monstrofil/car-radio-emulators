@@ -15,6 +15,7 @@
  * "HOOK leave": the phone asks for the radio's own interface.
  */
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "platform.h"
@@ -59,6 +60,7 @@ bool show_init(void)
 {
     pthread_t thread;
 
+    setenv("PHONE", platform.phone, 1);             /* for the hook, before anything runs it */
     w.state = "none";                               /* also after a receiver that ended in the middle of a session */
     turn_leave();
     return !platform.hook || !pthread_create(&thread, NULL, tell_interface, NULL);

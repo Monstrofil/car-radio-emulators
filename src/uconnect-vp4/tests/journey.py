@@ -487,12 +487,16 @@ class Car:
         time.sleep(1)
         return "heard %.1f s, loudest %d; %s; %s" % (heard["seconds"], heard["peak"], answer, self.hears(30, "FM again"))
 
-    def night_and_driving(self):
-        """Dark outside, and the car drives: other colours, and no keyboard"""
+    def way_in(self):
+        """The telephone's page by its entry among the apps"""
         self.touch(APPS)
         time.sleep(1.5)
         self.touch(ENTRY)
         self.seen()
+
+    def night_and_driving(self):
+        """Dark outside, and the car drives: other colours, and no keyboard"""
+        self.way_in()
         self.vm("car", "light", "night")
         self.expect("sensor name=night value=1")
         time.sleep(1)
@@ -660,7 +664,7 @@ def main():
             p.error("the steps are " + " ".join(s.__name__ for s in steps))
         steps = [car.plug_in] + [s for s in steps if s.__name__ in chosen]
     if args.carplay:
-        steps = [s for s in steps if s != car.night_and_driving]
+        steps = [car.way_in if s == car.night_and_driving else s for s in steps]
     if args.early:
         steps = [s for s in steps if s != car.no_phone]
     if not args.camera:

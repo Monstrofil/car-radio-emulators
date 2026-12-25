@@ -145,6 +145,7 @@ void mic_open(bool on) { }
 void radio_sound(bool on, bool lent) { }
 void radio_screen(bool on, bool by_phone) { }
 void radio_heard(int ch, const uint8_t *data, int size) { }
+bool radio_turn(void) { return true; }
 void radio_session(bool on) { }
 void role_end(const char *state) { }
 

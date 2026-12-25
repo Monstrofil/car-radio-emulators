@@ -142,6 +142,9 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
     }
 }
 
+/* The size of the answer; -1: none; HELD: another program of the radio has the phone, as its iPod */
+enum { HELD = -2 };
+
 static int stock_request(usbd_device_instance_t *at, const uint8_t s[8], uint8_t data[8])
 {
     struct usbd_device *dev = NULL;
@@ -150,9 +153,12 @@ static int stock_request(usbd_device_instance_t *at, const uint8_t s[8], uint8_t
     int size = s[6] | s[7] << 8, got = -1;
     uint8_t *memory = usbd_alloc(size + 1);
     _Uint32t status = 0, n = 0;
+    int e = usbd_attach(usb, at, 0, &dev);
 
-    if (urb && memory && size <= 8 && !usbd_attach(usb, at, 0, &dev) &&
-        !usbd_open_pipe(dev, (usbd_descriptors_t *)usbd_device_descriptor(dev, NULL), &pipe)) {
+    if (e) {
+        say("USB: the phone is not ours: %s", strerror(e));
+        got = e == EBUSY ? HELD : -1;
+    } else if (urb && memory && size <= 8 && !usbd_open_pipe(dev, (usbd_descriptors_t *)usbd_device_descriptor(dev, NULL), &pipe)) {
         usbd_setup_vendor(urb, URB_DIR_IN, s[1], USB_TYPE_VENDOR | USB_RECIPIENT_DEVICE, s[2] | s[3] << 8, s[4] | s[5] << 8, memory, size);
         if (!usbd_io(urb, pipe, NULL, NULL, STOCK_MS) && !usbd_urb_status(urb, &status, &n) && n <= (_Uint32t)size) {
             memcpy(data, memory, got = n);
@@ -305,8 +311,10 @@ static void answer(const uint8_t setup[8], usbd_device_instance_t *at, bool ther
 
     if (!registers && setup[0] & 0x80) {            /* a question: the phone may stay what it is */
         n.size = there ? stock_request(at, setup, n.data) : -1;
-        hand_on(n);
-        return;
+        if (n.size != HELD) {
+            hand_on(n);
+            return;
+        }                                           /* it has waited for its turn. Without the driver nobody has it, and we ask */
     }
     if (!registers && there && take()) {
         found = musb_host(&vendor, &product);

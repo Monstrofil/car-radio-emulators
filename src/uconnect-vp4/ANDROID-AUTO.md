@@ -4,7 +4,8 @@ An Android Auto receiver for this radio, by cable: its state, how to build it, a
 18.45.01 NA in the emulator, not on a real radio. "Guess" marks what was not measured.
 
 The stock firmware image stays as it is. Android Auto goes on a copy, as added files and changes to three films (Flash files) of the
-radio's interface, which are made on the user's own copy.
+radio's interface, which are made on the user's own copy. The same image can have [CarPlay](CARPLAY.md) too; the window, sound, buttons,
+camera and the interface's part are the same for both, in `platform/`, so what stands here about them holds there.
 
 ## State
 
@@ -47,6 +48,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
     CMC_VM=NEW_FOLDER ./cmc-vm phone plug                        # prints a socket
     android-auto/stand_in_app.py SOCKET                          # a stand-in phone to use: android-auto/STAND-IN-PHONE.md
 
+`overlay.sh ... --insecure --carplay CP_RECEIVER OVERLAY` adds CarPlay, see CARPLAY.md; without it nothing of it is in the image.
 `overlay.sh ... --insecure --cropped OVERLAY` makes the radio show the middle of the picture instead of all of it, see "The picture".
 
 It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream with access unit delimiters and 48 kHz stereo with
@@ -55,7 +57,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 
 | Test | |
 |---|---|
-| `tests/test_smartphone.py` | the protocol, on a PC |
+| `tests/test_android_auto.py` | the protocol, on a PC |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
@@ -66,14 +68,14 @@ Seen in the emulator with the stand-in, from a cold start.
 
 | | |
 |---|---|
-| The way in | "Android Auto" on the page of the apps, with a neutral sign of our own (a telephone with a steering wheel). It can be dragged into the bar below like the others, and is there again after a restart (its name is cut to "Android..."). Take it out of the bar before going back to the original firmware: there its place waits for ever and does nothing, the rest works. Without a phone it is grey, and pressing it opens the page, which says what to do. When a phone comes, the page opens by itself, once: after the camera or a popup, if there is one; not while the user has the screen off. It opens for every phone that knows the accessory mode, also one without Android Auto. Opened by hand the picture is there after 0.3 s |
+| The way in | "Smart Phone" on the page of the apps, with a neutral sign of our own (a telephone with a steering wheel). It can be dragged into the bar below like the others, and is there again after a restart (there its name may be cut). Take it out of the bar before going back to the original firmware: there its place waits for ever and does nothing, the rest works. Without a phone it is grey, and pressing it opens the page, which says what to do. When a phone comes, the page opens by itself, once: after the camera or a popup, if there is one; not while the user has the screen off. It opens for every phone that knows the accessory mode, also one without Android Auto. Opened by hand the picture is there after 0.3 s |
 | The way back | the picture ends above the radio's bar with Radio, Media, Settings, Apps, Climate, Off and Phone, so each is one touch away. The back button beside the screen, the phone's own "exit" and the wheel's phone button held long go to the screen from which the page was opened |
 | A call, the assistant | the phone shows them itself. If another page is seen, ours opens for a call that comes in and when the assistant listens, and goes back when they are over. Not over the camera, an emergency call or a dark screen, and not if the radio's hands-free has the call. If the user opens our page himself meanwhile, it stays |
 | Buttons beside the screen | back, screen off and on, mute: as on the radio's other pages. This firmware also knows names for hard keys like RADIO or PHONE, but only its other main menu, which this radio does not show, does something with them |
 | Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. The radio goes back to the screen from before after 30 s if a phone was found and never came back in the accessory mode, and five seconds after it was unplugged. In English only |
 | Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 3 to 5 s later. A new session shows nothing of the one before it |
 | Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages. At mute the radio's own window with the sign for it is seen for a moment, then the picture again. A line of text that the radio shows right above its bar with the apps, like the one that hands-free is still loading, is covered but for its lowest dots |
-| Source | on the media page Android Auto is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
+| Source | on the media page "Smartphone" is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
 ### How the films are changed
@@ -97,12 +99,14 @@ films, but never answers it. So the calls are asynchronous:
 | `{song}`, `{play}`, `{call}`, `{voice}` | what plays, how far it is, a call, the assistant: used as above |
 | `{guide}`, `{step}`, `{distance}`, `{goal}`, `{battery}` | the way and the phone's battery: told, but the films do not show them |
 | `{leave}`, `{turn}`, `{ask}` | the phone's "exit"; the wheel's button held long; "say again what is seen" |
+| `{phone}` | in each call: "android" or "apple", whose receiver speaks. The films show the phone whose session is furthest; only what belongs to that one counts |
 
 | From the films: the signal `smartphone` | |
 |---|---|
 | `{page, free, bar}` | our page is open; no popup is above it; the radio shows something in its bar at the top |
 | `{key}` | a key for the phone |
 | `{hello}`, `{start}` | the interface has started; "start again" was pressed. `{stop}` would end the session: nothing sends it |
+| `{phone}` | in each signal: for whose receiver it is |
 
 The receiver shows its window only when the page is open, `free` is true and no camera is on, and tells the phone whether it is seen
 (video focus).
@@ -205,11 +209,11 @@ reading (`serviceConnected` for `HFPGW`) and was only tested on a PC. It does no
 
 **What plays.** The radio has a D-Bus service for the text display of the instrument cluster (`ClusterRepetition`): four lines for
 sound, four for the telephone, up to 48 characters each. It hands them to the V850 on channel 18 and waits for its answer; without one it sends
-nothing at all, so the emulated V850 now has that channel (`hw/cmc_ioc.c`). `car.lua` writes "Android Auto" and then album, title and artist,
+nothing at all, so the emulated V850 now has that channel (`hw/cmc_ioc.c`). `car.lua` writes "Smartphone" and then album, title and artist,
 or artist, title and album from model year 2016 on, the order in which the radio's own program would do it. To see them:
 
     ./cluster.py vm/ioc.log
-    text sound 1: "Android Auto"
+    text sound 1: "Smartphone"
     text sound 3: "Song A"
 
 - That program of the radio (`canreporter`) only writes for a product called "VP3" or "VP4". Here the product is "334", from the
@@ -284,6 +288,8 @@ could not begin again. So `start.sh` puts `files.sh` before that driver, in a co
 until the receiver runs, and 3 s more, and then starts the driver. A phone with Android Auto is gone from that address then. Tried: a
 device with files only (QEMU's `usb-mtp`) got its driver 5 to 10 s after it was plugged in, the radio offered it as USB, and our page stayed
 closed. After that the phone with Android Auto was plugged in seven times, 1 to 12 s apart, and got its picture each time after 4 to 8 s.
+A phone with Apple's maker number is never opened or asked by this receiver. With CarPlay in the image there is one session at a time, see
+CARPLAY.md, "Which phone".
 
 **Video.** ffmpeg's H.264 decoder (version 4.4.6, only this decoder, with its NEON code) runs in the radio. 299 pictures
 of 800x480 come out **bit for bit** as on a PC. The window with the video lies above the interface.

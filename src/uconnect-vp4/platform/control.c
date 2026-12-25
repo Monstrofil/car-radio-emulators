@@ -464,7 +464,6 @@ bool control_init(void)
 {
     pthread_t thread;
 
-    setenv("PHONE", platform.phone, 1);
     if (!platform.hook) {
         video_allow(true);
         session_page(true);

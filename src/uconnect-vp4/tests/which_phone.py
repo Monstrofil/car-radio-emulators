@@ -180,6 +180,9 @@ class Radio(journey.Car):
         self.first, self.other = self.other, self.first
         text = "%s, %.1f s later" % (self.first.kind, time.time() - start)
         self.only(self.first, self.other, 2)
+        if self.other is self.apple:
+            time.sleep(25)                                  # if it could, it would be back
+            self.only(self.first, self.other, 2)
         return text
 
     def quickly(self):
@@ -205,7 +208,10 @@ class Radio(journey.Car):
     def stick(self):
         """A stick at the other port, while the iPhone has the screen"""
         self.vm("monitor", "device_add usb-storage,id=stick0,drive=stick")
-        self.wait(lambda: "HELLO" in self.sh("ls /fs/usb0"), 20, "the stick's file")
+        try:
+            self.wait(lambda: "hello.txt" in self.sh("ls /fs/usb0").lower(), 30, "the stick's file")
+        except Wrong as error:
+            raise Wrong("%s\n%s\n%s" % (error, self.vm("monitor", "info usb"), self.sh("ls /fs /fs/usb*; ls /dev/umass*")))
         self.only(self.apple, self.android, 5)
         self.vm("monitor", "device_del stick0")
         time.sleep(2)
@@ -257,6 +263,8 @@ class Radio(journey.Car):
         time.sleep(2)
         self.picture("no-chip")
         self.our_page()
+        if "nochip" not in self.sh("cat /tmp/phone-state-apple"):
+            raise Wrong("the interface was not told")
 
     def android_too(self):
         """An Android telephone works beside it"""

@@ -761,8 +761,8 @@ class Receiver(Base):
         cls.built = tempfile.TemporaryDirectory()
         cls.rx = os.path.join(cls.built.name, "rx")
         extra = [f for f in sorted(os.listdir(SRC)) if f.endswith(".c") and not f.endswith("_qnx.c")]
-        subprocess.run(["gcc", "-g", "-O1", "-Wno-unused-parameter", "-fsanitize=address,undefined", "-o", cls.rx] +
-                       [os.path.join(SRC, f) for f in extra] + ["-lssl", "-lcrypto", "-lpthread", "-lm"], check=True)
+        subprocess.run(["gcc", "-g", "-O1", "-Wno-unused-parameter", "-fsanitize=address,undefined", "-I", os.path.join(SRC, "../platform"), "-o", cls.rx] +
+                       [os.path.join(SRC, f) for f in extra + ["../platform/control.c", "../platform/show.c", "../platform/turn.c"]] + ["-lssl", "-lcrypto", "-lpthread", "-lm"], check=True)
         subprocess.run([os.path.join(SRC, "make-test-cert.sh"), cls.built.name], check=True, stdout=subprocess.DEVNULL)
 
     @classmethod
