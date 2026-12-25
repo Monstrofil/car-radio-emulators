@@ -101,6 +101,7 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
 
 **Android Auto** can be added to a copy of the firmware: [ANDROID-AUTO.md](ANDROID-AUTO.md).
+**CarPlay**: the first part of a receiver, tested without an iPhone and not usable in the radio yet: [CARPLAY.md](CARPLAY.md).
 
 Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
 
