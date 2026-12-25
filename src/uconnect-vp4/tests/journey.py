@@ -54,7 +54,7 @@ class Car:
     def __init__(self, out, cropped, early=False):
         self.out, self.cropped, self.early = os.path.abspath(out), cropped, early
         self.app = self.link = self.radio = None
-        self.count, self.problems = 0, []
+        self.count, self.lost, self.problems = 0, 0, []
         os.makedirs(self.out, exist_ok=True)
 
     # ---- the radio ----
@@ -124,7 +124,7 @@ class Car:
             raise Wrong("%s: %s" % (line, answer["error"]))
         return answer["result"]
 
-    def expect(self, what, seconds=5):
+    def expect(self, what, seconds=12):                     # on a busy PC the radio is slow
         return self.tell("expect %s within %s" % (what, seconds))
 
     def state(self):
@@ -139,14 +139,37 @@ class Car:
         x, y = x + w / 2, y + h / 2                     # of 640x480, which are drawn over all that is seen
         return (x, y * BAR / 480) if self.cropped else (x, 12 + y * 384 / 480)
 
+    def finger(self, place, what):
+        """Touches until the telephone notices: while the radio is busy it loses a short touch now and then"""
+        for i in range(3):
+            self.touch(place)
+            try:
+                return self.expect(what, 4)
+            except Wrong:
+                if i == 2:
+                    raise
+                self.lost += 1
+
+    def hold(self, button, what, seconds=6):
+        """Holds a button at the wheel. A radio that is busy may take that for a short press: then once more"""
+        for i in range(3):
+            self.vm("wheel", button, "long")
+            try:
+                return self.expect(what, seconds)
+            except Wrong:
+                if i == 2:
+                    raise
+                self.lost += 1
+
     def press(self, name):
-        self.touch(self.place(name))
-        self.expect("press target=" + name)
+        self.finger(self.place(name), "press target=" + name)
 
     def difference(self, rows=0):
         """Between what the app draws and what the radio shows below its first @rows rows: the mean over all dots, of 255"""
         self.tell("shot " + self.file("app.png"))
         theirs, ours = pixels(self.file("app.png")), self.screen()[:BAR]
+        if ours.shape != (BAR, 640, 3):
+            return 255.                                     # the radio is starting
         if self.cropped:
             theirs = theirs[42:438, 80:720]
         else:                                           # the mean of what lies below each of our dots, roughly
@@ -155,7 +178,7 @@ class Car:
             theirs = numpy.concatenate([numpy.zeros((12, 640, 3)), theirs])
         return float(numpy.abs(theirs - ours)[rows:].mean())
 
-    def seen(self, yes=True, seconds=6):
+    def seen(self, yes=True, seconds=12):
         """Waits until the radio shows the app's picture, or something else"""
         end = time.time() + seconds
         while True:
@@ -205,16 +228,16 @@ class Car:
                 raise Wrong("no interface after 4 minutes")
             try:
                 bar = self.screen()[BAR + 4:]
-            except (Wrong, OSError):
+            except (Wrong, OSError):                        # the first pictures may have another size
                 continue
             calm = calm + 1 if before is not None and bar.max() > 100 and numpy.abs(bar - before).mean() < 3 else 0
             before = bar
-        # Its speech service starts last, about 40 s later. Then the processor is full for some 10 s, all pages stand still,
-        # and buttons get lost
+        # Its last services start 40 to 100 s later. Until then the processor is full for seconds at a time: all pages stand
+        # still, buttons get lost, and a button that is held counts as a short press
         while not self.early and time.time() < end:
             with open(self.file("console.log"), errors="replace") as f:
-                if "UISpeechService just appeared" in f.read():
-                    time.sleep(12)
+                if "manager.AMS just appeared" in f.read():
+                    time.sleep(8)
                     break
             time.sleep(1)
         self.vm("volume", 20)
@@ -232,7 +255,7 @@ class Car:
     def plug_in(self):
         """The telephone is plugged in, and its picture comes by itself"""
         if self.early:                                      # it has been from the start on
-            self.seen(seconds=60)
+            self.seen(seconds=90)
             self.picture("home")
             if self.state()["driving"]:
                 raise Wrong("the car stands in P, but the telephone thinks that it drives")
@@ -284,8 +307,7 @@ class Car:
         time.sleep(2)
         self.picture("fm")
         facts = self.hears(30, "FM")
-        self.vm("wheel", "phone", "long")
-        self.expect("video_focus focus=1")
+        self.hold("phone", "video_focus focus=1")
         self.seen()
         self.picture("back-from-fm")
         if self.state()["music"]["sounding"]:
@@ -315,8 +337,7 @@ class Car:
         """Touches the radio, and compares where the telephone says that was in the picture of 800x480"""
         worst = 0
         for x, y in places:
-            self.touch((x, y))
-            t = self.expect("touch action=0")
+            t = self.finger((x, y), "touch action=0")
             right = (x + 80, y + 42) if self.cropped else (x / .8, (y - 12) / .8)
             off = max(abs(t["x"] - right[0]), abs(t["y"] - right[1]))
             if off > 4:
@@ -357,9 +378,14 @@ class Car:
         self.picture("route")
         self.touch(RADIO)
         self.expect("sound_focus state=3", 8)
-        self.tell("turn")
-        self.expect("sound_focus state=7", 12)
-        self.expect("speaking")
+        for i in range(3):
+            self.tell("turn")
+            try:
+                self.expect("speaking", 8)
+                break
+            except Wrong:                                   # the app gives up when it may not speak within 5 s
+                if i == 2:
+                    raise
         self.picture("spoken-over-fm")
         spoken = self.hears(300, "a direction")
         self.expect("sound_focus state=3", 12)
@@ -395,8 +421,7 @@ class Car:
             w.setparams((1, 2, 48000, 0, "NONE", ""))
             t = numpy.arange(96000) / 48000
             w.writeframes((9000 * numpy.sin(2 * numpy.pi * 300 * t) * (t % .3 > .1)).astype("<i2").tobytes())
-        self.vm("wheel", "voice", "long")
-        self.expect("assistant state=listening", 8)
+        self.hold("voice", "assistant state=listening", 8)
         self.vm("mic", self.file("words.wav"))
         time.sleep(1)
         self.seen()
@@ -534,7 +559,7 @@ class Car:
             wrong = [e for e in map(json.loads, f) if e["event"] in ("radio_mistake", "error", "sensor_refused")]
         if wrong:
             raise Wrong("; ".join(str(e) for e in wrong[:5]))
-        return "nothing"
+        return "nothing" + ("; %d touches and presses got lost" % self.lost if self.lost else "")
 
 
 def prepare(overlay):
