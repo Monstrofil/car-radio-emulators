@@ -295,14 +295,17 @@ int link_loop(const char *where)
     static usbd_funcs_t funcs = { _USBDI_NFUNCS, inserted, removed, NULL };
     usbd_connect_parm_t p = { .path = where, .vusb = USB_VERSION, .vusbd = USBD_VERSION, .ident = &any, .funcs = &funcs,
                               .connect_wait = USBD_CONNECT_WAIT };
+    /*
+     * This thread reads what the phone sends, and a thread of the library, which inherits the priority, says when a
+     * transfer is over: neither must wait for the decoder.
+     */
+    pthread_setschedprio(pthread_self(), 15);
     int e = usbd_connect(&p, &u.bus);
 
     if (e) {
         say("no connection to the USB stack: %s", strerror(e));
         return 1;
     }
-    /* This thread reads what the phone sends: the sound among it must not wait for the decoder */
-    pthread_setschedprio(pthread_self(), 15);
     say("waiting for a phone");
     for (;;) {
         usbd_device_instance_t i;

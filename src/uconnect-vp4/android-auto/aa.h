@@ -46,6 +46,7 @@ void session_key(int code, bool down);
 void session_mic(const int16_t *samples, int count);
 void session_press(int code);                       /* a button of the car, pressed and released */
 void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
+void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
 
 /* ---- what the platform does with it: none of these may wait for long ---- */
@@ -61,6 +62,6 @@ void mic_open(bool on);
 
 /* ---- control.c ---- */
 bool control_init(void);
-void hook(const char *what, bool on);               /* what: "sound" or "video" */
+void control_sound(bool on);                        /* on: answers with session_sound_ready() */
 
 #endif

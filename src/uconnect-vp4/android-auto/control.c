@@ -2,8 +2,8 @@
  * The radio's own services and Android Auto know of each other through one program, config.hook.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * "HOOK sound on|off" and "HOOK video on|off" tell the radio, one after the other. "HOOK listen" runs all the time and
- * writes what the radio has to say, a line each:
+ * "HOOK sound on|off" has the radio play our sound or its own again. "HOOK listen" runs all the time and writes what the
+ * radio has to say, a line each:
  *   screen free     Android Auto may be seen
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   source          the user chose another source of sound
@@ -25,12 +25,11 @@
 
 extern char **environ;
 
-enum { SOUND, VIDEO, THINGS };
-static const char *const names[THINGS] = { "sound", "video" };
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t news;
-    bool wanted[THINGS], told[THINGS];
+    bool wanted, told;              /* does the radio play our sound? */
+    bool granting;                  /* the phone waits for it */
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
 /* @out: where its output goes, or -1 */
@@ -57,36 +56,43 @@ static pid_t start(const char *what, const char *how, int out)
 static void *tell_radio(void *unused)
 {
     for (;;) {
-        int i;
-        bool on;
+        bool on, grant;
         pid_t pid;
 
         pthread_mutex_lock(&c.lock);
-        for (;;) {
-            for (i = 0; i < THINGS && c.wanted[i] == c.told[i]; i++) {
-            }
-            if (i < THINGS) {
-                break;
-            }
+        while (c.wanted == c.told && !c.granting) {
             pthread_cond_wait(&c.news, &c.lock);
         }
-        on = c.told[i] = c.wanted[i];
+        if (c.wanted != c.told) {
+            on = c.told = c.wanted;
+            pthread_mutex_unlock(&c.lock);
+            pid = start("sound", on ? "on" : "off", -1);
+            while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            }
+            pthread_mutex_lock(&c.lock);
+        }
+        grant = c.granting && c.wanted && c.told;
+        if (c.wanted == c.told) {
+            c.granting = false;
+        }
         pthread_mutex_unlock(&c.lock);
-        pid = start(names[i], on ? "on" : "off", -1);
-        while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        if (grant) {
+            session_sound_ready();
         }
     }
     return NULL;
 }
 
-void hook(const char *what, bool on)
+void control_sound(bool on)
 {
-    pthread_mutex_lock(&c.lock);
-    for (int i = 0; i < THINGS; i++) {
-        if (!strcmp(what, names[i])) {
-            c.wanted[i] = on;
+    if (!config.hook) {
+        if (on) {
+            session_sound_ready();
         }
+        return;
     }
+    pthread_mutex_lock(&c.lock);
+    c.wanted = c.granting = on;
     pthread_cond_signal(&c.news);
     pthread_mutex_unlock(&c.lock);
 }

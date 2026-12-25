@@ -100,6 +100,7 @@ class App(aa_phone.Session):
         self.sound = open(args.sound, "rb").read() if args.sound else b""
         self.lock = threading.RLock()       # the TLS object, and the order of frames
         self.kinds, self.credit, self.over, self.focus = {}, {}, False, threading.Event()
+        self.may_play = threading.Event()
         self.acks, self.heard, self.loudest = {}, 0, 0
 
     # ---- both directions encrypted ----
@@ -143,6 +144,7 @@ class App(aa_phone.Session):
         finally:
             self.over = True
             self.focus.set()
+            self.may_play.set()
             for c in self.credit.values():
                 c.release()
             self.log("microphone: %.2f s, loudest %d" % (self.heard / 16000, self.loudest))
@@ -163,7 +165,9 @@ class App(aa_phone.Session):
         elif number == 11:
             self.send(12, data)
         elif number == 19:
-            self.log("sound focus: %d" % first(unpack(data), 1))
+            state = first(unpack(data), 1)
+            self.log("sound focus: %d" % state)
+            self.may_play.clear() if state in (3, 6) else self.may_play.set()
         elif number == 16:
             raise EOFError
 
@@ -234,7 +238,10 @@ class App(aa_phone.Session):
         start, late = time.monotonic(), 0
         try:
             for i, part in enumerate(parts):
-                self.focus.wait()
+                gate = self.focus if video else self.may_play
+                if not gate.is_set():
+                    gate.wait()
+                    start = time.monotonic() - i * step
                 self.credit[channel].acquire()
                 if self.over:
                     return

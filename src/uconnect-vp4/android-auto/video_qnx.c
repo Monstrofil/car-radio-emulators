@@ -152,7 +152,7 @@ static void *decode(void *unused)
 {
     AVPacket *packet = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
-    double since = seconds(CLOCK_MONOTONIC), used = seconds(CLOCK_THREAD_CPUTIME_ID);
+    double since = seconds(CLOCK_MONOTONIC), used = seconds(CLOCK_THREAD_CPUTIME_ID), last = 0;
 
     for (;;) {
         Part part;
@@ -181,8 +181,10 @@ static void *decode(void *unused)
         }
         while (!avcodec_receive_frame(v.decoder, frame)) {
             v.pictures++;
-            if (newest) {                           /* late: decode, but do not show */
+            /* Late: decode, but do not show. Now and then all the same, or a picture that stays late would stand still */
+            if (newest || seconds(CLOCK_MONOTONIC) - last >= 0.1) {
                 show(frame);
+                last = seconds(CLOCK_MONOTONIC);
             }
         }
         free(part.data);

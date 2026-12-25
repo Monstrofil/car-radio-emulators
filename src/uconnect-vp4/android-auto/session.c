@@ -40,6 +40,7 @@ static struct {
     BIO *in, *out;
     int state;
     bool failed, has_sound, has_video;
+    int grant;                      /* answer to the phone's wish for the sound, once the radio is ready; 0: none */
     struct { uint8_t *data; int size, room; bool open; int32_t av_session; } ch[CH_COUNT];
     uint8_t buffer[FRAME_MAX * 2];
     int at, have;
@@ -299,7 +300,6 @@ static void video_focus(bool on, bool unrequested)
     send_out(CH_VIDEO, VIDEO_FOCUS, &o);
     s.has_video = on;
     video_show(on);
-    hook("video", on);
 }
 
 void session_press(int code)
@@ -327,11 +327,23 @@ static void sound_focus(int state, bool unrequested)
     send_message(CH_CONTROL, ENCRYPTED, SOUND_FOCUS_RESPONSE, o.data, o.size);
 }
 
+/* The radio takes a second to change its source: with the answer before that, the start of the sound would be lost */
+void session_sound_ready(void)
+{
+    int state = s.grant;
+
+    if (state) {
+        s.grant = 0;
+        sound_focus(state, false);
+    }
+}
+
 void session_sound_lost(void)
 {
+    s.grant = 0;
     if (s.has_sound) {
         s.has_sound = false;
-        hook("sound", false);
+        control_sound(false);
         sound_focus(3, true);
     }
 }
@@ -523,8 +535,11 @@ static bool control_message(int number, In in)
         v = field(in, 1, 1);
         say("sound focus: %d", (int)v);
         s.has_sound = v != 4;
-        hook("sound", v != 4);
-        sound_focus(v == 4 ? 3 : v == 3 ? 7 : v == 2 ? 2 : 1, false);
+        s.grant = v == 4 ? 0 : v == 3 ? 7 : v == 2 ? 2 : 1;
+        control_sound(v != 4);
+        if (v == 4) {
+            sound_focus(3, false);
+        }
         break;
     case SHUTDOWN_REQUEST:
         say("the phone ends the session");
@@ -811,8 +826,7 @@ void session_run(Link *link)
         sound_stop(ch);
     }
     video_end();
-    hook("sound", false);
-    hook("video", false);
+    control_sound(false);
 
     pthread_mutex_lock(&sending);
     s.link = NULL;
