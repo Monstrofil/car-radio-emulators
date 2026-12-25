@@ -222,7 +222,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c`, `wav_sound.c` | the serial audio ports, the files they write, and the one that the microphone hears: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`); address translations and code lookups kept across process switches, and less work with the counted clock, at device accesses and at writes beside code (`0015` to `0019`, [speed](#what-keeps-cpu-0-busy)) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -512,9 +512,37 @@ load, 5300 to 9000 switches a second on both CPUs):
   been needed if QEMU kept the entries of 8 or more processes, and up to 63 % if the
   kernel's pages were kept across processes.
 
-A correct change would keep a TLB and a jump cache for each pair of context number and
-domain value, and obey the guest's invalidations in all of them. The estimate from these
-numbers, not a measurement: 15 to 20 % less CPU time. It is not built.
+So a CPU now keeps a TLB and a jump cache for each of the last 16 pairs of context number
+and domain value (`patches/0015`), and the guest's invalidations reach all of them;
+`check` has a test for each kind (`tlb_*`). Four smaller changes followed: the next timer
+is found without a lock (`0016`), a CPU's turn ends between two blocks and the next is
+longer by the rest (`0017`), an instruction that has accessed a device gets a block of
+its own at once (`0018`), and a write to data beside code no longer goes through all
+blocks of the page (`0019`).
+
+Measured 2026-12-25 with the counted clock, cold boots in turn, on the same 6 fast cores of
+a loaded host. The CPU seconds are those of all QEMU threads:
+
+| until | | before | with `0015` | with all |
+|---|---|---|---|---|
+| guest second 100 | CPU seconds | 364 301 336 | 309 293 308 | 250 277 245 |
+| | seconds | 355 293 327 | 302 285 301 | 242 269 229 |
+| | host instructions, 10^12 | 2.32 | 2.08 | 1.77 |
+| guest second 200 | CPU seconds | 602 614 | | 477 414 441 511 |
+| | seconds | 588 599 | | 465 401 429 496 |
+| | host instructions, 10^12 | 4.42 | | 3.44 |
+
+That is 9 % less CPU time with the first change, not the 15 to 20 % that the numbers above
+had suggested, and 23 to 24 % with all. The host's load moves the seconds by 20 %; the
+instructions differ by less than 1 % between runs of the same build. QEMU emptied a TLB
+7.2 million times in the first 100 guest seconds, now 0.1 million times; 84 % of the 2
+million changes of the context find entries of before. Near guest second 55 there were
+about 135 refills for each process switch, now 68 (one sample of about a second each).
+The process needs about as much memory as before (2.3 GB resident at guest second 100).
+
+In a profile of these 100 s the CPU threads now spend 34 % in guest code, 26 % on finding
+blocks, 11 % on refills, 6 % on turns and the clock, 5 % on translation and 1 % on
+emptying. `--clock host` was tried for errors, but not measured against the state before.
 
 ## IPU2 and DSP1
 
