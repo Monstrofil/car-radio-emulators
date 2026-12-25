@@ -27,7 +27,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving. After a cold start the radio knows about 11 s later than Android Auto that the car stands; until then it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone takes and ends a call; held long it refuses a call, or changes between Android Auto and the radio's own screen |
-| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
+| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus: the emulator has no camera, and `cmc-vm car gear R` alone does not make the radio ask for one |
 | Now playing | title, artist, album, app, state and time go to the radio's interface, which must know what to do with them (a changed one), and title, artist and album to the instrument cluster's text display. Seen in the emulated V850's log; what a car shows is a guess |
 | Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
 | Phone calls | **shown, not heard**: the radio knows of a call and who calls, keeps quiet, and takes or ends it with the phone button. The voices do not come over the cable, see below |
@@ -91,15 +91,19 @@ speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
 - FM was back 0.5 to 1 s after the phone gave the sound back, with all of the announcement said before.
 - The phone gets its answer when the radio has changed over: after about 0.3 s for the short ones, 1 s for the source.
 - Choosing FM tells the phone "lost", choosing `audioApp1` again "yours again", both unasked, and the music goes on.
-- A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause, and to go on after it. The signal was seen in the
-  radio, made by hand; the rest is tested on a PC.
+- `audioApp1` is the media player's input of the mixer. The media player mutes it when USB is chosen and has nothing to play, and does not
+  open it for others: after USB as the source Android Auto was silent, also with FM in between, until the radio's next start. So `radio.lua` opens it, with
+  the media player's number among those who may mute (`getDebugInfo`, `setEntertainmentSrcMute`). Not seen: a stick that plays.
+- If the source from before is gone at the end (tried with a Bluetooth phone that is not there), the radio gets FM. It stayed with ours, silent.
+- A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause its music, and to go on after it; seen in
+  the radio, with the call to the mixer made by hand. A short sound or an announcement is "lost" then, not to be said later.
 
 **Calls.** Android Auto tells the car about calls, but carries the voices over Bluetooth hands-free, also with the phone on the cable.
 What there is of that here:
 
 | Part | State |
 |---|---|
-| Bluetooth of the radio | the chip (Marvell 88W8688, with Wi-Fi) has no model in the emulator. The radio's Bluetooth service only starts with it, so there is no hands-free: a press of the phone button brings the radio's own line "Hands-Free System Loading... Please wait..." |
+| Bluetooth of the radio | the chip (Marvell 88W8688, with Wi-Fi) has no model in the emulator. The radio's Bluetooth service only starts with it, so there is no hands-free: at a press of the phone button the radio only says that it is still loading |
 | The voices of a call | **not possible here, and not faked.** Without hands-free they stay at the phone. On a real radio with a paired phone they should come by the radio's own hands-free as without Android Auto (guess) |
 | State of the call, name, number, time | from the phone over the cable; to the interface (`androidAuto`, `call`), and to lines 5 to 8 of the cluster's text display if the car's configuration has `phoneInfoInClusterPresent`. The emulated car has not; with that check taken out the lines were seen in the log |
 | The other sound | the radio is asked for its mixer input `phone`, which silences its source. The phone hears "pause" and after the call "yours again". Seen at the speakers: the phone's music stops when the call comes in and is back when it is over |
@@ -173,8 +177,10 @@ the phone unchanged.
 | Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s, the sound after about 14 s. The words `idle` and `partial_mode` are taken for off too: read, not seen |
 | Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
+| Phone stays plugged in, but takes nothing | a message to it waits up to 10 s, and then the session is over. The camera does not wait for that: with 4000 presses of a button before it (made by hand, as the word for the camera), the picture was gone about half a second after the listener's "screen taken", 5 s before the time-out. A thread of its own does what the listener says about the screen |
+| Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |
 | Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture would cover the camera: that is the gap that is left |
-| `hook.sh sound` hangs | ended after 20 s (not tested); a line for `hook.sh car` has 8 s |
+| `hook.sh sound` hangs or fails | ended after 20 s (not tested). If it could not give the radio its own sound back, it is started again, three times in all (only tested on a PC); a line for `hook.sh car` has 8 s |
 | Broken and hostile messages | `tests/fuzz_android_auto.c` makes frames and messages that are nearly right and gives them to the code behind TLS, with gcc's address and undefined-behaviour sanitizers. The first run found a `memcpy` of nothing to a null pointer, which does no harm in practice; it is gone. After that 28 million frames in two runs, no finding. `FUZZ_SECONDS` and `FUZZ_SEED` for the test make it longer, or do it again. ffmpeg's decoder and OpenSSL are not part of this |
 
 **Video.** ffmpeg's H.264 decoder (version 4.4.6, only this decoder, with its NEON code) runs in the radio. 299 pictures

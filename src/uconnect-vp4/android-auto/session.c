@@ -275,7 +275,22 @@ static void sound_focus(int state, bool unrequested)
     send_message(CH_CONTROL, ENCRYPTED, SOUND_FOCUS_RESPONSE, o.data, o.size);
 }
 
-/* All of the following with "sounding" held */
+/* All of the following with "sounding" held: two threads would otherwise leave the radio with the older of two wishes */
+static void sound_ready(void)
+{
+    if (sound.grant && !sound.paused) {
+        sound_focus(sound.grant, sound.unasked);
+        sound.grant = 0;
+    }
+}
+
+static void sound_tell(void)
+{
+    if (control_sound(sound.how)) {
+        sound_ready();
+    }
+}
+
 static void sound_get(Sound how, int grant, bool unasked)
 {
     sound.how = how;
@@ -292,8 +307,9 @@ static void sound_request(int what)
         sound.waits = false;
         sound_focus(HAS_NONE, false);
     } else if (sound.paused) {
-        sound.waits = sound.waits || what == FOCUS_LONG;        /* a short sound would come too late afterwards */
-        sound_focus(HAS_PAUSE, false);
+        /* A short sound would come too late afterwards. So it gets nothing, not a pause that nobody ends */
+        sound.waits = sound.waits || what == FOCUS_LONG;
+        sound_focus(sound.waits ? HAS_PAUSE : HAS_NONE, false);
     } else {
         /* While our sound is the source, the phone mixes a short one with it by itself */
         sound_get(sound.how == SOUND_SOURCE ? SOUND_SOURCE : how,
@@ -305,48 +321,44 @@ static void sound_request(int what)
 void session_sound_ready(void)
 {
     pthread_mutex_lock(&sounding);
-    if (sound.grant && !sound.paused) {
-        sound_focus(sound.grant, sound.unasked);
-        sound.grant = 0;
-    }
+    sound_ready();
     pthread_mutex_unlock(&sounding);
 }
 
 void session_sound_lost(void)
 {
-    bool news;
-
     pthread_mutex_lock(&sounding);
-    news = sound.how == SOUND_SOURCE;
-    if (news) {
+    if (sound.how == SOUND_SOURCE) {
         sound_get(SOUND_OFF, 0, false);
         sound.waits = false;
+        sound_tell();
         sound_focus(HAS_NONE, true);
     }
     pthread_mutex_unlock(&sounding);
-    if (news) {
-        control_sound(SOUND_OFF);
-    }
 }
 
 void session_sound_chosen(void)
 {
-    bool news;
-
     pthread_mutex_lock(&sounding);
-    news = s.state == SECURED && sound.how != SOUND_SOURCE;
-    if (news) {
+    if (s.state == SECURED && sound.how != SOUND_SOURCE) {
         sound_get(SOUND_SOURCE, HAS_ALL, true);
+        sound_tell();
     }
     pthread_mutex_unlock(&sounding);
-    if (news) {
-        control_sound(SOUND_SOURCE);
-    }
+}
+
+/* The session is over: the radio gets its own sound back, and nothing waits any more */
+static void sound_over(void)
+{
+    pthread_mutex_lock(&sounding);
+    sound_get(SOUND_OFF, 0, false);
+    sound.waits = false;
+    sound_tell();
+    pthread_mutex_unlock(&sounding);
 }
 
 void session_sound_pause(int why, bool on)
 {
-    Sound then = SOUND_SOURCE;
     int before;
 
     pthread_mutex_lock(&sounding);
@@ -359,18 +371,15 @@ void session_sound_pause(int why, bool on)
     if (on) {
         if (sound.how != SOUND_OFF) {
             sound.waits = sound.how == SOUND_SOURCE;
-            sound_focus(HAS_PAUSE, true);
+            sound_focus(sound.waits ? HAS_PAUSE : HAS_NONE, true);
         }
-        then = sound.how == SOUND_SOURCE ? SOUND_SOURCE : SOUND_OFF;
-        sound_get(then, 0, false);
+        sound_get(sound.how == SOUND_SOURCE ? SOUND_SOURCE : SOUND_OFF, 0, false);
     } else if (sound.waits) {
         sound.waits = false;
         sound_get(SOUND_SOURCE, HAS_ALL, true);
-    } else {
-        then = sound.how;
     }
+    sound_tell();
     pthread_mutex_unlock(&sounding);
-    control_sound(then);
 }
 
 /* ---- Bluetooth: only so far that the phone knows whom to pair with ---- */
@@ -649,13 +658,10 @@ static bool control_message(int flags, int number, In in)
         v = field(in, 1, FOCUS_LONG);
         say("sound focus: %d", (int)v);
         if (v >= FOCUS_LONG && v <= FOCUS_RELEASE) {
-            Sound how;
-
             pthread_mutex_lock(&sounding);
             sound_request(v);
-            how = sound.how;
+            sound_tell();
             pthread_mutex_unlock(&sounding);
-            control_sound(how);
         }
         break;
     case VOICE_REQUEST:
@@ -668,6 +674,7 @@ static bool control_message(int flags, int number, In in)
         break;
     case SHUTDOWN_REQUEST:
         say("the phone ends the session, reason %d", (int)field(in, 1, 0));
+        sound_over();                               /* before the call goes, whose end would bring the music back */
         close_all();
         send_message(CH_CONTROL, ENCRYPTED, SHUTDOWN_RESPONSE, "", 0);
         usleep(200000);                             /* so that the answer arrives before the link goes */
@@ -1036,6 +1043,18 @@ void session_end(void)
     }
 }
 
+void session_again(void)
+{
+    bool runs;
+
+    pthread_mutex_lock(&sending);
+    runs = s.link && !s.failed && !s.goodbye && !s.ending;
+    pthread_mutex_unlock(&sending);
+    if (!runs) {
+        link_again();
+    }
+}
+
 void session_power(bool on)
 {
     if (on == !power_off) {
@@ -1043,7 +1062,7 @@ void session_power(bool on)
     }
     power_off = !on;
     if (on) {
-        link_again();
+        session_again();
     } else {
         session_end();
     }
@@ -1089,19 +1108,16 @@ End session_run(Link *link)
         running = false;
         pthread_join(thread, NULL);
     }
+    sound_over();
     close_all();
     if (s.guide) {
+        s.guide = 0;
         control_tell(TELL_FOCUS, "focus\tnobody");
     }
     if (s.voice) {
         control_tell(TELL_VOICE, "voice\tno");
     }
     video_end();
-    pthread_mutex_lock(&sounding);
-    sound_get(SOUND_OFF, 0, false);
-    sound.waits = false;
-    pthread_mutex_unlock(&sounding);
-    control_sound(SOUND_OFF);
 
     pthread_mutex_lock(&sending);
     s.link = NULL;

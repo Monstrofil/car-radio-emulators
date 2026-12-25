@@ -97,6 +97,7 @@ local NONE = "DIST_TO_TURN::0\nUNITS::0\nNAV_ARROW::0\n"
 local units = {mi = 1, ft = 2, km = 3, m = 4, yd = 5}
 -- What the cluster shows now
 local guiding, shown, far, goal = false, "", "", ""
+local who                                       -- shows the way: "phone", "radio" or "nobody"
 
 local function distance(thousandths, unit)
     if not guiding or shown == "" then return end
@@ -117,7 +118,7 @@ local function turn(code, text)                 -- nil: none
 end
 
 local function guide(on)
-    if on == guiding then return end
+    if on == guiding or on and who == "radio" then return end
     guiding, shown, far, goal = on, "", "", ""
     send(on and "NAV_GUIDANCE_MD::1\n" or
         NONE .. "TURN_COMP::0\nT_BY_T_ON::0\nNAV_GUIDANCE_MD::0\nDIST_UNITS::0\nDIST_TO_DEST::0\nRemTmHours::0\nRemTmMinutes::0\n")
@@ -128,8 +129,11 @@ end
 local MIXER, quiet = "com.harman.service.AudioMixerManager", nil
 local function keep_quiet(on)
     if on == quiet then return end
-    quiet = on
-    ask(MIXER, (on and "request" or "release") .. "InformationSource", {source = "phone"})
+    quiet = nil                                 -- not known, if nobody answers: a radio that is not released stays silent
+    for _ = 1, 2 do
+        local ok, r = pcall(service.invoke, MIXER, (on and "request" or "release") .. "InformationSource", {source = "phone"}, 3000)
+        if ok and r then quiet = on; return end
+    end
 end
 
 -- Lines 5 to 8 of the cluster's text display, if the car has them. The radio's own words are in the language of the driver
@@ -156,8 +160,13 @@ function does.call(state, name, number, kind, seconds, where)
     else call_to_cluster {"Phone", ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60), "Call active with", who} end
 end
 
-function does.focus(who)
-    if who == "phone" then ask(HMI, "stopGuidance")
+function does.focus(now)
+    if now == who then return end                       -- told again
+    local before = who
+    who = now
+    if who == "phone" then
+        ask(HMI, "stopGuidance")
+        if before == "radio" then io.stdout:write("again\n") end    -- what the phone told meanwhile was not shown
     elseif who == "radio" then guiding = false end      -- the cluster belongs to it now: not a word more
 end
 

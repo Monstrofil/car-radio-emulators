@@ -119,7 +119,7 @@ void sound_start(int ch) { }
 void sound_data(int ch, const uint8_t *data, int size) { look(data, size); session_ack(ch); messages++; }
 void sound_stop(int ch) { }
 void mic_open(bool on) { }
-void control_sound(Sound how) { if (how != SOUND_OFF) session_sound_ready(); }
+bool control_sound(Sound how) { return how != SOUND_OFF; }
 void link_again(void) { }
 
 /* ---- the phone ---- */

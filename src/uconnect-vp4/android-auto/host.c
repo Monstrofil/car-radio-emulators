@@ -36,6 +36,7 @@ int link_loop(const char *where)
 {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     struct timeval most = { .tv_sec = 2 };
+    int room = 4096;                                /* a phone that takes nothing is noticed soon, as with USB */
     Link link = { host_read, host_write, host_stop };
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
 
@@ -54,6 +55,7 @@ int link_loop(const char *where)
             return 1;
         }
         setsockopt(phone, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof(most));
+        setsockopt(phone, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
         end = session_run(&link);
         say("the end: %s", end == END_GONE ? "gone" : end == END_GOODBYE ? "goodbye" : "broken");
         close(phone);

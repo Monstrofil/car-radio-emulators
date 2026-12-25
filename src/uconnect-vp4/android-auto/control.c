@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
- * while, without its source or besides it. "HOOK listen" runs all the time and writes what the
- * radio has to say, a line each:
+ * while, without its source or besides it. An exit status other than 0: it does not. "HOOK listen" runs all the time and
+ * writes what the radio has to say, a line each:
  *   screen free     Android Auto may be seen
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   source          the user chose another source of sound
@@ -41,6 +41,8 @@
  *
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
  * screen is free: without the listener, no picture. Its first line may take START_MS, before that there is no picture either.
+ * And the thread that reads the listener does nothing that waits: with a phone that takes nothing, each message to it takes
+ * seconds. All but the screen goes to another thread.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -62,12 +64,13 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t news;
     Sound wanted, told;             /* what does the radio play? */
+    int again;                      /* so often it did not take its own source back, and has to be told once more */
     bool granting;                  /* the phone waits for it */
     bool doing;                     /* the radio is on its way there */
     volatile pid_t listener, car;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
-enum { TAIL_MS = 300, LISTEN_MS = 6000, START_MS = 20000, SOUND_MS = 20000 };
+enum { OFF_TRIES = 3, TAIL_MS = 300, LISTEN_MS = 6000, START_MS = 20000, SOUND_MS = 20000 };
 enum { LINE = 1024, CAR_MS = 8000 };              /* how long the hook may take for a line */
 static struct {
     pthread_mutex_t lock;
@@ -75,6 +78,14 @@ static struct {
     char line[TELL_COUNT][LINE];                    /* empty: never told */
     bool changed[TELL_COUNT], busy;
 } car = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
+
+/* What the listener said and nobody has done yet, the oldest first */
+typedef struct Line { struct Line *next; char text[80]; } Line;
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t news;
+    Line *first, **last;
+} todo = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER, .last = &todo.first };
 
 /* @in, @out: if not NULL, our ends of pipes to its input and from its output */
 static pid_t start(const char *what, const char *how, int *in, int *out)
@@ -154,7 +165,7 @@ static void *tell_radio(void *unused)
     for (;;) {
         Sound how = c.wanted;
 
-        if (how != c.told) {
+        if (how != c.told || c.again) {
             bool tail = how == SOUND_OFF && c.told != SOUND_SOURCE;
             int status = 0;
             pid_t pid;
@@ -166,11 +177,14 @@ static void *tell_radio(void *unused)
                 usleep(TAIL_MS * 1000);             /* the end of an announcement is still on its way to the speakers */
             }
             pid = start("sound", words[how], NULL, NULL);
-            status = pid > 0 ? finish(pid) : 0;
+            status = pid > 0 ? finish(pid) : 1;
             if (how == SOUND_SOURCE && status) {
                 session_sound_lost();               /* the user was faster */
+            } else if (how == SOUND_OFF && status) {
+                sleep(1);                           /* our input of the mixer may still silence the radio */
             }
             pthread_mutex_lock(&c.lock);
+            c.again = how == SOUND_OFF && status && c.again + 1 < OFF_TRIES ? c.again + 1 : 0;
             c.doing = false;
         } else if (c.granting) {
             c.granting = false;
@@ -184,19 +198,17 @@ static void *tell_radio(void *unused)
     return NULL;
 }
 
-void control_sound(Sound how)
+bool control_sound(Sound how)
 {
     if (!config.hook) {
-        if (how != SOUND_OFF) {
-            session_sound_ready();
-        }
-        return;
+        return how != SOUND_OFF;
     }
     pthread_mutex_lock(&c.lock);
     c.wanted = how;
     c.granting = how != SOUND_OFF;
     pthread_cond_signal(&c.news);
     pthread_mutex_unlock(&c.lock);
+    return false;
 }
 
 static bool radio_plays(Sound how)
@@ -249,7 +261,7 @@ static void heard(char *line)
     } else if (!strcmp(line, "end")) {
         session_end();
     } else if (!strcmp(line, "start")) {
-        link_again();
+        session_again();
     } else if (!strcmp(line, "power yes") || !strcmp(line, "power no")) {
         session_power(line[6] == 'y');
     } else if (!strcmp(line, "leave")) {
@@ -275,6 +287,41 @@ static void heard(char *line)
     } else {
         say("%s: \"%s\" is not known", config.hook, line);
     }
+}
+
+static void *obey(void *unused)
+{
+    for (;;) {
+        Line *l;
+
+        pthread_mutex_lock(&todo.lock);
+        while (!(l = todo.first)) {
+            pthread_cond_wait(&todo.news, &todo.lock);
+        }
+        if (!(todo.first = l->next)) {
+            todo.last = &todo.first;
+        }
+        pthread_mutex_unlock(&todo.lock);
+        heard(l->text);
+        free(l);
+    }
+    return NULL;
+}
+
+static void obey_later(const char *text)
+{
+    Line *l = malloc(sizeof(*l));
+
+    if (!l) {
+        return;
+    }
+    l->next = NULL;
+    snprintf(l->text, sizeof(l->text), "%s", text);
+    pthread_mutex_lock(&todo.lock);
+    *todo.last = l;
+    todo.last = &l->next;
+    pthread_cond_signal(&todo.news);
+    pthread_mutex_unlock(&todo.lock);
 }
 
 /* A line of @from, each part of it within @ms. False: its program has ended, or hangs */
@@ -311,13 +358,15 @@ static void *listen_radio(void *unused)
             while (get_line(from, line, sizeof(line), alive ? LISTEN_MS : START_MS)) {
                 if (!strcmp(line, "alive")) {
                     alive = true;
-                } else {
+                } else if (!strncmp(line, "screen ", 7)) {
                     heard(line);
+                } else {
+                    obey_later(line);
                 }
             }
             video_allow(false);
-            session_driving(true);
-            session_sound_pause(PAUSE_RADIO, false);
+            obey_later("driving yes");
+            obey_later("busy no");
             close(from);
             c.listener = 0;
             kill(pid, SIGKILL);
@@ -403,8 +452,8 @@ bool control_init(void)
         return true;
     }
     session_driving(true);                          /* until the radio says that it is not so */
-    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL) &&
-        !pthread_create(&thread, NULL, tell_car, NULL);
+    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, obey, NULL) &&
+        !pthread_create(&thread, NULL, listen_radio, NULL) && !pthread_create(&thread, NULL, tell_car, NULL);
 }
 
 void control_end(void)

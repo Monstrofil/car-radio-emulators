@@ -171,7 +171,8 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(self.sounds("sleep 1.5; echo busy yes; echo busy yes; sleep 2; echo busy no", (.2, 1), (2, 1), seconds=5),
                          (["1", "5 unasked", "5", "1 unasked"], ["on", "off"]))
         # An announcement is not said later, and nothing starts if the phone wants nothing
-        self.assertEqual(self.sounds("sleep 1.5; echo busy yes; sleep 1; echo busy no", (.2, 3)), (["7", "5 unasked"], ["beside", "off"]))
+        self.assertEqual(self.sounds("sleep 1.5; echo busy yes; sleep 1; echo busy no", (.2, 3), (1.9, 2)),
+                         (["7", "3 unasked", "3"], ["beside", "off"]))
         self.assertEqual(self.sounds("sleep 1; echo busy yes; sleep 1; echo source; echo busy no", (.2, 1), (1.9, 4)),
                          (["1", "5 unasked", "3 unasked", "3"], ["on", "off"]))
 
@@ -273,6 +274,32 @@ class AndroidAuto(unittest.TestCase):
         screen = [line.split("is ")[1] for line in rx.splitlines() if "the screen is" in line]
         self.assertEqual(screen[:4], ["free", "free", "taken", "free"])
         self.assertIn("listen has ended or hangs", rx)
+
+    def test_camera_goes_first(self):
+        """Buttons for a phone that takes nothing any more must not keep the picture on the screen"""
+        rx, _ = self.session("cert", "--verbose", *self.hook("sleep 3; for i in $(seq 200); do echo key 84; done; echo screen taken"),
+                             seconds=12, app=("--once", "--deaf", "1.5"))
+        def at(what):
+            return next(float(line.split()[1]) for line in rx.splitlines() if what in line)
+        self.assertLess(at("the screen is taken"), at("the radio: key 84") + 1)
+        self.assertGreater(at("the phone takes nothing any more"), at("the screen is taken") + 1)
+
+    def test_sound_off_fails(self):
+        """The radio did not take its own sound back: it is told again, but not for ever"""
+        for fails, times in (1, 2), (9, 3):
+            with open(self.path("slow"), "w") as f:
+                f.write('[ $2 != off ] || [ $(grep -c off told) -gt %d ] || exit 1' % fails)
+            try:
+                self.assertEqual(self.sounds(":", (.2, 2), (.6, 4), seconds=5), (["2", "3"], ["alone"] + ["off"] * times))
+            finally:
+                os.unlink(self.path("slow"))
+
+    def test_unplugged_in_a_call(self):
+        """The end of the call that comes with it does not bring the music back"""
+        _, app = self.session("cert", *self.hook(":"), seconds=2, sound=None, say=[(.2, 11, self.INCOMING), (.6, 0, "0012 0801")])
+        self.assertIn("sound focus: 5", app)
+        self.assertEqual(self.read("told"), "")
+        self.assertEqual([line[1] for line in self.car() if line[0] == "call"], ["incoming", "none"])
 
     def test_screen_and_sensors(self):
         """What a phone may ask for: its own screen, another one for a while; a sensor that there is not; none any more"""

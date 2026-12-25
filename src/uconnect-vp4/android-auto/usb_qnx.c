@@ -31,6 +31,7 @@ static struct {
     bool running, gone;
     volatile bool stop;                 /* the session has to end */
     bool left, again;                   /* a phone without a session is still there; it is to have one */
+    bool later;                         /* it is to have one, but the last has not ended yet */
     int left_path;
     bool said_goodbye;
     time_t left_at;
@@ -66,13 +67,13 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
             memmove(u.wait + k, u.wait + k + 1, (--u.waiting - k) * sizeof(*u.wait));
         }
     }
-    if (u.left && same(&u.phone, i)) {
+    if (!u.gone && same(&u.phone, i)) {
+        u.gone = true;                  /* perhaps a little after a transfer has failed, and the session is over */
         u.left = u.again = false;
-    }
-    if (u.running && !u.gone && same(&u.phone, i)) {
-        u.gone = true;
-        usbd_abort_pipe(u.in);
-        usbd_abort_pipe(u.out);
+        if (u.running) {
+            usbd_abort_pipe(u.in);
+            usbd_abort_pipe(u.out);
+        }
     }
     pthread_mutex_unlock(&u.lock);
 }
@@ -242,9 +243,13 @@ static void usb_stop(Link *link)
 static void leave(const usbd_device_instance_t *i, bool again)
 {
     pthread_mutex_lock(&u.lock);
-    u.phone = *i;
-    u.left = true;
-    u.again = again;
+    if (!same(&u.phone, i)) {
+        u.phone = *i;
+        u.gone = false;
+    }
+    u.left = !u.gone;
+    u.again = u.left && (again || u.later);
+    u.later = false;
     u.left_path = i->path;
     u.left_at = time(NULL);
     pthread_mutex_unlock(&u.lock);
@@ -268,6 +273,7 @@ void link_again(void)
 {
     pthread_mutex_lock(&u.lock);
     u.again = u.left;
+    u.later = !u.left;
     pthread_cond_signal(&u.news);
     pthread_mutex_unlock(&u.lock);
 }
@@ -303,7 +309,7 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
         u.phone = *i;
         u.in = in;
         u.out = out;
-        u.gone = u.stop = u.left = false;
+        u.gone = u.stop = u.left = u.again = u.later = false;
         u.running = true;
         pthread_mutex_unlock(&u.lock);
         say("a phone in accessory mode");

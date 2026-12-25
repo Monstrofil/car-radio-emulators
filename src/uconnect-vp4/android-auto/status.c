@@ -20,6 +20,7 @@ static struct {
     int state, seconds;
     char app[TEXT], title[TEXT], artist[TEXT], album[TEXT], list[TEXT];
     unsigned length;
+    bool told;                  /* the car knows something of it */
 } play;
 
 /* Android Auto has two forms for the way, and which one comes is not known before. The latest counts, and its parts are not
@@ -37,6 +38,7 @@ static int number(uint64_t v) { return v > 999999 ? 0 : (int)v; }
 
 static void tell_title(void)
 {
+    play.told = true;
     control_tell(TELL_TITLE, "title\t%s\t%s\t%s\t%s\t%s\t%u", play.title, play.artist, play.album, play.app, play.list, play.length);
 }
 
@@ -394,10 +396,11 @@ bool status_message(int ch, int number, const uint8_t *data, int size)
 
 void status_close(int ch)
 {
-    if (ch == CH_PLAYING && play.state) {
+    if (ch == CH_PLAYING && (play.state || play.told)) {
         memset(&play, 0, sizeof(play));
         tell_title();
         control_tell(TELL_PLAY, "play\tstopped\t0");
+        play.told = false;
     }
     if (ch == CH_PHONE && call.state) {
         phone_status((In) { 0 });

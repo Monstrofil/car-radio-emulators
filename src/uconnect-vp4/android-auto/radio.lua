@@ -23,11 +23,21 @@ local function source() return (service.invoke(MANAGER, "getAudioSource", {}, 30
 local function change(to)
     service.invoke(MANAGER, "setAudioSource", {source = to}, 3000)
     for _ = 1, 20 do
-        if source() == to then return end
+        if source() == to then return true end
         os.execute("sleep 0.2")
     end
     io.stderr:write("the radio does not change its source to ", to, "\n")
-    os.exit(1)
+end
+
+-- Our source shares its input of the mixer with the media player, which mutes it when it stops, and only opens it when it plays
+-- again itself. After USB as the source we would be silent for good. So open it in the player's name
+local function open_input()
+    local all = service.invoke(MIXER, "getDebugInfo", {}, 3000)
+    for _, who in pairs(type(all) == "table" and all.muteClientTable or {}) do
+        if who.serviceName == "MediaService" and who.muxMuteMask ~= 0 then
+            service.invoke(MIXER, "setEntertainmentSrcMute", {id = who.id, input = "MME", mute = false}, 3000)
+        end
+    end
 end
 
 -- Other sounds than the radio's source are on a stack of its mixer, the most urgent one is heard. Seen with FM:
@@ -43,20 +53,23 @@ local function remember(what)
 end
 
 local function sound(how)
-    local now, on = source(), how == "on"
+    local now, done = source(), true
     if SHORT[how] then service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
     for name, input in pairs(SHORT) do
-        if name ~= how then service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) end
+        if name ~= how then done = service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) and done end
     end
-    if SHORT[how] then return end
-    if on and now ~= OURS then
-        remember(now)
-        change(OURS)
-    elseif not on and now == OURS then          -- otherwise the user chose another source
+    if how == "on" then
+        if now ~= OURS then remember(now) end
+        done = now == OURS or change(OURS)
+        if done then open_input() end
+    elseif how == "off" and now == OURS then    -- otherwise the user chose another source
         local f = io.open(BEFORE)
-        change(f and f:read("*l") or "fm")
+        local before = f and f:read("*l") or "fm"
         if f then f:close() end
+        -- What it played before may be gone, like a Bluetooth phone: then it would stay with ours, silent
+        done = change(before) or before ~= "fm" and change("fm")
     end
+    if not done then os.exit(1) end             -- aa-receiver tries again, or tells the phone
 end
 
 local function write(line)
@@ -85,7 +98,7 @@ local function listen()
     end)
     service.subscribe(MANAGER, "userMuteState", soon)
     service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
-    service.subscribe(HMI, "androidAuto", function(_, d) 
+    service.subscribe(HMI, "androidAuto", function(_, d)
         if d.hello then write("again") end          -- it has started
         if d.stop then write("end") end             -- the user wants so
         if d.start then write("start") end
