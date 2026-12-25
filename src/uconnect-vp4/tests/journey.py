@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 It starts the image that CMC_VM names (made with ../android-auto/overlay.sh --insecure) without keeping its changes, touches
 its screen, turns its knobs and drives its car with "cmc-vm", and presses things in the stand-in telephone. It checks what the
 telephone notices, how loud the radio is, and whether the radio's screen shows the telephone's picture. What else is on the
-pictures is for somebody to look at. They show the maker's interface: do not publish them. It takes about 5 minutes.
+pictures is for somebody to look at. They show the maker's interface: do not publish them. It takes about 6 minutes.
 Needs what cmc-vm and the stand-in need, see STAND-IN-PHONE.md.
 """
 import argparse

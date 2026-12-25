@@ -128,10 +128,12 @@ static int request(struct usbd_pipe *pipe, struct usbd_urb *urb, int number, int
 {
     int size = text ? strlen(text) + 1 : answer ? 2 : 0, e;
     uint8_t *data = usbd_alloc(size ? size : 1);
+    _Uint32t status = 0, n = 0;
 
     if (!data) {
         return ENOMEM;
     }
+    memset(data, 0, size);
     if (text) {
         memcpy(data, text, size);
     }
@@ -139,6 +141,9 @@ static int request(struct usbd_pipe *pipe, struct usbd_urb *urb, int number, int
                       USB_TYPE_VENDOR | USB_RECIPIENT_DEVICE, 0, index, data, size);
     e = usbd_io(urb, pipe, NULL, NULL, CONTROL_MS);
     if (!e && answer) {
+        /* A device that does not know the request may say nothing instead of refusing it */
+        e = usbd_urb_status(urb, &status, &n);
+        e = e ? e : n < size ? ENOTSUP : 0;
         memcpy(answer, data, size);
     }
     usbd_free(data);

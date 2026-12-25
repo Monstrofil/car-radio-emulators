@@ -88,7 +88,7 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
 | HD Radio processor (I2C1, 0x17) / second DAB receiver | Missing | `dev-tuner` asks for it now and then; HD stays off |
 | SiriusXM / DAB receiver | Missing | the menus open, no channels |
-| Bluetooth and Wi-Fi (Marvell 8688) | Missing | phone page stays at "Hands-Free System Loading" |
+| Bluetooth and Wi-Fi (Marvell 8688) | Missing | the phone page says for ever that hands-free is still loading |
 | Cellular modem | Missing | no online services |
 | GPS receiver, gyro | Missing | no position |
 | Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |

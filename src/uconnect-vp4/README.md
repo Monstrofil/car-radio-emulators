@@ -98,7 +98,7 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone. The audio DSP works too, so **the volume starts at 0**: turn it up with `./cmc-vm volume 20`. Bass, middle and treble need `mkfram.py --cabin`: [AUDIO.md](AUDIO.md) |
 | Tuner | AM and FM with RDS from made-up stations in a text file (`CMC_AIR`), as a US or a European radio, with sound: [TUNER.md](TUNER.md). To store a preset hold it for 3 s: `cmc-vm touch 320 68 3` |
 | SiriusXM, HD Radio | no reception |
-| Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page stays at "Hands-Free System Loading" |
+| Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page says for ever that hands-free is still loading |
 
 **Android Auto** can be added to a copy of the firmware: [ANDROID-AUTO.md](ANDROID-AUTO.md).
 

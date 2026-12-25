@@ -23,9 +23,6 @@ If something is missing it says so. Another ffmpeg: `--ffmpeg PROGRAM` or `AA_FF
    The picture comes about 35 s after a start of the radio, or about 4 s after plugging in at a radio that runs.
 4. Use the radio's window. The same terminal takes commands: `call`, `turn`, `message Ada hello`; `help` lists them, `quit` ends.
 
-   After a start the receiver says "driving" although the car stands in P, until the speed has changed once (seen in every cold start
-   that was looked at; not yet repaired): `cmc-vm car speed 10`, then `cmc-vm car speed 0`.
-
 The car: `cmc-vm car gear D`, `car speed 50`, `car light night`, `wheel next`, `wheel voice long`, `mic FILE.wav`, `volume 20`.
 
 ## The screens
@@ -43,6 +40,10 @@ The car: `cmc-vm car gear D`, `car speed 50`, `car light night`, `wheel next`, `
 While the car drives there is no keyboard, lists have three lines and messages are cut. Night comes from the car's light.
 The made-up drive does not follow the car's gear and speed; `speed KMH` changes it.
 
+The screens are laid out for the part of the picture that the radio shows, and as large as its dots an inch ask for. With
+`--ignore-margins` the app fills the whole picture, as a phone might do that does not care: with a radio made with `--cropped` the edges are
+missing then.
+
 ## Commands and scripts
 
     stand_in_app.py SOCKET --control C --events E.json     # C: a UNIX socket for commands, E.json: what happens, a line of JSON each
@@ -58,6 +59,7 @@ The made-up drive does not follow the car's gear and speed; `speed KMH` changes 
 
 `targets` names what can be pressed on the present screen, `state` tells song, route, call and sensors. For mistakes: `refuse
 version|certificate|silence` (from the next session on), `end`, `cut`, `connect`, `pings off`, `deaf on`, `broken KIND`.
+After a goodbye the phone stays plugged in, and says nothing until the radio resets it, somebody pulls the cable, or `connect` does so.
 If the radio does what it may not (acknowledges what was not sent, a touch outside of the picture, a key that it did not offer, a
 message on a closed channel) the log says `MISTAKE of the radio`, and there is an event `radio_mistake`; the session goes on. A message
 in the clear where it must be encrypted ends it. What a genuine phone does then is not known.
@@ -77,8 +79,8 @@ In the emulated radio on a shared, busy PC (load 10 to 15 on 2026-12-25):
 | Pictures a second | 2 to 3 at rest, 20 to 23 with the moving map, mostly 30 under a moving finger, once 10 |
 | Sound | 90 s of the tone out of the radio's output, under a moving finger: no gap, no jump, even level |
 
-Once, in the first checks, pictures and touches stood still in the radio for 7 s, while the sound went on. It did not come again in
-15 minutes of moving map with music and 1500 touches. The cause is not known.
+One and a half to two minutes after its start the radio stands still for some seconds, pictures and touches: its own speech service starts then,
+see [ANDROID-AUTO.md](../ANDROID-AUTO.md).
 
 `tests/test_stand_in_app.py` (2 minutes) tests the app with a small radio in Python, `tests/aa_radio.py`, that also has the
 channels for songs, turns, calls and Bluetooth, and with the receiver's protocol part built for the PC.
