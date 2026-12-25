@@ -134,7 +134,9 @@ static const VMStateDescription xbar_vmstate = {
  * Reset values: the devices that are wired directly show that MPU line n
  * starts with source n - 5 up to line 130. IPU2's lines of timers 3, 4, 9 and
  * 11 are from the firmware's program, which uses them without a route of its
- * own. The others are not known; source 0 never fires.
+ * own, and so does the codec with the line of IVA's mailbox. That one and those
+ * of IVA's two cores are also in the public AM572x manual. The others are not
+ * known; source 0 never fires.
  */
 static void xbar_reset(DeviceState *dev)
 {
@@ -146,6 +148,9 @@ static void xbar_reset(DeviceState *dev)
         s->mpu_source[i] = line >= 7 && line <= 130 ? line - 5 : 0;
     }
     memset(s->ipu2_source, 0, sizeof(s->ipu2_source));
+    s->ipu2_source[38 - IPU2_FIRST_LINE] = 132;
+    s->ipu2_source[39 - IPU2_FIRST_LINE] = 98;
+    s->ipu2_source[40 - IPU2_FIRST_LINE] = 99;
     s->ipu2_source[53 - IPU2_FIRST_LINE] = 34;
     s->ipu2_source[54 - IPU2_FIRST_LINE] = 35;
     s->ipu2_source[55 - IPU2_FIRST_LINE] = 40;

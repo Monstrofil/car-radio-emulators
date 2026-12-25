@@ -16,7 +16,8 @@ enum { U8, S8, U4444, U8332, U1555, U565, S5S5U6, U8U8, S8S8, U16, S16, F16,
        U8888, S8888, U2101010, U16U16, S16S16, F16F16, F32, F32M, X8S8S8U8,
        X8U24, NONE16, U32, S32, SE5M9, F111110, F16X4, U16X4, S16X4, F32F32,
        U32U32 };
-enum { PVRTC2 = FORMAT_EXTENDED, PVRTC4, PVRTCII2, PVRTCII4, ETC1 };
+enum { PVRTC2 = FORMAT_EXTENDED, PVRTC4, PVRTCII2, PVRTCII4, ETC1,
+       YUV420 = FORMAT_YUV420 };
 
 typedef struct {
     uint8_t guest_bytes, components, host_format, host_bytes, copied;
@@ -99,7 +100,9 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
                   t->word[3], t->swizzle);
         return false;
     }
-    memcpy(p->channel, channels[components - 1][t->swizzle], 4);
+    /* the order of YUV is that of U and V, and texture_unpack() sees to it */
+    memcpy(p->channel, channels[components - 1][t->format == YUV420 ? 0 :
+                                                t->swizzle], 4);
     p->format = extended ? HOST_RGBA8 : info->host_format;
     p->host_bytes = extended ? 4 : info->host_bytes;
     for (unsigned l = 0; l < TEXTURE_MAX_LEVELS && l < p->levels; l++) {
@@ -116,7 +119,10 @@ bool texture_plan(Front *f, const Texture *t, TexturePlan *p)
         p->level[l].height = h;
         p->level[l].guest = guest;
         p->level[l].host = host;
-        if (extended) {
+        if (t->format == YUV420) {
+            p->level[l].stride = t->stride;
+            guest += (size_t)t->stride * (h + (h + 1) / 2 - 1) + align(w, 2);
+        } else if (extended) {
             /* 64 bits for 4 x 4 or, PVRTC with 2 bits, 8 x 4 texels */
             unsigned bw = pow2(align(w, t->format == PVRTC2 ? 8 : 4) /
                                (t->format == PVRTC2 ? 8 : 4));
@@ -441,6 +447,45 @@ static bool pvrtc_level(const uint8_t *guest, unsigned bw, unsigned bh,
     return true;
 }
 
+static int field(uint32_t word, unsigned at, unsigned bits)
+{
+    return (int32_t)(word << (32 - bits - at)) >> (32 - bits);
+}
+
+/*
+ * The texture unit gives red, green and blue. Which field of the registers is
+ * which follows from the numbers that the driver writes (seen): they are those of
+ * BT.601, factors in 1/512 and what is added in 1/2. The chip filters Y, U and V
+ * and then converts; here texels are converted, with the U and V of their square.
+ */
+static void unpack_yuv(const Texture *t, const uint8_t *in, uint8_t *out)
+{
+    const uint32_t *r = t->yuv;
+    int y_factor[3] = { field(r[0], 0, 12), field(r[0], 16, 12),
+                        field(r[1], 0, 12) };
+    int u_factor[3] = { 0, field(r[2], 0, 12), field(r[2], 16, 12) };
+    int v_factor[3] = { field(r[3], 0, 12), field(r[3], 16, 12), 0 };
+    int add[3] = { field(r[4], 16, 13), field(r[5], 0, 13),
+                   field(r[5], 16, 13) };
+    const uint8_t *chroma = in + (size_t)t->stride * t->height;
+    unsigned v_first = !t->swizzle;     /* 0: V first, assumed */
+
+    for (unsigned y = 0; y < t->height; y++) {
+        const uint8_t *luma = in + (size_t)y * t->stride;
+        const uint8_t *pair = chroma + (size_t)(y / 2) * t->stride;
+
+        for (unsigned x = 0; x < t->width; x++, out += 4) {
+            int u = pair[(x & ~1u) + v_first], v = pair[(x & ~1u) + !v_first];
+
+            for (int c = 0; c < 3; c++) {
+                out[c] = clamp8((y_factor[c] * luma[x] + u_factor[c] * u +
+                                 v_factor[c] * v + add[c] * 256 + 256) >> 9);
+            }
+            out[3] = 255;
+        }
+    }
+}
+
 static bool unpack_face(const Texture *t, const TexturePlan *p,
                         const uint8_t *guest, uint8_t *host)
 {
@@ -451,6 +496,10 @@ static bool unpack_face(const Texture *t, const TexturePlan *p,
         const FormatInfo *info;
         unsigned size, pw = pow2(w), ph = pow2(h);
 
+        if (t->format == YUV420) {
+            unpack_yuv(t, in, out);
+            continue;
+        }
         if (t->format == PVRTC2 || t->format == PVRTC4) {
             unsigned bh = pow2(align(h, 4) / 4);
 

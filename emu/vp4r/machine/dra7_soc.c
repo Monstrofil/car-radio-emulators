@@ -21,6 +21,7 @@
 #include "dra7_bootrom.h"
 #include "dra7_devices.h"
 #include "dra7_ipu.h"
+#include "dra7_iva.h"
 #include "dra7_mailbox.h"
 #include "dra7_soc.h"
 #include "dra7_xbar.h"
@@ -63,6 +64,7 @@ static const struct { hwaddr base; int spi; } dra7_uart[] = {
 
 /* Sources of the interrupt crossbar */
 #define XBAR_MMU_IPU2 396
+static const int dra7_iva_source[DRA7_IVA_IRQS] = { 102, 136, 132 };
 /* The shared interrupts up to 130 start with source n - 5 */
 #define XBAR_OF_SPI(spi) ((spi) - 5)
 
@@ -313,6 +315,24 @@ static void create_ipu2(Dra7Soc *soc)
     }
 }
 
+/* The video accelerator, which IPU2's program drives */
+static void create_iva(Dra7Soc *soc)
+{
+    DeviceState *iva = dra7_soc_create(TYPE_DRA7_IVA, DRA7_IVA_BASE,
+                                qdev_get_gpio_in(soc->xbar, dra7_iva_source[0]));
+
+    sysbus_mmio_map(SYS_BUS_DEVICE(iva), 1, DRA7_IVA_SL2_BASE);
+    for (int i = 1; i < DRA7_IVA_IRQS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(iva), i,
+                           qdev_get_gpio_in(soc->xbar, dra7_iva_source[i]));
+    }
+    for (int i = 0; i < DRA7_IVA_RESETS; i++) {
+        qdev_connect_gpio_out_named(soc->regs, DRA7_REGFILE_IVA_RESET, i,
+            qdev_get_gpio_in_named(iva, DRA7_IVA_RESET, i));
+    }
+    dra7_regfile_set_iva(soc->regs, dra7_iva_standby, iva);
+}
+
 void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
                    const Dra7SocConfig *config)
 {
@@ -368,13 +388,14 @@ void dra7_soc_init(Dra7Soc *soc, MachineState *machine,
     }
     if (config->ipu2) {
         create_ipu2(soc);
+        create_iva(soc);
     }
 }
 
-/* QEMU counts IPU2's cores as CPUs, but -smp is about the MPU only */
+/* QEMU counts the cores of IPU2 and IVA as CPUs, but -smp is about the MPU only */
 void dra7_soc_machine_init_ipu2(MachineState *machine)
 {
-    machine->smp.max_cpus = DRA7_CPUS + DRA7_IPU_CORES;
+    machine->smp.max_cpus = DRA7_CPUS + DRA7_IPU_CORES + DRA7_IVA_CORES;
 }
 
 void dra7_soc_machine_class_init(MachineClass *mc)

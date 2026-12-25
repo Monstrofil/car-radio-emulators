@@ -85,6 +85,8 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - the front panel under the screen: volume, tuning, mute, screen off, climate. Click
   it in the window of `--sdl`, or use `key` and `knob`:
   [docs/front-panel.md](docs/front-panel.md);
+- video: the firmware's codec decodes H.264 with a model of the chip's decoder, and the
+  start animation plays: [docs/video-decoder.md](docs/video-decoder.md);
 - the other screens that the firmware can drive, each with the touch driver that goes with
   it: 10 and 12 inch with USB touch; two of them behind a video cable, only in diagnostic
   starts: [docs/displays.md](docs/displays.md);
@@ -168,6 +170,8 @@ files that they change.
 - Flashloader mode (`--boot-mode 1`) starts, but cannot install an update package:
   its key is unwrapped inside the real chip ([docs/europe.md](docs/europe.md)).
 - The tiled (8/16/32-bit) TILER views are plain RAM; only page mode remaps.
+- The video decoder takes a shortcut inside, and knows only progressive H.264
+  ([docs/video-decoder.md](docs/video-decoder.md)).
 - Timing is not the radio's. Do not measure performance here.
 
 ## What is missing
@@ -179,7 +183,7 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera and video layers not seen |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera layer not seen; video from the Media page not tried |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
 | Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
@@ -188,7 +192,7 @@ pictures, nothing else of them.
 | Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | with the genuine app 18.1 also all channels, and its video arrives; a picture needs the video decoder (IVA-HD) |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
-| IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
+| IPU2 | its two Cortex-M4 cores run the stock program, which decodes H.264 with IVA-HD, see [docs/video-decoder.md](docs/video-decoder.md) | codecs other than H.264, the encoder |
 | Others | - | Wi-Fi, DSP1, NOR flash, dumps other than these two |
 
 Suggested order:
@@ -204,6 +208,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
 | `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
 | `machine/dra7_ipu.c`, `dra7_mailbox.c`, `dra7_xbar.c` | IPU2 and what joins it to the main CPU, see [below](#ipu2-and-dsp1) |
+| `machine/dra7_iva.c`, `dra7_iva_h264.c`, `h264_mb.c` | the video decoder IVA-HD: its two cores and what joins them, the accelerators as one block, the H.264 macroblock decoder: `docs/video-decoder.md` |
 | `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
@@ -214,7 +219,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -516,7 +521,8 @@ Cortex-M4 cores) and the HD Radio and DAB decoder into DSP1 (C66x).
   Cortex-A15 by the mailboxes (`dra7_mailbox.c`) and the interrupt crossbar
   (`dra7_xbar.c`). `/dev/rpmsg-dce` exists because the program announces that
   channel. `cat /dev/ipc-trace1` in the VM shows its own log. The file names what
-  is guessed.
+  is guessed. For video it starts two more cores, in the decoder IVA-HD:
+  [docs/video-decoder.md](docs/video-decoder.md).
 - **DSP1 has no model**: QEMU has no C66x core. `ipc` loads it, starts it and never
   hears from it, as `devices.log` says. The mailbox to it fills up, and `sloginfo`
   gets about 70 `MessageQCopy_send` errors a second.

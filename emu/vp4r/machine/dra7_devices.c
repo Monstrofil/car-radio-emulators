@@ -44,6 +44,9 @@ struct Dra7RegfileState {
     uint32_t count, *addresses, *words;
     bool full;            /* said so in the log */
     qemu_irq ipu2_reset[DRA7_REGFILE_IPU2_RESETS];
+    qemu_irq iva_reset[DRA7_REGFILE_IVA_RESETS];
+    bool (*iva_standby)(DeviceState *iva);
+    DeviceState *iva;           /* NULL: no model */
 };
 
 /* CM_IDLEST_DPLL_x; CM_CLKMODE_DPLL_x is the word before each of them. */
@@ -82,16 +85,25 @@ static const struct { uint32_t addr, bits; } self_clearing[] = {
 /*
  * RM_x_RSTCTRL of the cores beside the MPU, RM_x_RSTST is the next word. A core
  * that is let out of reset reports so in RSTST, where a written 1 clears it. The
- * loader of their firmware waits for that. Only IPU2 can have a model.
+ * loader of their firmware waits for that. Only IPU2 and IVA can have a model.
  */
 #define IPU2_RSTCTRL 0x4ae06910
+#define IVA_RSTCTRL  0x4ae06f10
 static const struct { uint32_t addr, resets; const char *missing; }
 core_reset[] = {
     { 0x4ae06410, 0x3, "DSP1" },
     { 0x4ae07b10, 0x3, "DSP2" },
     { 0x4ae06510, 0x7, "IPU1" },
     { IPU2_RSTCTRL, 0x7 },
+    { IVA_RSTCTRL, 0x7 },
 };
+
+/* CM_IVA_IVA_CLKCTRL and CM_IVA_SL2_CLKCTRL */
+#define IVA_CLKCTRL  0x4a008f20
+#define SL2_CLKCTRL  0x4a008f28
+#define CLKCTRL_STBYST   (1u << 18)
+#define CLKCTRL_TRANSIT  (1u << 16)     /* IDLEST */
+#define CLKCTRL_DISABLED (3u << 16)
 
 static uint32_t regfile_get(Dra7RegfileState *s, uint32_t addr)
 {
@@ -139,6 +151,23 @@ static void regfile_log(Dra7RegfileState *s, uint32_t addr, bool write,
              current_cpu ? (uint32_t)ARM_CPU(current_cpu)->env.regs[15] : 0);
 }
 
+/*
+ * The codec server on IPU2 switches IVA off and on between two codecs, and waits
+ * for each step to show here.
+ */
+static uint32_t iva_clkctrl(Dra7RegfileState *s, uint32_t addr, uint32_t value)
+{
+    if (addr == IVA_CLKCTRL && s->iva_standby(s->iva)) {
+        value |= CLKCTRL_STBYST;
+    }
+    if (!(value & 3)) {
+        value |= CLKCTRL_DISABLED;
+    } else if (regfile_get(s, IVA_RSTCTRL) & 4) {
+        value |= CLKCTRL_TRANSIT;
+    }
+    return value;
+}
+
 static uint64_t regfile_read(void *opaque, hwaddr offset, unsigned size)
 {
     Dra7RegfileState *s = opaque;
@@ -156,6 +185,9 @@ static uint64_t regfile_read(void *opaque, hwaddr offset, unsigned size)
             /* the graphics driver compares the GPU domain with 0x702 */
             value |= addr == 0x4a009200 ? 0x700 : 0xffffff00;
         }
+    }
+    if (s->iva && (addr == IVA_CLKCTRL || addr == SL2_CLKCTRL)) {
+        value = iva_clkctrl(s, addr, value);
     }
     if (addr == 0x4ae04030 || addr == 0x4ae04010) { /* 32 kHz sync counter */
         return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 32768,
@@ -225,6 +257,9 @@ static void regfile_write(void *opaque, hwaddr offset, uint64_t value,
     for (int i = 0; addr == IPU2_RSTCTRL && i < DRA7_REGFILE_IPU2_RESETS; i++) {
         qemu_set_irq(s->ipu2_reset[i], (word >> i) & 1);
     }
+    for (int i = 0; addr == IVA_RSTCTRL && i < DRA7_REGFILE_IVA_RESETS; i++) {
+        qemu_set_irq(s->iva_reset[i], (word >> i) & 1);
+    }
 }
 
 static const MemoryRegionOps regfile_ops = {
@@ -239,6 +274,13 @@ void dra7_regfile_preset(DeviceState *dev, hwaddr addr, uint32_t value)
 {
     g_hash_table_insert(DRA7_REGFILE(dev)->presets, GUINT_TO_POINTER(addr),
                         GUINT_TO_POINTER(value));
+}
+
+void dra7_regfile_set_iva(DeviceState *dev, bool (*standby)(DeviceState *iva),
+                          DeviceState *iva)
+{
+    DRA7_REGFILE(dev)->iva_standby = standby;
+    DRA7_REGFILE(dev)->iva = iva;
 }
 
 static int regfile_pre_save(void *opaque)
@@ -309,6 +351,8 @@ static void regfile_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), s->ipu2_reset, DRA7_REGFILE_IPU2_RESET,
                              DRA7_REGFILE_IPU2_RESETS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->iva_reset, DRA7_REGFILE_IVA_RESET,
+                             DRA7_REGFILE_IVA_RESETS);
 }
 
 static void regfile_class_init(ObjectClass *klass, void *data)

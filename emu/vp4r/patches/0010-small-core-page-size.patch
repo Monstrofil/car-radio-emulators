@@ -1,18 +1,19 @@
-ARM: M-profile CPUs accept the machine's page size
+ARM: cores without an MMU accept the machine's page size
 
 --- a/target/arm/cpu.c
 +++ b/target/arm/cpu.c
-@@ -2291,7 +2291,12 @@
+@@ -2291,7 +2291,13 @@
               */
              pagebits = 10;
          }
 -        if (!set_preferred_target_page_bits(pagebits)) {
 +        /*
-+         * A microcontroller beside application processors can live with their
-+         * page size: regions smaller than a page only make its accesses slow.
++         * A small core beside application processors can live with their page
++         * size: regions smaller than a page only make its accesses slow.
 +         */
 +        if (!set_preferred_target_page_bits(pagebits) &&
-+            !arm_feature(env, ARM_FEATURE_M)) {
++            !arm_feature(env, ARM_FEATURE_M) &&
++            !arm_feature(env, ARM_FEATURE_PMSA)) {
              /*
               * This can only ever happen for hotplugging a CPU, or if
               * the board code incorrectly creates a CPU which it has

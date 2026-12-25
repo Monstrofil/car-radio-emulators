@@ -1,10 +1,11 @@
 /*
  * TI DRA74x DMM/TILER as driven by the QNX "tiler" server (tiler_pat.so).
  *
- * The PAT engine fills a lookup table of 4 KiB slots, 256 wide. The page-mode
- * view at 0x78000000 goes through that table (an IOMMU region, so CPU and
- * device accesses both follow it). The 8, 16 and 32-bit tiled views are not
- * translated: the board maps plain RAM there.
+ * The PAT engine fills a lookup table of 4 KiB slots, 256 wide and 256 high. The
+ * page-mode view at 0x78000000 goes through the lower half of that table, rows
+ * 128 to 255 (an IOMMU region, so CPU and device accesses both follow it). Rows 0
+ * to 127 belong to the 8, 16 and 32-bit tiled views, which are not translated:
+ * the board maps plain RAM there.
  * Register layout: Linux drivers/gpu/drm/omapdrm/omap_dmm_priv.h.
  *
  * Copyright (c) 2026 vp4r project
@@ -35,7 +36,8 @@
 
 #define LUT_WIDTH             256
 #define SLOT_SHIFT            12
-#define LUT_SLOTS             (VP4R_TILER_PAGE_SIZE >> SLOT_SHIFT)
+#define LUT_SLOTS             (256 * LUT_WIDTH)
+#define LUT_PAGE_VIEW         (128 * LUT_WIDTH)     /* its first slot */
 #define DMM_SDRAM_BASE        0x80000000    /* and up to 4 GiB */
 /* work done in one go, in slots: more than the largest area, 256 x 256 */
 #define DMM_TURN              (2 * 256 * LUT_WIDTH)
@@ -76,12 +78,10 @@ static bool dmm_fill(Vp4rDmmState *s, PatEngine *engine)
     }
     slot = (y0 + engine->filled / width) * LUT_WIDTH + x0 +
            engine->filled % width;
-    if (slot < LUT_SLOTS) {
-        s->lut[slot] = address_space_ldl_le(&address_space_memory,
-                                            engine->data + engine->filled * 4,
-                                            MEMTXATTRS_UNSPECIFIED, NULL) &
-                       ~((1u << SLOT_SHIFT) - 1);
-    }
+    s->lut[slot] = address_space_ldl_le(&address_space_memory,
+                                        engine->data + engine->filled * 4,
+                                        MEMTXATTRS_UNSPECIFIED, NULL) &
+                   ~((1u << SLOT_SHIFT) - 1);
     engine->filled++;
     return true;
 }
@@ -217,7 +217,7 @@ static IOMMUTLBEntry dmm_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
 {
     Vp4rDmmState *s = container_of(iommu, Vp4rDmmState, view);
     hwaddr mask = (1u << SLOT_SHIFT) - 1;
-    uint32_t page = s->lut[addr >> SLOT_SHIFT];
+    uint32_t page = s->lut[LUT_PAGE_VIEW + (addr >> SLOT_SHIFT)];
 
     /*
      * The DMM only reaches SDRAM. Without this check a slot could also lead
@@ -257,8 +257,8 @@ static const VMStateDescription engine_vmstate = {
 
 static const VMStateDescription dmm_vmstate = {
     .name = TYPE_VP4R_DMM,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Vp4rDmmState, DMM_REGS_SIZE / 4),
         VMSTATE_UINT32_ARRAY(lut, Vp4rDmmState, LUT_SLOTS),
