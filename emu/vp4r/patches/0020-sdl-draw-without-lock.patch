@@ -1,0 +1,35 @@
+ui/sdl2: the guest goes on while the window is drawn
+
+SDL_RenderPresent() was called with QEMU's global lock. How long it takes depends
+on the desktop: 4 ms on a local X server, much longer where the picture goes to
+another system. The guest's CPUs need the lock at each access to a device, so they
+stood still meanwhile. Only for a machine whose consoles are updated by the main
+thread alone, as this one's.
+
+--- a/ui/sdl2-2d.c
++++ b/ui/sdl2-2d.c
+@@ -24,6 +24,7 @@
+ /* Ported SDL 1.2 code to 2.0 by Dave Airlie. */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
+@@ -51,9 +52,16 @@
+     SDL_UpdateTexture(scon->texture, &rect,
+                       surface_data(surf) + surface_data_offset,
+                       surface_stride(surf));
++    /*
++     * The surface has been copied. Drawing the window can take long, and a CPU
++     * that wants to access a device would have to wait for all of it. The window
++     * and its texture are only changed by this thread, the main one.
++     */
++    bql_unlock();
+     SDL_RenderClear(scon->real_renderer);
+     SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+     SDL_RenderPresent(scon->real_renderer);
++    bql_lock();
+ }
+ 
+ void sdl2_2d_switch(DisplayChangeListener *dcl,
