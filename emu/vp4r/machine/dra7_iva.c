@@ -27,6 +27,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
@@ -690,10 +691,13 @@ static bool boxes_full(Dra7IvaState *s)
 {
     for (int box = 0; box < BOXES; box++) {
         for (int task = 0; task < TASKS; task++) {
-            for (int i = 0; i < 4; i++) {
-                if (s->task[box][task].credit[i] >= 31) {
-                    return true;
-                }
+            uint32_t credits = ldl_he_p(s->task[box][task].credit);
+
+            /* all four at once, this is asked for each message: a byte from 31
+             * on gets its top bit from the sum, one from 128 on has it */
+            if (((credits & 0x7f7f7f7f) + 0x61616161) & 0x80808080 ||
+                credits & 0x80808080) {
+                return true;
             }
         }
     }
