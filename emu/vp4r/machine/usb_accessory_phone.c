@@ -205,6 +205,13 @@ static void phone_be(AccessoryPhone *s, bool accessory)
     s->named = false;
     phone_mtp_reset(&s->mtp);
     dev->usb_desc = accessory ? &phone_accessory : &s->charging;
+    /*
+     * The accessory has no descriptor for Microsoft's systems. QEMU's common
+     * code would still offer that of the telephone, and then look for it in
+     * vain: a host that asks for it stopped the emulator.
+     */
+    usb_desc_set_string(dev, 0xee, NULL);
+    dev->flags &= ~(1 << USB_DEV_FLAG_MSOS_DESC_IN_USE);
     usb_desc_init(dev);
 }
 
