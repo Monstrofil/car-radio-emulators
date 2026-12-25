@@ -72,7 +72,7 @@ Seen in the emulator with the stand-in, from a cold start.
 | Buttons beside the screen | back, screen off and on, mute: as on the radio's other pages. This firmware also knows names for hard keys like RADIO or PHONE, but only its other main menu, which this radio does not show, does something with them |
 | Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. The radio goes back to the screen from before after 30 s if a phone was found and never came back in the accessory mode, and five seconds after it was unplugged. In English only |
 | Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 4 to 5 s later |
-| Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move |
+| Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages |
 | Source | on the media page Android Auto is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
@@ -267,7 +267,7 @@ the phone unchanged.
 
 **The radio is slow for a while after a start.** Its speech service (`natp`) and others come 40 to 100 s after its interface. In the emulator
 the processor is full for up to 10 s at a time then: the pictures stop, the radio's own pages too, short touches get lost, a button that is
-held at the wheel counts as a short press, and the phone may wait too long for the sound. It happened in every start that was long enough. The
+held at the wheel counts as a short press, the phone may wait too long for the sound, and FM was back only 5 to 6 s after the assistant (two of three starts). It happened in every start that was long enough. The
 receiver has little part in it (0 to 1 % of the time); how it is on a real radio is not known.
 
 **Who gets the phone.** For a phone that offers its files (MTP) the radio starts a driver for them, `io-fs-media`, and that keeps the phone for

@@ -197,10 +197,14 @@ class Car:
         self.screen("%02d-%s" % (self.count, name))
 
     def hears(self, least, what):
-        level = self.sound()
-        if level < least:
-            raise Wrong("%s: silence, or nearly (%d)" % (what, level))
-        return "%s, level %d" % (what, level)
+        """A radio that is busy changes over late: it has 10 s, and the drive's report says so"""
+        start = time.time()
+        while True:
+            late, level = time.time() - start, self.sound()
+            if level >= least:
+                return "%s, level %d" % (what, level) + (", %.0f s late" % late if late > 1 else "")
+            if late > 10:
+                raise Wrong("%s: silence, or nearly (%d)" % (what, level))
 
     def step(self, act):
         text, start = act.__doc__.splitlines()[0], time.time()
@@ -319,13 +323,15 @@ class Car:
 
     def volume(self):
         """The volume's bar at the top: the picture keeps its place, and a touch its aim"""
-        self.vm("volume", 3)
+        self.vm("volume", 6)                                # the radio shows it only after five steps or more, on its own pages too
         time.sleep(.8)
         self.picture("volume")
         d = self.difference(44)
+        if pixels(self.file("now.png"))[:42].mean() > 60:   # the telephone's is light by day
+            raise Wrong("the radio's bar with the volume is not seen")
         self.tell("show test")
         self.aim([(320, 200), (600, 250)])              # where the test page has no button
-        self.vm("volume", -3)
+        self.vm("volume", -6)
         time.sleep(.8)
         self.aim([(60, 60)])
         if d > 6:
