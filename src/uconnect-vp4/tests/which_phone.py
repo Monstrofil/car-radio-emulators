@@ -458,7 +458,7 @@ class Radio(journey.Car):
     def one_round(self, i):
         """Two minutes or so with one telephone: a tone, touches on the moving map, a direction, a call, FM and back"""
         phone, facts = self.first, []
-        phone.tell("track 4")                               # the steady tone
+        phone.tell("track 6")                               # the steady tone
         phone.tell("play")
         phone.tell("drive lake")
         phone.tell("speed 30")
