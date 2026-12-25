@@ -28,6 +28,7 @@ FOCUS_NAMES = {0: "none", 1: "all", 2: "for a while", 3: "lost", 4: "quiet", 5: 
 KEYS = {3: "home", 4: "back", 5: "call", 6: "end call", 19: "up", 20: "down", 21: "left", 22: "right", 23: "enter",
         84: "voice", 85: "play/pause", 87: "next", 88: "previous", 126: "play", 127: "pause"}
 REFUSALS = "version", "certificate", "silence"
+PATIENCE = 15                                                           # pings without an answer, one a second
 
 
 class Flow:
@@ -182,6 +183,9 @@ class Session(aa_phone.Session):
                 self.log("no answer, as asked for")
             else:
                 self.send(2, struct.pack(">3H", 1, 7, 0xffff if self.refuse == "version" else 0))
+                if self.refuse == "version":
+                    time.sleep(.5)
+                    raise EOFError
         elif number == 3:
             self.shake(data)
         elif number == 4:
@@ -274,6 +278,20 @@ class Session(aa_phone.Session):
 
     # ---- life and end ----
 
+    def shake(self, data):
+        super().shake(data)
+        try:
+            self.tls.do_handshake()                         # tells again how it went
+        except ssl.SSLWantReadError:
+            pass
+        except ssl.SSLError:
+            time.sleep(.2)                                  # the radio shall read why
+            raise EOFError from None
+
+    @property
+    def alive(self):
+        return self.running and not self.over and self.unanswered < 4
+
     def ping(self):
         silent = False
         while not self.over:
@@ -284,6 +302,9 @@ class Session(aa_phone.Session):
                 if (self.unanswered > 5) != silent:
                     silent = not silent
                     self.log("the radio does not answer pings" if silent else "the radio answers pings again")
+                if self.unanswered > PATIENCE:
+                    self.log("the radio has been silent for too long: the session is given up")
+                    self.cut()
             time.sleep(1)
 
     def end(self, reason=1):

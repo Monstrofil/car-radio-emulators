@@ -262,6 +262,10 @@ def main():
         cable.over.wait() if args.headless else cable.run()
     except KeyboardInterrupt:
         cable.quit()
+    for _ in range(20):                                                     # "end" and "quit" want their answers
+        time.sleep(.05)
+        if not control.busy:
+            break
     if thread:
         thread.join(2)
         if not status:                                                      # the session ended before the script

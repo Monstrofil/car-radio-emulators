@@ -40,12 +40,17 @@ class Encoder:
              "-s", "%dx%d" % (width, height), "-r", str(rate), "-i", "-", "-an", "-c:v", "libx264",
              "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-crf", "21",
              "-threads", "1", "-x264-params", options, "-flush_packets", "1", "-flvflags", "no_duration_filesize",
-             "-f", "flv", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+             "-f", "flv", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         try:
             fcntl.fcntl(self.process.stdin, 1031, 1 << 20)          # F_SETPIPE_SZ: a picture in few steps
         except OSError:
             pass
         self.out, self.sets, self.started, self.profile = b"", b"", False, None
+
+    def failed(self):
+        self.process.kill()
+        said = self.process.stderr.read().decode(errors="replace").strip()
+        return RuntimeError("ffmpeg has ended: " + (said.splitlines()[0] if said else "it does not say why"))
 
     def take(self, count):
         while len(self.out) < count:
@@ -53,7 +58,7 @@ class Encoder:
                 raise RuntimeError("ffmpeg does not answer")
             data = os.read(self.process.stdout.fileno(), 1 << 18)
             if not data:
-                raise RuntimeError("ffmpeg has ended")
+                raise self.failed()
             self.out += data
         taken, self.out = self.out[:count], self.out[count:]
         return taken
@@ -65,7 +70,7 @@ class Encoder:
             while view:
                 view = view[self.process.stdin.write(view):]
         except OSError:
-            raise RuntimeError("ffmpeg has ended") from None
+            raise self.failed() from None
         if not self.started:
             self.take(13)                                           # the head of the FLV file
             self.started = True
@@ -90,21 +95,21 @@ class Encoder:
                 at += 2 + size
 
     def unit(self, data):
-        out, at, whole = [], 0, False
+        slices, delimiter, at, whole = b"", b"\x09\xf0", 0, False
         while at < len(data):
             size = struct.unpack(">I", data[at:at + 4])[0]
-            out.append(data[at + 4:at + 4 + size])
-            whole |= out[-1][0] & 31 == 5
+            part = data[at + 4:at + 4 + size]
+            kind = part[0] & 31
+            if kind == 9:
+                delimiter = part
+            elif kind != 6:                                         # 6: what x264 tells about itself, before the delimiter
+                slices += b"\0\0\0\1" + part
+                whole |= kind == 5
             at += 4 + size
-        if out[0][0] & 31 != 9:
-            out.insert(0, b"\x09\xf0")
-        parts = [b"\0\0\0\1" + n for n in out]
-        if whole:
-            parts.insert(1, self.sets)
-        return b"".join(parts)
+        return b"\0\0\0\1" + delimiter + (self.sets if whole else b"") + slices
 
     def close(self):
         self.process.kill()                                         # first: it would complain about its closed output
         self.process.wait()
-        self.process.stdout.close()
-        self.process.stdin.close()
+        for pipe in self.process.stdin, self.process.stdout, self.process.stderr:
+            pipe.close()

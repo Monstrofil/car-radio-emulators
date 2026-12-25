@@ -473,6 +473,9 @@ class Phone(User):
 
     def announce(self, text, kind="speech", then=None):
         """Speaks, if there is a channel for it. @then is called when it is over"""
+        if self.voice and kind == "speech":                         # not into the assistant's microphone
+            self.event("not_said", text=text)
+            return
         self.event("say", text=text, kind=kind)
         if self.speech:
             self.speech.say(text, kind, then)

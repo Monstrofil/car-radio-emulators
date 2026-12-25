@@ -49,7 +49,7 @@ class Mistake(Exception):
 
 class Control:
     def __init__(self, phone, cable, log):
-        self.phone, self.cable, self.log = phone, cable, log
+        self.phone, self.cable, self.log, self.busy = phone, cable, log, 0      # @busy: lines without an answer yet
 
     # ---- the ways in ----
 
@@ -80,10 +80,13 @@ class Control:
         try:
             with link, link.makefile("rw") as f:
                 for line in f:
+                    self.busy += 1
                     try:
                         answer = {"ok": True, "result": self.do(line, mark)}
                     except Mistake as error:
                         answer = {"ok": False, "error": str(error)}
+                    finally:
+                        self.busy -= 1
                     f.write(json.dumps(answer) + "\n")
                     f.flush()
         except (OSError, ValueError):
@@ -184,7 +187,7 @@ class Control:
         p = self.phone
         with p.lock:
             g, c, song = p.guide, p.call, p.song()
-            return {"session": bool(p.session and p.session.running), "screen": p.screens.name, "video": p.focus,
+            return {"session": bool(p.session and p.session.alive), "screen": p.screens.name, "video": p.focus,
                     "sound": p.sound_state, "music": {"title": song.title, "playing": p.playing, "sounding": p.sounding,
                                                       "position": round(p.position, 2), "seconds": song.seconds},
                     "route": g and {"to": g.route.name, "road": g.road, "distance": round(g.distance), "left": round(g.left),
@@ -312,7 +315,7 @@ class Control:
         self.session().deaf = on == "on"
 
     def do_broken(self, kind):
-        """Mistakes to try on a radio. After the first four it should go on; clear, frame and huge may end the session"""
+        """Mistakes to try on a radio. After clear, frame, huge and channel it may end the session"""
         s = self.session()
         new = [c for c in sorted(s.open) if s.kinds[c][0] in NEW_KINDS]
         if kind == "unknown":                                       # messages that nobody knows, on every channel
