@@ -486,6 +486,9 @@ static GpuTexture *find_texture(SgxGpu *g, const uint32_t word[4],
         return NULL;
     }
     hash = hash_bytes(guest, plan.guest_size);
+    if (t.format == FORMAT_YUV420) {
+        hash ^= hash_bytes((const uint8_t *)t.yuv, sizeof(t.yuv));
+    }
     for (c = g->textures; c; c = c->next) {
         if (c->hash == hash && c->word[1] == word[1] &&
             c->word[3] == word[3] && !((c->word[0] ^ word[0]) & mask)) {
@@ -2047,6 +2050,7 @@ static Outcome render(SgxGpu *g, const SgxRender *r, bool again)
     DrawContext c = { g, NULL };
     Outcome outcome;
 
+    g->front.yuv = r->yuv;
     if (!begin_command(g, r->code_base) || !(c.scene = find_scene(g, r))) {
         return FAILED;
     }
@@ -2090,6 +2094,7 @@ static Outcome transfer(SgxGpu *g, const SgxTransfer *t, bool again)
     Scene s;
     const float (*p)[3] = (const float (*)[3])o.position;
 
+    g->front.yuv = NULL;                /* not seen in transfers */
     if (!begin_command(g, t->code_base) ||
         !front_transfer(&g->front, t->stream_window, t->flags, &o)) {
         return FAILED;

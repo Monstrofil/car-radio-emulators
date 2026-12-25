@@ -79,6 +79,8 @@ void sgx_gpu_free(SgxGpu *gpu);
 const char *sgx_gpu_name(const SgxGpu *gpu);
 
 #define SGX_CODE_BASES      16      /* EUR_CR_USE_CODE_BASE_n */
+/* The conversion of YUV texels: 3D registers + 0xb8 to 0xc4, 0xd8, 0xe0 */
+#define SGX_YUV_WORDS       6
 
 /* A render kick (SGXMKIF_CMDTA). */
 typedef struct {
@@ -92,6 +94,7 @@ typedef struct {
     uint32_t background[3];     /* PDS words of the background object: command
                                  * words 2 to 4 */
     float background_depth;     /* 3D registers + 0x68 */
+    uint32_t yuv[SGX_YUV_WORDS];
     uint32_t code_base[SGX_CODE_BASES];         /* the registers */
 } SgxRender;
 

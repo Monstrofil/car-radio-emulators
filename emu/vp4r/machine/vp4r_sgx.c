@@ -444,6 +444,11 @@ static Vp4rSgxGpu *sgx_gpu(Vp4rSgxState *s)
     return s->gpu;
 }
 
+/* Of the 3D registers: how texels in YUV become RGB */
+static const uint8_t regs3d_yuv[SGX_YUV_WORDS] = {
+    0xb8, 0xbc, 0xc0, 0xc4, 0xd8, 0xe0,
+};
+
 /* What the renderer needs of a render command, */
 static void sgx_render_work(Vp4rSgxState *s, uint32_t cmd, SgxRender *r)
 {
@@ -461,6 +466,9 @@ static void sgx_render_work(Vp4rSgxState *s, uint32_t cmd, SgxRender *r)
         r->background[i] = sgx_ldl(s, cmd + CMDTA_BACKGROUND + i * 4);
     }
     memcpy(&r->background_depth, &depth, 4);
+    for (int i = 0; i < SGX_YUV_WORDS; i++) {
+        r->yuv[i] = sgx_ldl(s, regs3d + regs3d_yuv[i]);
+    }
     memcpy(r->code_base, &s->regs[CR_USE_CODE_BASE_0 / 4],
            sizeof(r->code_base));
 }
