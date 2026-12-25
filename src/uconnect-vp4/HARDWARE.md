@@ -123,12 +123,12 @@ drops such reports.
 
 **Tried with the stock software**, whose driver `devu-omap3530-mg` is a host only:
 
-- Sticks (also plugged and pulled while it runs, behind the hub too, read and written), a full speed keyboard, and the virtual Android phone in
-  accessory mode work. `usbPowerSwitch -p0` and `-p1` take the stick away and bring it back.
+- Sticks, read and written, and the virtual Android phone with a whole session work, also behind the hub, also plugged and pulled while it
+  runs. A full speed keyboard is recognized. `usbPowerSwitch -p0` and `-p1` take the stick away and bring it back.
 - The stock driver never reads ID. With ID high and a stick nothing is found; a phone that attaches as a host gets a pull-up, since the
   driver leaves SOFTCONN on, but no answer to its first request.
 - `umount /dev/io-usb/devu-omap3530-mg.so` ends the driver for this controller alone; the EHCI's goes on. It clears DEVCTL and POWER, and
-  other software can have the registers and interrupt. `mount` did not bring it back ("Invalid argument"; the reason was not found). What
+  other software can have the registers (tried by hand; the interrupt was not tried). `mount` did not bring it back ("Invalid argument"; the reason was not found). What
   does: end `io-usb` and start it again with its old arguments, which takes the EHCI's devices away for a moment too.
 
 **When software gets the device role** (its driver gone, written to the registers by hand):
