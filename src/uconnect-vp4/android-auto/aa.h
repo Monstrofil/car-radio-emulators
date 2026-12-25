@@ -20,7 +20,8 @@ static inline int sound_voices(int ch) { return ch == CH_MEDIA ? 2 : 1; }
 
 typedef struct Config {
     const char *cert, *key;     /* PEM files of this radio */
-    const char *phone_ca;       /* PEM file: whom to trust with a phone's certificate; NULL: every phone */
+    const char *phone_ca;       /* PEM file: whom to trust with a phone's certificate */
+    bool insecure;              /* for tests: every phone is taken. main() wants this or phone_ca */
     const char *hook;           /* the program between this one and the radio, see control.c; may be NULL */
     bool verbose;
 } Config;

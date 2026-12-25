@@ -34,9 +34,10 @@ void say(const char *format, ...)
 
 static int usage(void)
 {
-    fputs("usage: aa-receiver --cert PEM --key PEM [--phone-ca PEM] [--hook PROGRAM] [--verbose] [WHERE]\n"
+    fputs("usage: aa-receiver --cert PEM --key PEM (--phone-ca PEM | --insecure) [--hook PROGRAM] [--verbose] [WHERE]\n"
           "  --cert, --key  certificate (with its chain) and key of this radio. None are built in\n"
-          "  --phone-ca     whom to trust with a phone's certificate; without it every phone is taken\n"
+          "  --phone-ca     whom to trust with a phone's certificate\n"
+          "  --insecure     only for tests: take every phone, its certificate is not checked\n"
           "  --hook         path of the program between this one and the radio: see control.c\n", stderr);
     return 2;
 }
@@ -56,14 +57,19 @@ int main(int argc, char **argv)
             *value = argv[i];
         } else if (!strcmp(argv[i], "--verbose")) {
             config.verbose = true;
+        } else if (!strcmp(argv[i], "--insecure")) {
+            config.insecure = true;
         } else if (argv[i][0] != '-' && !where) {
             where = argv[i];
         } else {
             return usage();
         }
     }
-    if (!config.cert || !config.key) {
+    if (!config.cert || !config.key || !config.phone_ca == !config.insecure) {      /* one of the two, not both */
         return usage();
+    }
+    if (config.insecure) {
+        say("--insecure: the phone's certificate is not checked. Only for tests");
     }
     if (access(config.cert, R_OK) || access(config.key, R_OK)) {
         say("certificate or key: %s", strerror(errno));

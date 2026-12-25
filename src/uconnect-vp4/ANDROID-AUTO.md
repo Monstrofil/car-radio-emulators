@@ -14,7 +14,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 |---|---|
 | Start | by itself with the radio. With the phone plugged in from the beginning the picture came 45 to 55 s after the start |
 | Cable | the phone is switched to accessory mode; pulled out and plugged in again: works |
-| Security | TLS 1.2. The phone's certificate is only checked with `--phone-ca` |
+| Security | TLS 1.2. The receiver checks the phone's certificate against `--phone-ca`, and does not start without it. `--insecure` (`SSL_VERIFY_NONE`) turns that check off, only for tests; the log says so. The phone's own check of the radio is another matter: nothing here changes it |
 | Video | 800x480 H.264, the middle 640x480 fill the screen. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
 | Touch | works, one finger |
 | Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it |
@@ -29,7 +29,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 
     android-auto/build.sh BUILD                                  # needs QNX_SDK; downloads ffmpeg
     android-auto/make-test-cert.sh CERT                          # or your own certificate and key
-    android-auto/overlay.sh UPDATE BUILD/aa-receiver CERT/radio.pem CERT/radio.key OVERLAY
+    android-auto/overlay.sh UPDATE BUILD/aa-receiver CERT/radio.pem CERT/radio.key --insecure OVERLAY   # for tests; else a PEM file with whom to trust
     CMC_VM=NEW_FOLDER ./cmc-vm create UPDATE --overlay OVERLAY   # a second radio beside the stock one
     CMC_VM=NEW_FOLDER ./cmc-vm run
     CMC_VM=NEW_FOLDER ./cmc-vm phone plug                        # prints a socket

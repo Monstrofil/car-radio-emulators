@@ -453,7 +453,7 @@ static bool shake(const uint8_t *data, int size)
     if (e == SSL_ERROR_NONE) {
         Out ok = { .size = 0 };
         say("TLS handshake done: %s, %s%s", SSL_get_version(s.ssl), SSL_get_cipher_name(s.ssl),
-            config.phone_ca ? ", the phone's certificate is trusted" : ", the phone's certificate was not checked");
+            config.insecure ? ", the phone's certificate was not checked" : ", the phone's certificate is trusted");
         put_number(&ok, 1, 0);
         send_message(CH_CONTROL, 0, AUTH_COMPLETE, ok.data, ok.size);
         s.state = SECURED;
@@ -480,7 +480,9 @@ static SSL_CTX *make_context(void)
         SSL_CTX_free(c);
         return NULL;
     }
-    if (config.phone_ca) {
+    if (config.insecure) {
+        SSL_CTX_set_verify(c, SSL_VERIFY_NONE, NULL);
+    } else {
         if (SSL_CTX_load_verify_locations(c, config.phone_ca, NULL) != 1) {
             tls_error(config.phone_ca);
             SSL_CTX_free(c);

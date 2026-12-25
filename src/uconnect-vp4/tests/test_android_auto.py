@@ -53,13 +53,13 @@ class AndroidAuto(unittest.TestCase):
     def path(cls, name):
         return os.path.join(cls.dir, name)
 
-    def session(self, trusted, *options):
+    def session(self, trusted, *options, phone=("--insecure",)):
         """One session. @trusted: the folder of the certificate that the app takes; returns both logs"""
         for name in ("sock", "app.log", "told", "video.h264", "sound4.raw"):
             if os.path.exists(self.path(name)):
                 os.unlink(self.path(name))
         with open(self.path("rx.log"), "wb") as log:
-            rx = subprocess.Popen([self.path("rx"), "--cert", "cert/radio.pem", "--key", "cert/radio.key", *options, "sock"],
+            rx = subprocess.Popen([self.path("rx"), "--cert", "cert/radio.pem", "--key", "cert/radio.key", *phone, *options, "sock"],
                                   cwd=self.dir, stdout=log, stderr=log)
         try:
             for _ in range(100):
@@ -116,6 +116,21 @@ class AndroidAuto(unittest.TestCase):
         _, app = self.session("other")
         self.assertNotIn("is offered", app)
         self.assertFalse(os.path.exists(self.path("video.h264")) and self.read("video.h264", "rb"))
+
+    def test_unknown_phone(self):
+        """With --phone-ca a phone with another certificate gets no session"""
+        rx, app = self.session("cert", phone=("--phone-ca", "other/radio.pem"))
+        self.assertIn("the TLS handshake failed", rx)
+        self.assertNotIn("TLS handshake done", rx)
+        self.assertNotIn("is offered", app)
+
+    def test_check_is_the_default(self):
+        """Without --insecure somebody has to be trusted; both at once is a mistake"""
+        for options in (), ("--insecure", "--phone-ca", "cert/radio.pem"):
+            rx = subprocess.run([self.path("rx"), "--cert", "cert/radio.pem", "--key", "cert/radio.key", *options, "sock"],
+                                cwd=self.dir, capture_output=True, text=True, timeout=10)
+            self.assertEqual(rx.returncode, 2)
+            self.assertIn("--insecure", rx.stderr)
 
 
 if __name__ == "__main__":
