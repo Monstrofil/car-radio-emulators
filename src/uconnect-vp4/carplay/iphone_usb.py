@@ -22,9 +22,9 @@ sys.dont_write_bytecode = True
 import stand_in_iphone as phone
 from stand_in_iphone import Wrong, need
 
-ATTACH, DETACH, RESET, SETUP, OUT, IN, CANCEL, SWAPPED = 1, 2, 3, 4, 5, 6, 7, 0x10
+ATTACH, DETACH, RESET, SETUP, OUT, IN, CANCEL, SUSPEND, RESUME, SWAPPED = 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x10
 PULL, DID_SETUP, DID_OUT, DID_IN = 0x81, 0x82, 0x83, 0x84
-DONE, STALLED, GONE, CANCELLED = range(4)
+DONE, STALLED, GONE, CANCELLED, TOO_MUCH = range(5)
 
 
 class Stall(Wrong):
@@ -102,7 +102,8 @@ class Cable:
         if kind == PULL:
             with self.lock:
                 self.pulled = bool(data[0])
-                self.agreed = data[1]
+                if self.pulled:                     # the emulator says it again if the reset ends at full speed
+                    self.packet = 512 if data[1] else 64
                 self.lock.notify_all()
         elif kind in (DID_SETUP, DID_OUT, DID_IN):
             with self.lock:
@@ -163,6 +164,7 @@ class Cable:
         status, back = got[0]
         if status == STALLED:
             raise Stall("refused: kind %d at %02x, %s" % (kind, endpoint, data[:8].hex()))
+        need(status != TOO_MUCH, "more than we asked for: kind %d at %02x" % (kind, endpoint))
         if status != DONE:
             raise Unplugged("the radio is off the bus")
         return back
@@ -223,6 +225,7 @@ class Radio:
         d = c.request(0x80, 6, 0x100, 0, 8)
         need(len(d) == 8 and d[:2] == b"\x12\1" and d[7] == 64, "the device descriptor begins with %s" % d.hex())
         c.request(0, 5, 7)
+        time.sleep(0.01)                            # USB 2.0, 9.2.6.3: a device needs 2 ms to take its address
         d = c.request(0x80, 6, 0x100, 0, 18)
         need(len(d) == 18 and d[4:7] == b"\xef\2\1" and d[17] == 1, "the device descriptor: %s" % d.hex())
         self.numbers = struct.unpack("<HH", d[8:12])

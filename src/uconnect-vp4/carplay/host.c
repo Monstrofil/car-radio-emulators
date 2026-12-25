@@ -105,7 +105,14 @@ int platform_loop(const char *where)
 
 static FILE *video, *sound[CH_COUNT];
 
-bool video_init(void) { return (video = fopen("video.h264", "wb")) != NULL; }
+bool video_init(void)
+{
+    if (!(video = fopen("video.h264", "wb"))) {
+        perror("video.h264");
+    }
+    return video != NULL;
+}
+
 void video_size(int w, int h) { say("video of %dx%d", w, h); }
 
 void video_data(const uint8_t *data, int size)

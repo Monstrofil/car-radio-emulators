@@ -218,6 +218,21 @@ class Cable(Sessions, Bench):
                     self.assertEqual(r.net.wrong, [])
         self.pictures(r, p, 5)
 
+    def test_a_silent_bus(self):
+        """The radio feeds the cable, so it knows of an unplugged phone only by the silence"""
+        r = self.radio()
+        s, p = self.at_work(r)
+        for _ in range(4):                          # shorter ones are none
+            r.phone.cable.send(usb.SUSPEND)
+            time.sleep(1)
+            r.phone.cable.send(usb.RESUME)
+        s.request("POST", "/feedback")
+        r.phone.cable.send(usb.SUSPEND)
+        r.wait("the phone is silent: unplugged")
+        r.wait("the session is over")
+        self.until(lambda: not r.phone.cable.pulled)
+        self.assertFalse(r.phone.cable.pulled)
+
     def test_the_card_off_and_on(self):
         r = self.radio()
         s, p = self.at_work(r)
@@ -429,6 +444,7 @@ class Cable(Sessions, Bench):
     @unittest.skipUnless(os.environ.get("CARPLAY_LONG"), "takes long: CARPLAY_LONG=seconds")
     def test_long(self):
         """Picture and sound like a phone's: 30 pictures and 136 packets of sound a second. The program does not grow"""
+        os.environ["ASAN_OPTIONS"] = "quarantine_size_mb=1"     # else the sanitizer keeps 256 MB that were given back
         r = self.radio()
         s, p = self.at_work(r)
         got = s.stream(100, audioType="media", audioFormat=1 << 15)

@@ -20,9 +20,9 @@
 #include "usb.h"
 
 /* The phone is the host. With SWAPPED: the radio is, and each message comes from the other end */
-enum { ATTACH = 1, DETACH, RESET, SETUP, OUT, IN, CANCEL, PULL = 0x81, DID_SETUP, DID_OUT, DID_IN, SWAPPED = 0x10 };
+enum { ATTACH = 1, DETACH, RESET, SETUP, OUT, IN, CANCEL, SUSPEND, RESUME, PULL = 0x81, DID_SETUP, DID_OUT, DID_IN, SWAPPED = 0x10 };
 enum { DONE, STALLED, GONE, CANCELLED };
-enum { LONGEST = 65536 + 4, HEAD = 4, BACKLOG_MAX = 4 << 20, UNDER_WAY = 16, ANSWER_MS = 1000 };
+enum { LONGEST = 65536, LONGEST_IN = LONGEST - 5, HEAD = 4, BACKLOG_MAX = 4 << 20, UNDER_WAY = 16, ANSWER_MS = 1000 };
 
 typedef struct Ask { int tag, size, at; uint8_t *data; } Ask;       /* what the phone wants: OUT its data, IN what we have so far */
 typedef struct End {                                /* an endpoint in one direction */
@@ -284,6 +284,10 @@ static void from_host(int kind, int endpoint, int tag, uint8_t *data, int size)
             quiet(CANCELLED);
             role_bus(BUS_RESET);
         }
+    } else if (kind == SUSPEND || kind == RESUME) {
+        if (agreed == 1) {
+            role_bus(kind == SUSPEND ? BUS_IDLE : BUS_AWAKE);
+        }
     } else if (kind == CANCEL) {
         for (int i = 0; i < e->count; i++) {
             if (e->asks[i].tag == tag) {
@@ -319,7 +323,7 @@ static void from_host(int kind, int endpoint, int tag, uint8_t *data, int size)
         int answer = kind == IN ? DID_IN : DID_OUT;
         if ((kind == IN) != endpoint >> 7 || agreed != 1 || !e->open) {
             report(answer, endpoint, tag, GONE, NULL, 0);
-        } else if (e->stalled || e->count == UNDER_WAY || (kind == IN && (most < 0 || most > 65536))) {
+        } else if (e->stalled || e->count == UNDER_WAY || (kind == IN && (most < 0 || most > LONGEST_IN))) {
             report(answer, endpoint, tag, STALLED, NULL, 0);
         } else {
             Ask *a = &e->asks[e->count];
