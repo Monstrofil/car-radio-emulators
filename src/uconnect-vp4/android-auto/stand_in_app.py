@@ -14,7 +14,7 @@ Usage: stand_in_app.py SOCKET [--control SOCKET] [--events FILE] [--ffmpeg PROGR
 
 A --video file is H.264 with one slice group a picture ("ffmpeg ... -bf 0 -bsf:v h264_metadata=aud=insert"), --sound
 48 kHz, two voices, 16 bits. The telephone needs python3-numpy, libcairo2 and ffmpeg with libx264 (names of Ubuntu's
-packages); both need python3-cryptography. See STAND-IN-PHONE.md."""
+packages); both need python3-cryptography. See STAND-IN-PHONE.md beside this file."""
 import argparse
 import json
 import re

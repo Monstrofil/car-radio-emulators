@@ -447,6 +447,19 @@ class Sessions(Base):
         r.next(NAVIGATION, 0x8003, since, lambda f: f == [(1, 2)])
         self.assertIsNone(app("state")["route"])
 
+    def test_example(self):
+        """The script in the document"""
+        with open(os.path.join(SRC, "STAND-IN-PHONE.md")) as f, open(self.path("example"), "w") as to:
+            to.write(re.search(r"\n\n((?:    (?!stand_in).+\n)*    shot call.png\n)", f.read())[1].replace("    ", ""))
+        r = Radio(self.path("sock"))
+        self.addCleanup(r.close)
+        app = self.phone("sock", "--once", "--script", "example")
+        app("expect call state=ringing within 10")
+        box = app("targets")["answer"]
+        r.tap(80 + box[0] + box[2] // 2, box[1] + box[3] // 2)
+        self.assertEqual(app.process.wait(20), 0)
+        self.assertTrue(os.path.exists(self.path("call.png")))
+
     def test_calls(self):
         r, app = self.both()
         self.assertEqual(r.next(CALLS, 0x8001).fields, [(2, 3)])                # none at first
