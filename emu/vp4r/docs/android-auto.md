@@ -24,8 +24,8 @@ configuration (`ProjectionMode`, calibration item 0x1ee):
 
 With CarLife the radio finds the telephone, asks for the accessory protocol, and then
 leaves it alone. The car tells the country, as described in [tuner.md](tuner.md);
-the radio stores it and uses it from its next start. So this is needed once, and then
-a new start:
+the radio stores it and uses it from its next start. If a unit is set to 16, send another
+country once, then start again:
 
 ```sh
 ./vp4r-vm run --rh850=--vehicle-config=0x3f2=c00232201d200102   # USA; the radio's region too
@@ -102,7 +102,7 @@ radio's clock and the telephone's both right:
 | picture | seen: the launcher, Settings, media, telephone, in the radio's own frame |
 | touch | seen: taps open what is under them, dragging scrolls |
 | TUNE, BROWSE ENTER | seen: a frame goes from item to item, and enters it |
-| VOLUME, MUTE | the radio's own pop-ups; the step and the mute reach the amplifier's message |
+| VOLUME, MUTE | seen: the radio's own pop-ups |
 | to the radio's menu and back | seen: Apps, and the "Android" button brings the session back. The title that plays on the telephone stays in the radio's status bar |
 | sound of media | a test tone from VLC, 48 kHz: 140 s on McASP7 without a gap, both pitches right |
 | guidance | spoken instructions of Organic Maps, navigating on the telephone's own screen: they come out of McASP8, while the media goes on in McASP7. The media is not made quieter in there; whether the sound chip would do it is not known |
