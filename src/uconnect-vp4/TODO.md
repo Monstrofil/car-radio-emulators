@@ -107,7 +107,8 @@ side by side on a busy PC).
 
 - The window in the sandbox was tried on an X server (picture, mouse), not on WSLg or Wayland. PulseAudio in the sandbox: not tried.
 - Vehicle data: gear, speed and day/night on V850 channel 6 are modelled (`cmc-vm car`, for Android Auto). Left: other CAN signals, the rest of the vehicle configuration in FRAM, a real reversing-camera trigger.
-- HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, camera input.
+- HD Radio processor (I2C1, 0x17), satellite radio, GPS (UART2), cellular modem, Apple authentication chip (a stand-in
+  with a key of your own is there for tests), camera input.
 - 3D graphics (OpenGL ES), needed for maps: the vertex and pixel programs of the SGX530 need its float instructions, which
   `gpu/` does not know.
 - USB network adapter: the firmware has `devn-asix` and `devn-rtl8150`; maybe the shortest way to a network.

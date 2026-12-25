@@ -97,7 +97,7 @@ socket is pulling the plug. Messages, little endian: u32 length of the rest (4 t
 | 1 | attached, VBUS on; u8 speed: 0 full, 1 high | 0x81 | pull-up; u8 on or off, u8 speed. Again after a reset if the speed is lower than hoped |
 | 2 | detached | 0x82 | answer to 4: u8 status, IN data |
 | 3 | bus reset | 0x83 | answer to 5: u8 status |
-| 4 | control transfer: 8 bytes, then the OUT data | 0x84 | answer to 6: u8 status, data |
+| 4 | control transfer: 8 bytes, then the OUT data. It asks for 65531 bytes at most | 0x84 | answer to 6: u8 status, data |
 | 5 | OUT transfer, a multiple of the packet size has no end mark; empty: an empty packet | 0x85 | the device asks to be woken |
 | 6 | IN transfer; u32 most bytes (up to 65531). Ends with them or with a short packet | | |
 | 7 | cancel the transfer with this tag | | |

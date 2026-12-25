@@ -556,13 +556,7 @@ static void host_finished(Omap3Musb *s, MusbPacket *x)
     USBPacket *p = &x->p;
 
     x->nak_since = x->next = 0;
-    switch (p->status) {
-    case USB_RET_SUCCESS:
-        break;
-    case USB_RET_REMOVE_FROM_QUEUE:     /* one before it at the same endpoint failed: once more */
-        kick(s);
-        return;
-    default:
+    if (p->status != USB_RET_SUCCESS) {
         host_failed(s, n, rx, p->status == USB_RET_STALL);
         return;
     }
@@ -596,7 +590,11 @@ static void port_complete(USBPort *port, USBPacket *p)
     MusbPacket *x = container_of(p, MusbPacket, p);
 
     x->busy = false;
-    host_finished(port->opaque, x);
+    if (p->status == USB_RET_REMOVE_FROM_QUEUE) {
+        usb_cancel_packet(p);           /* one before it at the same endpoint of the device failed: once more */
+    } else {
+        host_finished(port->opaque, x);
+    }
     kick(port->opaque);
 }
 
@@ -625,13 +623,13 @@ static void host_unanswered(Omap3Musb *s)
     }
 }
 
-/* The time after which the core stops trying, in frames: 0, never */
-static int64_t nak_limit(uint8_t type, uint8_t interval)
+/* The time after which the core stops trying: 2^(m-1) frames, at high speed microframes. 0: never */
+static int64_t nak_limit(Omap3Musb *s, uint8_t type, uint8_t interval)
 {
     if ((type & 0x30) == 0x30 || interval < 2) {        /* interrupt endpoints: the time between two tries */
         return 0;
     }
-    return SCALE_MS << (MIN(interval, 16) - 1);
+    return (int64_t)(s->power & POWER_HSMODE ? SCALE_MS / 8 : SCALE_MS) << (MIN(interval, 16) - 1);
 }
 
 /* Bytes that went over the bus, or 0: nothing to do, or it waits. *next: when to look again after a NAK */
@@ -685,7 +683,7 @@ static unsigned host_try(Omap3Musb *s, int n, bool rx, int64_t *next)
         return 0;
     }
     if (x->p.status == USB_RET_NAK) {
-        limit = nak_limit(n ? type : 0, interval);
+        limit = nak_limit(s, n ? type : 0, interval);
         if (!x->nak_since) {
             x->nak_since = t;
         } else if (limit && t - x->nak_since >= limit) {
@@ -1960,7 +1958,8 @@ static void wire_request(Omap3Musb *s, uint8_t kind, uint8_t ep, uint16_t tag, c
     WireReq *r;
 
     if (s->requests >= WIRE_REQUESTS || (ep & 0x70) ||
-        (kind == W_SETUP && (len < 8 || (d[0] & 0x80 ? len != 8 : len != 8 + lduw_le_p(d + 6)))) ||
+        (kind == W_SETUP && (len < 8 || (d[0] & 0x80 ? len != 8 || lduw_le_p(d + 6) > WIRE_MAX - 5
+                                                     : len != 8 + lduw_le_p(d + 6)))) ||
         (kind == W_IN && (len != 4 || (uint32_t)ldl_le_p(d) > WIRE_MAX - 5))) {
         qemu_log_mask(LOG_GUEST_ERROR, "omap3-musb: the program outside sent a broken request\n");
         wire_drop(s);
@@ -2184,6 +2183,16 @@ static void phone_realize(USBDevice *dev, Error **errp)
     dev->speedmask = USB_SPEED_MASK_FULL | (w->speed ? USB_SPEED_MASK_HIGH : 0);
 }
 
+/* Also when somebody removes it by QEMU's monitor */
+static void phone_unrealize(USBDevice *dev)
+{
+    Omap3Musb *s = WIRE_PHONE(dev)->musb;
+
+    if (s->phone == dev) {
+        s->phone = NULL;
+    }
+}
+
 static void phone_answer(WirePhone *w, uint8_t kind, uint16_t tag, const uint8_t *d, uint32_t len)
 {
     USBDevice *dev = USB_DEVICE(w);
@@ -2269,6 +2278,7 @@ static void phone_class_init(ObjectClass *oc, void *data)
 
     uc->product_desc = "Program outside, as a device";
     uc->realize = phone_realize;
+    uc->unrealize = phone_unrealize;
     uc->handle_reset = phone_reset;
     uc->handle_control = phone_control;
     uc->handle_data = phone_data;

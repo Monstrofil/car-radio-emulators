@@ -822,6 +822,32 @@ class Host(HostRole):
             self.assertLess(n, 100)
         self.assertTrue(self.csr(1, 6) & 0x48)
 
+    def test_nak_limit(self):
+        """2^(m-1) frames, at high speed microframes; the keyboard has nothing to say"""
+        for power, frame in (0x60, 125), (0x40, 1000):
+            self.host("-device", "usb-kbd,bus=otg.0,port=otg")
+            self.w(POWER, power | 8)
+            self.step(25000)
+            self.w(POWER, power)
+            self.step(1000)
+            self.request(setup(0, 5, 3))
+            self.request(setup(0, 9, 1), 3)
+            self.fifo(1, 6, 6)
+            self.csr(1, 4, 8)
+            self.w(0x8C, 3)
+            self.w(0x11C, 0x61)
+            for m in 5, 10, 13, 16:
+                self.w(0x11D, m)
+                self.csr(1, 6, 0x20)
+                wait = frame << m - 1
+                self.step(wait - 1000)
+                self.assertEqual(self.csr(1, 6) & 0x6C, 0x20)
+                self.step(1000)
+                self.step(1000)
+                self.step(1000)
+                self.assertEqual((self.r(INTRRX, 2), self.csr(1, 6) & 0x4C), (2, 8))
+                self.csr(1, 6, 0)
+
     def test_fast_hub(self):
         m = self.host("-device", "cmc-usb-hub,bus=otg.0,port=otg", "-device", "usb-kbd,bus=otg.0,port=otg.2",
                       "-device", "usb-mouse,usb_version=1,bus=otg.0,port=otg.3")
@@ -1026,6 +1052,35 @@ class Swap(HostRole):
         p.do(0x91, data=b"\1\1")
         self.step(5000)
         self.assertEqual(self.r(INTRUSB) & ~SOF, CONN)
+
+    def test_two_ends_at_one(self):
+        """Two endpoints of the core at the same one of the device. The first is refused; the second waits its turn and asks again"""
+        p = self.phone()
+        for n in 1, 2:
+            self.fifo(n, 6, 6)
+            self.csr(n, 4, 512)
+            self.w(0x10C + 16 * n, 0x61)
+            self.csr(n, 6, 0x20)
+        self.step()
+        got = p.answers()
+        self.assertEqual([x[:2] for x in got], [(0x16, 0x81)])
+        p.do(0x94, 0x81, bytes([STALL]), tag=got[0][2])
+        self.assertEqual((self.r(INTRRX, 2), self.csr(1, 6) & 0x60, self.csr(2, 6) & 0x60), (2, 0x40, 0x20))
+        self.step()
+        self.assertEqual(self.answer(p, 0x16, OK, b"x"), struct.pack("<I", 512))
+        self.assertEqual((self.r(INTRRX, 2), self.csr(2, 8)), (4, 1))
+
+    def test_hub_taken_away(self):
+        """The phone goes with it; what the program says afterwards is of a new one"""
+        self.host("-device", "cmc-usb-hub,bus=otg.0,port=otg,id=hub")
+        p = Phone(self.m)
+        p.do(0x91, data=b"\1\1")
+        self.assertEqual(self.m.qmp("device_del", id="hub"), {})
+        self.step()
+        self.assertNotIn("Program outside", self.m.hmp("info usb"))
+        p.do(0x94, 0x81, b"\0abc")
+        p.do(0x91, data=b"\1\1")
+        self.assertIn("Port otg, Speed 480 Mb/s, Product Program outside", self.m.hmp("info usb"))
 
     def test_change_with_the_pin(self):
         p = self.phone()
