@@ -1,9 +1,10 @@
-"""Android Auto as a part of the radio's interface. Not for Python: compiler.py makes code for the Flash player of it.
+"""A phone's picture and sound as a part of the radio's interface. Not for Python: compiler.py makes code for the Flash player of it.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 These classes go into MainSupplement.swf, where the radio keeps what all of its screens share.
-The interface says who sees what; aa-receiver and radio.lua do it. A call of "smartphone" to the interface's D-Bus
-service arrives here as it is, and what tell() sends leaves as the signal "smartphone" of the same service.
+The interface says who sees what; a receiver and its radio.lua do it. There may be two, for phones of two kinds: "android" and
+"apple". Each says so with all that it tells, and does only what is said to its kind. A call of "smartphone" to the
+interface's D-Bus service arrives here as it is, and what send() sends leaves as the signal "smartphone" of the same service.
 """
 use("C_Button_Settings")
 use("ancillary.Screens")
@@ -29,7 +30,7 @@ package("smartphone")
 
 class Smartphone(EventDispatcher):
     shared = static(None)
-    NAME = static("Android Auto")
+    NAME = static("Smartphone")
     PAGE = static("Smartphone.swf")                # beside the radio's screens
     SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
     CHANGE = static("Smartphone.change")           # the phone's state or its song
@@ -37,7 +38,11 @@ class Smartphone(EventDispatcher):
     EMERGENCY = static("mainbackground/menu/emergencycall")
     bare = static(False)                            # SOURCE plays, and it is not one of the radio's own apps
 
-    state = "none"                                  # from aa-receiver: see control.c
+    RANK = static({"none": 0, "nochip": 0, "unplugged": 1, "socket": 2, "refused": 3, "ended": 3, "found": 4, "connecting": 4, "running": 5})
+
+    phones = None                                   # the state of each kind, once its receiver has told it
+    phone = "android"                               # the kind that is shown
+    state = "none"                                  # of that one: see show.c
     slow = False                                    # nothing new for a while
     title = ""                                      # of the music, if known
     artist = ""
@@ -60,6 +65,7 @@ class Smartphone(EventDispatcher):
 
     def __init__(self):
         super().__init__()
+        self.phones = {}
         self.looks = Timer(300)
         self.waits = Timer(15000, 1)
         self.leaves = Timer(5000, 1)
@@ -111,12 +117,12 @@ class Smartphone(EventDispatcher):
     @staticmethod
     def press(key):
         """A key for the phone, by Android's codes"""
-        Smartphone.shared.send('"key":' + String(key))
+        Smartphone.shared.order('"key":' + String(key))
 
     @staticmethod
     def again():
         """Another session with a phone that is still plugged in"""
-        Smartphone.shared.send('"start":true')
+        Smartphone.shared.order('"start":true')
 
     @staticmethod
     def clock(seconds):
@@ -145,6 +151,10 @@ class Smartphone(EventDispatcher):
     def send(self, text):
         Connection.share().span.send('{"Type":"EmitSignal","packet":{"smartphone":{' + text + '}}}')
 
+    def order(self, text):
+        """To the receiver of the phone that is shown"""
+        self.send(text + ',"phone":"' + self.phone + '"')
+
     def hello(self, e=None):
         """After a start: radio.lua answers with the state"""
         self.told = ""
@@ -154,8 +164,14 @@ class Smartphone(EventDispatcher):
         what = e.data.smartphone
         if what == None:
             return
+        kind = what.phone or "android"
         if what.state != None:
-            self.change(what.state)
+            self.onState(kind, what.state)
+        if what.ask:                                # radio.lua has just started: it may have missed the first hello
+            self.hello()
+        if kind != self.phone:                      # the rest is about a session, and there is one at a time
+            self.look()
+            return
         if what.song != None:
             if what.song.title != self.title:
                 self.seconds = 0                    # how far it is comes a little later
@@ -182,14 +198,27 @@ class Smartphone(EventDispatcher):
                 self.leave()
             elif not self.taken():
                 Smartphone.open()
-        if what.ask:                                # radio.lua has just started: it may have missed the first hello
-            self.hello()
         self.look()
 
-    def change(self, state):
-        if state == self.state:
+    def onState(self, kind, state):
+        """Of two phones the one is shown that has more to show"""
+        if Smartphone.RANK[state] == None:          # of a receiver that is newer than this
             return
-        came = self.state == "none" or self.state == "unplugged"   # not another try with the phone that is there
+        self.phones[kind] = state
+        other = "apple" if self.phone == "android" else "android"
+        now = self.phones[self.phone] or "none"
+        then = self.phones[other] or "none"
+        if Smartphone.RANK[then] > Smartphone.RANK[now]:
+            self.phone = other
+            self.change(then, True)
+        else:
+            self.change(now, False)
+
+    def change(self, state, another):
+        if state == self.state and not another:
+            return
+        came = another or Smartphone.RANK[self.state] < 3           # not another try with the phone that is there
+        was = self.busy()
         self.state = state
         self.slow = False
         self.waits.reset()
@@ -205,7 +234,7 @@ class Smartphone(EventDispatcher):
             self.length = 0
             self.plays = self.called = self.talks = False
             self.calling = "none"
-        if state == "unplugged" or state == "none":
+        if state == "unplugged" or state == "none" or was and Smartphone.RANK[state] < 3:
             self.leaves.start()
         if state == "running" and Peripheral.audioManager.source == Smartphone.SOURCE:
             Smartphone.bare = True                 # the interface has started anew while the phone played
@@ -241,7 +270,7 @@ class Smartphone(EventDispatcher):
         return self.state == "found" or self.state == "connecting" or self.state == "running"
 
     def onSlow(self, e):
-        if self.slow:                               # the phone never came back in the accessory mode
+        if self.slow:                               # the phone never came back after its change
             self.leave()
             return
         self.slow = True
@@ -304,9 +333,9 @@ class Smartphone(EventDispatcher):
         page = self.onPage()
         text = '"page":' + String(page) + ',"free":' + String(page and Framework.popupManager.active == -1)
         text += ',"bar":' + String(self.bar)
-        if text != self.told:
-            self.told = text
-            self.send(text)
+        if text + self.phone != self.told:
+            self.told = text + self.phone
+            self.order(text)
 
 
 class AppSmartphone(App):
@@ -380,7 +409,7 @@ class AppSmartphone(App):
     @override
     def refresh(self) -> void:
         self.updateLocale()
-        self.button.setEnabled(Smartphone.shared.state != "none" and Smartphone.shared.state != "unplugged")
+        self.button.setEnabled(Smartphone.RANK[Smartphone.shared.state] > 1)
         self.updateHighlight()
 
     @override

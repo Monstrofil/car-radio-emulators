@@ -21,6 +21,8 @@ static int64_t now = 1000000;
 int64_t clock_ms(void) { return now; }
 void say(const char *format, ...) { }
 void net_wake(void) { }
+void session_lock(bool on) { }
+void radio_state(const char *state) { }
 
 static int bad;
 static void is(const char *what, bool ok)
@@ -77,6 +79,7 @@ static int slot(int endpoint) { must(!(endpoint & 0x70)); return endpoint & 15; 
 #define END(e) ends[(e) >> 7][slot(e)]
 
 void port_turn(bool on) { device = on; }
+void port_again(void) { }
 void port_pull(bool on) { pulled = on; }
 bool port_high(void) { return high; }
 int port_poll(void) { return -1; }

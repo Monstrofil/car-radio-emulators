@@ -192,3 +192,6 @@ void net_take(const struct pollfd *p, int count)
         }
     }
 }
+
+/* There is no cable here that could be given back */
+void role_end(const char *state) { }

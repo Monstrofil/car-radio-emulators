@@ -67,7 +67,7 @@ static void __attribute__((noinline)) sums(void)
     pthread_mutex_unlock(&v.lock);
     for (int i = 0; i < CH_COUNT; i++) {
         if (sound[i].used) {
-            say("sum of sound %d: %lld bytes %s", i, sound[i].bytes, hex(sound[i].sum));
+            say("sum of sound %d: %lld bytes %s", i - CH_VIDEO, sound[i].bytes, hex(sound[i].sum));
         }
     }
 }
@@ -241,7 +241,7 @@ void video_end(void)                                /* the next session begins w
 
 void sound_start(int ch)
 {
-    say("sound %d begins, %d Hz", ch, sound_rate(ch));
+    say("sound %d begins, %d Hz", ch - CH_VIDEO, sound_rate(ch));
     sound[ch].used = true;
     sound[ch].bytes = 0;
     SHA1_Init(&sound[ch].sum);
@@ -253,6 +253,10 @@ void sound_data(int ch, const uint8_t *data, int size)
     sound[ch].bytes += size;
 }
 
-void sound_stop(int ch) { say("sound %d ends", ch); }
-void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", sound_rate(CH_MIC)); }
-void control_sound(bool on) { say("sound is %s", on ? "the phone's" : "the radio's"); }
+void sound_stop(int ch) { say("sound %d ends", ch - CH_VIDEO); }
+void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", mic_rate()); }
+void radio_sound(bool on, bool lent) { say("sound is %s%s", on ? "the phone's" : "the radio's", lent ? " for a while" : ""); }
+void radio_screen(bool on, bool by_phone) { }
+void radio_heard(int ch, const uint8_t *data, int size) { }
+void radio_session(bool on) { }
+void radio_state(const char *state) { }

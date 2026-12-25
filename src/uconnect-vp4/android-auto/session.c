@@ -247,6 +247,10 @@ void session_page(bool on)
     pthread_mutex_unlock(&seeing);
 }
 
+/* The phone does not need to know of the camera, and there is no request for a whole picture */
+void session_camera(bool on) { }
+void session_picture_lost(void) { }
+
 void session_press(int code)
 {
     bool track = code == KEY_NEXT || code == KEY_PREVIOUS;
@@ -453,11 +457,12 @@ static void put_channel(Out *all, int ch, int kind, const Out *what)
 
 int sound_rate(int ch) { return ch == CH_MEDIA ? 48000 : 16000; }
 int sound_voices(int ch) { return ch == CH_MEDIA ? 2 : 1; }
+int mic_rate(void) { return 16000; }
 
 static void put_sound(Out *o, int number, int ch)
 {
     Out c = { .size = 0 };
-    put_number(&c, 1, ch == CH_MIC ? 16000 : sound_rate(ch));
+    put_number(&c, 1, ch == CH_MIC ? mic_rate() : sound_rate(ch));
     put_number(&c, 2, 16);
     put_number(&c, 3, ch == CH_MIC ? 1 : sound_voices(ch));
     put_message(o, number, &c);

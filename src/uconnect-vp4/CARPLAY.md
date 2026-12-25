@@ -124,7 +124,7 @@ certain**, and a low bit rate matters. The decoder has its ARM and NEON assemble
 
 By hand, in a folder of its own:
 
-    P="CARPLAY/{main,host,session,media,info,plist,pair,crypto,accessory,iap2,chip,chip_test}.c CARPLAY/monocypher/*.c"
+    P="CARPLAY/{main,host,loop,session,media,info,plist,pair,crypto,accessory,iap2,chip,chip_test}.c CARPLAY/monocypher/*.c"
     CARPLAY/make-test-chip.sh chip               # never commit what it makes
 
     # by cable: all of it

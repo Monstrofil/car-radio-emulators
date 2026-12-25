@@ -142,7 +142,11 @@ void sound_data(int ch, const uint8_t *data, int size)
 }
 void sound_stop(int ch) { }
 void mic_open(bool on) { }
-void control_sound(bool on) { }
+void radio_sound(bool on, bool lent) { }
+void radio_screen(bool on, bool by_phone) { }
+void radio_heard(int ch, const uint8_t *data, int size) { }
+void radio_session(bool on) { }
+void role_end(const char *state) { }
 
 static int hex(uint8_t *out, const char *text)       /* spaces anywhere */
 {
@@ -804,7 +808,7 @@ static void fuzz_session(void)
     Conn *c = k->t.c;
     if (rnd(20)) {
         if (!control_plain(k, b, n)) {
-            control_end(k);
+            control_over(k);
         }
     } else {
         c->data(c, b, n);
@@ -828,7 +832,7 @@ static void fuzz_session(void)
     session_transfer(rnd(2), rnd(5), "test");
     if (rnd(9) == 0) {
         session_show();
-        session_key_frame();
+        session_picture_lost();
     }
     int16_t samples[1000] = { 0 };
     session_mic(samples, rnd(1000));
@@ -914,7 +918,7 @@ static void fuzz_screen(void)
 static void fuzz_sound(void)
 {
     static const uint8_t key[32];
-    static Sound *sound;
+    static Stream *sound;
     static uint16_t number;
     uint8_t b[600], nonce[12];
     int size = 4 * rnd(100), port;

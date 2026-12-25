@@ -1,21 +1,22 @@
 /*
- * The radio's own services and Android Auto know of each other through one program, platform.hook.
+ * The radio's own services and the phone know of each other through one program, platform.hook.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
  * while, without its source or besides it. An exit status other than 0: it does not. "HOOK listen" runs all the time and
  * writes what the radio has to say, a line each:
- *   screen free     Android Auto may be seen: its page is open and nothing of the radio is above it
+ *   screen free     the phone's picture may be seen: its page is open and nothing of the radio is above it
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
+ *   camera yes|no   is that a camera of the car?
  *   source          the user chose another source of sound
  *   ours            the source of sound is ours now
  *   busy yes|no     a call or the speech of the radio's own goes before all other sound
  *   key N           a button, by Android's key codes, was pressed
- *   page yes|no     the user has opened Android Auto's page in the radio's interface, or another one
+ *   page yes|no     the user has opened the phone's page in the radio's interface, or another one
  *   bar yes|no      yes: the radio shows something in its bar at the top, like the volume
  *   phone, phone accept, phone end      the buttons for calls: some cars have one, some two
  *   handsfree none|here|linked          the radio's Bluetooth runs; a phone's calls go over it
- *   end, start      the user wants Android Auto to end, or to begin again without the phone being plugged in anew
+ *   end, start      the user wants the session to end, or to begin again without the phone being plugged in anew
  *   power yes|no    is the radio on? Off ends the session, on begins one
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
@@ -38,10 +39,10 @@
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
  *   play playing|paused|stopped SECONDS                 and how far it is
  * What it is told for the page itself: see show.c.
- * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
+ * Words are parted by tabs; the texts are UTF-8 without tabs and other control characters. If lines come faster than the hook takes them, only
  * the latest of each kind is told; a hook that starts anew is told all of them.
  *
- * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
+ * The window with the picture would cover the camera. So it is seen only while the listener lives and has said that the
  * screen is free: without the listener, no picture. Its first line may take START_MS, before that there is no picture either.
  * And the thread that reads the listener does nothing that waits: with a phone that takes nothing, each message to it takes
  * seconds. All but the screen goes to another thread.
@@ -254,6 +255,8 @@ static void heard(char *line)
         video_allow(true);
     } else if (!strcmp(line, "screen taken")) {
         video_allow(false);
+    } else if (!strcmp(line, "camera yes") || !strcmp(line, "camera no")) {
+        session_camera(line[7] == 'y');
     } else if (!strcmp(line, "source")) {
         /* A source that we took or left ourselves is no news */
         if (radio_plays(SOUND_SOURCE)) {
@@ -380,6 +383,7 @@ static void *listen_radio(void *unused)
             video_allow(false);
             obey_later("driving yes");
             obey_later("busy no");
+            obey_later("camera no");
             close(from);
             c.listener = 0;
             kill(pid, SIGKILL);
@@ -460,6 +464,7 @@ bool control_init(void)
 {
     pthread_t thread;
 
+    setenv("PHONE", platform.phone, 1);
     if (!platform.hook) {
         video_allow(true);
         session_page(true);

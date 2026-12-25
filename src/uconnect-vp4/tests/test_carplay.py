@@ -447,7 +447,7 @@ class CarPlay(Sessions, Bench):
     def build(cls):
         objects, libs = cls.parts(), ["-lcrypto", "-lpthread"]
         cls.compile(["-DCP_TEST_CHIP", "-o", cls.path("rx")] +
-                    [os.path.join(SRC, f) for f in ("main.c", "session.c", "host.c", "net_sockets.c", "chip_test.c")] + objects + libs,
+                    [os.path.join(SRC, f) for f in ("main.c", "session.c", "host.c", "loop.c", "net_sockets.c", "chip_test.c")] + objects + libs,
                     ["-o", cls.path("probe"), os.path.join(HERE, "cp_probe.c"), *objects, *libs])
 
     # ---- parts

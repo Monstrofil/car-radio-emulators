@@ -66,7 +66,7 @@ class Cable(Sessions, Bench):
         cls.compile(*[["-w", "-r", "-nostdlib", "-o", cls.path(name), *more, *IP, *LWIP] for name, more in
                       (("lwip.o", []), ("lwip-pieces.o", ["-DMEMP_MEM_MALLOC=1"]))])
         parts = [os.path.join(SRC, f + ".c") for f in PARTS]
-        cls.compile(["-DCP_TEST_CHIP", *IP, "-o", cls.path("rx-usb")] + [os.path.join(SRC, f + ".c") for f in ("main", "session", "host", "usb_wire", "chip_test")] +
+        cls.compile(["-DCP_TEST_CHIP", *IP, "-o", cls.path("rx-usb")] + [os.path.join(SRC, f + ".c") for f in ("main", "session", "host", "loop", "usb_wire", "chip_test")] +
                     parts + objects + [cls.path("lwip.o"), "-lcrypto", "-lpthread"],
                     ["-D_GNU_SOURCE", "-DMEMP_MEM_MALLOC=1", *IP, "-o", cls.path("cable"), os.path.join(HERE, "cp_cable.c"), *parts, cls.path("lwip-pieces.o")])
 

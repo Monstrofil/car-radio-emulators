@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# build.sh DIR: build the CarPlay receiver for the radio in DIR, as far as it goes: cp-bench, for the emulated radio.
-# It takes the phone by the radio's own USB port and signs with the radio's chip; the picture is decoded but not shown,
-# see ../tests/cp_radio.c and ../tests/cp_bench.py.
+# build.sh DIR: build the CarPlay receiver for the radio in DIR. It takes the phone by the radio's own USB port and signs with the
+# radio's chip. ../android-auto/overlay.sh puts it into an image.
+# Also cp-bench, for tests: the same, but picture and sound are only summed up. See ../tests/cp_radio.c and ../tests/cp_bench.py.
 #
 # The decoder is the one of the Android Auto receiver: ../android-auto/build.sh makes it, also in DIR, unless it is there.
 # QNX_SDK, QNX_LIBS, QNX_RUN: as for that script
@@ -21,8 +21,12 @@ flags+=" -I$here -I$here/lwip/src/include"
 rm -rf lwip; mkdir lwip; cd lwip
 $QNX_RUN ${cross}gcc $flags -w -c $(find "$here/lwip" -name '*.c')
 cd ..
-$QNX_RUN ${cross}gcc $flags -Wall -Wno-parentheses -g -DCP_NO_FILES -Iffmpeg -Idecoder -o cp-bench.debug "$here"/../tests/cp_radio.c \
-    "$here"/{main,host,session,media,info,plist,pair,crypto,accessory,iap2,chip,chip_qnx,role,gadget,ncm,net_usb,mdns,musb,port_qnx}.c \
-    "$here"/monocypher/*.c lwip/*.o decoder/libavcodec/libavcodec.a decoder/libavutil/libavutil.a -lusbdi -lsocket -lcrypto -lm
-$QNX_RUN ${cross}strip -o cp-bench cp-bench.debug
-echo "built $PWD/cp-bench"
+build() {        # NAME FILES LIBRARIES
+    $QNX_RUN ${cross}gcc $flags -Wall -Wno-parentheses -g -DCP_NO_FILES -Iffmpeg -Idecoder -o $1.debug $2 \
+    "$here"/{main,loop,session,media,info,plist,pair,crypto,accessory,iap2,chip,chip_qnx,role,gadget,ncm,net_usb,mdns,musb,port_qnx}.c \
+    "$here"/monocypher/*.c lwip/*.o decoder/libavcodec/libavcodec.a decoder/libavutil/libavutil.a -lusbdi -lsocket -lcrypto -lm $3
+    $QNX_RUN ${cross}strip -o $1 $1.debug
+    echo "built $PWD/$1"
+}
+build cp-receiver "$(echo "$here"/radio_qnx.c "$here"/../platform/{control,show,turn,video_qnx,sound_qnx}.c)" "-lscreen -lasound"
+build cp-bench "$(echo "$here"/host.c "$here"/../tests/cp_radio.c "$here"/../platform/turn.c)"

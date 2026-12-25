@@ -2,7 +2,7 @@
  * Sound of the phone to the radio's mixer, and its microphone to the phone.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * All three kinds of sound go to the input of the media player, where io-audio mixes them. Which input the radio plays is
+ * All kinds of sound go to the input of the media player, where io-audio mixes them. Which input the radio plays is
  * decided over D-Bus: see control.c.
  */
 #include <errno.h>
@@ -14,9 +14,10 @@
 #include <sys/asoundlib.h>
 #include "platform.h"
 
-enum { QUEUE = 16, FRAMES = 768, IDLE_MS = 500, MIC_RATE = 16000, MIC_FRAMES = 320 };
+/* The queue holds 0.2 s of the smallest pieces that a phone sends, 352 samples */
+enum { QUEUE = 32, FRAMES = 768, IDLE_MS = 500, MIC_MS = 20 };
 
-typedef struct Part { uint8_t *data; int size; } Part;
+typedef struct Part { uint8_t *data; int size, rate, voices; } Part;
 
 typedef struct Player {
     int ch;
@@ -81,6 +82,17 @@ static void write_fragment(snd_pcm_t *pcm, const uint8_t *data, int size, int ch
     snd_pcm_plugin_write(pcm, data, size);
 }
 
+/* Plays what is left */
+static void finish(snd_pcm_t *pcm, uint8_t *block, int size, int have, int ch)
+{
+    if (block && have) {
+        memset(block + have, 0, size - have);
+        write_fragment(pcm, block, size, ch);
+    }
+    snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK);
+    snd_pcm_close(pcm);
+}
+
 /* Before the video, which takes what is left of the processor, and before the interface: both have priority 10 */
 static bool start_urgent(void *(*run)(void *), void *what)
 {
@@ -103,10 +115,10 @@ static void *play(void *player)
     Player *p = player;
     uint8_t *block = NULL;
     snd_pcm_t *pcm = NULL;
-    int size = 0, have = 0;
+    int size = 0, have = 0, rate = 0, voices = 0;
 
     for (;;) {
-        Part part = { NULL, 0 };
+        Part part = { NULL };
         struct timespec until;
 
         pthread_mutex_lock(&p->lock);
@@ -132,20 +144,20 @@ static void *play(void *player)
 
         if (!part.data) {                           /* the end of the sound, or a pause: play what is left */
             if (pcm) {
-                if (have) {
-                    memset(block + have, 0, size - have);
-                    write_fragment(pcm, block, size, p->ch);
-                }
-                snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK);
-                snd_pcm_close(pcm);
+                finish(pcm, block, size, have, p->ch);
                 pcm = NULL;
             }
             have = 0;
             continue;
         }
+        if (pcm && (part.rate != rate || part.voices != voices)) {      /* another sound right behind the last one */
+            finish(pcm, block, size, have, p->ch);
+            pcm = NULL;
+        }
         if (!pcm) {
-            pcm = open_pcm(SND_PCM_CHANNEL_PLAYBACK, sound_rate(p->ch), sound_voices(p->ch),
-                           FRAMES * sound_rate(p->ch) / 48000, &size);
+            rate = part.rate;
+            voices = part.voices;
+            pcm = open_pcm(SND_PCM_CHANNEL_PLAYBACK, rate, voices, FRAMES * rate / 48000, &size);
             free(block);
             block = pcm ? malloc(size) : NULL;
             have = 0;
@@ -185,7 +197,7 @@ void sound_data(int ch, const uint8_t *data, int size)
         pthread_mutex_lock(&p->lock);
         if (p->count < QUEUE) {
             memcpy(copy, data, size);
-            p->queue[(p->first + p->count++) % QUEUE] = (Part) { copy, size };
+            p->queue[(p->first + p->count++) % QUEUE] = (Part) { copy, size, sound_rate(ch), sound_voices(ch) };
             copy = NULL;
             pthread_cond_signal(&p->news);
         }
@@ -221,7 +233,7 @@ static void *listen_mic(void *unused)
             pthread_cond_wait(&mic.news, &mic.lock);
         }
         pthread_mutex_unlock(&mic.lock);
-        pcm = open_pcm(SND_PCM_CHANNEL_CAPTURE, MIC_RATE, 1, MIC_FRAMES, &size);
+        pcm = open_pcm(SND_PCM_CHANNEL_CAPTURE, mic_rate(), 1, mic_rate() * MIC_MS / 1000, &size);
         if (pcm) {
             int16_t *block = malloc(size);
             say("the microphone is open");

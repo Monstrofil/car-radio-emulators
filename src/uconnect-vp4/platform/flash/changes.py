@@ -31,7 +31,7 @@ class _(change("peripheral.AppStateManager")):
 
 
 class _(change("com.nfuzion.moduleLink.AudioManager")):
-    """The phone's sound is one of the media sources as long as Android Auto runs"""
+    """The phone's sound is one of the media sources as long as there is a session"""
 
     @property
     def mediaSources(self):

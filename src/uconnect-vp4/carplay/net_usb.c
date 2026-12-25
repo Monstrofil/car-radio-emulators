@@ -462,6 +462,13 @@ static void invite(void)
     session_invite(&n->c);                          /* lwIP sends it when the phone has answered */
 }
 
+void net_invite(void)
+{
+    control.count = 0;
+    control.due = clock_ms();                       /* only if its service was found, see net_poll() */
+    net_wake();
+}
+
 static void announce(void)
 {
     char texts[MDNS_TEXTS][100];

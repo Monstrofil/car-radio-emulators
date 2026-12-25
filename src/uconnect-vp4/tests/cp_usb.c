@@ -66,6 +66,7 @@ void session_run(Link *link)
 }
 
 int platform_loop(const char *where) { return link_loop(where); }
+int platform_no_chip(void) { return 1; }
 
 bool video_init(void) { return true; }
 void video_size(int w, int h) { }
@@ -76,4 +77,8 @@ void sound_start(int ch) { }
 void sound_data(int ch, const uint8_t *data, int size) { }
 void sound_stop(int ch) { }
 void mic_open(bool on) { }
-void control_sound(bool on) { }
+void radio_sound(bool on, bool lent) { }
+void radio_screen(bool on, bool by_phone) { }
+void radio_heard(int ch, const uint8_t *data, int size) { }
+void radio_session(bool on) { }
+void role_end(const char *state) { }

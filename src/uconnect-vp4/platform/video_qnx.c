@@ -37,7 +37,7 @@ static struct {
     screen_context_t context;
     screen_window_t window;
     AVCodecContext *decoder;
-    int pictures, shown;
+    int pictures, shown, refused;
     double busy;
 } v = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
@@ -129,15 +129,31 @@ static void change(bool *what, bool on)
 void video_show(bool on) { change(&v.wanted, on); }
 void video_allow(bool on) { change(&v.allowed, on); }
 
-/* Planar YUV 4:2:0 to UYVY, 16 pixels at a time; the width is a multiple of 16 */
-static void convert(uint8_t *to, int stride, const AVFrame *f)
+/* 0..255 to 16..235, or with 225 around 128 to 16..240: the compositor takes the smaller range only */
+static inline uint8x8_t shrink(uint8x8_t v, uint8x8_t by, uint16x8_t plus)
 {
+    return vshrn_n_u16(vmlal_u8(plus, v, by), 8);
+}
+
+/* Planar YUV 4:2:0 to UYVY, 16 pixels at a time; the width is a multiple of 16. Phones send the full range of values, or the one of
+   television, and the stream says which */
+static void convert(uint8_t *to, int stride, const AVFrame *f, bool full)
+{
+    const uint8x8_t luma_by = vdup_n_u8(220), chroma_by = vdup_n_u8(225);
+    const uint16x8_t luma_plus = vdupq_n_u16(16 * 256 + 110), chroma_plus = vdupq_n_u16(128 * 256 + 128 - 128 * 225);
+
     for (int y = 0; y < f->height; y++, to += stride) {
         const uint8_t *Y = f->data[0] + y * f->linesize[0];
         const uint8_t *U = f->data[1] + y / 2 * f->linesize[1], *V = f->data[2] + y / 2 * f->linesize[2];
         for (int x = 0; x < f->width; x += 16) {
             uint8x8x2_t luma = vld2_u8(Y + x);
             uint8x8x4_t out = { { vld1_u8(U + x / 2), luma.val[0], vld1_u8(V + x / 2), luma.val[1] } };
+            if (full) {
+                out.val[0] = shrink(out.val[0], chroma_by, chroma_plus);
+                out.val[1] = shrink(out.val[1], luma_by, luma_plus);
+                out.val[2] = shrink(out.val[2], chroma_by, chroma_plus);
+                out.val[3] = shrink(out.val[3], luma_by, luma_plus);
+            }
             vst4_u8(to + 2 * x, out);
         }
     }
@@ -157,8 +173,12 @@ static void show(const AVFrame *f)
     int stride, all[4] = { 0, 0, PICTURE_W, PICTURE_H + black_rows() };
     void *to;
 
-    if (f->width != PICTURE_W || f->height != PICTURE_H || f->format != AV_PIX_FMT_YUV420P) {
-        say("a picture of %dx%d, format %d: not shown", f->width, f->height, f->format);
+    bool full = f->format == AV_PIX_FMT_YUVJ420P;
+
+    if (f->width != PICTURE_W || f->height != PICTURE_H || (f->format != AV_PIX_FMT_YUV420P && !full)) {
+        if (!v.refused++) {
+            say("pictures of %dx%d, format %d: not shown", f->width, f->height, f->format);
+        }
         return;
     }
     if (screen_get_window_property_pv(v.window, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)buffer) ||
@@ -170,7 +190,7 @@ static void show(const AVFrame *f)
     for (int y = 0; y < black_rows(); y++) {
         black_row((uint8_t *)to + y * stride);
     }
-    convert((uint8_t *)to + black_rows() * stride, stride, f);
+    convert((uint8_t *)to + black_rows() * stride, stride, f, full);
     pthread_mutex_lock(&v.lock);
     if (v.wanted) {                                 /* also when hidden, so that it is new when it comes back */
         if (!v.shown++) {
@@ -199,6 +219,8 @@ static void *decode(void *unused)
     AVPacket *packet = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     double since = seconds(CLOCK_MONOTONIC), used = seconds(CLOCK_THREAD_CPUTIME_ID), last = 0;
+    double all = seconds(CLOCK_PROCESS_CPUTIME_ID);
+    int before = 0;
 
     for (;;) {
         Part part;
@@ -214,7 +236,7 @@ static void *decode(void *unused)
         restart = v.restart;
         v.restart = false;
         if (restart) {
-            v.shown = v.pictures = 0;
+            v.shown = v.pictures = v.refused = before = 0;
         }
         pthread_mutex_unlock(&v.lock);
         if (restart && !open_decoder()) {
@@ -222,8 +244,10 @@ static void *decode(void *unused)
         }
         packet->data = part.data;
         packet->size = part.size;
-        if (avcodec_send_packet(v.decoder, packet)) {
+        /* The settings may come alone. The decoder keeps them, but calls a part without a picture an error */
+        if (avcodec_send_packet(v.decoder, packet) && (part.size < 5 || (part.data[4] & 31) != 7)) {
             say("a part of the video that is no H.264");
+            session_picture_lost();
         }
         while (!avcodec_receive_frame(v.decoder, frame)) {
             v.pictures++;
@@ -237,10 +261,14 @@ static void *decode(void *unused)
         session_ack(CH_VIDEO);
         if (seconds(CLOCK_MONOTONIC) - since >= 10) {
             double now = seconds(CLOCK_MONOTONIC), cpu = seconds(CLOCK_THREAD_CPUTIME_ID);
-            say("video: %d pictures, %d of them shown, %.0f %% processor time", v.pictures, v.shown,
-                100 * (cpu - used) / (now - since));
+            double sum = seconds(CLOCK_PROCESS_CPUTIME_ID);
+            say("video: %d pictures, %d of them shown, %.1f a second; processor time %.0f %%, all the rest of this program %.0f %%",
+                v.pictures, v.shown, (v.pictures - before) / (now - since), 100 * (cpu - used) / (now - since),
+                100 * (sum - all - cpu + used) / (now - since));
             since = now;
             used = cpu;
+            all = sum;
+            before = v.pictures;
         }
     }
     return NULL;

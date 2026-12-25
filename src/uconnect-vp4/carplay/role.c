@@ -8,6 +8,7 @@
  * How long an iPhone waits for the radio then is not known. A stand-in phone met cars that were there after 0.5 to 1.1 s [7]; here
  * it is as soon as the phone has left the bus. The times below are ours.
  *
+ * What the user may read of it goes to radio_state().
  * Every way out ends in the role of host: a phone that does not want to stays an ordinary device for the radio's other
  * programs. It is asked again only after it was unplugged.
  */
@@ -27,6 +28,9 @@ static enum {
 static bool only_device, done_with;                 /* this phone was asked often enough */
 static int tries;
 static int64_t due = -1;                            /* the end of the state's time */
+static bool off;                                    /* nobody is to be asked */
+static const char *ending;                          /* role_end() */
+static bool asked_again;                            /* role_again() */
 
 static void enter(int new, int ms)
 {
@@ -82,12 +86,14 @@ void role_found(int vendor, int product)
     if (state != EMPTY || only_device || vendor != APPLE || (product & 0xff00) != IPHONE) {
         return;                                     /* a stick, a hub: not ours */
     }
-    if (done_with) {
+    if (done_with || off) {
         due = -1;                                   /* here it is again, and its end will be told */
+        port_turn(false);
         return;
     }
     if (++tries > TRIES) {
         leave_alone("too many changes of roles in vain");
+        radio_state("refused");
         return;
     }
     say("USB: a phone, %04x:%04x", vendor, product);
@@ -102,6 +108,7 @@ void role_answer(const uint8_t *data, int size)
         if (size != 4 || memcmp(data, yes, 4)) {
             leave_alone(size < 0 ? "no answer about CarPlay" : "no CarPlay");
         } else {
+            radio_state("found");
             ask(CHARGE, 0x40, 500, 1000, 0);
         }
     } else if (state == CHARGE) {                   /* whatever it said: it only charges more slowly */
@@ -109,6 +116,7 @@ void role_answer(const uint8_t *data, int size)
     } else if (state == CHANGE) {
         if (size < 0) {
             leave_alone("it does not want to become the host");
+            radio_state("refused");
         } else {
             enter(LEAVING, LEAVE_MS);
         }
@@ -119,6 +127,7 @@ void role_left(void)
 {
     if (state == LEAVING || state == CHANGE) {      /* it may be gone before its answer arrives */
         say("USB: the phone becomes the host");
+        radio_state("connecting");
         port_turn(true);
         port_pull(true);
         enter(COMING, COME_MS);
@@ -126,6 +135,7 @@ void role_left(void)
         if (state != EMPTY) {
             say("USB: unplugged");
         }
+        radio_state("unplugged");
         if (done_with) {                            /* that was the end with this one; the next may be another */
             done_with = false;
             tries = 0;
@@ -142,6 +152,7 @@ void role_bus(int event)
     }
     if (event == BUS_GONE) {
         say("USB: the phone is unplugged");
+        radio_state("unplugged");
         be_host();
     } else if (event == BUS_RESET) {                /* the phone begins, or begins anew */
         gadget_reset();
@@ -158,23 +169,74 @@ void role_configured(void)
     enter(RUNNING, -1);
 }
 
+bool role_runs(void) { return state == RUNNING; }
+
+void role_end(const char *how)
+{
+    session_lock(true);
+    ending = how;
+    session_lock(false);
+    net_wake();
+}
+
+void role_again(void)
+{
+    session_lock(true);
+    asked_again = true;
+    session_lock(false);
+    net_wake();
+}
+
+void role_allow(bool on)
+{
+    session_lock(true);
+    off = !on;
+    session_lock(false);
+}
+
 int role_poll(void)
 {
-    int64_t left = due < 0 ? -1 : due - clock_ms();
+    int64_t left;
 
+    if (ending && (state == EMPTY || state >= COMING)) {            /* else when it is known how the change ends */
+        const char *how = ending;
+        ending = NULL;
+        if (state != EMPTY) {
+            gadget_reset();
+            if (only_device) {
+                enter(COMING, -1);
+            } else {
+                port_pull(false);
+                leave_alone(how);
+            }
+            radio_state(how);
+        }
+    }
+    if (asked_again) {
+        asked_again = false;
+        if (state == EMPTY && !only_device && !off) {
+            done_with = false;
+            tries = 0;
+            port_again();
+        }
+    }
+    left = due < 0 ? -1 : due - clock_ms();
     if (due >= 0 && left <= 0) {
         int was = state;
         due = -1;
         if (was == EMPTY) {
             tries = 0;                              /* nothing came for so long: the next one is a new one */
             done_with = false;
+            radio_state("unplugged");
         } else if (was == LEAVING) {
             leave_alone("it said yes and does not go");
+            radio_state("refused");
         } else if (was == COMING) {
             say("USB: the phone does not come as the host");
             be_host();
         } else if (was == RUNNING) {
             say("USB: the phone is silent: unplugged");
+            radio_state("unplugged");
             be_host();
         }
         return role_poll();

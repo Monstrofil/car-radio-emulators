@@ -1,4 +1,4 @@
--- Between aa-receiver and the radio's own services: see control.c.
+-- Between a receiver for phones and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
 -- "state STATE", "leave": to the radio's interface, see show.c and flash/smartphone.py.
 -- "sound on": the radio's source is ours, "sound off": what it was before. "sound beside|alone": ours for a short while.
@@ -9,10 +9,13 @@ local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.L
 local MIXER = "com.harman.service.AudioMixerManager"
 local BLUETOOTH = "com.harman.service.BluetoothService"
 -- The radio's interface passes any call on to its Flash part, as changed by flash/build.py, and nobody answers it
-local HMI, POWER, STATE = "com.harman.service.HMIGateWay", "com.harman.service.onOff", "/tmp/aa-state"
-local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
--- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
+local HMI, POWER, STATE = "com.harman.service.HMIGateWay", "com.harman.service.onOff", "/tmp/phone-state-"
+local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/phone-source"
+-- The radio's own source for the sound of a phone's apps: the input of the media player, where the receiver plays
 local OURS = "audioApp1"
+-- Android phones and iPhones have a receiver each, and both use this script. The interface shows one phone at a time
+local PHONE = os.getenv("PHONE") or "android"
+STATE = STATE .. PHONE
 
 local function get(name, property)
     local r = service.invoke(name, "getProperties", {props = {property}}, 3000)
@@ -71,10 +74,13 @@ local function sound(how)
         -- What it played before may be gone, like a Bluetooth phone: then it would stay with ours, silent
         done = change(before) or before ~= "fm" and change("fm")
     end
-    if not done then os.exit(1) end             -- aa-receiver tries again, or tells the phone
+    if not done then os.exit(1) end             -- the receiver tries again, or tells the phone
 end
 
-local function tell(what) service.asyncInvoke(HMI, "smartphone", what, function() end) end
+local function tell(what)
+    what.phone = PHONE
+    service.asyncInvoke(HMI, "smartphone", what, function() end)
+end
 
 local function state(now)
     local f = io.open(STATE, "w")               -- for an interface that starts later
@@ -83,7 +89,7 @@ local function state(now)
 end
 
 local function write(line)
-    if not (io.stdout:write(line, "\n") and io.stdout:flush()) then os.exit(1) end     -- aa-receiver is no more
+    if not (io.stdout:write(line, "\n") and io.stdout:flush()) then os.exit(1) end     -- the receiver is no more
 end
 
 local function listen()
@@ -91,25 +97,33 @@ local function listen()
     local shown = {}                            -- what the interface says: page, free, bar
     local function screen() write(shown.free and not next(layers) and "screen free" or "screen taken") end
 
+    local seen                                  -- told of the camera
+    local function camera()
+        local on = next(layers) and "camera yes" or "camera no"
+        if on ~= seen then seen = on; write(on) end
+    end
+
     service.subscribe(HMI, "smartphone", function(_, d)
+        local ours = d.phone == PHONE
         if d.page ~= nil then
-            shown = d
+            shown = ours and d or {}
             screen()                            -- first: nothing else is urgent
-            write(d.page and "page yes" or "page no")
-            write(d.bar and "bar yes" or "bar no")
+            write(shown.page and "page yes" or "page no")
+            write(shown.bar and "bar yes" or "bar no")
         end
         if d.hello then                         -- it has started
             local f = io.open(STATE)
             if f then tell {state = f:read("*l")}; f:close() end
             write("again")
         end
+        if not ours then return end
         if d.key then write("key " .. d.key) end
         if d.stop then write("end") end         -- the user wants so
         if d.start then write("start") end
     end)
 
-    service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)
-    service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen() end)
+    service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen(); camera() end)
+    service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen(); camera() end)
     -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
     local again = timer.new(function() write("again") end)
     local function soon() again:stop(); again:start(1000, 1) end
@@ -164,9 +178,10 @@ local function listen()
     end
 
     local now = get(LAYERS, "activeVideoLayers")
-    if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
+    if not now then error("no answer from " .. LAYERS) end      -- the receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
+    camera()
     tell {ask = true}                           -- the interface says again what is shown
     -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
     timer.new(function()

@@ -1,19 +1,22 @@
 /*
- * What the radio's interface shows of Android Auto, for platform.hook (see control.c).
+ * What the radio's interface shows of a phone, for platform.hook (see control.c).
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * "HOOK state STATE" says how far a phone is, for the words on the interface's page of Android Auto:
- *   found        a phone that knows the accessory mode; it is asked to change into it, or was reset and has to come back
- *   connecting   it is in this mode: version, certificates
- *   running      the phone has asked what the radio can do
+ * "HOOK state STATE" says how far a phone is, for the words on the interface's page for phones:
+ *   found        a phone that can do it; it is asked to change over to it, or was reset and has to come back
+ *   connecting   it has changed over: version, certificates
+ *   running      there is a session
  *   refused      it did not get as far as that, and is still plugged in
  *   ended        it did, but the session is over; the phone is still plugged in. With this and the last one, "start" from the
  *                interface (see control.c) begins again
  *   unplugged
+ *   socket       an iPhone that can do it, but in a socket where it cannot change over: it stays an ordinary device
+ *   nochip       the radio's authentication chip does not answer: no session with an iPhone
  * "HOOK leave": the phone asks for the radio's own interface.
  */
 #include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 #include "platform.h"
 
 static struct {
@@ -24,7 +27,7 @@ static struct {
 } w = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
 /* The hook takes a while. States that are over by then are left out */
-static void *tell(void *unused)
+static void *tell_interface(void *unused)
 {
     pthread_mutex_lock(&w.lock);
     for (;;) {
@@ -49,12 +52,16 @@ static void *tell(void *unused)
     return NULL;
 }
 
+/* Is a phone being asked, or in a session? */
+static bool busy(const char *state) { return !strcmp(state, "found") || !strcmp(state, "connecting") || !strcmp(state, "running"); }
+
 bool show_init(void)
 {
     pthread_t thread;
 
     w.state = "none";                               /* also after a receiver that ended in the middle of a session */
-    return !platform.hook || !pthread_create(&thread, NULL, tell, NULL);
+    turn_leave();
+    return !platform.hook || !pthread_create(&thread, NULL, tell_interface, NULL);
 }
 
 void show_state(const char *state)
@@ -64,8 +71,23 @@ void show_state(const char *state)
         say("the phone: %s", state);
         w.state = state;
         pthread_cond_signal(&w.news);
+        if (!busy(state)) {
+            turn_leave();
+        }
     }
     pthread_mutex_unlock(&w.lock);
+}
+
+void show_end(void)
+{
+    bool told = !platform.hook;
+
+    for (int i = 0; !told && i < 200; i++) {        /* at the radio's start the hook is slow */
+        usleep(50000);
+        pthread_mutex_lock(&w.lock);
+        told = w.told == w.state;
+        pthread_mutex_unlock(&w.lock);
+    }
 }
 
 bool show_runs(void)

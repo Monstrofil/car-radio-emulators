@@ -227,7 +227,7 @@ void screen_close(Screen *s)
 
 enum { RTP = 12, KIND = 100, SAMPLES = 352, LOST_MAX = 16, PACKET_MAX = 4096 };
 
-struct Sound {
+struct Stream {
     Conn *c;
     int ch, rate, voices, phone_port;
     uint8_t in[32], out[32];
@@ -239,7 +239,7 @@ static uint64_t mic_count;                          /* never begins again: the p
 
 static void sound_packet(Conn *c, const uint8_t *data, int size)
 {
-    Sound *s = c->user;
+    Stream *s = c->user;
     uint8_t b[PACKET_MAX], nonce[12] = { 0 };
     int n = size - RTP - SEAL_AND_NONCE, lost;
 
@@ -267,15 +267,16 @@ static void sound_packet(Conn *c, const uint8_t *data, int size)
         memcpy(b + i, &v, 2);
     }
     if (n) {
+        radio_heard(s->ch, b, n);
         sound_data(s->ch, b, n);
     }
 }
 
-static void sound_closed(Conn *c) { ((Sound *)c->user)->c = NULL; }
+static void sound_closed(Conn *c) { ((Stream *)c->user)->c = NULL; }
 
-Sound *sound_open(int ch, const uint8_t in[32], const uint8_t out[32], int rate, int voices, int phone_port, int *port)
+Stream *sound_open(int ch, const uint8_t in[32], const uint8_t out[32], int rate, int voices, int phone_port, int *port)
 {
-    Sound *s = calloc(1, sizeof(*s));
+    Stream *s = calloc(1, sizeof(*s));
 
     if (!s) {
         return NULL;
@@ -297,7 +298,7 @@ Sound *sound_open(int ch, const uint8_t in[32], const uint8_t out[32], int rate,
     return s;
 }
 
-void sound_mic(Sound *s, const int16_t *samples, int count)
+void sound_mic(Stream *s, const int16_t *samples, int count)
 {
     uint8_t b[RTP + 2 * SAMPLES + SEAL_AND_NONCE], nonce[12];
 
@@ -326,7 +327,7 @@ void sound_mic(Sound *s, const int16_t *samples, int count)
     }
 }
 
-void sound_close(Sound *s)
+void sound_close(Stream *s)
 {
     if (s->c) {
         conn_close(s->c);

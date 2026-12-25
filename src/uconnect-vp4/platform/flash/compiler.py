@@ -4,7 +4,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 The sources look like Python, so that Python's own "ast" reads them, but they mean ActionScript 3: the names are those of
 the player and of the radio's own classes. What there is:
     use("flash.events.Event")               from here on, Event is this class
-    package("androidauto")                  where the classes of this file go
+    package("smartphone")                   where the classes of this file go
     class A(B):  def, @staticmethod, @property, @x.setter, @override, @protected, fields; x = static(0) is the class's
     class _(change("some.Class")):          new members for a class of the radio. A method that it has already is replaced;
                                             original(...) in there calls the old one

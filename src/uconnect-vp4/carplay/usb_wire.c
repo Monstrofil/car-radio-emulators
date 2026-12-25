@@ -249,6 +249,12 @@ void port_pull(bool on)
 
 static void host_look(void);
 
+void port_again(void)
+{
+    peer.there = false;
+    host_look();
+}
+
 void port_turn(bool on)
 {
     if (device == on) {

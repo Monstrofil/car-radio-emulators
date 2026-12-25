@@ -35,7 +35,7 @@ static const char SERVER[] = "/dev/io-usb/io-usb", DRIVER[] = "/dev/io-usb/devu-
 
 /* ---- what the main loop hears ---- */
 
-typedef struct News { enum { FOUND, LEFT, ANSWER, CANNOT } kind; int vendor, product, size; uint8_t data[8]; } News;
+typedef struct News { enum { FOUND, LEFT, ANSWER, CANNOT, SOCKET } kind; int vendor, product, size; uint8_t data[8]; } News;
 enum { MOST = 16 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t change = PTHREAD_COND_INITIALIZER;
@@ -72,6 +72,7 @@ int port_poll(void)
         case LEFT: role_left(); break;
         case ANSWER: role_answer(n.data, n.size); break;
         case CANNOT: role_bus(BUS_GONE); break;
+        case SOCKET: radio_state("socket"); break;
         }
     }
     return musb_report() ? 0 : -1;
@@ -79,13 +80,21 @@ int port_poll(void)
 
 /* ---- what the main loop wants ---- */
 
-static struct { bool ask, turn, device, end; uint8_t setup[8]; } wish;
+static struct { bool ask, turn, device, end, again; uint8_t setup[8]; } wish;
 
 void port_turn(bool device)
 {
     pthread_mutex_lock(&lock);
     wish.turn = true;
     wish.device = device;
+    pthread_cond_signal(&change);
+    pthread_mutex_unlock(&lock);
+}
+
+void port_again(void)
+{
+    pthread_mutex_lock(&lock);
+    wish.again = true;
     pthread_cond_signal(&change);
     pthread_mutex_unlock(&lock);
 }
@@ -133,26 +142,6 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
     }
 }
 
-/* A phone can change roles only at this controller, and only without a hub before it: a hub passes no host on */
-static void look_at(const usbd_device_instance_t *i)
-{
-    usbd_hcd_info_t info;
-    usbd_bus_topology_t t;
-
-    memset(&info, 0, sizeof(info));
-    memset(&t, 0, sizeof(t));
-    if (usbd_hcd_ext_info(usb, i->path, &info) || strncmp(info.controller, CONTROLLER, sizeof(info.controller))) {
-        say("USB: a phone at the other controller, which is always the host");
-    } else if (usbd_topology_ext(usb, i->path, &t) || i->devno >= 64) {
-        say("USB: a phone, but io-usb does not say where: left alone");
-    } else if (config.verbose || t.ports[i->devno].upstream_devno) {
-        say("USB: a phone, device %d at port %d of device %d", i->devno, t.ports[i->devno].upstream_port, t.ports[i->devno].upstream_devno);
-    }
-    if (!strncmp(info.controller, CONTROLLER, sizeof(info.controller)) && !t.ports[i->devno % 64].upstream_devno) {
-        hand_on((News){ .kind = FOUND, .vendor = i->ident.vendor, .product = i->ident.device });
-    }
-}
-
 static int stock_request(usbd_device_instance_t *at, const uint8_t s[8], uint8_t data[8])
 {
     struct usbd_device *dev = NULL;
@@ -182,6 +171,42 @@ static int stock_request(usbd_device_instance_t *at, const uint8_t s[8], uint8_t
         usbd_free_urb(urb);
     }
     return got;
+}
+
+/*
+ * A phone can change roles only at this controller, and only without a hub before it: a hub passes no host on. Elsewhere it is asked
+ * only whether it could, so that the user can be told of the other socket. False: the other receiver has a phone, not now
+ */
+static bool look_at(usbd_device_instance_t *i)
+{
+    static const uint8_t can_you[8] = { 0xc0, 0x53, 0, 0, 0, 0, 4 }, yes[4] = { 1 };
+    usbd_hcd_info_t info;
+    usbd_bus_topology_t t;
+    uint8_t data[8];
+    bool here;
+
+    memset(&info, 0, sizeof(info));
+    memset(&t, 0, sizeof(t));
+    here = !usbd_hcd_ext_info(usb, i->path, &info) && !strncmp(info.controller, CONTROLLER, sizeof(info.controller));
+    if (!here) {
+        say("USB: a phone at the other controller, which is always the host");
+    } else if (usbd_topology_ext(usb, i->path, &t) || i->devno >= 64) {
+        say("USB: a phone, but io-usb does not say where: left alone");
+        return true;
+    } else if (config.verbose || t.ports[i->devno].upstream_devno) {
+        say("USB: a phone, device %d at port %d of device %d", i->devno, t.ports[i->devno].upstream_port, t.ports[i->devno].upstream_devno);
+    }
+    if (!here || t.ports[i->devno].upstream_devno) {
+        if (stock_request(i, can_you, data) == 4 && !memcmp(data, yes, 4)) {
+            hand_on((News){ .kind = SOCKET });
+        }
+        return true;
+    }
+    if (!turn_take()) {
+        return false;
+    }
+    hand_on((News){ .kind = FOUND, .vendor = i->ident.vendor, .product = i->ident.device });
+    return true;
 }
 
 /* ---- taking the controller, and giving it back ---- */
@@ -300,6 +325,7 @@ static void *owner(void *unused)
 {
     bool device = false;                            /* our role */
     int seen = 0;                                   /* the number of the phone that was looked at last */
+    bool not_yet = false;                           /* it is a phone for us, but not our turn */
 
     for (;;) {
         typeof(wish) w;
@@ -308,8 +334,20 @@ static void *owner(void *unused)
         int number;
 
         pthread_mutex_lock(&lock);
-        while (!wish.ask && !wish.turn && !wish.end && (taken || !phone.there || phone.count == seen)) {
+        if (not_yet) {                              /* the other receiver ends its session some time */
+            struct timespec t;
+            clock_gettime(CLOCK_REALTIME, &t);
+            t.tv_sec++;
+            while (!wish.ask && !wish.turn && !wish.end && !wish.again && !pthread_cond_timedwait(&change, &lock, &t)) {
+            }
+            not_yet = false;
+        }
+        while (!wish.ask && !wish.turn && !wish.end && !wish.again && (taken || !phone.there || phone.count == seen)) {
             pthread_cond_wait(&change, &lock);
+        }
+        if (wish.again) {
+            seen = 0;
+            wish.again = false;
         }
         w = wish;
         wish.ask = wish.turn = false;
@@ -332,12 +370,18 @@ static void *owner(void *unused)
             give_back();
             there = false;
         }
+        if (w.turn && !w.device) {
+            turn_leave();
+        }
         if (w.ask) {
             answer(w.setup, &at, there);
         }
         if (there && number != seen && !taken) {
-            look_at(&at);
-            seen = number;
+            if (look_at(&at)) {
+                seen = number;
+            } else {
+                not_yet = true;
+            }
         }
     }
     return NULL;

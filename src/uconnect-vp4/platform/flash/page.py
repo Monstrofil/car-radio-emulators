@@ -1,4 +1,4 @@
-"""The page of Android Auto: what the user reads while there is no picture. Not for Python: see compiler.py.
+"""The page for phones: what the user reads while there is no picture. Not for Python: see compiler.py.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 A film of its own, Smartphone.swf. The picture of the phone is a window above it, down to the radio's bar with the apps.
@@ -17,15 +17,17 @@ package("smartphone")
 
 class SmartphoneScreen(ScreenEnhanced):
     TEXTS = static({
-        "none": ["No phone", "Connect an Android phone with a USB cable."],
-        "found": ["Phone found", "Android Auto is starting."],
-        "found slow": ["The phone does not start Android Auto", "Look at its screen, or unplug it and connect it again."],
+        "none": ["No phone", "Connect a phone with a USB cable."],
+        "nochip": ["No phone", "Connect a phone with a USB cable."],
+        "found": ["Phone found", "It is changing over to the radio's screen."],
+        "found slow": ["The phone does not change over", "Look at its screen, or unplug it and connect it again."],
         "connecting": ["Connecting to the phone", "Please wait."],
         "connecting slow": ["The phone does not answer", "Look at its screen: it may ask for your permission."],
         "running": ["Connected", "Waiting for the picture of the phone."],
         "refused": ["Connection refused", "Look at the phone, or unplug it and connect it again."],
-        "ended": ["Android Auto has ended", "The phone is still connected."],
-        "unplugged": ["Phone unplugged", "Connect it again to go on with Android Auto."],
+        "ended": ["The phone has left the radio's screen", "It is still plugged in."],
+        "unplugged": ["Phone unplugged", "Connect it again to go on."],
+        "socket": ["Not at this socket", "An iPhone must be plugged into the radio's other USB socket, without a hub."],
     })
     head = None
     line = None
@@ -92,6 +94,12 @@ class SmartphoneScreen(ScreenEnhanced):
         self.head.text = Smartphone.NAME
         self.line.text = texts[0]
         self.hint.text = texts[1]
+        if state == "none" or state == "nochip":    # which phones this radio takes
+            apple = Smartphone.shared.phones["apple"]
+            if apple == None:
+                self.hint.text = "Connect an Android phone with a USB cable."
+            elif apple == "nochip":
+                self.hint.text = "Connect an Android phone with a USB cable. An iPhone only plays music here: the radio's chip for it does not answer."
         self.button.visible = state == "ended" or state == "refused"
         self.label.text = "Start again" if self.button.visible else " "
 

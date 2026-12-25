@@ -10,12 +10,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../platform/platform.h"        /* picture, sound, the radio's buttons and interface */
 
 /* The picture. 640x480 is the VP4's screen, but not one of the sizes that Apple names in public: hence an option */
 enum { SCREEN_W = 640, SCREEN_H = 480 };
 
-/* Video and sound, for the functions of the platform */
-enum { CH_VIDEO, CH_MAIN, CH_ALTERNATE, CH_MIC, CH_COUNT };
+/* Sound, for the functions of the platform; CH_VIDEO is there */
+enum { CH_MAIN = CH_VIDEO + 1, CH_ALTERNATE, CH_MIC, CH_COUNT };
 
 typedef struct Config {
     const char *name, *model, *maker, *serial, *firmware, *hardware, *language;     /* what the radio says of itself */
@@ -30,7 +31,6 @@ typedef struct Config {
 } Config;
 extern Config config;
 
-void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 int64_t clock_ms(void);                             /* goes on evenly, from any beginning */
 
 /* ---- a connection, made by the platform: a USB pipe pair, a TCP connection, a UDP port ---- */
@@ -180,12 +180,9 @@ void session_close(void);
 int session_poll(void);
 bool session_expects(void);                         /* the phone may come and has not yet */
 void session_invite(Conn *c);                       /* a connection to the phone's own service: ask it to come */
-/* From any thread, also without a session. The same names and meaning as in ../android-auto/aa.h where there is one */
-void session_ack(int ch);                           /* one picture is used up */
-void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in the picture's coordinates */
+/* From any thread, also without a session: these, and session_ack(), session_touch(), session_key(), session_mic() and
+   session_picture_lost() of platform.h */
 enum { KEY_PLAY_PAUSE = 85, KEY_NEXT = 87, KEY_PREVIOUS = 88, KEY_CALL = 5, KEY_HANG_UP = 6 };      /* Android's numbers */
-void session_key(int code, bool down);
-void session_mic(const int16_t *samples, int count);    /* one voice, with sound_rate(CH_MIC) */
 /*
  * Who has the screen and the main sound is written down by the phone; the radio asks. Take: until given back. Borrow: for a
  * while, then it goes back to where it was (reversing camera). What the radio takes or borrows it has at once, and what it
@@ -193,8 +190,9 @@ void session_mic(const int16_t *samples, int count);    /* one voice, with sound
  */
 enum { TAKE = 1, GIVE_BACK, BORROW, BRING_BACK };
 void session_transfer(bool screen, int how, const char *why);
+bool session_runs(void);
+const char *session_sound_kind(int ch);             /* of CH_MAIN or CH_ALTERNATE: "media", "telephony" ...; "": there is none */
 void session_show(void);                            /* the user wants to see CarPlay */
-void session_key_frame(void);                       /* the decoder has lost the picture */
 void session_lock(bool on);                         /* the platform's thread holds it whenever it calls into these parts */
 
 /* ---- info.c: what the radio tells the phone about itself; all values that only a real iPhone can judge ---- */
@@ -213,23 +211,31 @@ typedef struct Screen Screen;
 Screen *screen_open(const uint8_t key[32], int *port);
 void screen_close(Screen *s);
 void screen_ack(Screen *s);
-typedef struct Sound Sound;
-Sound *sound_open(int ch, const uint8_t in[32], const uint8_t out[32], int rate, int voices, int phone_port, int *port);
-void sound_close(Sound *s);
-void sound_mic(Sound *s, const int16_t *samples, int count);
+typedef struct Stream Stream;
+Stream *sound_open(int ch, const uint8_t in[32], const uint8_t out[32], int rate, int voices, int phone_port, int *port);
+void sound_close(Stream *s);
+void sound_mic(Stream *s, const int16_t *samples, int count);
 
-/* ---- what the platform does with it: none of these may wait for long ---- */
+/*
+ * ---- what the program around it does: host.c for tests, radio_qnx.c in the radio ----
+ * With these, video_data(), video_show(), video_end(), sound_start(), sound_data(), sound_stop(), mic_open() and the rates are as in
+ * platform.h; there is no session_ack() for sound. All come under session_lock(), and none may wait for long.
+ */
 int platform_loop(const char *where);               /* sessions with each phone that comes; returns on errors only */
-bool video_init(void);
+int loop_run(const char *where, int input, void (*line)(char *), int (*more)(void));   /* loop.c: the loop itself. @line gets what
+                                                       @input (or -1) says; @more does what is due, time as in net_poll() */
+int platform_no_chip(void);                         /* instead of the loop: no session is possible. The program's exit status */
 void video_size(int w, int h);                      /* the phone's picture, before the first one and when it changes */
-void video_data(const uint8_t *data, int size);     /* H.264 with start codes. Answer with session_ack(CH_VIDEO) */
-void video_show(bool on);                           /* the phone has the screen */
-void video_end(void);
-int sound_rate(int ch);
-int sound_voices(int ch);
-void sound_start(int ch);                           /* now sound_rate() and sound_voices() are right */
-void sound_data(int ch, const uint8_t *data, int size);     /* 16 bits in this machine's order */
-void sound_stop(int ch);
-void mic_open(bool on);
-void control_sound(bool on);                        /* the phone owns the main sound: the radio's source is ours or not */
+void radio_screen(bool on, bool by_phone);          /* the phone has the screen or not; who wanted that. After video_show() */
+void radio_sound(bool on, bool lent);               /* the phone has the main sound or not; @lent: for a while, as for a call */
+void radio_heard(int ch, const uint8_t *data, int size);    /* before sound_data() */
+void radio_session(bool on);
+void radio_state(const char *state);                /* the phone at the cable: a word of ../platform/show.c. From role.c and port_qnx.c */
+
+/* ---- net_usb.c and role.c, for the program around them ---- */
+void net_invite(void);                              /* ask the phone in the network to come (again) */
+void role_end(const char *state);                   /* the phone becomes an ordinary device again, and @state is said. From any thread */
+bool role_runs(void);                               /* the phone is the host and has our configuration */
+void role_again(void);                              /* may it be asked once more? From any thread */
+void role_allow(bool on);                           /* false: no phone is asked for now */
 #endif

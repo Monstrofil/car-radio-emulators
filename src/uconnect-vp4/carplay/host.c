@@ -3,25 +3,10 @@
  * the user and the radio. The phone comes by net_sockets.c, or by net_usb.c with usb_wire.c; in the emulated radio with port_qnx.c.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "cp.h"
-
-enum { MOST = 32 };
-static int wake[2] = { -1, -1 };
-
-void net_wake(void)
-{
-    if (wake[1] >= 0 && write(wake[1], "", 1) < 0) {
-        return;                                     /* it is full, so the loop wakes anyway */
-    }
-}
-
-/* ---- the loop ---- */
 
 static void line(char *text)
 {
@@ -38,7 +23,7 @@ static void line(char *text)
     } else if (!strncmp(text, "show", 4)) {
         session_show();
     } else if (!strncmp(text, "key-frame", 9)) {
-        session_key_frame();
+        session_picture_lost();
     } else if (sscanf(text, "sleep %d", &a) == 1) {     /* a radio that is busy with something else */
         usleep(a * 1000);
     } else if (!strncmp(text, "say", 3)) {
@@ -51,55 +36,8 @@ static void line(char *text)
     }
 }
 
-static int sooner(int a, int b) { return a < 0 ? b : b < 0 || a < b ? a : b; }
-
-int platform_loop(const char *where)
-{
-    static uint8_t b[1001];
-    int input = 0;
-
-    if (pipe(wake) || fcntl(wake[0], F_SETFL, O_NONBLOCK) || fcntl(wake[1], F_SETFL, O_NONBLOCK)) {
-        return 1;
-    }
-    session_lock(true);
-    if (!net_start(where)) {
-        return 1;
-    }
-    session_lock(false);
-    for (;;) {
-        struct pollfd p[MOST + 2] = { { wake[0], POLLIN, 0 }, { input, POLLIN, 0 } };
-        int next, files;
-
-        session_lock(true);
-        next = sooner(net_poll(), sooner(accessory_poll(), session_poll()));
-        files = net_files(p + 2, MOST);
-        session_lock(false);
-        if (poll(p, files + 2, next) < 0) {
-            if (errno != EINTR) {
-                return 1;
-            }
-            continue;
-        }
-        session_lock(true);
-        if (p[0].revents) {
-            while (read(wake[0], b, 1000) > 0) {
-            }
-        }
-        if (p[1].revents) {                         /* one line at a time: a line is one write of the test */
-            int n = read(input, b, 1000);
-            if (n <= 0) {
-                input = -1;
-            } else {
-                b[n] = 0;
-                for (char *at = strtok((char *)b, "\n"); at; at = strtok(NULL, "\n")) {
-                    line(at);
-                }
-            }
-        }
-        net_take(p + 2, files);
-        session_lock(false);
-    }
-}
+int platform_loop(const char *where) { return loop_run(where, 0, line, NULL); }
+int platform_no_chip(void) { return 1; }
 
 /* ---- picture, sound and radio ---- */
 #ifndef CP_NO_FILES                                 /* tests/cp_radio.c has others */
@@ -130,7 +68,7 @@ void sound_start(int ch)
 {
     char name[] = "sound0.raw";
 
-    name[5] += ch;
+    name[5] += ch - CH_VIDEO;
     if (!sound[ch]) {
         sound[ch] = fopen(name, "wb");
     }
@@ -144,7 +82,11 @@ void sound_data(int ch, const uint8_t *data, int size)
     }
 }
 
-void sound_stop(int ch) { say("sound %d ends", ch); }
-void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", sound_rate(CH_MIC)); }
-void control_sound(bool on) { say("sound is %s", on ? "the phone's" : "the radio's"); }
+void sound_stop(int ch) { say("sound %d ends", ch - CH_VIDEO); }
+void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", mic_rate()); }
+void radio_sound(bool on, bool lent) { say("sound is %s%s", on ? "the phone's" : "the radio's", lent ? " for a while" : ""); }
+void radio_screen(bool on, bool by_phone) { }
+void radio_heard(int ch, const uint8_t *data, int size) { }
+void radio_session(bool on) { }
+void radio_state(const char *state) { }
 #endif

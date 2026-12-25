@@ -109,6 +109,7 @@ static void answer(void *user, const uint8_t *signature, int n)
 
     if (!n) {
         say("the phone's challenge gets no answer");
+        role_end("refused");
         return;
     }
     message_start(&m, RESPONSE);
@@ -166,6 +167,7 @@ static void took(Iap2 *l, int number, const uint8_t *data, int size)
         say("the phone does not take the radio for genuine");
         genuine = false;
         session_close();
+        role_end("refused");
         break;
     case CARPLAY_AVAILABLE:
         /* Newer phones want an answer with addresses. Its members for the cable: no lawful source, see CARPLAY.md */

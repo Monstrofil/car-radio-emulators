@@ -49,10 +49,12 @@ static struct {
     int64_t timing_due; int asked, answered;
     uint64_t asked_at;
     Screen *screen;
-    Sound *sound[2];                                /* CH_MAIN and CH_ALTERNATE */
+    Stream *sound[2];                               /* CH_MAIN and CH_ALTERNATE */
+    char kind[2][20];                               /* "media", "telephony" and such */
     int rate[2], voices[2], mic;                    /* which of them also takes the microphone; -1: none */
     /* Screen and main sound: what the phone's list says, what the radio borrowed, and what follows from both */
-    struct { bool phone, borrowed, on; } has[2];
+    struct { bool phone, lent, borrowed, on, was_lent; } has[2];     /* @lent: by the radio to the phone */
+    bool hidden;                                    /* the last stream has ended */
     bool finger;                                    /* the phone knows of a finger on the screen */
 } s = { .mic = -1 };
 enum { THE_SCREEN, THE_SOUND };
@@ -332,7 +334,7 @@ void session_show(void)
     session_lock(false);
 }
 
-void session_key_frame(void)
+void session_picture_lost(void)
 {
     session_lock(true);
     if (s.event) {
@@ -344,16 +346,19 @@ void session_key_frame(void)
 /* ---- who has what ---- */
 
 /* What the radio borrowed stays with it, whatever the phone's list says: that may be older than the phone's knowledge of it */
-static void settle(int thing)
+static void settle(int thing, bool by_phone)
 {
-    bool on = s.has[thing].phone && !s.has[thing].borrowed;
+    bool on = s.has[thing].phone && !s.has[thing].borrowed, lent = on && s.has[thing].lent;
 
-    if (on != s.has[thing].on) {
+    if (on != s.has[thing].on || lent != s.has[thing].was_lent) {
+        bool other = on != s.has[thing].on;
         s.has[thing].on = on;
-        if (thing == THE_SCREEN) {
+        s.has[thing].was_lent = lent;
+        if (thing == THE_SOUND) {
+            radio_sound(on, lent);
+        } else if (other) {
             video_show(on);
-        } else {
-            control_sound(on);
+            radio_screen(on, by_phone);
         }
     }
 }
@@ -386,14 +391,14 @@ void session_transfer(bool screen, int how, const char *why)
     } else if (how == BORROW || how == BRING_BACK) {
         s.has[thing].borrowed = how == BORROW;      /* also without a phone */
     }
-    settle(thing);
+    settle(thing, false);
     if (s.active) {
         ask(thing, how, why);
     }
     session_lock(false);
 }
 
-/* The phone's list: for each thing who has it, 1 the phone, 2 the radio */
+/* The phone's list: for each thing who has it, 1 the phone, 2 the radio; and who has it for good */
 static void take_modes(const Plist *modes)
 {
     const Plist *list = plist_get(modes, "resources");
@@ -402,7 +407,8 @@ static void take_modes(const Plist *modes)
         int id = plist_get_int(r, "resourceID", 0), who = plist_get_int(r, "entity", -1);
         if (who >= 0 && (id == 1 || id == 2)) {
             s.has[id - 1].phone = who == 1;
-            settle(id - 1);
+            s.has[id - 1].lent = plist_get_int(r, "permanentEntity", who) != who;
+            settle(id - 1, true);
         }
     }
 }
@@ -427,11 +433,13 @@ static void screen_end(void)
     if (s.screen) {
         screen_close(s.screen);
         s.screen = NULL;
+        s.hidden = true;                            /* by video_end() */
     }
 }
 
-int sound_rate(int ch) { return ch == CH_MIC ? s.mic < 0 ? 16000 : s.rate[s.mic] : s.rate[ch - CH_MAIN]; }
-int sound_voices(int ch) { return ch == CH_MIC ? 1 : s.voices[ch - CH_MAIN]; }
+int sound_rate(int ch) { return s.rate[ch - CH_MAIN]; }
+int sound_voices(int ch) { return s.voices[ch - CH_MAIN]; }
+int mic_rate(void) { return s.mic < 0 ? 16000 : s.rate[s.mic]; }
 
 enum { MAIN = 100, ALTERNATE = 101, SCREEN = 110 };
 
@@ -459,6 +467,10 @@ static bool open_stream(const Plist *p, Plist *to)
             return false;
         }
         say("picture: the phone gets port %d", port);
+        if (s.hidden && s.has[THE_SCREEN].on) {
+            video_show(true);
+        }
+        s.hidden = false;
     } else {
         int64_t format = plist_get_int(p, "audioFormat", 0);
         bool input = plist_get_int(p, "input", 0);
@@ -472,6 +484,7 @@ static bool open_stream(const Plist *p, Plist *to)
         if (!(s.sound[i] = sound_open(CH_MAIN + i, in, out, rate, voices, input ? phone_port : 0, &port))) {
             return false;
         }
+        snprintf(s.kind[i], sizeof(s.kind[i]), "%s", plist_get_text(p, "audioType"));
         s.rate[i] = rate;
         s.voices[i] = voices;
         say("sound %d (%.20s): %d Hz, %d voices%s", type, plist_get_text(p, "audioType"), rate, voices, input ? ", microphone" : "");
@@ -562,6 +575,8 @@ static void timing_ask(void)
 /* The session ends, the phone may begin another one */
 static void end_session(void)
 {
+    bool ran = s.timing != NULL;
+
     screen_end();
     for (int i = 0; i < 2; i++) {
         sound_end(i);
@@ -578,11 +593,17 @@ static void end_session(void)
     s.active = NULL;
     for (int i = 0; i < 2; i++) {
         s.has[i].phone = false;
-        settle(i);
+        settle(i, true);
+    }
+    if (ran) {
+        radio_session(false);
     }
 }
 
-static void control_end(Control *k)
+const char *session_sound_kind(int ch) { return s.sound[ch - CH_MAIN] ? s.kind[ch - CH_MAIN] : ""; }
+bool session_runs(void) { return s.timing != NULL; }
+
+static void control_over(Control *k)
 {
     if (k == s.active) {
         say("the session is over");
@@ -656,6 +677,7 @@ static bool setup(Control *k, const Plist *p)
         s.asked_at = 0;
         s.timing_due = clock_ms();
         say("a session with \"%.60s\", iOS %.20s", plist_get_text(p, "name"), plist_get_text(p, "osVersion"));
+        radio_session(true);
         plist_int(out, "eventPort", s.event_port);
         plist_int(out, "timingPort", s.timing_port);
         return answer_plist(k, out);
@@ -717,7 +739,7 @@ static void signed_by_chip(void *user, const uint8_t *signature, int length)
 
     k->waits = k->t.c->paused = false;
     if (!(n < 0 ? answer(k, 400, NULL, NULL, 0) : answer(k, 200, BYTES, out, n)) || !control_plain(k, NULL, 0)) {
-        control_end(k);
+        control_over(k);
     }
 }
 
@@ -756,7 +778,7 @@ static bool request(Control *k, const uint8_t *body, int size)
             k->t.sealed.on = true;
             say("the phone is a known one: sealed from here on");
             if (s.active) {                         /* the phone came again without a goodbye */
-                control_end(s.active);
+                control_over(s.active);
             }
             s.active = k;
         }
@@ -829,7 +851,7 @@ static void control_data(Conn *c, const uint8_t *data, int size)
 
     if (k->t.sealed.on ? !sealed_input(&k->t.sealed, data, size, control_plain, k) : !control_plain(k, data, size)) {
         say("the control connection makes no sense: closed");
-        control_end(k);
+        control_over(k);
     }
 }
 
@@ -837,7 +859,7 @@ static void control_closed(Conn *c)
 {
     Control *k = c->user;
     k->t.c = NULL;
-    control_end(k);
+    control_over(k);
 }
 
 static void control_accepted(Conn *c, void *user)
@@ -853,7 +875,7 @@ static void control_accepted(Conn *c, void *user)
     }
     if (count == CONTROLS) {                        /* idle ones do not keep the phone out */
         say("too many control connections: the oldest without a session goes");
-        control_end(old);
+        control_over(old);
     }
     for (int i = 0; i < CONTROLS; i++) {
         if (!s.control[i] && (k = calloc(1, sizeof(*k)))) {
@@ -926,11 +948,11 @@ int session_open(void)
 void session_close(void)
 {
     if (s.active) {
-        control_end(s.active);
+        control_over(s.active);
     }
     for (int i = 0; i < CONTROLS; i++) {
         if (s.control[i]) {
-            control_end(s.control[i]);
+            control_over(s.control[i]);
         }
     }
     if (s.invite) {

@@ -522,11 +522,13 @@ class Behaviour(unittest.TestCase):
         return self.player.call(self.aa, name, *args)
 
     def say(self, **what):
-        news = {"state": None, "song": None, "leave": None, "turn": None, "ask": None, "play": None, "call": None, "voice": None, **what}
+        news = {"state": None, "song": None, "leave": None, "turn": None, "ask": None, "play": None, "call": None, "voice": None, "phone": None, **what}
         self.call("onRequest", {"data": {"smartphone": news}})
 
     def last(self):
-        return self.sent[-1].split('{"smartphone":{')[1].rstrip("}")
+        text, phone = self.sent[-1].split('{"smartphone":{')[1].rstrip("}").rsplit(",", 1)
+        self.assertEqual(phone, '"phone":"%s"' % self.aa["phone"])
+        return text
 
     def test_phone(self):
         """Comes, is shown once, not again when the user has left, and goes"""
@@ -547,6 +549,43 @@ class Behaviour(unittest.TestCase):
         self.call("onLeave", None)
         self.assertEqual(self.page, "Radio.swf")
 
+    def test_two_phones(self):
+        """The page is for the phone that has more to show, and what the other one says changes nothing"""
+        self.call("onAccept", None)
+        self.say(phone="apple", state="nochip")
+        self.assertEqual((self.aa["phone"], self.aa["state"]), ("android", "none"))
+        self.say(phone="apple", state="none")
+        self.say(phone="apple", state="found")
+        self.assertEqual((self.aa["phone"], self.aa["state"], self.page), ("apple", "found", "Smartphone.swf"))
+        self.assertEqual(self.last(), '"page":true,"free":true,"bar":false')
+        self.say(phone="apple", state="running")
+        for state in "none", "found", "refused":
+            self.say(phone="android", state=state)
+            self.assertEqual((self.aa["phone"], self.aa["state"]), ("apple", "running"))
+        self.say(phone="android", turn=True)                # both hear the button at the wheel
+        self.assertEqual(self.page, "Smartphone.swf")
+        self.say(phone="android", leave=True)
+        self.say(phone="android", play={"state": "playing", "seconds": 1})
+        self.assertEqual((self.page, self.aa["plays"]), ("Smartphone.swf", False))
+        self.say(phone="apple", turn=True)
+        self.assertEqual(self.page, "Media.swf")
+        self.say(phone="apple", state="unplugged")          # the other one is still there, refused
+        self.assertEqual((self.aa["phone"], self.aa["state"], self.page), ("android", "refused", "Media.swf"))
+        self.say(phone="android", state="unplugged")
+        self.say(phone="android", state="found")
+        self.assertEqual(self.page, "Smartphone.swf")
+        self.say(phone="android", state="news from later")
+        self.assertEqual(self.aa["state"], "found")
+
+    def test_socket(self):
+        """An iPhone where it cannot change over opens nothing; the page says why"""
+        self.call("onAccept", None)
+        self.say(phone="apple", state="socket")
+        self.assertEqual((self.shown, self.aa["state"]), ([], "socket"))
+        self.say(phone="apple", state="unplugged")
+        self.say(phone="apple", state="found")
+        self.assertEqual(self.page, "Smartphone.swf")
+
     def test_call(self):
         """A call opens the page and closes it again, unless the user was there or wants to stay; the button at the wheel refuses it"""
         def call(state, where="phone"):
@@ -562,7 +601,7 @@ class Behaviour(unittest.TestCase):
         call("incoming")
         self.sent.clear()
         self.say(turn=True)
-        self.assertIn('{"smartphone":{"key":6}}', self.sent[0])
+        self.assertIn('{"smartphone":{"key":6,"phone":"android"}}', self.sent[0])
         self.assertEqual(self.page, "Smartphone.swf")
         call("none")
         self.assertEqual(self.page, "Radio.swf")

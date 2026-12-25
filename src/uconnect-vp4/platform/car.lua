@@ -13,6 +13,7 @@ end
 
 -- For the interface: a request "smartphone", if it knows it. The stock one does not, and nobody answers
 local function show(what)
+    what.phone = os.getenv("PHONE") or "android"
     pcall(service.asyncInvoke, HMI, "smartphone", what)
 end
 
@@ -36,8 +37,8 @@ local function to_cluster()
     if not song or ask(MANAGER, "getAudioSource").source ~= OURS or ask(MANAGER, "getUserMuteStatus").state == "on" then
         return                                  -- the lines belong to another source, or say that the sound is off
     end
-    local lines = {"Android Auto", song.album, song.title, song.artist}
-    if year >= 16 then lines = {"Android Auto", song.artist, song.title, song.album} end
+    local lines = {"Smartphone", song.album, song.title, song.artist}
+    if year >= 16 then lines = {"Smartphone", song.artist, song.title, song.album} end
     for i, text in ipairs(lines) do cluster(i, text) end
 end
 
@@ -215,5 +216,5 @@ for line in io.lines() do
     io.stdout:write("done\n")
     io.stdout:flush()
 end
-guide(false)                                    -- aa-receiver is no more
+guide(false)                                    -- the receiver is no more
 keep_quiet(false)

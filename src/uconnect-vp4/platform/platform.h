@@ -14,7 +14,9 @@
 
 typedef struct Platform {
     const char *name;           /* of the window */
+    const char *phone;          /* whose phones it is for, "android" or "apple": the hook finds it in PHONE */
     const char *hook;           /* the program between this one and the radio, see control.c; may be NULL */
+    const char *turns;          /* folder where the two receivers see whose turn it is, see turn.c; NULL: there is only one */
     bool cropped;               /* only the middle of the picture is seen, dot by dot; otherwise all of it, scaled */
     bool verbose;
 } Platform;
@@ -40,7 +42,7 @@ void session_mic(const int16_t *samples, int count);
 void session_press(int code);                       /* a button of the car, pressed and released */
 typedef enum { PHONE_BUTTON, PHONE_ACCEPT, PHONE_END } PhoneButton;
 void session_phone(PhoneButton button);             /* for a call */
-void session_page(bool on);                         /* the user has Android Auto's page before him, or another one */
+void session_page(bool on);                         /* the user has the phone's page before him, or another one */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
 void session_sound_chosen(void);                    /* the user chose ours */
@@ -49,20 +51,23 @@ enum { PAUSE_RADIO = 1, PAUSE_CALL = 2 };
 void session_guidance(void);                        /* the radio's own navigation begins to guide */
 void session_driving(bool on);                      /* the phone limits what a driver could be distracted by */
 void session_night(bool on);
+void session_camera(bool on);                       /* a camera of the car has the screen. The window is hidden without this */
+void session_picture_lost(void);                    /* the decoder could not use a part of the video */
 typedef enum { HANDSFREE_NONE, HANDSFREE_HERE, HANDSFREE_LINKED } Handsfree;
 void status_handsfree(Handsfree how);               /* can a call be spoken over the radio's own Bluetooth, hands-free? */
 int sound_rate(int ch);                             /* asked when the sound begins; all with 16 bits */
 int sound_voices(int ch);
+int mic_rate(void);
 
 /* ---- what the platform does with it: none of these may wait for long ---- */
 bool video_init(void);
 void video_data(const uint8_t *data, int size);     /* answer with session_ack(CH_VIDEO) when it is decoded */
-void video_show(bool on);                           /* Android Auto has something to show */
+void video_show(bool on);                           /* the phone has something to show */
 void video_allow(bool on);                          /* the radio does not need the screen: at first it does */
 void video_bar(bool on);                            /* leave the radio's bar at the top free */
 void video_end(void);                               /* the session is over */
 void sound_start(int ch);
-void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch) */
+void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch), and in this machine's order */
 void sound_stop(int ch);
 void mic_open(bool on);
 
@@ -80,8 +85,14 @@ void control_tell(int kind, const char *format, ...) __attribute__((format(print
 
 /* ---- show.c: from any thread, at once ---- */
 bool show_init(void);
+void show_end(void);                                /* waits until the interface knows the last state */
 void show_state(const char *state);                 /* one of the words there */
 bool show_runs(void);                               /* did the last one get as far as "running"? */
 void show_leave(void);
+
+/* ---- turn.c ---- */
+bool turn_take(void);                               /* before a phone is asked for anything; false: the other receiver has one. Again
+                                                       and again is no harm. Takes 0.2 s at most */
+void turn_leave(void);                              /* show_state() does it with each state in which a phone needs us no more */
 
 #endif

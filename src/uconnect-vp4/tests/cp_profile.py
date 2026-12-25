@@ -13,7 +13,7 @@ import sys
 GROUPS = {"cp_radio.c": "the test's own sums", "musb.c": "the port's driver", "port_qnx.c": "the port's driver", "net_usb.c": "connections, Bonjour",
           "mdns.c": "connections, Bonjour", "monocypher.c": "the seal", "monocypher-ed25519.c": "the seal"}
 GROUPS.update({n + ".c": "USB device, network blocks" for n in ("gadget", "ncm", "role")})
-GROUPS.update({n + ".c": "session" for n in ("main", "host", "session", "media", "info", "plist", "pair", "crypto", "accessory", "iap2", "chip", "chip_qnx")})
+GROUPS.update({n + ".c": "session" for n in ("main", "host", "loop", "session", "media", "info", "plist", "pair", "crypto", "accessory", "iap2", "chip", "chip_qnx")})
 
 
 def lwip_files():

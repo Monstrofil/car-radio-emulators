@@ -20,6 +20,7 @@
  * also when we are the host already: we want nothing more of the phone, and other programs may have it
  */
 void port_turn(bool device);
+void port_again(void);                              /* as host: report a phone that is there once more */
 
 /* As host: one control request of the phone's vendor kind. role_answer() comes later, always, in some seconds at most */
 void port_ask(const uint8_t setup[8]);

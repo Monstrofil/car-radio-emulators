@@ -15,7 +15,7 @@
 #include <sys/usbdi.h>
 #include "aa.h"
 
-enum { GOOGLE = 0x18d1, ACCESSORY = 0x2d00, ACCESSORY_LAST = 0x2d05 };
+enum { APPLE = 0x05ac, GOOGLE = 0x18d1, ACCESSORY = 0x2d00, ACCESSORY_LAST = 0x2d05 };
 enum { AOA_VERSION = 51, AOA_STRING = 52, AOA_START = 53 };
 /* After a goodbye the phone may leave the accessory mode by itself. Back at the same port so soon nobody has plugged it in anew */
 enum { SAME_PHONE_SECONDS = 3, BROKEN_MOST = 3, LONG_SESSION = 60 };
@@ -31,6 +31,7 @@ static struct {
     pthread_cond_t news;
     usbd_device_instance_t wait[8];     /* came, not looked at yet */
     int waiting;
+    bool not_yet;                       /* they are phones, and the other receiver has one: see turn.c */
     usbd_device_instance_t phone;       /* in the session, or left after one */
     struct usbd_pipe *in, *out;
     bool running, gone;
@@ -55,12 +56,16 @@ static bool same(const usbd_device_instance_t *a, const usbd_device_instance_t *
 /* The two callbacks come from a thread of libusbdi, which must not wait */
 static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
 {
+    if (i->ident.vendor == APPLE) {
+        return;                         /* never opened, not even for a look: the radio's iPod programs and ../carplay want it */
+    }
     if (platform.verbose) {
         say("USB: %s %d:%d.%d %04x:%04x, interface %d", "came", i->path, i->devno, i->generation, i->ident.vendor, i->ident.device, i->iface);
     }
     pthread_mutex_lock(&u.lock);
     if (i->iface == 0 && u.waiting < 8) {
         u.wait[u.waiting++] = *i;
+        u.not_yet = false;
         pthread_cond_signal(&u.news);
     }
     pthread_mutex_unlock(&u.lock);
@@ -196,10 +201,12 @@ static void ask_for_accessory(struct usbd_device *dev, const usbd_device_instanc
 
     if (e || !urb) {
         say("control pipe: %s", strerror(e));
+        turn_leave();
     } else {
         e = request(pipe, urb, AOA_VERSION, 0, NULL, version);
         if (e || !(version[0] | version[1])) {
             say("no Android phone, or one without accessory mode: %s", strerror(e));
+            turn_leave();
         } else {
             say("the phone knows accessory protocol %d", version[0] | version[1] << 8);
             expect(i);
@@ -454,8 +461,10 @@ static bool enough(const usbd_device_instance_t *i)
     return so;
 }
 
-static void look_at(usbd_device_instance_t *i)
+/* False: it is a phone, and it is not our turn. Until then it is an ordinary device */
+static bool look_at(usbd_device_instance_t *i)
 {
+    bool ours = true;
     struct usbd_device *dev;
     int e = usbd_attach(u.bus, i, 0, &dev);
 
@@ -468,22 +477,26 @@ static void look_at(usbd_device_instance_t *i)
         if (is_accessory(i) || same(&u.asked, i)) {     /* or the user wants it, but a driver of the radio has it */
             leave(i, "refused", false);
         }
-        return;
+        return true;
     }
     if (is_accessory(i)) {
-        accessory_session(dev, i);
+        if ((ours = turn_take())) {
+            accessory_session(dev, i);
+        }
     } else if (just_left(i)) {
         say("USB device %04x:%04x: the phone that has just said goodbye", i->ident.vendor, i->ident.device);
         leave(i, "ended", false);
-    } else if (may_be_phone(dev, i)) {
+    } else if (may_be_phone(dev, i) && (ours = turn_take())) {
         say("USB device %04x:%04x: is it a phone?", i->ident.vendor, i->ident.device);
         if (enough(i)) {
             leave(i, "refused", false);
+            turn_leave();                           /* the state may be the same as before */
         } else {
             ask_for_accessory(dev, i);
         }
     }
     usbd_detach(dev);
+    return ours;
 }
 
 /*
@@ -494,8 +507,13 @@ static void begin_again(usbd_device_instance_t *i)
 {
     struct usbd_device *dev;
     bool here = true;
-    int e = usbd_attach(u.bus, i, 0, &dev);
+    int e;
 
+    if (!turn_take()) {
+        say("the other receiver has a phone: not now");
+        return;
+    }
+    e = usbd_attach(u.bus, i, 0, &dev);
     expect(i);
     if (!e) {
         e = usbd_reset_device(dev);
@@ -537,7 +555,14 @@ int link_loop(const char *where)
     for (;;) {
         usbd_device_instance_t i;
         pthread_mutex_lock(&u.lock);
-        while (!u.waiting && !u.again) {
+        while ((!u.waiting || u.not_yet) && !u.again) {
+            if (u.waiting && !u.missing) {          /* is it our turn now? */
+                pthread_mutex_unlock(&u.lock);
+                sleep(1);
+                pthread_mutex_lock(&u.lock);
+                u.not_yet = false;
+                continue;
+            }
             if (!u.missing) {
                 pthread_cond_wait(&u.news, &u.lock);
                 continue;
@@ -567,6 +592,13 @@ int link_loop(const char *where)
         }
         memmove(u.wait, u.wait + 1, --u.waiting * sizeof(*u.wait));
         pthread_mutex_unlock(&u.lock);
-        look_at(&i);
+        if (!look_at(&i)) {
+            pthread_mutex_lock(&u.lock);
+            if (u.waiting < 8) {                    /* if it went just now, the next look says so */
+                u.wait[u.waiting++] = i;
+            }
+            u.not_yet = u.waiting == 1;
+            pthread_mutex_unlock(&u.lock);
+        }
     }
 }

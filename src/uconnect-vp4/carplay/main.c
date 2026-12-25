@@ -1,5 +1,5 @@
 /*
- * cp-receiver: CarPlay for the Uconnect VP4, first part. See ../CARPLAY.md for what is missing.
+ * cp-receiver: CarPlay for the Uconnect VP4. See ../CARPLAY.md for what is missing.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <pthread.h>
@@ -11,6 +11,7 @@
 #include <time.h>
 #include "cp.h"
 
+Platform platform = { .name = "carplay", .phone = "apple" };
 Config config = {
     .name = "Car radio", .model = "VP4", .maker = "cp-receiver", .serial = "0", .firmware = "0.1", .hardware = "0", .language = "en",
     .state = "carplay-state", .i2c = "/dev/i2c2", .width = SCREEN_W, .height = SCREEN_H,
@@ -47,7 +48,8 @@ int64_t clock_ms(void)
 static int usage(void)
 {
     fputs("usage: cp-receiver [--name TEXT] [--model TEXT] [--maker TEXT] [--serial TEXT] [--firmware TEXT] [--hardware TEXT]\n"
-          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--port NUMBER] [--only-device] [--verbose]\n"
+          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--port NUMBER] [--only-device]\n"
+          "    [--hook PROGRAM] [--turns FOLDER] [--cropped] [--verbose]\n"
 #ifdef CP_TEST_CHIP
           "    --test-chip FOLDER [WHERE]\n"
           "  --test-chip   key and certificate of make-test-chip.sh. No iPhone accepts them, only stand_in_iphone.py\n"
@@ -58,6 +60,9 @@ static int usage(void)
           "  --state       folder for this radio's key and the phones it knows\n"
           "  --size        the picture that the phone is asked for\n"
           "  --port        where the phone connects to; else 7000 by cable\n"
+          "  --hook        the program between this one and the radio: ../platform/hook.sh. Without it only the picture is shown\n"
+          "  --turns       where this one and the receiver for Android phones see whose turn it is\n"
+          "  --cropped     the middle of the picture dot by dot, not all of it scaled. These three only in the radio\n"
           "  --only-device the USB port is never the host: the phone needs no change of roles\n", stderr);
     return 2;
 }
@@ -68,6 +73,7 @@ int main(int argc, char **argv)
         { "--name", &config.name }, { "--model", &config.model }, { "--maker", &config.maker }, { "--serial", &config.serial },
         { "--firmware", &config.firmware }, { "--hardware", &config.hardware }, { "--language", &config.language },
         { "--components", &config.components }, { "--state", &config.state }, { "--i2c", &config.i2c },
+        { "--hook", &platform.hook }, { "--turns", &platform.turns },
 #ifdef CP_TEST_CHIP
         { "--test-chip", &config.test_chip },
 #endif
@@ -94,10 +100,12 @@ int main(int argc, char **argv)
             if (config.port < 1 || config.port > 65535) {
                 return usage();
             }
+        } else if (!strcmp(argv[i], "--cropped")) {
+            platform.cropped = true;
         } else if (!strcmp(argv[i], "--only-device")) {
             config.only_device = true;
         } else if (!strcmp(argv[i], "--verbose")) {
-            config.verbose = true;
+            config.verbose = platform.verbose = true;
         } else if (argv[i][0] != '-' && !where) {
             where = argv[i];
         } else {
@@ -105,7 +113,13 @@ int main(int argc, char **argv)
         }
     }
     signal(SIGPIPE, SIG_IGN);
-    if (!pair_init() || !accessory_init() || !video_init()) {
+    if (!pair_init()) {
+        return 1;
+    }
+    if (!accessory_init()) {
+        return platform_no_chip();
+    }
+    if (!video_init()) {
         return 1;
     }
     return platform_loop(where);
