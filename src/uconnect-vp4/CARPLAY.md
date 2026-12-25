@@ -8,13 +8,26 @@ or by a measurement. Apple's specifications come only through its MFi Program an
 
 | Way | Verdict | How sure (a judgement) |
 |---|---|---|
-| Cable, through the media socket of cars with the Chrysler hub | does not work: a hub sits between radio and phone, and the phone must become the USB host | 85 % |
-| Cable, straight from the radio's USB plug | works in principle, with a USB driver of our own that makes the radio's OTG port a device. Open: which plug that port has, and whether it can be put into the device role | 60 % |
-| Cable, with a small Linux board (two USB ports) between phone and radio | works in principle; the radio stays the host | 80 % |
-| Wireless with the radio's own Wi-Fi | not to be planned on: 2.4 GHz 802.11g; Apple asks for 25 Mbit/s and recommends 5 GHz [1][2] | 80 % |
+| A. Cable, roles changed (Apple's way for cars), through the media socket of cars with the Chrysler hub | does not work: the phone becomes the USB host, and an ordinary hub cannot pass that on. Hubs made for it exist [13]; that this one is ordinary is a conclusion from its card reader's number | 85 % |
+| A. Cable, roles changed, straight from the radio's USB plug | works in principle, with a USB driver of our own that makes the radio's OTG port a device. Open: which plug that port has, and whether it can be put into the device role | 60 % |
+| B. Cable, **the radio stays the host** | seems possible, also through the hub, with no new hardware and no change to the stock USB drivers. Not Apple's way for cars, and the lawful sources end earlier: see below | 50 % |
+| C. Cable, with a small Linux board (two USB ports) between phone and radio | works in principle; the radio stays the host, the board does the changed roles | 80 % |
+| Wireless with the radio's own Wi-Fi | not to be planned on. Apple asks for 25 Mbit/s and recommends 5 GHz; at 2.4 GHz Bluetooth must be off during a session [1][2]. The stock hotspot takes only channels 1 to 14, with 802.11g. The chip's maker names 802.11a (5 GHz) too; whether antenna and driver can do it is not known | 80 % |
 | Wireless with an added 5 GHz access point | works in principle; also needs Bluetooth work inside a closed stack | 50 % |
 
-So: cable first. Nothing here makes the radio a certified CarPlay product, and Apple can refuse it at any step.
+The numbers are about the way for the bytes only. All ways also need what stands under "What a real iPhone still needs", points 3 to 9.
+
+**About B.** That an iPhone gives CarPlay to a USB *host* has one public example of Apple's own: CarPlay Simulator is a program on a
+Mac with an iPhone connected [12]. That the Mac is the host there is our conclusion; whether the phone asks for the chip then is not known.
+Independent work on the phone's USB side shows a request that adds a network card (NCM) while the phone stays the device, and settings of
+the phone that are named after CarPlay [14]; the open program usbmuxd uses that request for other purposes [15]. One receiver reports a real
+iPhone by cable on Linux in this way, with 3000 pictures [10]. Against it: the user must answer "Trust this computer"; Apple can change it
+with any iOS, and it may need a newer one; the stock iPod function must let go of the phone; and the steps in detail were found only in
+projects that go back to those under "Not used". So nothing of it is written here. It would need no work on the OTG port, and the
+emulator's USB could test it with a stand-in.
+
+So: cable first, and **B should be looked at before anybody writes a driver for A or changes a hub**. Nothing here makes the radio a
+certified CarPlay product, and Apple can refuse it at any step.
 
 ## State
 
@@ -25,7 +38,7 @@ against something independent.
 
 | Part | State | Held against |
 |---|---|---|
-| USB | **missing**: no driver for the device role, no NCM network. The parts above take bytes from a small interface (`Conn`) | |
+| USB | **missing**: no driver for the device role, no NCM network. The parts below take bytes from a small interface (`Conn`) | |
 | Network | **missing** on the radio: its stack has no IPv6 and no Bonjour. On a PC plain sockets on 127.0.0.1 | |
 | iAP2 link | works: numbers, checksums, repetition, lost and spoiled packets | recorded bytes of a real iPhone with a real car [4] |
 | Identification | the plain part (names, version, language, message lists). **The members that say "CarPlay over USB" are missing**, see "Where the sources end" | order: recorded [4] |
@@ -36,9 +49,9 @@ against something independent.
 | `/info` | all values in one table, `info.c`. **Which of them an iPhone insists on is not known** | |
 | Picture | H.264 out of the sealed stream, with start codes, as the decoder of Android Auto takes it | the header and the decoder's settings of an iPad [5] |
 | Sound | plain samples, main and second sound; silence for a few lost packets, late ones dropped | |
-| Microphone | works with the stand-in. Its key is a **guess** by analogy | |
+| Keys of picture and microphone | work with the stand-in. A **guess** by analogy with another stream of AirPlay 2 [9]. Other receivers make the picture's key the same way, but have it from projects under "Not used" | |
 | Touch, keys | one finger; play, next, previous, call, hang up. HID descriptors of our own, a public standard | |
-| Who has screen and sound | the radio takes, borrows and gives back; the phone's list decides. For the reversing camera the radio has the screen at once and does not wait | numbers seen on a real car [7] |
+| Who has screen and sound | the radio takes, borrows and gives back; the phone's list decides. For the reversing camera the radio has the screen at once, and the phone cannot get it back before the radio gives it, whatever its list says | numbers seen on a real car [7] |
 | Clock | the radio asks the phone's clock. The result is not used yet: sound and picture play as they come | |
 | Lowering the main sound, night, limited interface, Siri button, the car's position | missing | |
 | Drawing, sound output, touch, wheel keys in the radio | missing; the functions have the shape of those in `android-auto/aa.h`, see "To share" | |
@@ -51,7 +64,7 @@ bytes and 300 rounds of nonsense passed there too. It needs a real folder for `-
 
 ## Build and test on a PC
 
-    python3 tests/test_carplay.py                # everything below, in about 20 s; needs gcc, OpenSSL's headers, Python's cryptography
+    python3 tests/test_carplay.py                # everything below, in about 25 s; needs gcc, OpenSSL's headers, Python's cryptography
 
 By hand, in a folder of its own:
 
@@ -65,7 +78,8 @@ For the radio: the same files with `chip_qnx.c` instead of `chip_test.c`, withou
 which does not exist yet. `tests/cp_usb.c` is a small one for tests: only iAP2, over Android's accessory mode.
 
 The tests: whole sessions with both chips, byte for byte; a wrong chip, a wrong signature and a phone that says no; lost, repeated and
-spoiled packets; strangers, wrong numbers and stolen names at the pairing; broken requests; and random nonsense, all with
+spoiled packets; strangers, wrong numbers and stolen names at the pairing; broken requests; a phone that does not read; and random nonsense, also from
+the chip and from a phone with the right keys, all with
 AddressSanitizer and UndefinedBehaviorSanitizer (Monocypher with the first only).
 
 ## Design
@@ -74,10 +88,11 @@ AddressSanitizer and UndefinedBehaviorSanitizer (Monocypher with the first only)
     network --------- session.c --- pair.c, crypto.c, plist.c, info.c
                           `-------- media.c --- video_data(), sound_data(), mic_open() ... of the platform
 
-- **Bytes in, calls out.** No part waits or owns a thread. So the network can be sockets on a PC and a small stack inside the program
+- **Bytes in, calls out.** No part owns a thread, and none waits but `chip.c`: a signature may take a second or more, a dead chip many. On the
+  radio it must get a thread of its own, or the picture and `session_transfer()` stand still meanwhile. Not done yet. So the network can be sockets on a PC and a small stack inside the program
   on the radio, and the tests can feed any part with anything.
 - **The phone is the client**: it connects to the radio, for control, picture and commands. Before it is paired it may only pair and
-  ask `/info`.
+  ask `/info`. A new session needs a new connection: the keys for our commands are used once, or nonces would repeat.
 - **The chip** is reached by four functions (write, read, lock, wait). The bus lock is held for a whole signing, as the stock iPod
   driver does it, so both can use the chip. The key never leaves it, and nothing here tries to change that.
 - **The test chip** cannot be mistaken for a real one: it is only in programs built with `CP_TEST_CHIP`, only with `--test-chip`,
@@ -100,22 +115,25 @@ the picture's size. Nothing in `android-auto/` was changed yet.
 Here the work stopped on purpose. The rest is in Apple's confidential papers, or only in projects that seem to go back to them.
 
 1. **Identification, parameters 10, 11, 14, 16 (hex)**: how the phone and the car are joined, and what the car knows. The member that
-   names the USB interface for CarPlay is known to exist [7][10], its number is not. `--components FILE` takes such parameters as bytes
+   names the USB interface for CarPlay is known to exist, its number is not. `--components FILE` takes such parameters as bytes
    from somebody who may have them. Without them an iPhone will hardly start CarPlay.
 2. **Message 4301**, the answer to 4300 ("CarPlay is available"): its form by cable. The log says when a phone asks. The older way needs
    no answer, as measured on a real car with a stand-in phone [7]; whether a present iPhone still takes it is not known.
 3. **"Never"** as a limit when the radio borrows the screen: the number was not found. "Only if the user asks" (500) is sent.
 4. **Commands for night, limited interface and Siri**: seen only in programs of unknown origin.
-5. **Extended acknowledgement (EAK)** of the link: no recording holds one. None is sent; the phone repeats what is missing.
+5. **`/info`: the driver's side, country and product numbers of the input devices, the screen they belong to.** The names stand only in receivers that do
+   not say where they have them from. Not sent.
+6. **Way B** (see "Verdict"): the steps between the network card and the first iAP2 byte.
+7. **Extended acknowledgement (EAK)** of the link: no recording holds one. None is sent; the phone repeats what is missing.
 
 ## What a real iPhone on a real radio still needs
 
-In the order in which a phone meets them:
+In the order in which a phone meets them; 1 and 2 only for way A:
 
-1. **USB with changed roles** (certain). The phone is asked by a vendor request, leaves the bus and comes back as the host; the radio
+1. **USB with changed roles** (certain for way A). The phone is asked by a vendor request, leaves the bus and comes back as the host; the radio
    must then be a device with an iAP2 interface and an NCM network card [1][4]. The firmware has only a host driver for the OTG port.
    To write: a driver for the device role of the OMAP3730's OTG controller. Whether the board lets it (its ID signal) only a real radio tells.
-2. **The hub** in many cars (85 %): replaced or bypassed.
+2. **The hub** in many cars (85 %): replaced or bypassed. In way B neither is needed, but its own steps are, and message 4301.
 3. **Network**: IPv6, Bonjour and NCM of our own (certain; known technology).
 4. **The missing members of the identification** (certain that they are missing; that an iPhone insists on them: 90 %).
 5. **The genuine chip**: which kind the radio has is not known. The stock driver takes only protocol 1 and 2; protocol 1 is not supported here.
@@ -130,8 +148,10 @@ In the order in which a phone meets them:
 
 ### First look at a real radio
 
-Reading only, from its shell: `io -a 0x480ab060 -l 1` (bit 7 at 0: the OTG port's ID signal is low, "host") and `usb -vv` with a stick in
-the socket (which controller it hangs on, and whether a hub sits before it). These two answer most of points 1 and 2.
+Reading only, from its shell, with a stick in the socket: `usb -vv` (which controller it hangs on, and whether a hub sits before it, with its
+maker and number) and `io -a 0x480ab060 -l 1` (the OTG controller's DEVCTL). Its bit 7 is the role, 0 for host, but **counts only
+while bit 0, "session", is 1** [16]; at 0 the reading says nothing. These two answer much of points 1 and 2. That the ID signal can be changed
+they do not show: bit 7 at 0 is what a fixed wire gives too.
 
 ## What the emulator would need
 
@@ -154,14 +174,22 @@ Facts only; no code was copied.
 4. Won et al., USENIX VehicleSec 2025, section 4.2: recordings between two iPhones and a car. Its section 4.1 rests on a copy of Apple's
    specification and was not used
 5. [Unofficial AirPlay specification](https://openairplay.github.io/airplay-spec/) (no licence stated): picture header, clock, second proof
-6. BertoldVdb, [WACResearch](https://github.com/BertoldVdb/WACResearch) (Apache-2.0): the second proof, own measurements
+6. BertoldVdb, [WACResearch](https://github.com/BertoldVdb/WACResearch) (MIT): the second proof, own measurements
 7. sbuysse, [orangecar](https://github.com/sbuysse/orangecar) (GPL-3.0): **only what it measured on the wire** of a real car. The same text also cites Apple's
    confidential plug-in; those parts were not used
 8. cfraz89, [slipstream](https://github.com/cfraz89/slipstream) (Apache-2.0 or MIT): one recorded packet, and commands seen from a real car. Three other "recorded"
    packets have wrong checksums, so they were changed after the recording, and were left out
 9. [pyatv](https://github.com/postlund/pyatv) (MIT), [airplay2-receiver](https://github.com/openairplay/airplay2-receiver), [UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0): keys of the streams, sound formats, `/info` of ordinary AirPlay
-10. mraul22/AllPlay and shaonialife/cardeck: only their logs of a real iPhone. That the picture's key is made as in 9 comes from AllPlay
+10. mraul22/AllPlay and shaonialife/cardeck: only their logs of a real iPhone. **AllPlay calls itself a new version of DiPlay
+    and xcertplay, which are under "Not used"**: so it counts for what its author saw, not for how it works
 11. H. Noettgen, TROOPERS24: two car units measured
+12. Apple, [Testing your app in CarPlay Simulator](https://developer.apple.com/documentation/carplay/testing-your-app-in-carplay-simulator)
+13. Microchip, [FlexConnect](https://ir.microchip.com/news-events/press-releases/detail/665/): a hub whose port for the phone changes places with the host's
+14. Synacktiv, [iOS: a journey in the USB networking stack](https://synacktiv.com/en/publications/ios-a-journey-in-the-usb-networking-stack)
+15. [usbmuxd](https://github.com/libimobiledevice/usbmuxd) (GPL-2.0 or GPL-3.0), `src/usb.c`
+16. Microchip, [the register of the same kind of core](https://onlinedocs.microchip.com/oxy/GUID-199548F4-607C-436B-80C7-E4F280C1CAD2-en-US-1/GUID-14BF723A-CDC5-4055-860D-406FC739EA2F.html)
+    in another chip; that the OMAP's controller is Mentor's MUSBMHDRC at 0x480ab000: TI, [DM37x manual](https://www.ti.com/lit/ug/sprugn4r/sprugn4r.pdf), chapter 22.
+    TI does not print the registers of the core
 
 Not used, since they show signs of Apple's confidential papers, plug-in or foreign keys: catplay, DiPlay, xcertplay, showcase, carplayd,
 headunit-toolkit, wiomoc/iap2, "WirelessCarPlay" and what is built on them. The message tables of LIVI and iap2-rs do not say where they are
