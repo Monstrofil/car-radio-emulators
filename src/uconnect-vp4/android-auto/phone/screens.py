@@ -54,20 +54,16 @@ class Screens:
             return
         if name == "home":
             self.before = []
+        elif name in self.before:                           # there again: what came after it is left behind
+            del self.before[self.before.index(name):]
         elif self.name not in ("search", "voice"):
-            self.before = (self.before + [self.name])[-8:]
+            self.before.append(self.name)
         self.name, self.page, self.ring = name, 0, None
         self.phone.event("screen", name=name)
         self.phone.touch_up()
 
     def back(self):
-        if self.before:
-            to = self.before.pop()
-            self.show(to)
-            if self.before and self.before[-1] != to:
-                self.before.pop()
-        else:
-            self.show("home")
+        self.show(self.before[-1] if self.before else "home")
 
     def drive(self):
         """The car drives or stands: no keyboard and shorter lists while driving"""

@@ -40,14 +40,14 @@ class Message:
 
 class Radio:
     """@leave_out: channels not to offer; @grant: answers to a wish for the sound; @paired: about Bluetooth;
-    @acknowledge: False keeps quiet about pictures; @allowed: messages under way"""
-    def __init__(self, path, leave_out=(), grant=None, paired=True, start=True, acknowledge=True, allowed=4, video=None):
+    @acknowledge: False keeps quiet about pictures; @allowed: messages under way; @ready: 1 if the channels are not yet"""
+    def __init__(self, path, leave_out=(), grant=None, paired=True, start=True, acknowledge=True, allowed=4, video=None, ready=2):
         self.offers = {c: o for c, o in OFFERS.items() if c not in leave_out}
         if video:
             self.offers[VIDEO] = 3, video
         self.grant, self.paired, self.start, self.allowed = grant or {1: 1, 2: 2, 3: 7, 4: 3}, paired, start, allowed
         self.acknowledge, self.messages, self.news, self.error, self.refused = acknowledge, [], threading.Condition(), None, None
-        self.under_way, self.most, self.over, self.answers_pings = {}, {}, False, True
+        self.under_way, self.most, self.over, self.answers_pings, self.ready = {}, {}, False, True, ready
         self.parts, self.incoming, self.outgoing = {}, ssl.MemoryBIO(), ssl.MemoryBIO()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
@@ -128,8 +128,8 @@ class Radio:
             if kind == 8 and self.start:
                 self.raw(m.channel, 0x8001, b"")
         elif kind in (3, 5) and m.number == 0x8000:
-            self.say(m.channel, 0x8003, (1, 2), (2, self.allowed), (3, 0))
-            if m.channel == VIDEO:
+            self.say(m.channel, 0x8003, (1, self.ready), (2, self.allowed), (3, 0))
+            if m.channel == VIDEO and self.ready == 2:
                 self.say(VIDEO, 0x8008, (1, 1), (2, 0))
         elif kind == 3 and m.number == 0:
             with self.news:

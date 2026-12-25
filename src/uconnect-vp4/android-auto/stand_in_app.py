@@ -26,7 +26,7 @@ import threading
 import time
 
 from phone import encoder
-from phone.session import MIC, MIC_REQUEST, REFUSALS, SENSOR, SENSORS, SETUP, START, STOP, INPUT, KINDS, Session, User, aa_phone    # noqa: F401
+from phone.session import MIC, MIC_REQUEST, REFUSALS, SENSOR, SENSORS, INPUT, KINDS, Session, User, aa_phone    # noqa: F401
 from phone.wire import first, numbers, pack, unpack, varint                                             # noqa: F401
 
 VIDEO_FPS = 30
@@ -64,7 +64,7 @@ class Files(User):
     def ready(self, s, channel, what):
         video = first(what, 1) == 3
         if video or first(what, 2) == 3:
-            s.say(channel, START, pack((1, channel), (2, 0)))
+            s.start(channel, channel)
             threading.Thread(target=self.play, args=(s, channel, video), daemon=True).start()
 
     def message(self, s, channel, kind, number, fields):
@@ -249,6 +249,7 @@ def main():
         print("stand_in_app.py: %s" % error, file=sys.stderr)
         return 1
     signal.signal(signal.SIGTERM, lambda *_: cable.quit())
+    signal.signal(signal.SIGTTIN, signal.SIG_IGN)                           # in the background of a terminal: no commands typed
     status, thread = [], None
     if args.script:
         def run():

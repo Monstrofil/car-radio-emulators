@@ -126,15 +126,15 @@ WORDS = {
     "heard": "hRd", "nothing": "nuTiN", "this": "Dis", "is": "iz", "test": "_tes_t", "playing": "_pleiiN", "music": "mjUzi_k",
     "message": "mesi_dZ", "from": "frum", "ok": "ou_kei", "hello": "helou", "one": "wun", "two": "_tU", "three": "TrI",
     "four": "for", "five": "faiv", "six": "si_ks", "seven": "sev@n", "eight": "ei_t", "nine": "nain", "ten": "_ten",
-    "twenty": "_twen_tI", "thirty": "TR_tI", "fifty": "fif_tI", "hundred": "hund_r@d", "half": "hAf", "end": "end", "of": "uv"}
-NUMBERS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
+    "zero": "zI_rou", "twenty": "_twen_tI", "thirty": "TR_tI", "fifty": "fif_tI", "hundred": "hund_r@d", "half": "hAf", "end": "end", "of": "uv"}
+NUMBERS = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
            20: "twenty", 30: "thirty", 50: "fifty"}
 
 
 def said(number):
-    if number >= 100:
+    if 100 <= number < 1000:
         return NUMBERS[number // 100] + " hundred" + (" " + said(number % 100) if number % 100 else "")
-    return NUMBERS.get(number) or " ".join(NUMBERS[int(c)] for c in str(number) if c != "0")
+    return NUMBERS.get(number) or " ".join(NUMBERS[int(c)] for c in str(number))
 
 
 def speak(text):
@@ -144,12 +144,14 @@ def speak(text):
     for word in text.lower().replace(",", " .").split():
         stop = word.endswith(".")
         word = word.strip(".")
-        if word.isdigit():
+        if word.isdecimal():
             word = "".join(" ".join(WORDS[w] for w in said(int(word)).split()))
         else:
             word = WORDS.get(word, "" if not word else "m@" * max(1, len(word) // 3))
         names += [s for s in word if s in SOUNDS or s == "Z"] + [" "] + ["."] * stop
     rows = [SOUNDS.get(s, SOUNDS["S"]) for s in names]
+    if not any(r[0] for r in rows):                 # nothing to say
+        return b""
     ends = np.cumsum([r[6] for r in rows])
     middle = ends - np.array([r[6] for r in rows]) / 2
     count = int(ends[-1] * SPEECH_RATE)

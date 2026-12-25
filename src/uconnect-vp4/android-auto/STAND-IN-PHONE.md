@@ -58,6 +58,9 @@ The made-up drive does not follow the car's gear and speed; `speed KMH` changes 
 
 `targets` names what can be pressed on the present screen, `state` tells song, route, call and sensors. For mistakes: `refuse
 version|certificate|silence` (from the next session on), `end`, `cut`, `connect`, `pings off`, `deaf on`, `broken KIND`.
+If the radio does what it may not (acknowledges what was not sent, a touch outside of the picture, a key that it did not offer, a
+message on a closed channel) the log says `MISTAKE of the radio`, and there is an event `radio_mistake`; the session goes on. A message
+in the clear where it must be encrypted ends it. What a genuine phone does then is not known.
 `--leave-out calls` does not open a kind of channel. `--navigation new` sends the newer form of the messages about turns.
 
 `--video FILE.h264 --sound FILE.raw --mic FILE.raw` plays files and writes down what the radio says, as before.
@@ -68,13 +71,14 @@ In the emulated radio on a shared, busy PC (load 10 to 15 on 2026-12-25):
 
 | | |
 |---|---|
-| Touch on the radio's panel to the changed picture | half of them within 60 ms, all within 120 ms (6 for each delay) |
+| Touch on the radio's panel to the changed picture | half of them within 60 ms, all within 140 ms (6 for each delay, measured twice) |
+| Touch in the app to the acknowledged picture, with the map moving | 2972 times: half within 37 ms, 95 % within 140 ms, the longest 0.62 s |
 | Drawing and coding a picture | 3 ms and 5 ms |
-| Pictures a second | 2 to 3 at rest, 20 with the moving map, 25 to 30 under a moving finger |
-| Sound | 80 s of the tone out of the radio's output: no gap, no jump, even level |
+| Pictures a second | 2 to 3 at rest, 20 to 23 with the moving map, mostly 30 under a moving finger, once 10 |
+| Sound | 90 s of the tone out of the radio's output, under a moving finger: no gap, no jump, even level |
 
-Once in about 15 minutes of these checks pictures and touches stood still in the radio for 7 s, while the sound went on. It did not
-come again in 380 touches and 4 minutes of map. The cause is not known.
+Once, in the first checks, pictures and touches stood still in the radio for 7 s, while the sound went on. It did not come again in
+15 minutes of moving map with music and 1500 touches. The cause is not known.
 
-`tests/test_stand_in_app.py` (1.5 minutes) tests the app with a small radio in Python, `tests/aa_radio.py`, that also has the
+`tests/test_stand_in_app.py` (2 minutes) tests the app with a small radio in Python, `tests/aa_radio.py`, that also has the
 channels for songs, turns, calls and Bluetooth, and with the receiver's protocol part built for the PC.

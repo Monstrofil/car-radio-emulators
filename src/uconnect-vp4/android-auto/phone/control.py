@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import socket
+import stat
 import struct
 import threading
 import time
@@ -54,7 +55,9 @@ class Control:
     # ---- the ways in ----
 
     def serve(self, path):
-        if os.path.exists(path):
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise RuntimeError("%s exists and is no socket" % path)
             try:
                 with socket.socket(socket.AF_UNIX) as s:
                     s.connect(path)
@@ -95,7 +98,13 @@ class Control:
     def typed(self, lines, say):
         """From the keyboard"""
         mark = Mark(self.phone)
-        for line in lines:
+        while True:
+            try:
+                line = lines.readline()
+            except OSError:                                 # in the background the terminal gives nothing
+                return
+            if not line:
+                return
             try:
                 result = self.do(line, mark)
                 if result is not None:

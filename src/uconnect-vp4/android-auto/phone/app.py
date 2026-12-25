@@ -16,7 +16,7 @@ from .draw import Canvas
 from .encoder import Encoder
 from .screens import Screens
 from .session import BLUETOOTH, CALLS, INPUT, MIC, NAVIGATION, PLAYING, SENSOR, SINK, STREAM_MUSIC, STREAM_SPEECH
-from .session import FOCUS_REQUEST, KEYS, MIC_REQUEST, SENSORS, START, STOP, User
+from .session import FOCUS_REQUEST, KEYS, MIC_REQUEST, SENSORS, STOP, User
 from .wire import first, numbers, pack, signed, unpack
 
 SIZES = {1: (800, 480), 2: (1280, 720), 3: (1920, 1080)}
@@ -128,6 +128,9 @@ class Phone(User):
             self.focus = self.wish = False
             self.news.notify_all()
 
+    def mistake(self, s, what):
+        self.event("radio_mistake", what=what)
+
     def channel(self, kind):
         """The open channel of this kind, and the session"""
         s = self.session
@@ -205,18 +208,18 @@ class Phone(User):
 
     def film(self, s, channel):
         flow, encoder, last, stalled = s.flows[channel], None, 0, False
-        s.tell(channel, START, (1, 1), (2, 0))
+        s.start(channel, 1)
         try:
             while not s.over:
                 with self.news:
                     now = time.monotonic()
                     room = flow.room(self.window)
-                    due = now - last >= (1 / self.rate if self.dirty else .5)
-                    if not self.focus or not room or not due:
+                    left = last + (1 / self.rate if self.dirty else .5) - now
+                    if not self.focus or not room or left > 0:
                         if self.focus and not room and flow.out and now - last > 3 and not stalled:
                             stalled = True
                             self.event("stalled", waiting=flow.out)
-                        self.news.wait(.5 if not self.focus else .02 if not room else max(.001, 1 / self.rate - (now - last)))
+                        self.news.wait(left if self.focus and room else .5)
                         continue
                     whole, self.fresh, self.dirty, stalled = self.fresh or not encoder, False, False, False
                     touched, self.touched = self.touched, None
@@ -232,11 +235,9 @@ class Phone(User):
                 data = encoder.encode(pixels)
                 coded = time.monotonic()
                 with self.lock:
-                    self.waiting.append((now, touched))
+                    self.waiting.append((flow.sent + 1, now, touched))
                     self.counted[1] += 1
                     self.counted[2] += len(data)
-                    if whole:
-                        self.waiting = self.waiting[-1:]
                 s.media(channel, data, now)
                 if whole or touched:
                     self.event("frame", number=self.frames, bytes=len(data), whole=whole, drawn_ms=round(1e3 * (drawn - now), 1),
@@ -245,8 +246,9 @@ class Phone(User):
             pass
         except RuntimeError as error:
             if not s.over:
-                self.log("no more pictures: %s" % error)
+                self.log("no more pictures, so the session ends: %s" % error)
                 self.event("error", what=str(error))
+                s.end()
         finally:
             if encoder:
                 encoder.close()
@@ -256,8 +258,8 @@ class Phone(User):
             return
         now = time.monotonic()
         with self.news:
-            if self.waiting:
-                drawn, touched = self.waiting.pop(0)
+            while self.waiting and self.waiting[0][0] <= s.flows[channel].acked:
+                _, drawn, touched = self.waiting.pop(0)
                 self.stats["shown_ms"] = round(1e3 * (now - drawn))
                 if touched:
                     self.stats["reaction_ms"] = round(1e3 * (now - touched))
@@ -372,6 +374,7 @@ class Phone(User):
         with self.news:
             unasked = bool(unasked) or not self.asked
             self.sound_state, self.quiet = state, state == 4
+            (self.holds.add if state == 5 else self.holds.discard)("focus")
             if not unasked and state == 3 and 4 in self.asked:      # we gave it back: no loss
                 del self.asked[:self.asked.index(4) + 1]
             else:
@@ -379,10 +382,7 @@ class Phone(User):
                     del self.asked[:self.asked.index(4) if 4 in self.asked else len(self.asked)]
                 if state == 3 and self.wish:
                     self.wish, self.resume = False, unasked
-                elif state == 5:
-                    self.holds.add("focus")
                 elif state == 1:
-                    self.holds.discard("focus")
                     if unasked and self.resume:
                         self.wish = True
                     self.resume = False
@@ -413,7 +413,7 @@ class Phone(User):
     def play(self, on):
         with self.news:
             self.wish, self.resume = on, False
-            if on and not self.may("music") and not self.holds:
+            if on and not self.may("music") and not self.holds - {"focus"}:     # a wish of the user: ask also after a "pause"
                 self.ask_sound("music")
             self.event("music", state="play" if on else "pause", at=round(self.position, 2), track=self.track)
             self.touch_up()
@@ -435,7 +435,7 @@ class Phone(User):
         self.tell_playing()
 
     def take(self, count):
-        """The next piece of the music, for its thread; at the end of a song the next one begins"""
+        """Goes on by so many samples; at the end of a song the next one begins. The song and the place before"""
         with self.news:
             song, at = self.song(), self.at
             self.at += count
@@ -445,7 +445,7 @@ class Phone(User):
                 self.event("track", number=self.track, title=self.song().title)
         if ended:
             self.tell_playing()
-        return song.part(at, count)
+        return song, at
 
     def cover(self, track, size=160):
         """Our own picture for a song, as pixels to look at and as a PNG file"""
@@ -573,11 +573,16 @@ class Phone(User):
 
     def ring(self, name="Test Caller", number="+15550100", kind="Mobile"):
         with self.lock:
+            if self.call:                                           # one line is enough here
+                self.message_shown("Missed call", name)
+                return
             self.call = {"name": name, "number": number, "kind": kind, "state": RINGING, "since": time.monotonic(), "out": False}
             self.calls_changed("ringing")
 
     def dial(self, name, number, kind):
         with self.lock:
+            if self.call:
+                return
             self.call = {"name": name, "number": number, "kind": kind, "state": IN_CALL, "since": None, "out": True,
                          "asked": time.monotonic()}
             self.calls_changed("dialling")
@@ -691,8 +696,8 @@ class Phone(User):
     def voice_goes_on(self, now):
         v = self.voice
         if v["state"] == "asking":
-            if self.may("assistant") and not self.asked:
-                s, channel = self.channel(MIC)
+            s, channel = self.channel(MIC)
+            if s and self.may("assistant") and not self.asked:
                 v.update(state="listening", since=now, loud=now + 2)
                 s.tell(channel, MIC_REQUEST, (1, 1), (2, 0), (3, 0), (4, 1))
                 self.event("assistant", state="listening")
@@ -740,7 +745,7 @@ class Phone(User):
                 if self.voice:
                     self.voice_goes_on(now)
                 if self.wish and not self.music and not self.holds:     # a radio without sound: the clock goes on alone
-                    self.at += int(passed * sound.MUSIC_RATE)
+                    self.take(int(passed * sound.MUSIC_RATE))
                 c = self.call
                 if c and c["out"] and not c["since"] and now - c["asked"] > 3:
                     c["since"] = now
@@ -786,7 +791,7 @@ class Player:
     def begin(self):
         self.number += 1
         self.sent, self.start = 0, time.monotonic()
-        self.s.tell(self.channel, START, (1, self.number), (2, 0))
+        self.s.start(self.channel, self.number)
 
     def put(self, data, seconds):
         """False: the session is over"""
@@ -825,7 +830,8 @@ class Player:
                     on = phone.sounding
                     speaking = phone.quiet or phone.speech and phone.speech.queue
                     want = 0 if not on else .25 if speaking else 1
-                    part = phone.take(self.piece) if on else phone.song().part(phone.at, self.piece)
+                    song, at = phone.take(self.piece) if on else (phone.song(), phone.at)
+                    part = song.part(at, self.piece)
                     if self.rate != sound.MUSIC_RATE:
                         part = part[::max(1, sound.MUSIC_RATE // self.rate)]
                     part = part * np.linspace(loud, want, len(part), dtype=np.float32)[:, None]
@@ -880,7 +886,10 @@ class Player:
                 with phone.news:
                     self.queue.pop(0)
                     if kind == "speech" and not self.queue and phone.sound_state == 7:
-                        phone.give_sound_back()
+                        if phone.playing:                           # begun meanwhile
+                            phone.ask_sound("music")
+                        else:
+                            phone.give_sound_back()
                 if then:
                     then()
         except (OSError, ValueError):

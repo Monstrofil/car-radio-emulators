@@ -14,7 +14,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../emu/vp4r/guest"))
 import aa_phone                                                         # noqa: E402
 from aa_phone import CONTROL, ENCRYPTED, FIRST, LAST                    # noqa: E402
-from .wire import first, pack, signed, unpack                           # noqa: E402
+from .wire import first, numbers, pack, signed, unpack                  # noqa: E402
 
 FRAME_MAX = 0x4000
 # The kinds of channels are the field numbers of their announcement; the channels' own numbers are up to the radio
@@ -35,6 +35,7 @@ class Flow:
     """How many messages the radio has not acknowledged yet"""
     def __init__(self, limit, over):
         self.limit, self.out, self.over, self.news, self.sent, self.acked = max(1, limit), 0, over, threading.Condition(), 0, 0
+        self.starts = set()                                 # the numbers that START gave
 
     def room(self, limit=None):
         return self.out < min(limit or self.limit, self.limit)
@@ -51,10 +52,13 @@ class Flow:
             self.sent += 1
 
     def came(self, count):
+        """How many of them were never sent"""
         with self.news:
-            self.out = max(0, self.out - count)
+            count, too_many = min(count, self.out), max(0, count - self.out)
+            self.out -= count
             self.acked += count
             self.news.notify_all()
+            return too_many
 
 
 class User:
@@ -71,19 +75,27 @@ class User:
     def key(self, code, down): pass                                                               # noqa: E704
     def sensor(self, kind, values): pass                                                          # noqa: E704
     def farewell(self, s, reason): pass                     # the radio ends the session          # noqa: E704
+    def mistake(self, s, what): pass                        # the radio did what it may not       # noqa: E704
     def ended(self, s): pass                                                                      # noqa: E704
 
     def message(self, s, channel, kind, number, fields):
         """All else that a channel says. False: not known"""
         if kind == INPUT and number == 0x8001:
+            offer = s.kinds[channel][1]
+            size = unpack(first(offer, 2, b""))
             for n, v in fields:
                 if n == 3:
                     touch = unpack(v)
                     points = [unpack(p) for f, p in touch if f == 1]
                     if points:
-                        self.finger(first(touch, 3), first(points[0], 1), first(points[0], 2), len(points))
+                        x, y = first(points[0], 1), first(points[0], 2)
+                        if size and not (x < first(size, 1) and y < first(size, 2)):
+                            s.mistake("a touch at %d,%d, outside of its %dx%d" % (x, y, first(size, 1), first(size, 2)))
+                        self.finger(first(touch, 3), x, y, len(points))
                 elif n == 4:
                     for key in (unpack(k) for f, k in unpack(v) if f == 1):
+                        if first(key, 1) not in numbers(offer, 1):
+                            s.mistake("key %d, which it did not offer" % first(key, 1))
                         self.key(first(key, 1), bool(first(key, 2)))
         elif kind == SENSOR and number == 0x8003:
             for n, v in fields:
@@ -105,6 +117,7 @@ class Session(aa_phone.Session):
             context.verify_mode = ssl.CERT_REQUIRED
             self.tls = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
         self.sending = threading.RLock()                    # the TLS object, and the order of frames
+        self.leaving, self.mistakes = False, set()
         self.kinds, self.open, self.flows, self.over, self.running = {}, set(), {}, False, False
         self.pings, self.unanswered, self.deaf, self.bye = True, 0, False, threading.Event()
 
@@ -113,6 +126,8 @@ class Session(aa_phone.Session):
     def say(self, channel, number, data, flags=ENCRYPTED):
         data = struct.pack(">H", number) + data
         with self.sending:
+            if self.leaving and (channel or number not in (15, 16)):
+                raise BrokenPipeError("after the goodbye")
             for at in range(0, len(data), FRAME_MAX):
                 part = data[at:at + FRAME_MAX]
                 f = flags | (0 if at else FIRST) | (LAST if at + len(part) == len(data) else 0)
@@ -125,13 +140,25 @@ class Session(aa_phone.Session):
         self.link.sendall(struct.pack(">BBH", channel, flags, len(part)) +
                           (struct.pack(">I", whole) if flags & 3 == FIRST else b"") + part)
 
-    def tell(self, channel, number, *fields):
+    def tell(self, channel, number, *fields, flags=ENCRYPTED):
         """The same for a session that may just have ended"""
         try:
-            self.say(channel, number, pack(*fields))
+            self.say(channel, number, pack(*fields), flags)
             return True
         except (OSError, ssl.SSLError):
             return False
+
+    def start(self, channel, number):
+        """Pictures or sound begin; the radio's acknowledgements repeat the number"""
+        self.flows[channel].starts.add(number)
+        return self.tell(channel, START, (1, number), (2, 0))
+
+    def mistake(self, what):
+        """Of the radio. Another telephone might end the session for it; here it goes on, but it can be seen"""
+        if what not in self.mistakes:                       # once is enough
+            self.mistakes.add(what)
+            self.log("MISTAKE of the radio: " + what)
+            self.user.mistake(self, what)
 
     def media(self, channel, data, when=None):
         """A picture or a piece of sound; counts it. The time is that of the PC in microseconds"""
@@ -162,6 +189,8 @@ class Session(aa_phone.Session):
                 if len(data) < 2:
                     raise ValueError("a message without a number")
                 number, data = struct.unpack(">H", data[:2])[0], data[2:]
+                if not flags & ENCRYPTED and (channel or number not in (1, 3, 4, 11, 12)):
+                    raise ValueError("message %#x on channel %d in the clear" % (number, channel))
                 if channel == 0:
                     self.control(number, data, flags)
                 elif channel not in self.kinds:
@@ -189,7 +218,10 @@ class Session(aa_phone.Session):
         elif number == 3:
             self.shake(data)
         elif number == 4:
-            self.log("the radio's answer to the certificate: status %d" % signed(first(unpack(data), 1)))
+            status = signed(first(unpack(data), 1))
+            self.log("the radio's answer to the certificate: status %d" % status)
+            if status or not self.secured:
+                raise ValueError("status %d%s" % (status, "" if self.secured else " before the end of the handshake"))
             self.running = True
             threading.Thread(target=self.ping, daemon=True).start()
             self.say(0, 5, pack((4, "Stand-in"), (5, "Virtual")))
@@ -197,7 +229,7 @@ class Session(aa_phone.Session):
             self.discovered(unpack(data))
         elif number == 11:
             if self.pings:                                  # answered the way it was asked
-                self.say(0, 12, pack((1, first(unpack(data), 1))), flags & ENCRYPTED)
+                self.tell(0, 12, (1, first(unpack(data), 1)), flags=flags & ENCRYPTED)
         elif number == 12:
             self.unanswered = 0
         elif number == 14:
@@ -206,7 +238,9 @@ class Session(aa_phone.Session):
             reason = first(unpack(data), 1)
             self.log("the radio ends the session, reason %d" % reason)
             self.user.farewell(self, reason)
-            self.say(0, 16, b"")
+            with self.sending:
+                self.say(0, 16, b"")
+                self.leaving = True
             time.sleep(.2)
             raise EOFError
         elif number == 16:
@@ -262,17 +296,31 @@ class Session(aa_phone.Session):
                 raise
             self.log("channel %d, message %#x makes no sense" % (channel, number))
             return
-        if kind == SINK and number == SETUP_ANSWER:
-            self.flows[channel] = Flow(first(fields, 2, 1), lambda: self.over)
-            self.user.ready(self, channel, what)
+        if channel not in self.open:
+            self.mistake("message %#x on channel %d, which is not open" % (number, channel))
+        elif kind == SINK and number == SETUP_ANSWER:
+            if first(fields, 1) != 2:                       # 1: wait, it tells again
+                self.log("channel %d is not ready: status %d" % (channel, first(fields, 1)))
+            elif channel in self.flows:
+                self.mistake("channel %d is set up twice" % channel)
+            else:
+                self.flows[channel] = Flow(first(fields, 2, 1), lambda: self.over)
+                self.user.ready(self, channel, what)
+        elif kind == SINK and number in (ACK, FOCUS) and channel not in self.flows:
+            self.mistake("message %#x on channel %d before it is set up" % (number, channel))
         elif kind == SINK and number == ACK:
-            self.flows[channel].came(first(fields, 2, 1))
+            flow = self.flows[channel]
+            if first(fields, 1) not in flow.starts:
+                self.mistake("channel %d: an acknowledgement for session %d, which was not started" % (channel, first(fields, 1)))
+            too_many = flow.came(first(fields, 2, 1))
+            if too_many:
+                self.mistake("channel %d: %d acknowledged that were not sent" % (channel, too_many))
             self.user.acknowledged(self, channel)
         elif kind == SINK and number == FOCUS:
             self.user.video_focus(self, first(fields, 1), bool(first(fields, 2)))
         elif kind == MIC and number < 2:
             self.user.heard(self, channel, data[8:] if number == 0 else data)
-            self.say(channel, ACK, pack((1, 0), (2, 1)))
+            self.tell(channel, ACK, (1, 0), (2, 1))
         elif not self.user.message(self, channel, kind, number, fields):
             self.log("channel %d, message %#x: %s" % (channel, number, fields))
 
@@ -308,9 +356,11 @@ class Session(aa_phone.Session):
             time.sleep(1)
 
     def end(self, reason=1):
-        """Asks the radio for the end, and waits a second for its goodbye"""
+        """Asks the radio for the end, says nothing more, and waits a second for its goodbye"""
         if self.running and not self.over:
-            self.tell(0, 15, (1, reason))
+            with self.sending:
+                self.tell(0, 15, (1, reason))
+                self.leaving = True
             self.bye.wait(1)
         self.cut()
 

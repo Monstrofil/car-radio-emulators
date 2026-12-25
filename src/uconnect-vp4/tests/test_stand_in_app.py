@@ -183,6 +183,40 @@ class Alone(Base):
         for wrong in "press nothing", "rubbish", "track 99", "refuse x", "end", "expect never within 0.1", "tap 1", "say 'x":
             app(wrong, fails=True)
 
+    def test_way_back(self):
+        """Every screen has the home button, and the back key goes back step by step"""
+        app = self.phone("--headless")
+        for way in ("map", "places", "search"), ("music", "library", "voice"), ("map", "places", "map", "places"):
+            app("show home")
+            for name in way:
+                app("show " + name)
+                self.assertIn("home", app("targets"))
+            back = []
+            while app("state")["screen"] != "home":
+                app("key back")
+                back.append(app("state")["screen"])
+            self.assertEqual(back, {"search": ["places", "map", "home"], "voice": ["library", "music", "home"], "places": ["map", "home"]}[way[-1]])
+
+    def test_end_of_a_song(self):
+        app = self.phone("--headless")
+        app("track 6")
+        app("seek 119")
+        app("play")
+        app("expect track number=0")
+        self.assertLess(app("state")["music"]["position"], 2)
+
+    def test_speaks_anything(self):
+        for text in "", "...", "0", "12 metres", "123456", "\u00b2 \u0663", "Schule":
+            self.assertEqual(len(sound.speak(text)) % 2, 0)
+
+    def test_control_is_no_file(self):
+        with open(self.path("mine"), "w") as f:
+            f.write("keep")
+        r = subprocess.run([sys.executable, APP, "--headless", "--control", self.path("mine")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        with open(self.path("mine")) as f:
+            self.assertEqual(f.read(), "keep")
+
     def test_driving(self):
         """No keyboard and shorter lists; by night another look"""
         app = self.phone("--headless")
@@ -230,6 +264,8 @@ class Alone(Base):
 @unittest.skipIf(MISSING, MISSING)
 class Sessions(Base):
     """With the small radio"""
+    mistakes = False                                                            # does the radio make some?
+
     def both(self, *options, **radio):
         r = Radio(self.path("sock"), **radio)
         self.addCleanup(r.close)
@@ -237,6 +273,8 @@ class Sessions(Base):
 
         def fine():
             self.assertIsNone(r.error)
+            with open(app.log) as f:
+                self.assertEqual("MISTAKE" in f.read(), self.mistakes)
         self.addCleanup(fine)
         return r, app
 
@@ -264,6 +302,7 @@ class Sessions(Base):
         touched = time.monotonic()
         r.touch(0, 80 + 115, 135)                                               # the tile gets darker, before it opens
         r.wait(lambda: len(r.got(VIDEO, 0, touched)) > 1)
+        released = time.monotonic()
         r.touch(1, 80 + 115, 135)
         app("expect screen name=music")
         r.wait(lambda: False, 1)
@@ -274,7 +313,7 @@ class Sessions(Base):
         self.assertEqual((sets[0], sets[1] & 0x40), (66, 0x40))                  # constrained baseline: no B pictures
         self.assertEqual({len(re.findall(b"\0\0\0\1[\x01-\x65]", m.data[8:].replace(b"\0\0\0\1\x09", b""))) for m in sent}, {1})  # one slice
         self.assertNotEqual(frames[idle - 1], frames[-1])
-        before, after = frames[idle - 1], next(f for f, m in zip(frames, sent) if m.t > touched)
+        before, after = frames[idle - 1], [f for f, m in zip(frames, sent) if m.t < released][-1]
         inside, outside = 800 * 80 + 80 + 40, 800 * 300 + 80 + 40
         self.assertGreater(abs(before[inside] - after[inside]), 5)
         self.assertLess(abs(before[outside] - after[outside]), 4)
@@ -401,6 +440,26 @@ class Sessions(Base):
         app("pause")
         told(3, 3, False)
         told(1, 3, False)                                                       # it was not playing
+        told(5, 3, False)                                                       # a pause that ends with a loss
+        told(3, 3, False)
+        since = time.monotonic()
+        app("play")                                                             # the user wants it: it asks again
+        self.assertEqual(r.next(0, 18, since).fields, [(1, 1)])
+        r.next(MUSIC, 0, since)
+
+    def test_music_in_an_announcement(self):
+        """Begun while a direction is spoken over another source: the sound is not given back"""
+        r, app = self.both()
+        r.next(SPEECH, 0x8000)
+        r.wait(lambda: False, .3)
+        app("say in 300 metres turn left")
+        app("expect sound_focus state=7")
+        r.grant = {}                                                            # slow: it answers after the announcement
+        app("play")
+        r.wait(lambda: False, 4)
+        self.assertEqual([m.fields for m in r.got(0, 18)], [[(1, 3)], [(1, 1)]])
+        r.say(0, 19, (1, 1), (2, 0))
+        r.next(MUSIC, 0)
 
     def test_refused_sound(self):
         r, app = self.both(grant={1: 3, 2: 3, 3: 3, 4: 3})
@@ -530,11 +589,80 @@ class Sessions(Base):
         app("expect assistant state=done within 3")
         self.assertTrue(app("state")["session"])
 
+    def test_encoder_dies(self):
+        """The picture does not just stand still: the session ends"""
+        with open(self.path("coder"), "w") as f:
+            f.write("#!/bin/sh\necho $$ >> pids\nexec %s \"$@\"\n" % " ".join(FFMPEG))
+        os.chmod(self.path("coder"), 0o700)
+        r, app = self.both("--ffmpeg", self.path("coder"))
+        r.wait(lambda: len(r.got(VIDEO, 0)) > 2)
+        with open(self.path("pids")) as f:
+            coder = int(f.read().split()[-1])
+        os.kill(coder, 9)
+        r.next(0, 15)
+        r.wait(lambda: r.over)
+        self.assertTrue(r.over)
+
+    def test_encoder_ends(self):
+        """No program is left behind, also if the app is killed"""
+        with open(self.path("coder"), "w") as f:
+            f.write("#!/bin/sh\necho $$ >> pids\nexec %s \"$@\"\n" % " ".join(FFMPEG))
+        os.chmod(self.path("coder"), 0o700)
+        r, app = self.both("--ffmpeg", self.path("coder"))
+        r.wait(lambda: len(r.got(VIDEO, 0)) > 2)
+        r.say(VIDEO, 0x8008, (1, 2), (2, 1))
+        r.say(VIDEO, 0x8008, (1, 1), (2, 1))                                    # a new encoder, the old one ends
+        since = time.monotonic()
+        r.wait(lambda: len(r.got(VIDEO, 0, since)) > 2)
+        with open(self.path("pids")) as f:
+            coders = f.read().split()[1:]                                       # the first one only listed the encoders
+        self.assertEqual([os.path.exists("/proc/" + p) for p in coders], [False] * (len(coders) - 1) + [True])
+        app.process.kill()
+        app.process.wait()
+        for _ in range(50):
+            if not os.path.exists("/proc/" + coders[-1]):
+                break
+            time.sleep(.1)
+        self.assertFalse(os.path.exists("/proc/" + coders[-1]))
+
     def test_channels_left_out(self):
         r, app = self.both("--leave-out", "calls", "--leave-out", "now playing")
         r.next(VIDEO, 0)
         opened = {m.channel for m in r.messages if m.flags & 4 and m.number == 7}
         self.assertEqual(opened, {VIDEO, MUSIC, SPEECH, INPUT, SENSOR, MIC, BLUETOOTH, NAVIGATION})
+
+    def test_mistakes_of_the_radio(self):
+        """What another telephone might not forgive is told, not hidden"""
+        self.mistakes = True
+        r, app = self.both("--leave-out", "calls")
+        r.wait(lambda: len(r.got(VIDEO, 0)) > 2)
+        for say, words in ((lambda: r.say(VIDEO, 0x8004, (1, 1), (2, 3)), "3 acknowledged that were not sent"),
+                           (lambda: r.say(VIDEO, 0x8004, (1, 7), (2, 0)), "session 7"),
+                           (lambda: r.say(MUSIC, 0x8004, (1, 1), (2, 0)), "session 1"),
+                           (lambda: r.touch(0, 800, 10), "touch at 800,10"),
+                           (lambda: r.key(66), "key 66"),
+                           (lambda: r.say(CALLS, 0x8002, (1, 1)), "not open"),
+                           (lambda: r.say(VIDEO, 0x8003, (1, 2), (2, 4)), "set up twice")):
+            say()
+            self.assertIn(words, app("expect radio_mistake")["what"])
+        self.assertTrue(app("state")["session"])
+
+    def test_in_the_clear(self):
+        """After the handshake only pings may come without encryption"""
+        r, app = self.both()
+        app("expect video_focus")
+        r.say(SENSOR, 0x8003, (13, pack((1, 0))), flags=0)
+        r.wait(lambda: r.over)
+        self.assertTrue(r.over)
+
+    def test_not_ready(self):
+        """A channel that is not ready gets nothing"""
+        r, app = self.both(ready=1)
+        r.wait(lambda: False, 1)
+        self.assertEqual([m for m in r.messages if m.channel in (VIDEO, MUSIC) and m.number < 0x8000 and not m.flags & 4], [])
+        r.say(VIDEO, 0x8003, (1, 2), (2, 4))
+        r.say(VIDEO, 0x8008, (1, 1), (2, 0))
+        r.next(VIDEO, 0)
 
     def test_pings(self):
         r, app = self.both()
@@ -572,6 +700,7 @@ class Sessions(Base):
         self.assertEqual(r.next(0, 15).fields, [(1, 2)])
         r.wait(lambda: r.over)
         self.assertTrue(r.over)
+        self.assertEqual(r.messages[-1].number, 15)                             # after a goodbye it says nothing more
         self.assertEqual(app.process.wait(10), 0)                               # --once
 
     def test_goodbye_of_the_radio(self):
@@ -582,6 +711,7 @@ class Sessions(Base):
         r.next(0, 16)
         r.wait(lambda: r.over)
         self.assertTrue(r.over)
+        self.assertEqual(r.messages[-1].number, 16)
 
     def test_refusals(self):
         for what in "version", "certificate", "silence":
@@ -668,6 +798,8 @@ class Receiver(Base):
         p = subprocess.run([*FFMPEG, "-v", "error", "-i", self.path("video.h264"), "-f", "null", "-"], capture_output=True, text=True)
         self.assertEqual(p.stderr, "")
         self.assertGreater(os.path.getsize(self.path("sound4.raw")), 192000)
+        with open(app.log) as f:
+            self.assertNotIn("MISTAKE", f.read())
 
     def test_refused_certificate(self):
         """What the receiver sees of an app that does not know the radio's certificate, as the genuine one"""
