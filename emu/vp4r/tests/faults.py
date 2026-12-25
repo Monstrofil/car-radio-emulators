@@ -39,8 +39,10 @@ class Machine:
     `patience` seconds counts as a hang."""
     patience = 10
 
-    def __init__(self, name, *options, program=None, kernel=True):
-        """With a program (for the vp4r's first Cortex-A15) the CPUs run."""
+    def __init__(self, name, *options, program=None, kernel=True, start=None,
+                 accel="tcg"):
+        """With a program (for the vp4r's first Cortex-A15) the CPUs run. For another
+        machine it is put at the address `start`."""
         self.directory = tempfile.TemporaryDirectory()
         path = self.directory.name
         listeners = {}
@@ -58,9 +60,14 @@ class Machine:
                 options += ("-kernel", path + "/ifs")
             options += ("-machine", "rh850=spi",
                         "-chardev", "socket,id=spi,path=%s/rh850" % path)
+        elif program:
+            with open(path + "/program", "wb") as f:
+                f.write(program)
+            options += ("-device", "loader,cpu-num=0,force-raw=on,addr=0x%x,"
+                        "file=%s/program" % (start, path))
         self.log = open(path + "/log", "w+")
         self.process = subprocess.Popen(
-            [QEMU, "-M", name, "-accel", "tcg" if program else "qtest",
+            [QEMU, "-M", name, "-accel", accel if program else "qtest",
              "-display", "none",
              "-nic", "none", "-qtest", "unix:%s/qtest" % path,
              "-qmp", "unix:%s/qmp" % path, *options],
@@ -77,7 +84,8 @@ class Machine:
         self.lines.readline()
         self.qmp("qmp_capabilities")
         self.raised = set()             # interrupt lines into the GIC
-        self.commands("irq_intercept_in /machine/mpcore")
+        if start is None:
+            self.commands("irq_intercept_in /machine/mpcore")
 
     def __enter__(self):
         return self
@@ -2025,9 +2033,21 @@ SPACES_PROGRAM = bytes.fromhex(
     "1eff2fe100f020e3571f08ee6ff07ff51eff2fe100f020e3371f08ee6ff07ff51eff2fe100f020e3"
     "771f08ee6ff07ff51eff2fe100f020e3131f08ee6ff07ff51eff2fe100f020e3531f08ee6ff07ff5"
     "1eff2fe100f020e3331f08ee6ff07ff51eff2fe100f020e3731f08ee6ff07ff51eff2fe100f020e3"
-    "100f11ee6ff07ff51eff2fe1")
+    "100f11ee6ff07ff51eff2fe100f020e3700040e16ff07ff51eff2fe1")
+
+# For a Cortex-A15 with the virtualization extensions. From Hyp mode, CPU 0 first: a
+# second stage of translation, whose table is 4 KiB behind this program, and PSCI to
+# start CPU 1. What is 256 bytes behind it runs in SVC mode. An HVC from there does a
+# TLBIALL in Hyp mode, or TLBIALLIS if r1 is not 0.
+STAGE_2_PROGRAM = bytes.fromhex(
+    "78008fe2100f8cee10004fe2010a80e20010a0e3620f41ec400503e3000048e3510f82ee0100a0e3"
+    "110f81ee6ff07ff5b00f10ee030010e20500001a030000e3000448e30110a0e350204fe20030a0e3"
+    "700060e1a4008fe200f32ee1d30100e300f06fe16e0060e100f020e300f020e300f020e300f020e3"
+    "00f020e300f020e3feffffeafeffffeafeffffeafeffffeafeffffea010000eafeffffeafeffffea"
+    "000051e3171f080e131f081e4ff07ff56ff07ff56e0060e100f020e300f020e3")
 (LOAD, STORE, CALL, CONTEXTIDR, TTBR0, DACR, SCTLR, TLBIALL, TLBIASID, TLBIMVA,
- TLBIMVAA, TLBIALLIS, TLBIASIDIS, TLBIMVAIS, TLBIMVAAIS, READ_SCTLR) = range(1, 17)
+ TLBIMVAA, TLBIALLIS, TLBIASIDIS, TLBIMVAIS, TLBIMVAAIS, READ_SCTLR,
+ HYP_TLBIALL) = range(1, 18)
 MANAGER, CLIENT, NOBODY = 3, 1, 0
 
 
@@ -2045,8 +2065,8 @@ class Spaces:
     SIZES = {SMALL: 0x1000, LARGE: 0x10000, SHARED: 0x1000, SHARED_LARGE: 0x10000,
              SECTION: MIB}
 
-    def __init__(self, count, *options):
-        self.m = Machine("vp4r", *options, program=SPACES_PROGRAM)
+    def __init__(self, count, *options, accel="tcg"):
+        self.m = self.machine(*options, accel=accel)
         self.count = count
         ram = b"".join(struct.pack("<I", RAM + i * MIB | 3 << 10 | 1 << 5 | 2)
                        for i in range(256))
@@ -2059,6 +2079,9 @@ class Spaces:
             self.run(cpu, (DACR, 1 << 2 | CLIENT), (TTBR0, self.table(0)),
                      (CONTEXTIDR, 0), (TLBIALL,), (READ_SCTLR,))
             self.run(cpu, (SCTLR, self.results[-1] | 1))
+
+    def machine(self, *options, **more):
+        return Machine("vp4r", *options, program=SPACES_PROGRAM, **more)
 
     def __enter__(self):
         return self
@@ -2116,10 +2139,39 @@ class Spaces:
             for i in range(len(steps))]
         return self.results[-1]
 
+    def counter(self, name):
+        """what the emulator has counted, for "info jit" in its monitor"""
+        text = self.m.qmp("human-monitor-command",
+                          **{"command-line": "info jit"})["return"]
+        return int(text.split(name)[1].split()[0])
+
     def enter(self, space):
         """as a kernel does it: never a number with another space's table"""
         return ((CONTEXTIDR, 0xff), (TTBR0, self.table(space)),
                 (CONTEXTIDR, space + 1), (TLBIASID, 0xff))
+
+
+class SpacesInStage2(Spaces):
+    """The same as the guest of a hypervisor, on another machine: the vp4r's CPUs
+    have no Hyp mode in this emulator. All addresses are translated a second time, to
+    themselves until a test changes "stage_2" (each word: 2 MiB of the RAM)."""
+    TABLES = RAM + 0x2000000
+    PROGRAM = RAM + 0x1000
+    stage_2 = PROGRAM + 0x2000
+
+    def machine(self, *options, **more):
+        level_1 = [i << 30 | 0x7fd for i in range(4)]
+        level_1[RAM >> 30] = self.stage_2 | 3
+        level_2 = [self.block(RAM + i * 2 * MIB) for i in range(512)]
+        return Machine("virt,virtualization=on", "-cpu", "cortex-a15", "-smp", "2",
+                       "-m", "1536", *options, **more, start=self.PROGRAM, program=(
+                           (STAGE_2_PROGRAM.ljust(0x100, b"\0") + SPACES_PROGRAM)
+                           .ljust(0x1000, b"\0")
+                           + struct.pack("<4Q", *level_1).ljust(0x1000, b"\0")
+                           + struct.pack("<512Q", *level_2)))
+
+    def block(self, address):
+        return address | 0x7fd          # all rights, normal memory
 
 
 CLOCKS = (), ("-icount", "shift=1")
@@ -2134,21 +2186,29 @@ def test_tlb_spaces():
                 s.map(space, s.SMALL, space)
             for turns in range(3):
                 for cpu in range(2):
+                    before = s.counter("TLB partial flushes")
                     steps = [step for space in range(40) for step in (
                         *s.enter(space), (LOAD, s.SMALL + 12), (CALL, s.SMALL))]
                     s.run(cpu, *steps)
                     for space in range(40):
                         equal("space %d" % space, s.results[6 * space + 4:][:2],
                               [0x100 + space] * 2)
+                    # they are not kept that long: tables are emptied for others
+                    count = s.counter("TLB partial flushes") - before
+                    assert turns == 0 or count >= 40, "%d flushes" % count
 
 
 def test_tlb_invalidation():
     """Every invalidation reaches the entries of a space that is not in use. Without
     one they are still there: else this would not test anything."""
+    invalidations(Spaces)
+
+
+def invalidations(guest):
     names = dict(TLBIALL="", TLBIASID="n", TLBIMVA="n", TLBIMVAA="", TLBIALLIS="",
                  TLBIASIDIS="n", TLBIMVAIS="n", TLBIMVAAIS="", nothing="")
     for clock in CLOCKS:
-        with Spaces(3, *clock) as s:
+        with guest(3, *clock) as s:
             for area in s.SIZES:
                 far = s.SIZES[area] - 0x1000    # another part of the same page
                 for number in range(2):
@@ -2176,6 +2236,30 @@ def test_tlb_invalidation():
                                   [0x100 + (name != "nothing")] * 2)
 
 
+def test_tlb_stage_2():
+    """With a second stage of translation the invalidations do the same, and TLBIALL
+    in Hyp mode also reaches the second stage, of the page tables too."""
+    invalidations(SpacesInStage2)
+    for clock in CLOCKS:
+        with SpacesInStage2(3, *clock) as s:
+            page, copy = s.SMALL, s.TABLES + 2 * MIB
+            for number in range(2):
+                s.fill(page, number, 0x100 + number)
+            s.map(1, page, 0)               # in the copy it is the other piece
+            s.m.store(copy, s.m.load(s.TABLES, 0x8000 * 3))
+            (entry, value), = s.mapping(1, page, 1)
+            s.m.write(entry + 2 * MIB, value)
+            word = s.stage_2 + (s.TABLES - RAM) // (2 * MIB) * 8
+            for turn in range(12):
+                user, by, used = turn % 2, turn // 2 % 2, turn // 4 % 2
+                now = turn % 2
+                s.run(user, *s.enter(1), (LOAD, page + 12), *s.enter(1 + used))
+                s.m.write(word, s.block((s.TABLES, copy)[now]))
+                s.run(by, (HYP_TLBIALL, by != user))
+                s.run(user, *s.enter(1), (LOAD, page + 12))
+                equal("turn %d" % turn, s.results[-1], 0x100 + now)
+
+
 def test_tlb_many_invalidations():
     """The first of many is not forgotten, also if none of the others matters."""
     with Spaces(3) as s:
@@ -2189,6 +2273,80 @@ def test_tlb_many_invalidations():
             s.run(0, *[(TLBIMVAA, s.SMALL + 0x1000 * i) for i in range(1 + others)])
             equal("with %d others" % others,
                   s.run(0, *s.enter(1), (LOAD, s.SMALL + 12)), 0x101)
+
+
+def test_tlb_many_pages():
+    """A space with more pages than its table has entries: the table grows and takes
+    them along."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            for number in range(16):
+                s.fill(s.SMALL, number, 0x100 + number)
+            now, code = {}, [0x100 + number for number in range(16)]
+
+            def new_mapping(space, i):
+                now[space, i] = r.randrange(16)
+                return s.mapping(space, s.SMALL + 0x1000 * i, now[space, i])
+            for space in 1, 2:
+                for i in range(256):
+                    s.m.write(*new_mapping(space, i)[0])
+            s.run(0, (TLBIALL,))
+            for turn in range(12):
+                for space in 1, 2:
+                    steps, expected = [*s.enter(space)], {}
+                    if turn % 4 == 3:
+                        other = 3 - space
+                        for i in r.sample(range(256), 5):
+                            steps += ((STORE, *new_mapping(other, i)[0]),
+                                      (TLBIMVA, s.SMALL + 0x1000 * i | other + 1))
+                    # few: a space that misses many changes starts with no entries
+                    written = r.sample(range(256), 6)
+                    for i in r.sample(range(256), 256):
+                        page, number = s.SMALL + 0x1000 * i, now[space, i]
+                        if i in written:            # needs all of the entry
+                            code[number] = r.randrange(0x1000)
+                            steps.append((STORE, page, movw(code[number])))
+                        if r.random() < 0.5:
+                            expected[len(steps)] = 0x100 + number
+                            steps.append((LOAD, page + 12))
+                        else:
+                            expected[len(steps)] = code[number]
+                            steps.append((CALL, page))
+                    s.run(0, *steps)
+                    for i, value in expected.items():
+                        equal("seed %d, turn %d, step %d" % (seed, turn, i),
+                              s.results[i], value)
+
+
+def test_tlb_blocks_flushed():
+    """The emulator's memory for translated code is full and used again. Nothing of
+    what a space called before may still lead there."""
+    functions = RAM + 0x2000000             # movw r0, #i; bx lr
+    for clock in CLOCKS:
+        with Spaces(3, *clock, accel="tcg,tb-size=1") as s:
+            def call(numbers, base=functions):
+                s.run(0, *[(CALL, base + 8 * i) for i in numbers])
+                for i, value in zip(numbers, s.results):
+                    equal("function %d" % i, value, i)
+            s.m.store(functions, b"".join(
+                struct.pack("<2I", movw(i), 0xe12fff1e) for i in range(0x4000)))
+            for page in range(8):           # the first 4096 in space 1
+                s.m.write(s.entries(1, s.SMALL) + 4 * page,
+                          functions + 0x1000 * page | 1 << 11 | 3 << 4 | 2)
+            for turn in range(3):
+                s.run(0, *s.enter(1))
+                call(range(1000), s.SMALL)
+                s.run(0, *s.enter(2))
+                before, at = s.counter("TB flush count"), 0x1000
+                while s.counter("TB flush count") == before:
+                    assert at < 0x4000, "no flush"
+                    call(range(at, at + 0x400))
+                    at += 0x400
+                call(range(0x1000, 0x1800))
+                s.run(0, *s.enter(1))
+                call(range(1000), s.SMALL)
 
 
 def test_tlb_domains():

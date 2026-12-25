@@ -29,10 +29,13 @@ Besides:
   An old entry is used again if its block is still the code at that address.
 - A block that goes does not empty the jump caches if it does not depend on its virtual
   address (CF_PCREL): the lookup never takes an invalid one.
-- TLBI instructions leave the entries that are used for page table walks, which are
-  physical addresses.
+- TLBI instructions leave the entries of physical addresses, which are used for page
+  table walks. TLBIALL also takes those of stage 2: that is how a hypervisor drops
+  them. The vp4r's CPUs have no Hyp mode here; the tests use another machine for it.
 
-"info jit" in the monitor counts the switches.
+"info jit" in the monitor counts the switches. Its "partial flushes" now has every
+table that was emptied, one for each mmu index, also where a switch found no bank, for
+a TLBIASID, and where a large page needed it (which was not counted before).
 
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
@@ -177,7 +180,7 @@ Besides:
      }
  }
  
-@@ -278,6 +357,8 @@
+@@ -278,24 +357,34 @@
      desc->n_used_entries = 0;
      desc->large_page_addr = -1;
      desc->large_page_mask = -1;
@@ -186,7 +189,15 @@ Besides:
      desc->vindex = 0;
      memset(fast->table, -1, sizeof_tlb(fast));
      memset(desc->vtable, -1, sizeof(desc->vtable));
-@@ -286,16 +367,17 @@
+ }
+ 
++/* For "info jit": tables emptied, each mmu index counts. */
++static void tlb_count_part_flush(CPUState *cpu, unsigned n)
++{
++    qatomic_set(&cpu->neg.tlb.c.part_flush_count,
++                cpu->neg.tlb.c.part_flush_count + n);
++}
++
  static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
                                          int64_t now)
  {
@@ -207,7 +218,7 @@ Besides:
  
      tlb_window_reset(desc, now, 0);
      desc->n_used_entries = 0;
-@@ -307,12 +389,12 @@
+@@ -307,12 +396,12 @@
  
  static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
  {
@@ -222,7 +233,7 @@ Besides:
  }
  
  void tlb_init(CPUState *cpu)
-@@ -326,22 +408,66 @@
+@@ -326,22 +415,66 @@
      cpu->neg.tlb.c.dirty = 0;
  
      for (i = 0; i < NB_MMU_MODES; i++) {
@@ -291,7 +302,7 @@ Besides:
  }
  
  /* flush_all_helper: run fn across all cpus
-@@ -384,10 +510,11 @@
+@@ -384,10 +517,11 @@
          int mmu_idx = ctz32(work);
          tlb_flush_one_mmuidx_locked(cpu, mmu_idx, now);
      }
@@ -304,7 +315,7 @@ Besides:
  
      if (to_clean == ALL_MMUIDX_BITS) {
          qatomic_set(&cpu->neg.tlb.c.full_flush_count,
-@@ -479,7 +606,7 @@
+@@ -479,7 +613,7 @@
                                              vaddr page,
                                              vaddr mask)
  {
@@ -313,7 +324,7 @@ Besides:
      int k;
  
      assert_cpu_is_self(cpu);
-@@ -496,25 +623,115 @@
+@@ -496,25 +630,116 @@
      tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
  }
  
@@ -385,6 +396,7 @@ Besides:
 +                      VADDR_PRIx "/%016" VADDR_PRIx ")\n",
 +                      midx, d->large_page_addr, d->large_page_mask);
 +            tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++            tlb_count_part_flush(cpu, 1);
 +            return -1;
 +        }
 +        flushed = MAX(flushed,
@@ -440,7 +452,7 @@ Besides:
  }
  
  /**
-@@ -530,31 +747,12 @@
+@@ -530,31 +755,12 @@
                                               vaddr addr,
                                               uint16_t idxmap)
  {
@@ -476,7 +488,7 @@ Besides:
  }
  
  /**
-@@ -669,7 +867,7 @@
+@@ -669,7 +875,7 @@
                                     vaddr addr, vaddr len,
                                     unsigned bits)
  {
@@ -485,7 +497,23 @@ Besides:
      CPUTLBDescFast *f = &cpu->neg.tlb.f[midx];
      vaddr mask = MAKE_64BIT_MASK(0, bits);
  
-@@ -741,6 +939,7 @@
+@@ -688,6 +894,7 @@
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                   midx, addr, mask, len);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        tlb_count_part_flush(cpu, 1);
+         return true;
+     }
+ 
+@@ -701,6 +908,7 @@
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, d->large_page_addr, d->large_page_mask);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        tlb_count_part_flush(cpu, 1);
+         return true;
+     }
+ 
+@@ -741,6 +949,7 @@
                                                  d.len, d.bits);
          }
      }
@@ -493,7 +521,7 @@ Besides:
      qemu_spin_unlock(&cpu->neg.tlb.c.lock);
  
      /*
-@@ -748,7 +947,7 @@
+@@ -748,7 +957,7 @@
       * longer to clear each entry individually than it will to clear it all.
       */
      if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
@@ -502,7 +530,7 @@ Besides:
          return;
      }
  
-@@ -923,12 +1122,12 @@
+@@ -923,12 +1132,12 @@
   * We must take tlb_c.lock to avoid racing with another vCPU update. The only
   * thing actually updated is the target TLB entry ->addr_write flags.
   */
@@ -520,7 +548,7 @@ Besides:
          unsigned int i;
          unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[mmu_idx]);
  
-@@ -938,13 +1137,249 @@
+@@ -938,13 +1147,251 @@
          }
  
          for (i = 0; i < CPU_VTLB_SIZE; i++) {
@@ -711,6 +739,7 @@ Besides:
 +    } else {
 +        int64_t now = new->dirty ? get_clock_realtime() : 0;
 +
++        tlb_count_part_flush(cpu, ctpop16(new->dirty));
 +        for (work = new->dirty; work; work &= work - 1) {
 +            tlb_flush_one_mmuidx_locked(cpu, ctz32(work), now);
 +        }
@@ -740,6 +769,7 @@ Besides:
 +        int64_t ns = get_clock_realtime();
 +
 +        tlb->c.dirty &= ~work;
++        tlb_count_part_flush(cpu, ctpop16(work));
 +        for (; work; work &= work - 1) {
 +            tlb_flush_one_mmuidx_locked(cpu, ctz32(work), ns);
 +        }
@@ -771,7 +801,7 @@ Besides:
  /* Called with tlb_c.lock held */
  static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
                                           vaddr addr)
-@@ -971,7 +1406,7 @@
+@@ -971,7 +1418,7 @@
      for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
          int k;
          for (k = 0; k < CPU_VTLB_SIZE; k++) {
@@ -780,7 +810,7 @@ Besides:
          }
      }
      qemu_spin_unlock(&cpu->neg.tlb.c.lock);
-@@ -980,9 +1415,13 @@
+@@ -980,9 +1427,13 @@
  /* Our TLB does not support large pages, so remember the area covered by
     large pages and trigger a full TLB flush if these are invalidated.  */
  static void tlb_add_large_page(CPUState *cpu, int mmu_idx,
@@ -796,7 +826,7 @@ Besides:
      vaddr lp_mask = ~(size - 1);
  
      if (lp_addr == (vaddr)-1) {
-@@ -992,13 +1431,25 @@
+@@ -992,13 +1443,25 @@
          /* Extend the existing region to include the new page.
             This is a compromise between unnecessary flushes and
             the cost of maintaining a full variable size TLB.  */
@@ -825,7 +855,7 @@ Besides:
  }
  
  static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
-@@ -1031,7 +1482,7 @@
+@@ -1031,7 +1494,7 @@
                         vaddr addr, CPUTLBEntryFull *full)
  {
      CPUTLB *tlb = &cpu->neg.tlb;
@@ -834,7 +864,7 @@ Besides:
      MemoryRegionSection *section;
      unsigned int index, read_flags, write_flags;
      uintptr_t addend;
-@@ -1047,7 +1498,7 @@
+@@ -1047,7 +1510,7 @@
          sz = TARGET_PAGE_SIZE;
      } else {
          sz = (hwaddr)1 << full->lg_page_size;
@@ -843,7 +873,7 @@ Besides:
      }
      addr_page = addr & TARGET_PAGE_MASK;
      paddr_page = full->phys_addr & TARGET_PAGE_MASK;
-@@ -1125,6 +1576,7 @@
+@@ -1125,6 +1588,7 @@
  
      /* Note that the tlb is no longer clean.  */
      tlb->c.dirty |= 1 << mmu_idx;
@@ -851,7 +881,7 @@ Besides:
  
      /* Make sure there's no cached translation for the new page.  */
      tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
-@@ -1316,7 +1768,7 @@
+@@ -1316,7 +1780,7 @@
  
      assert_cpu_is_self(cpu);
      for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
@@ -860,7 +890,7 @@ Besides:
          uint64_t cmp = tlb_read_idx(vtlb, access_type);
  
          if (cmp == page) {
-@@ -1329,8 +1781,8 @@
+@@ -1329,8 +1793,8 @@
              copy_tlb_helper_locked(vtlb, &tmptlb);
              qemu_spin_unlock(&cpu->neg.tlb.c.lock);
  
@@ -871,7 +901,7 @@ Besides:
              CPUTLBEntryFull tmpf;
              tmpf = *f1; *f1 = *f2; *f2 = tmpf;
              return true;
-@@ -1401,7 +1853,7 @@
+@@ -1401,7 +1865,7 @@
      }
      flags &= tlb_addr;
  
@@ -880,7 +910,7 @@ Besides:
      flags |= full->slow_flags[access_type];
      if (check_mem_cbs && cpu_plugin_mem_cbs_enabled(cpu)) {
          flags |= TLB_FORCE_SLOW;
-@@ -1590,7 +2042,7 @@
+@@ -1590,7 +2054,7 @@
          return false;
      }
  
@@ -889,7 +919,7 @@ Besides:
      data->phys_addr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
  
      /* We must have an iotlb entry for MMIO */
-@@ -1663,7 +2115,7 @@
+@@ -1663,7 +2127,7 @@
          tlb_addr = tlb_read_idx(entry, access_type) & ~TLB_INVALID_MASK;
      }
  
@@ -898,7 +928,7 @@ Besides:
      flags = tlb_addr & (TLB_FLAGS_MASK & ~TLB_FORCE_SLOW);
      flags |= full->slow_flags[access_type];
  
-@@ -1779,7 +2231,7 @@
+@@ -1779,7 +2243,7 @@
          mmu_lookup1(cpu, &l->page[0], l->memop, l->mmu_idx, type, ra);
          if (mmu_lookup1(cpu, &l->page[1], 0, l->mmu_idx, type, ra)) {
              uintptr_t index = tlb_index(cpu, l->mmu_idx, addr);
@@ -907,7 +937,7 @@ Besides:
          }
  
          flags = l->page[0].flags | l->page[1].flags;
-@@ -1881,7 +2333,7 @@
+@@ -1881,7 +2345,7 @@
      }
  
      hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
@@ -1249,9 +1279,35 @@ Besides:
          switch (desc & 3) {
          case 0: /* Page translation fault.  */
              fi->type = ARMFault_Translation;
+@@ -3287,7 +3289,7 @@
+     hwaddr ipa;
+     int s1_prot, s1_lgpgsz;
+     ARMSecuritySpace in_space = ptw->in_space;
+-    bool ret, ipa_secure, s1_guarded;
++    bool ret, ipa_secure, s1_guarded, s1_global;
+     ARMCacheAttrs cacheattrs1;
+     ARMSecuritySpace ipa_space;
+     uint64_t hcr;
+@@ -3316,6 +3318,7 @@
+     s1_prot = result->f.prot;
+     s1_lgpgsz = result->f.lg_page_size;
+     s1_guarded = result->f.extra.arm.guarded;
++    s1_global = result->f.global;
+     cacheattrs1 = result->cacheattrs;
+     memset(result, 0, sizeof(*result));
+ 
+@@ -3369,6 +3372,8 @@
+ 
+     /* No BTI GP information in stage 2, we just use the S1 value */
+     result->f.extra.arm.guarded = s1_guarded;
++    /* Address space numbers belong to stage 1 */
++    result->f.global = s1_global;
+ 
+     /*
+      * Check if IPA translates to secure or non-secure PA space.
 --- a/target/arm/tcg/tlb-insns.c
 +++ b/target/arm/tcg/tlb-insns.c
-@@ -47,29 +47,90 @@
+@@ -47,29 +47,97 @@
  }
  #endif
  
@@ -1264,6 +1320,13 @@ Besides:
 +#define TLBI_ASID       0xff
 +#define TLBI_SECURE     0x100
 +#define TLBI_ALL_ASIDS  0x200
++
++/*
++ * TLBIALL is also how a hypervisor drops translations of stage 2. It needs that in
++ * Hyp mode only, but for others an entry too many flushed does no harm.
++ */
++#define TLBI_ALL_STAGES \
++    (ARM_TLB_VIRTUAL | ARMMMUIdxBit_Stage2 | ARMMMUIdxBit_Stage2_S)
 +
 +static unsigned tlbi_space(CPUARMState *env, uint64_t value)
 +{
@@ -1324,7 +1387,7 @@ Besides:
      CPUState *cs = env_cpu(env);
  
 -    tlb_flush_all_cpus_synced(cs);
-+    tlb_flush_by_mmuidx_all_cpus_synced(cs, ARM_TLB_VIRTUAL);
++    tlb_flush_by_mmuidx_all_cpus_synced(cs, TLBI_ALL_STAGES);
  }
  
  static void tlbiasid_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1349,7 +1412,7 @@ Besides:
  }
  
  static void tlbimvaa_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
-@@ -77,7 +138,8 @@
+@@ -77,7 +145,8 @@
  {
      CPUState *cs = env_cpu(env);
  
@@ -1359,7 +1422,7 @@ Besides:
  }
  
  /*
-@@ -97,9 +159,9 @@
+@@ -97,9 +166,9 @@
      CPUState *cs = env_cpu(env);
  
      if (tlb_force_broadcast(env)) {
@@ -1367,11 +1430,11 @@ Besides:
 +        tlbiall_is_write(env, ri, value);
      } else {
 -        tlb_flush(cs);
-+        tlb_flush_by_mmuidx(cs, ARM_TLB_VIRTUAL);
++        tlb_flush_by_mmuidx(cs, TLBI_ALL_STAGES);
      }
  }
  
-@@ -107,13 +169,12 @@
+@@ -107,13 +176,12 @@
                            uint64_t value)
  {
      /* Invalidate single TLB entry by MVA and ASID (TLBIMVA) */
@@ -1389,7 +1452,7 @@ Besides:
      }
  }
  
-@@ -121,12 +182,11 @@
+@@ -121,12 +189,11 @@
                             uint64_t value)
  {
      /* Invalidate by ASID (TLBIASID) */
@@ -1405,7 +1468,7 @@ Besides:
      }
  }
  
-@@ -136,11 +196,10 @@
+@@ -136,11 +203,10 @@
      /* Invalidate single entry by MVA, all ASIDs (TLBIMVAA) */
      CPUState *cs = env_cpu(env);
  

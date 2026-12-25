@@ -534,9 +534,12 @@ a loaded host. The CPU seconds are those of all QEMU threads:
 
 That is 9 % less CPU time with the first change, not the 15 to 20 % that the numbers above
 had suggested, and 23 to 24 % with all. The host's load moves the seconds by 20 %; the
-instructions differ by less than 1 % between runs of the same build. QEMU emptied a TLB
-7.2 million times in the first 100 guest seconds, now 0.1 million times; 84 % of the 2
-million changes of the context find entries of before. Near guest second 55 there were
+instructions differ by less than 1 % between runs of the same build. Two more boots of
+each to guest second 100, after corrections of `0015` and with more load on the host, took
+352 and 398 CPU seconds before and 346 and 295 with all; the instructions were as in the
+table. QEMU emptied 7.3 million TLB tables in the first 100 guest seconds, now 0.64
+million (one for each mmu index), most of them for a context that is not kept; 84 % of the
+2 million changes of the context find entries of before. Near guest second 55 there were
 about 135 refills for each process switch, now 68 (one sample of about a second each).
 The process needs about as much memory as before (2.3 GB resident at guest second 100).
 
