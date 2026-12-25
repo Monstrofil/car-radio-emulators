@@ -1,0 +1,74 @@
+/*
+ * The bus of the Apple chip in the radio: /dev/i2c2 at 40 kHz, 7-bit address 0x10, as the stock rule for iPods names it.
+ * The driver's lock is held from the challenge to the signature, as the stock iPod driver does: so the two can share it.
+ * Never run against a chip: neither the emulator nor this project has one.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <errno.h>
+#include <devctl.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#include <hw/i2c.h>
+#include "cp.h"
+
+enum { ADDRESS = 0x10, SPEED = 40000 };
+static int bus = -1;
+
+static bool transfer(int command, uint8_t *data, int size)
+{
+    struct { i2c_masterhdr_t head; uint8_t data[256]; } m;
+
+    if (size > (int)sizeof(m.data)) {
+        return false;
+    }
+    m.head.len = size;
+    m.head.stop = 1;
+    memcpy(m.data, data, size);
+    if (devctl(bus, command, &m, sizeof(m.head) + size, NULL) != EOK) {
+        return false;
+    }
+    memcpy(data, m.data, size);
+    return true;
+}
+
+static bool bus_write(Bus *b, const uint8_t *data, int size)
+{
+    uint8_t copy[256];
+
+    if (size > (int)sizeof(copy)) {
+        return false;
+    }
+    memcpy(copy, data, size);
+    return transfer(DCMD_I2C_MASTER_SEND, copy, size);
+}
+
+static bool bus_read(Bus *b, uint8_t *data, int size) { return transfer(DCMD_I2C_MASTER_RECV, data, size); }
+static void bus_wait(Bus *b, int milliseconds) { usleep(milliseconds * 1000); }
+
+static void bus_lock(Bus *b, bool on)
+{
+    int e = devctl(bus, on ? DCMD_I2C_LOCK : DCMD_I2C_UNLOCK, NULL, 0, NULL);
+
+    if (e != EOK) {
+        say("%s: lock: %s", config.i2c, strerror(e));
+    }
+}
+
+Bus *bus_open(void)
+{
+    static Bus b = { bus_write, bus_read, bus_lock, bus_wait };
+    i2c_addr_t address = { ADDRESS, I2C_ADDRFMT_7BIT };
+    _Uint32t speed = SPEED;
+
+    if ((bus = open(config.i2c, O_RDWR)) < 0) {
+        say("%s: %s", config.i2c, strerror(errno));
+        return NULL;
+    }
+    if (devctl(bus, DCMD_I2C_SET_SLAVE_ADDR, &address, sizeof(address), NULL) != EOK ||
+        devctl(bus, DCMD_I2C_SET_BUS_SPEED, &speed, sizeof(speed), NULL) != EOK) {
+        say("%s: address or speed refused", config.i2c);
+        return NULL;
+    }
+    return &b;
+}
