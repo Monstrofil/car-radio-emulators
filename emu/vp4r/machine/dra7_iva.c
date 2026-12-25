@@ -143,6 +143,7 @@ enum { BOX_ICONT1, BOX_ICONT2, BOX_ILF3, BOX_IME3, BOX_CALC3, BOX_IPE3,
        BOX_MC3, BOX_ECD3, BOXES };
 
 #define MESSAGES       256
+#define NOBODY         0xff             /* a message that only starts a task */
 /* So much at once, then the rest of the machine goes on */
 #define TURN_MESSAGES  4096
 #define TURN_BYTES     (4 * MiB)
@@ -486,24 +487,29 @@ static void icont_task(Dra7IvaState *s, int number, int task)
 
 static void ecd3_go_on(Dra7IvaState *s);
 
-static void try_start(Dra7IvaState *s, int box, int task)
+static bool can_start(Dra7IvaState *s, int box, int task)
 {
-    IvaTask *t = &s->task[box][task];
+    const IvaTask *t = &s->task[box][task];
     uint32_t sources = box_task(s, box, task)[SB_SOURCES / 4];
     bool any = false;
 
-    if (t->busy) {
-        return;
-    }
     for (int i = 0; i < 4; i++) {
         if (((sources >> (i * 4)) & 0xf) != 0xf) {
             if (!t->credit[i]) {
-                return;
+                return false;
             }
             any = true;
         }
     }
-    if (!any) {
+    return any && !t->busy;
+}
+
+static void try_start(Dra7IvaState *s, int box, int task)
+{
+    IvaTask *t = &s->task[box][task];
+    uint32_t sources = box_task(s, box, task)[SB_SOURCES / 4];
+
+    if (!can_start(s, box, task)) {
         return;
     }
     for (int i = 0; i < 4; i++) {
@@ -524,6 +530,10 @@ static void try_start(Dra7IvaState *s, int box, int task)
         break;
     default:                            /* its work is done already */
         task_end(s, box, task);
+    }
+    /* More messages wait, and nobody ends the task again: deliver() goes on */
+    if (can_start(s, box, task)) {
+        post(s, box, task, NOBODY);
     }
 }
 
@@ -565,7 +575,7 @@ static void deliver(Dra7IvaState *s)
             continue;
         }
         sources = box_task(s, box, task)[SB_SOURCES / 4];
-        for (int slot = 0; slot < 4; slot++) {
+        for (int slot = 0; slot < 4 && source != NOBODY; slot++) {
             if (((sources >> (slot * 4)) & 0xf) == (source & 0xf) &&
                 ((sources >> (16 + slot * 4)) & 0xf) == source >> 4) {
                 if (s->task[box][task].credit[slot] < 255) {

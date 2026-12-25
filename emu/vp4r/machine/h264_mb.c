@@ -344,12 +344,13 @@ static bool overrun(const H264Decoder *d)
     return d->bit > d->length * 8;
 }
 
+/* Less than 2^31, so it can be an int. No number in slice data is that long */
 static uint32_t get_ue(Work *w)
 {
     int zeros = 0;
 
     while (!get_bits(w->d, 1)) {
-        if (++zeros > 31) {
+        if (++zeros > 30) {
             w->bad = true;
             return 0;
         }

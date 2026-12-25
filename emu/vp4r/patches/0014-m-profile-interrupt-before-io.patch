@@ -6,6 +6,12 @@ after the access. The radio's IPU2 stops a watchdog with such an access and then
 sleeps; the interrupt's handler starts the watchdog again. The wrong order left it
 running, and 5 s later the radio restarted the IPU.
 
+The interrupted instruction is repeated. So this is done only for instructions with
+one access, a plain load or store. LDM, STM, LDRD and the like would repeat the
+accesses that they have already made, where a real core goes on with the next
+register. During these an interrupt waits until the end, as in plain QEMU. So it does
+for a load or store that also changes its address register.
+
 --- a/accel/tcg/cputlb.c
 +++ b/accel/tcg/cputlb.c
 @@ -1973,6 +1973,20 @@
@@ -21,7 +27,7 @@ running, and 5 s later the radio restarted the IPU.
 +{
 +    const TCGCPUOps *ops = cpu->cc->tcg_ops;
 +
-+    if (ra && ops->interrupt_before_io && ops->interrupt_before_io(cpu)) {
++    if (ra && ops->interrupt_before_io && ops->interrupt_before_io(cpu, ra)) {
 +        cpu_loop_exit_restore(cpu, ra);
 +    }
 +}
@@ -47,36 +53,52 @@ running, and 5 s later the radio restarted the IPU.
  }
 --- a/include/accel/tcg/cpu-ops.h
 +++ b/include/accel/tcg/cpu-ops.h
-@@ -130,6 +130,12 @@
+@@ -130,6 +130,13 @@
      /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
      bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
      /**
 +     * @interrupt_before_io: May be NULL. Return true if cpu_exec_interrupt
 +     * would take an interrupt now. Then the CPU does that before the access to
 +     * a device for which it has just got the BQL, and repeats the instruction.
++     * So return false if the instruction at @ra may have made an access already.
 +     */
-+    bool (*interrupt_before_io)(CPUState *cpu);
++    bool (*interrupt_before_io)(CPUState *cpu, uintptr_t ra);
 +    /**
       * @cpu_exec_halt: Callback for handling halt in cpu_exec.
       *
       * The target CPU should do any special processing here that it needs
 --- a/target/arm/tcg/cpu-v7m.c
 +++ b/target/arm/tcg/cpu-v7m.c
-@@ -40,6 +40,13 @@
+@@ -15,6 +15,7 @@
+ 
+ #if !defined(CONFIG_USER_ONLY)
+ 
++#include "tcg/insn-start-words.h"
+ #include "hw/intc/armv7m_nvic.h"
+ 
+ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+@@ -40,6 +41,20 @@
      return ret;
  }
  
-+static bool arm_v7m_interrupt_before_io(CPUState *cs)
++/*
++ * The translator keeps a syndrome for a data abort with each instruction, as the
++ * third word. It is 0 for those that can make more than one access.
++ */
++static bool arm_v7m_interrupt_before_io(CPUState *cs, uintptr_t ra)
 +{
++    uint64_t data[TARGET_INSN_START_WORDS];
++
 +    return (cs->interrupt_request & CPU_INTERRUPT_HARD) &&
 +           !(cs->singlestep_enabled & SSTEP_NOIRQ) &&
-+           armv7m_nvic_can_take_pending_exception(ARM_CPU(cs)->env.nvic);
++           armv7m_nvic_can_take_pending_exception(ARM_CPU(cs)->env.nvic) &&
++           cpu_unwind_state_data(cs, ra, data) && data[2];
 +}
 +
  #endif /* !CONFIG_USER_ONLY */
  
  static void cortex_m0_initfn(Object *obj)
-@@ -244,6 +251,7 @@
+@@ -244,6 +260,7 @@
  #else
      .tlb_fill_align = arm_cpu_tlb_fill_align,
      .cpu_exec_interrupt = arm_v7m_cpu_exec_interrupt,

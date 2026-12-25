@@ -1246,6 +1246,7 @@ def test_car():
 def test_car_driving():
     """What "vp4r-vm car" says reaches vs_can, at once and then again and again;
     what it cannot mean is left out."""
+    from rh850 import SIGNAL_PERIOD
     r = rh850()
     r.drive(b"gear D")
     equal("vs_can is not up yet", len(r.queue), 0)
@@ -1263,6 +1264,13 @@ def test_car_driving():
     r.periodic(time.monotonic())
     equal("repeated", sum(message[1] == 0x97 for message in r.queue), 3)
     r.queue.clear()
+    late = rh850()                              # nothing was said before vs_can was up
+    late.message(6, 0x96, b"\0\0\0\1")
+    late.drive(b"speed 50")
+    late.queue.clear()
+    late.periodic(time.monotonic() + SIGNAL_PERIOD)
+    equal("the first one repeated", [message[1] for message in late.queue
+                                     if message[1] == 0x97], [0x97])
     for odd in (b"", b"gear", b"gear X", b"speed -1", b"speed nan", b"speed inf",
                 b"light 1", b"wing up", b"\xff\xfe up", b"gear D D"):
         r.drive(odd)
@@ -1842,6 +1850,42 @@ def test_ipu2_interrupt_before_access():
         assert late < signals / 50, "%d of %d too late" % (late, signals)
 
 
+# Core 0 signals core 1 without a pause; the handler, at 0x40, counts at 0x1014. Core 1
+# stores two registers to mailbox 6 with one STM, one for queue 0 and one for queue 1,
+# and adds up at 0x1018 how many too many are in queue 0. Then it puts two messages into
+# queue 0, loads from both queues with one LDM, and adds up at 0x101c how many too many
+# were taken. At 0x1010 it counts its rounds.
+M4_MULTIPLE_PROGRAM = bytes.fromhex(
+    "0548006800bb054901224a8000224a802823013bfdd1f7e7e0ff0fe00010004000000000"
+    "000000000000000000000000000000000000000000000000000000006368013363607047"
+    "41f21004124901f18007124a0823136081e8600038680138a2680244a26000f010f80d60"
+    "0d6091e80c003868c0f10100e2680244e26000f004f8226801322260e6e7086848683868"
+    "0028fad1704700004020844800e100e0")
+
+
+def test_ipu2_interrupt_in_multiple():
+    """An interrupt does not repeat the first accesses of an LDM or STM: a real core
+    goes on with the next register."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_MULTIPLE_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(table + 0x488 * 4, 0x48800000 | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("20000 rounds", lambda: m.read(memory + 0x1010) > 20000, 60)
+        assert m.read(memory + 0x1014) > 1000, "hardly any interrupt"
+        equal("messages stored twice", m.read(memory + 0x1018), 0)
+        equal("messages loaded twice", m.read(memory + 0x101c), 0)
+
+
 def test_ipu2_fast_reset():
     """The reset of a core goes on and off again within a few instructions."""
     reset, mmu = 0x4ae06910, 0x55082000
@@ -1958,14 +2002,14 @@ class Decoder:
         self.m.write(SL2 + 0xe34 + 0xae0 + 0x3c, motion)
 
     def slice(self, data, first=0, kind=0, place=0, size=SIDE << 16 | SIDE,
-              buffer=0):
+              buffer=0, refs=1):
         m, self.buffer, self.place = self.m, buffer, place
         self.data = data + b"\0\0\1\x1f"
         for _ in range(2):
             self.fill()
         # no deblocking; the type; CAVLC
         m.store(SL2 + 0xe4b0 + first % 20 * 0x30,
-                struct.pack("<2I", 1 << 22, kind << 28 | 26 << 8))
+                struct.pack("<2I", 1 << 22 | refs - 1, kind << 28 | 26 << 8))
         m.write(ECD3 + 0x18, buffer)
         m.write(ECD3 + 0x40, size)
         m.write(ECD3 + 0x58, first)
@@ -2071,6 +2115,38 @@ def test_iva_damaged():
         equal_picture("after the errors", m, A_LUMA, A_CHROMA, luma, chroma)
 
 
+def long_code(before, value, after):
+    """Slice data with a code of 31 zeros, a one and 31 bits between other bits"""
+    bits = before + "0" * 31 + "1" + format(value, "031b") + after + "1"
+    data = bytes(int(bits[i:i + 8].ljust(8, "0"), 2)
+                 for i in range(0, len(bits), 8))
+    escaped = b""
+    for byte in data:                       # no three bytes like a start code
+        if escaped.endswith(b"\0\0") and byte < 4:
+            escaped += b"\3"
+        escaped += bytes((byte,))
+    return escaped
+
+
+def test_iva_long_codes():
+    """numbers over 2^31 as reference of a P macroblock, and as sub_mb_type of a B
+    one: damaged, not an index"""
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for what, kind, before, values in (
+                ("ref_idx", 1, "11", (1, 2, 0x47, 0x7fffffff)),
+                ("sub_mb_type", 2, "1000010111", (1, 0x40000000, 0x7fffffff))):
+            for value in values:
+                decoder.picture(B_LUMA, B_CHROMA, B_MOTION)
+                decoder.reference(A_LUMA, A_CHROMA, A_MOTION)
+                # mb_skip_run 0, the type, the code; two vectors of 0, no residual
+                decoder.slice(long_code(before, value, "111"), kind=kind, refs=3)
+                decoder.go(1)
+                equal("%s, 0x%x" % (what, value), decoder.run(), IVA_ERROR)
+                m.write(ECD3_BOX + 0x10, 6)     # resets of SyncBox and ECD3
+                m.write(ECD3 + 0x408, 1)
+
+
 def test_iva_buffer_end():
     """a bitstream buffer that reaches over the end of the shared memory"""
     blocks, luma, chroma = pcm_picture(6)
@@ -2143,6 +2219,27 @@ def test_iva_circle():
         m.write(IVA_RESET, 7)
         m.step(10000)
         equal("progress after a reset", m.read(icont2 + 0x314), 0)
+
+
+def test_iva_waiting_messages():
+    """Messages that came while the program was at work: when it ends the task they
+    start it again, as often as it needs no program, and then once with it"""
+    box, task = 0x5a060000, 4
+    count, end, asked = 0x5a070c90, 0x5a070c0c, 0x10000 << task
+    with Machine("vp4r") as m:
+        m.write(box + 0x310, 0xfff7)            # one source: ECD3's task 0
+        m.write(ICONT1_TASKS + task * 4, 1 << 22 | 1)
+        for _ in range(6):
+            m.write(box + 0x40, task << 8 | 7)
+        for waiting, irq in ((5, asked), (2, asked), (0, 0)):
+            equal("counter, then %d wait" % waiting, m.read(count), 0)
+            equal("the program is asked, then %d wait" % waiting,
+                  m.read(ICONT1_IRQ), irq)
+            m.write(ICONT1_IRQ + 4, irq)
+            m.write(count, 2)
+            m.write(end, 1 << task)
+            m.step(100000)
+        equal("counter without messages", m.read(count), 2)
 
 
 def test_iva_reset():

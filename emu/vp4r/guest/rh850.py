@@ -18,8 +18,8 @@ connects to:
 
 What the RH850 says is in the tables UART_REPLIES and IPC_REPLIES. A request that
 is in no table is logged as UNKNOWN and left unanswered. CAN_SIGNALS says what a
-CAN frame changes; the frames come from a candump-style file, as written by
-can-emu's "--iface log:FILE" (no CAN adapter or interface is involved).
+CAN frame changes; the frames come from a candump-style file (no CAN adapter or
+interface is involved).
 
 Where each layout comes from, and what is "not recovered", is noted at the entry.
 """
@@ -577,6 +577,8 @@ class Rh850:
         self.signals[signal] = data
         if self.clock_wanted:           # vs_can is up
             self.send_signal(signal, data)
+            if self.signal_at is None:
+                self.signal_at = time.monotonic() + SIGNAL_PERIOD
 
     def send_signal(self, signal, data):
         self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
