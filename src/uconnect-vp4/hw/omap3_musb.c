@@ -600,6 +600,31 @@ static void port_complete(USBPort *port, USBPacket *p)
     kick(port->opaque);
 }
 
+/*
+ * The device is pulled out while the core talks to it. A lost connection shows at the next start of a frame or microframe;
+ * three tries without an answer are over before that, so whoever waits hears of an error first. An interrupt endpoint is not
+ * tried again within that time.
+ */
+static void host_unanswered(Omap3Musb *s)
+{
+    if (!s->connected || (s->power & (POWER_RESET | POWER_SUSPENDM))) {
+        return;
+    }
+    for (int n = 0; n < EPS; n++) {
+        MusbEp *e = &s->ep[n];
+
+        if (e->tx.count && !tx_halted(s, n) && (!n || (e->txtype & 0x30) != 0x30)) {
+            host_failed(s, n, false, false);
+        } else if (!n && (e->txcsr & CSR0H_REQPKT) && !tx_halted(s, 0)) {
+            host_failed(s, 0, true, false);
+        }
+        if (n && (e->rxcsr & RX_REQPKT) && !(e->rxcsr & (RX_ERROR | RX_NAKTIMEOUT | RX_STALLED)) &&
+            (e->rxtype & 0x30) != 0x30) {
+            host_failed(s, n, true, false);
+        }
+    }
+}
+
 /* The time after which the core stops trying, in frames: 0, never */
 static int64_t nak_limit(uint8_t type, uint8_t interval)
 {
@@ -1210,6 +1235,7 @@ static void port_detach(USBPort *port)
         s->power &= ~POWER_SUSPENDM;
         s->handed_over = true;
     }
+    host_unanswered(s);
     host_disconnect(s, INT_DISCON);
     link_update(s);
 }

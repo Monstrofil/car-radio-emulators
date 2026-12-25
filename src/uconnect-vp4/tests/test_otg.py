@@ -1004,8 +1004,28 @@ class Swap(HostRole):
         self.assertEqual(got[0][2], got[1][2])
         self.csr(1, 6, 0x20)
         self.step()
+        self.r(INTRRX, 2)
         p.do(0x91, data=b"\0\0")
         self.assertEqual(self.r(INTRUSB) & ~SOF, DISCON)
+        self.assertEqual((self.r(INTRRX, 2), self.csr(1, 6) & 0x24), (2, 4))    # three tries without an answer: ERROR
+
+    def test_pulled_in_the_middle(self):
+        """Who waits for the device hears of an error, except at an interrupt endpoint, which is not tried again so soon"""
+        p = self.phone()
+        self.begin(setup(0xC0, 0x53, 0, 0, 4))
+        self.assertEqual(p.answers()[0][0], 0x14)
+        self.csr(1, 4, 512)
+        self.w(0x11C, 0x71)
+        self.csr(1, 6, 0x20)
+        self.step()
+        self.r(INTRTX, 2), self.r(INTRRX, 2)
+        p.do(0x91, data=b"\0\0")
+        self.assertEqual((self.r(INTRTX, 2), self.csr(0, 2) & 0x1A), (1, 0x10))
+        self.assertEqual((self.r(INTRRX, 2), self.csr(1, 6) & 4), (0, 0))
+        self.assertEqual(self.r(INTRUSB) & ~SOF, DISCON)
+        p.do(0x91, data=b"\1\1")
+        self.step(5000)
+        self.assertEqual(self.r(INTRUSB) & ~SOF, CONN)
 
     def test_change_with_the_pin(self):
         p = self.phone()
