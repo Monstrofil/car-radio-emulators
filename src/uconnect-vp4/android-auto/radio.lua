@@ -121,7 +121,8 @@ local function listen()
             write(car.vehicleInPark == "true" and car.vehicleInMotion == false and "driving no" or "driving yes")
         end
     end
-    for _, name in ipairs {"vehicleInMotion", "vehicleInPark", "headlightsOn"} do
+    local KNOWN = {"vehicleInMotion", "vehicleInPark", "headlightsOn"}
+    for _, name in ipairs(KNOWN) do
         service.subscribe(CAR, name, function(_, d) heard(name, d[name]) end)
         heard(name, get(CAR, name))
     end
@@ -130,7 +131,17 @@ local function listen()
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
-    timer.new(function() write("alive") end):start(1000)
+    -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
+    timer.new(function()
+        write("alive")
+        for _, name in ipairs(KNOWN) do
+            if car[name] == nil then
+                service.asyncInvoke(CAR, "getProperties", {props = {name}}, function(r)
+                    if type(r) == "table" and r[name] ~= nil and car[name] == nil then heard(name, r[name]) end
+                end)
+            end
+        end
+    end):start(1000)
 end
 
 if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen() end

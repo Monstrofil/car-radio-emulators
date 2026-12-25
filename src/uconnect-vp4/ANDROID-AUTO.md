@@ -24,7 +24,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Touch | works, one finger |
 | Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it; choosing it again gives it back. Announcements over the radio's own source, short sounds instead of it, music and an announcement at once: see below |
 | Microphone | works: the phone opens it, and what is said into the car's microphone (`cmc-vm mic FILE.wav`, or `CMC_MIC=live`) arrives at the phone. A 5 s voice-like test came back with a correlation of 0.99 and the right level |
-| Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
+| Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving. After a cold start the radio knows about 11 s later than Android Auto that the car stands; until then it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone takes and ends a call; held long it refuses a call, or changes between Android Auto and the radio's own screen |
 | Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
@@ -170,7 +170,7 @@ the phone unchanged.
 |---|---|
 | The user ends it | goodbye (reason 1) to the phone; it answers, the radio has its own source back. No new session until the phone is plugged in again, or the interface sends `androidAuto {start = true}`: then the phone's USB is reset, it comes as a telephone and is asked for accessory mode anew. The two words were given to the receiver by hand, as no interface sends them yet. How a genuine phone takes the reset is not known |
 | The phone ends it | its goodbye is answered, picture and sound stop, the reason is in the log (only tested on a PC) |
-| Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew, with sound about 14 s later. The words `idle` and `partial_mode` are taken for off too: read, not seen |
+| Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s, the sound after about 14 s. The words `idle` and `partial_mode` are taken for off too: read, not seen |
 | Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
 | Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture would cover the camera: that is the gap that is left |

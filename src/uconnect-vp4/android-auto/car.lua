@@ -16,7 +16,12 @@ local function show(what)
     pcall(service.asyncInvoke, HMI, "androidAuto", what)
 end
 
-local vehicle = ask(CONFIG, "getProperties", {props = {"modelYear", "vehicleLine", "phoneInfoInClusterPresent"}})
+local vehicle
+for _ = 1, 4 do                                 -- after a cold start it may not know the car yet
+    vehicle = ask(CONFIG, "getProperties", {props = {"modelYear", "vehicleLine", "phoneInfoInClusterPresent"}})
+    if vehicle.modelYear then break end
+    os.sleep(1)
+end
 local year = tonumber(vehicle.modelYear) or 0
 
 -- The radio tells the cluster what plays, as four lines: the source first, and since model year 2016 the artist and the
