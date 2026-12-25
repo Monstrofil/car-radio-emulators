@@ -1,0 +1,359 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# An Android telephone for the radio: Redroid in a virtual machine of its own.
+# See docs/android-phone.md.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+home=${VP4R_PHONE_HOME:-$HOME/.cache/vp4r-phone}    # disk, keys, tools: private
+adb_port=${VP4R_PHONE_ADB:-5565}                    # all three on 127.0.0.1 only
+ssh_port=${VP4R_PHONE_SSH:-2265}
+server_port=${VP4R_PHONE_ADB_SERVER:-5038}          # not 5037: another adb may run
+
+box=ubuntu:24.04                                    # QEMU runs in this container
+cloud=https://cloud-images.ubuntu.com/releases/noble/release-20261213
+cloud_image=ubuntu-24.04-server-cloudimg-amd64.img
+cloud_sha256=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+memory=5120                                         # MB; the container has 6 GB
+processors=4
+disk_size=24G
+
+# Google's own Android 14 for its emulator: Play services and the stub come from there
+google=https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-34_r14.zip
+google_sha1=01d32617fd1937e540faf8731d70cf50e35af854    # as Google's list of packages has it
+# SHA-256 of Google's signing certificates: Play services and the Services Framework;
+# Android Auto (the same digest is in that image's etc/default-permissions)
+play_signer=f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83
+auto_signer=fdb00c43dbde8b51cb312aa81d3b5fa17713adb94b28f598d77f8eb89daceedf
+
+usage() {
+    cat >&2 <<USAGE
+usage: vp4r-phone build         prepare everything from public sources, once
+       vp4r-phone start         start the telephone, wait until Android is there
+       vp4r-phone stop          shut it down
+       vp4r-phone status
+       vp4r-phone adb ARGS...   for example: adb shell, adb forward tcp:5277 tcp:5277
+       vp4r-phone ssh ARGS...   into the machine around Android
+For Android Auto; you accept Google's terms with it, see docs/android-phone.md:
+       vp4r-phone google        put Google's Play services and Play Store into the
+                                telephone, once
+       vp4r-phone app FILE      check that Google has signed this Android Auto
+                                (.apk, .apkm or .apks), and install it
+       vp4r-phone server        start the app's "head unit server" and forward its port;
+                                again after each start of Android and each session
+       vp4r-phone screen        what is on the screen: the texts, and where to tap
+Private files: $home (VP4R_PHONE_HOME)
+USAGE
+    exit 2
+}
+
+say() { echo "vp4r-phone: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+# the libraries of the packages under DIRECTORY
+libraries() {
+    for l in usr/lib/x86_64-linux-gnu lib/x86_64-linux-gnu usr/lib/x86_64-linux-gnu/android; do
+        printf '%s/%s:' "$1" "$l"
+    done
+}
+
+# QEMU must not be root, not even in its container
+uid=$(id -u); [ "$uid" != 0 ] || uid=26277
+
+running() {
+    [ -s "$home/container" ] &&
+        [ "$(docker inspect -f '{{.State.Running}}' "$(cat "$home/container")" 2>/dev/null)" = true ]
+}
+
+remove() {          # the container that ended; the disk stays
+    [ ! -s "$home/container" ] || docker rm "$(cat "$home/container")" >/dev/null 2>&1 || true
+    rm -f "$home/container"
+}
+
+adb() {
+    HOME=$home/adb ANDROID_USER_HOME=$home/adb/.android ADB_MDNS=0 \
+    ANDROID_ADB_SERVER_PORT=$server_port LD_LIBRARY_PATH=$(libraries "$home/tools") \
+        nice -n 10 "$home/tools/usr/lib/android-sdk/platform-tools/adb" "$@"
+}
+
+phone() { adb -s "127.0.0.1:$adb_port" "$@"; }
+
+guest() {
+    ssh -F /dev/null -i "$home/ssh/id" -p "$ssh_port" -o IdentitiesOnly=yes \
+        -o UserKnownHostsFile="$home/ssh/known_hosts" -o StrictHostKeyChecking=accept-new \
+        -o ConnectTimeout=5 -o LogLevel=ERROR phone@127.0.0.1 "$@"
+}
+
+# Without root, capabilities or a way to the host's 127.0.0.1; only /dev/kvm
+start_vm() {
+    ! running || die "it runs already"
+    remove
+    [ -w /dev/kvm ] || die "no access to /dev/kvm"
+    data=/tools/usr/share
+    docker run --detach --name "vp4r-phone-$adb_port" \
+        --user "$uid" --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm \
+        --cap-drop ALL --security-opt no-new-privileges --read-only \
+        --memory 6g --memory-swap 6g --cpus "$processors" --cpu-shares 256 --pids-limit 200 \
+        --publish "127.0.0.1:$adb_port:5555" --publish "127.0.0.1:$ssh_port:2222" \
+        --volume "$home/tools:/tools:ro" --volume "$home/seed:/seed:ro" \
+        --volume "$home/disk:/disk" \
+        --env "LD_LIBRARY_PATH=$(libraries /tools)" \
+        "$box" nice -n 10 /tools/usr/bin/qemu-system-x86_64 \
+        -L $data/qemu -L $data/seabios -L /tools/usr/lib/ipxe/qemu \
+        -nodefaults -no-user-config -display none -serial stdio \
+        -machine q35,accel=kvm -cpu host -smp "$processors" -m "$memory" \
+        -drive file=/disk/phone.qcow2,if=virtio,discard=unmap \
+        -drive driver=vvfat,dir=/seed,label=CIDATA,if=virtio,read-only=on \
+        -nic user,model=virtio-net-pci,ipv6=off,hostfwd=tcp::2222-:22,hostfwd=tcp::5555-:5555 \
+        -device virtio-rng-pci > "$home/container"
+}
+
+wait_for() {        # SECONDS WHAT COMMAND...
+    end=$(($(date +%s) + $1)); what=$2; shift 2
+    until "$@" >/dev/null 2>&1; do
+        running || { docker logs --tail 20 "$(cat "$home/container")" >&2
+                     die "the machine has ended while waiting for $what"; }
+        [ "$(date +%s)" -lt "$end" ] || die "$what: not there in time; the machine still runs"
+        sleep 3
+    done
+}
+
+android_is_up() {
+    adb connect "127.0.0.1:$adb_port"
+    [ "$(phone shell getprop sys.boot_completed | tr -d '\r')" = 1 ]
+}
+
+stop() {
+    if [ -x "$home/tools/usr/lib/android-sdk/platform-tools/adb" ]; then
+        adb kill-server 2>/dev/null || true
+    fi
+    running || { say "it does not run"; remove; return 0; }
+    id=$(cat "$home/container")
+    guest sudo poweroff 2>/dev/null || true
+    n=0
+    while running; do
+        n=$((n + 1))
+        [ $n -lt 45 ] || { say "no answer, ending it"; docker stop "$id" >/dev/null; break; }
+        sleep 2
+    done
+    remove
+}
+
+build() {
+    [ ! -e "$home/disk/phone.qcow2" ] || die "$home/disk/phone.qcow2 is there already"
+    mkdir -p "$home"; chmod 700 "$home"
+    mkdir -p "$home/disk" "$home/seed" "$home/ssh" "$home/adb/.android" "$home/tools"
+
+    if [ ! -e "$home/tools/.complete" ]; then
+        say "QEMU and adb, from Ubuntu's packages"
+        docker run --rm --volume "$home/tools:/out" "$box" sh -ec '
+            apt-get update -qq
+            apt-get install -qq --download-only --no-install-recommends \
+                qemu-system-x86 qemu-utils adb >/dev/null
+            for deb in /var/cache/apt/archives/*.deb; do dpkg -x "$deb" /out; done
+            chown -R '"$(id -u):$(id -g)"' /out'
+        touch "$home/tools/.complete"
+    fi
+
+    if [ ! -e "$home/$cloud_image" ]; then
+        say "Ubuntu's cloud image"
+        curl -fL --no-progress-meter -o "$home/$cloud_image.part" "$cloud/$cloud_image"
+        echo "$cloud_sha256  $home/$cloud_image.part" | sha256sum -c --quiet
+        mv "$home/$cloud_image.part" "$home/$cloud_image"
+    fi
+
+    # keys of this machine alone; nobody has a password
+    [ -e "$home/ssh/id" ] || ssh-keygen -q -t ed25519 -N '' -C phone -f "$home/ssh/id"
+    [ -e "$home/adb/.android/adbkey" ] || adb keygen "$home/adb/.android/adbkey"
+    sed -e "s|@SSH_KEY@|$(cat "$home/ssh/id.pub")|" \
+        -e "s|@ADB_KEY@|$(cut -d' ' -f1 "$home/adb/.android/adbkey.pub") phone|" \
+        "$here/user-data" > "$home/seed/user-data"
+    printf 'instance-id: vp4r-phone\nlocal-hostname: phone\n' > "$home/seed/meta-data"
+    rm -f "$home/ssh/known_hosts"
+
+    LD_LIBRARY_PATH=$(libraries "$home/tools") "$home/tools/usr/bin/qemu-img" convert -O qcow2 \
+        "$home/$cloud_image" "$home/disk/new.qcow2"
+    LD_LIBRARY_PATH=$(libraries "$home/tools") "$home/tools/usr/bin/qemu-img" resize -q "$home/disk/new.qcow2" "$disk_size"
+    chmod -R go+rX "$home/seed" "$home/tools"
+    [ "$(id -u)" != 0 ] || chown -R "$uid" "$home/disk"
+    mv "$home/disk/new.qcow2" "$home/disk/phone.qcow2"
+
+    say "first start: the machine fetches Docker, the binder module and Redroid"
+    start_vm
+    wait_for 1800 "the installation" guest test -e /var/lib/phone-ready
+    stop
+    say "ready; now: vp4r-phone start"
+}
+
+start() {
+    [ -e "$home/disk/phone.qcow2" ] || die "first: vp4r-phone build"
+    start_vm
+    wait_for 300 "Android" android_is_up
+    status
+}
+
+status() {
+    running || { say "it does not run"; return 1; }
+    echo "container $(cut -c1-12 "$home/container"), adb 127.0.0.1:$adb_port, ssh 127.0.0.1:$ssh_port"
+    docker stats --no-stream --format 'processor {{.CPUPerc}}, memory {{.MemUsage}}' \
+        "$(cat "$home/container")"
+    echo "Android $(phone shell getprop ro.build.version.release)," \
+        "$(phone shell getprop ro.product.cpu.abilist)," \
+        "boot completed: $(phone shell getprop sys.boot_completed)"
+    adb forward --list
+}
+
+# apksigner and debugfs, in an image of their own: made once, runs without a network
+toolbox() {
+    docker image inspect "$toolbox" >/dev/null 2>&1 || docker build -q -t "$toolbox" - >/dev/null <<END
+FROM $box
+RUN apt-get update -qq && apt-get install -qq --no-install-recommends \\
+    aapt apksigner e2fsprogs zipalign >/dev/null
+END
+    docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+        --user "$(id -u):$(id -g)" --memory 3g --cpus "$processors" --env HOME=/work \
+        --volume "$1:/work" --workdir /work "$toolbox" nice -n 10 sh -ec "$2"
+}
+toolbox=vp4r-phone-tools:2
+
+# DIRECTORY DIGEST FILES...: is each signed with this certificate? A newer key is right if the
+# old one is there too: apksigner looks at it as Android 7 does, which knows only the old one
+signed_by() {
+    dir=$1; digest=$2; shift 2
+    for f; do
+        toolbox "$dir" "apksigner verify --print-certs --min-sdk-version 24 \
+            --max-sdk-version 24 '$f'" > "$dir/signers" 2>&1 ||
+            { cat "$dir/signers" >&2; die "$f: the signature is not valid"; }
+        [ "$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' "$dir/signers")" = "$digest" ] ||
+            die "$f: not signed with the key of Google expected here; not installed"
+    done
+}
+
+google() {
+    running || die "first: vp4r-phone start"
+    work=$home/google; mkdir -p "$work"
+    if [ ! -e "$work/image.zip" ]; then
+        say "Google's image for its emulator, 1.4 GB; its terms: https://developer.android.com/studio/terms"
+        curl -fL --no-progress-meter -o "$work/image.part" "$google"
+        echo "$google_sha1  $work/image.part" | sha1sum -c --quiet
+        mv "$work/image.part" "$work/image.zip"
+    fi
+    say "taking Play services, Play Store and the stub of Android Auto out of it"
+    rm -rf "$work/x"; mkdir "$work/x"
+    python3 -I -c 'import shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]).open("x86_64/system.img") as a, open(sys.argv[2], "wb") as b:
+    shutil.copyfileobj(a, b, 1 << 22)' "$work/image.zip" "$work/x/disk.img"
+    python3 -I "$here/super-extract.py" "$work/x/disk.img" "$work/x" product system_ext
+    rm "$work/x/disk.img"
+    set -- product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk \
+        system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk \
+        product/priv-app/Phonesky/Phonesky.apk \
+        product/priv-app/AndroidAutoStubPrebuilt/AndroidAutoStubPrebuilt.apk
+    for f in "$@" product/etc/permissions/privapp-permissions-google-p.xml \
+            product/etc/permissions/split-permissions-google.xml \
+            product/etc/sysconfig/google.xml \
+            product/etc/default-permissions/default-permissions.xml; do
+        mkdir -p "$work/x/system/$(dirname "$f")"
+        toolbox "$work/x" "debugfs -R 'dump /${f#*/} system/$f' ${f%%/*}.img 2>/dev/null"
+        [ -s "$work/x/system/$f" ] || die "$f is not in the image"
+    done
+    signed_by "$work/x" "$play_signer" "system/$1" "system/$2" "system/$3"
+    signed_by "$work/x" "$auto_signer" "system/$4"
+    # overlay/ of this folder, signed with a key that is thrown away: Android looks at the
+    # signature of an app of the system only to see that it is whole
+    cp -R "$here/overlay" "$work/x/"
+    phone exec-out cat /system/framework/framework-res.apk > "$work/x/framework-res.apk"
+    mkdir -p "$work/x/system/product/overlay"
+    toolbox "$work/x" 'aapt package -f -M overlay/AndroidManifest.xml -S overlay/res \
+            -I framework-res.apk -F plain.apk
+        zipalign -f 4 plain.apk aligned.apk
+        keytool -genkeypair -keystore key -storepass android -alias key -keyalg RSA \
+            -keysize 2048 -validity 10000 -dname CN=vp4r-phone 2>/dev/null
+        apksigner sign --ks key --ks-pass pass:android --min-sdk-version 34 \
+            --v4-signing-enabled false --out system/product/overlay/Vp4rPhoneConfig.apk aligned.apk'
+    # Android must have them as parts of the system. They go into the container's own
+    # layer, and stay there as long as the container.
+    tar -C "$work/x" -c --owner=0 --group=0 --mode=u=rwX,go=rX system |
+        guest 'sudo docker cp - android:/ && sudo docker restart android' >/dev/null
+    rm -rf "$work/x"
+    say "Android starts again"
+    sleep 5
+    wait_for 300 "Android" android_is_up
+    status
+}
+
+app() {
+    running || die "first: vp4r-phone start"
+    [ -f "$1" ] || die "no file $1"
+    work=$home/app; rm -rf "$work"; mkdir -p "$work"
+    # a bundle is a ZIP with a base.apk and one file for each processor, language and
+    # density; of those, what this telephone uses
+    python3 -I - "$1" "$work" <<'END'
+import shutil, sys, zipfile
+wanted = ["base.apk"] + ["split_config.%s.apk" % x for x in ("x86_64", "arm64_v8a", "en", "xxhdpi")]
+with zipfile.ZipFile(sys.argv[1]) as z:
+    names = set(z.namelist())
+    if "AndroidManifest.xml" in names:
+        shutil.copy(sys.argv[1], sys.argv[2] + "/base.apk")
+    elif "base.apk" in names:
+        if wanted[1] in names:
+            wanted.remove("split_config.arm64_v8a.apk")
+        for name in wanted:
+            if name in names:
+                z.extract(name, sys.argv[2])
+    else:
+        sys.exit("neither an app nor a bundle with a base.apk")
+END
+    (cd "$work" && ls ./*.apk) > "$work/list"
+    set -- $(cat "$work/list")
+    signed_by "$work" "$auto_signer" "$@"
+    say "signed by Google; installing"
+    for f; do set -- "$@" "$work/$f"; shift; done
+    phone install-multiple "$@"
+    rm -rf "$work"
+    phone shell dumpsys package com.google.android.projection.gearhead | grep -m 1 versionName
+}
+
+screen() {
+    phone shell 'uiautomator dump /sdcard/screen.xml >/dev/null 2>&1 && cat /sdcard/screen.xml' |
+        python3 -I -c 'import re, sys, xml.etree.ElementTree as tree
+text = sys.stdin.read()
+for n in tree.fromstring(text[text.index("<?xml"):]).iter("node"):
+    says = n.get("text") or n.get("content-desc")
+    if says or n.get("checkable") == "true":
+        a, b, c, d = map(int, re.findall(r"\d+", n.get("bounds")))
+        on = {"true": " [on]", "false": " [off]"}[n.get("checked")] if n.get("checkable") == "true" else ""
+        print("%5d %5d  %s%s" % ((a + c) // 2, (b + d) // 2, says, on))'
+}
+
+# The server has no other way in than the app's menu, which is there after its user has
+# tapped the version in the settings ten times
+server() {
+    app=com.google.android.projection.gearhead
+    running || die "first: vp4r-phone start"
+    adb connect "127.0.0.1:$adb_port" >/dev/null
+    # after a session that failed, the server listens and never answers again
+    phone shell "am force-stop $app; svc power stayon true; input keyevent KEYCODE_WAKEUP
+        wm dismiss-keyguard; am start -n $app/.companion.settings.DefaultSettingsActivity" >/dev/null
+    sleep 5
+    set -- $(screen | grep ' More options$')
+    [ $# -gt 1 ] || die "the app's settings do not appear; look at: vp4r-phone screen"
+    phone shell input tap "$1" "$2"
+    sleep 2
+    set -- $(screen | grep ' Start head unit server$')
+    [ $# -gt 1 ] || die "no 'Start head unit server' in the menu; see docs/android-phone.md"
+    phone shell input tap "$1" "$2"
+    sleep 3
+    phone shell ss -ltn | grep -q '[:]5277 ' || die "the server did not start"
+    phone forward tcp:5277 tcp:5277 >/dev/null
+    say "ready for: vp4r-vm run --android-auto 127.0.0.1:5277"
+}
+
+command=${1:-}; [ $# = 0 ] || shift
+umask 077
+case $command in
+    build|start|stop|status|google|server|screen) [ $# = 0 ] || usage; $command ;;
+    app) [ $# = 1 ] || usage; app "$1" ;;
+    adb) phone "$@" ;;
+    ssh) guest "$@" ;;
+    *) usage ;;
+esac
