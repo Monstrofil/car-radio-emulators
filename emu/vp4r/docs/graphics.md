@@ -23,13 +23,15 @@ screendumps show firmware content and stay outside the repository.
 ## Display path
 
 `machine/vp4r_dss.c` (DISPC, 0x58001000): pipelines GFX, VID1-3; managers
-LCD1-3 and TV; RGB16/RGB32/YUV422/NV12; nearest-neighbour scaling; global and
-per-pixel alpha in z-order; 60 Hz vsync with GO-bit and interrupt. The console
+LCD1-3 and TV; RGB16/RGB32/YUV422/NV12, converted with the factors in the
+registers; bilinear scaling (the chip's filter and its coefficients are not
+modelled); global and per-pixel alpha in z-order; 60 Hz vsync with GO-bit and interrupt. The console
 shows the enabled manager. The firmware uses LCD3 at 1024x768.
 
 `machine/vp4r_dmm.c` (DMM/TILER, 0x4e000000): PAT refill and the page-mode view
 at 0x78000000 as a QEMU IOMMU region. **Not modelled:** the tiled 8/16/32-bit
-views (0x60000000-0x77ffffff stay plain RAM), PAT rows 128-255, rotation.
+views (0x60000000-0x77ffffff stay plain RAM), rotation. The page view uses rows 128
+to 255 of the PAT, the tiled views the others.
 
 `guest/scanout_test.py` (run by `vp4r-vm test`) maps a TILER page, programs two
 planes and checks pixels of a screendump. It uses no firmware.
@@ -230,6 +232,8 @@ them. They are taken before the command is completed.
 3. It renders five rectangles into one of two window buffers.
 4. `screen` composes by transfer: a fill, then a composite of two layers into the
    frame buffer.
+   Since the video decoder works, a start animation comes first: 72 scenes, each a
+   decoded picture over the background, with a second decoded stream as its mask.
 5. `GtfStatic` renders the disclaimer and every page of the HMI into the same two
    window buffers (1024x768), which the display shows without a composition.
 6. A second render context (0xf400ff80, the process was not looked up), a few

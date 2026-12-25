@@ -74,10 +74,9 @@ its own for this: `guest/aa_relay.py` runs beside it in a sandbox of its own, se
 nothing of the VM but the telephone's socket, and calls only this address, when
 the radio says its first word.
 
-Whether the app accepts the radio's certificate, and what follows, is open. For a
-picture one part is missing for certain: the app sends H.264 video, and the radio
-decodes it in the chip's video decoder (IVA-HD), which has no model here. Its
-helper, the program on IPU2 that offers `/dev/rpmsg-dce`, does run.
+Whether the app accepts the radio's certificate, and what follows, is open. The app
+sends H.264 video, which the radio decodes in the chip's video decoder. That one has a
+model now ([video-decoder.md](video-decoder.md)), not tried with Android Auto.
 
 ## The devices
 

@@ -139,6 +139,14 @@ U8x4 (C), the others V; 23:12 and 11:0 size - 1 (C). First word: wrap modes 5:3 
 word: 30:28 order of the channels: 0, 1 and, for U8, 7 C, the others V; bit 31 with
 F16 texels V.
 
+**YUV textures** (C, from the start animation): bit 31 of the first word with format 16
+is a plane of Y and one of half the size with pairs of U and V. Order 1 is U first (C), 0
+V first (A). That the second plane follows the first directly is C. The
+factors are in the block of 3D registers, 0xb8 to 0xc4, 0xd8 and 0xe0. Which is which is
+concluded from their values, those of BT.601. The texture is converted when it is
+loaded, and then filtered; the chip probably does it the other way round (A). Orders 2
+and 3, a second set of factors, are reported and not drawn.
+
 **Pixel back end.** Format word: 31:28 0 8888 and 8 8 bits (C), 3 565, 4 1555,
 5 4444 (B); 27:26 layout 0 rows, 1 tiles, 2 twiddled (C); 21:20 order: 0 is R, G, B, A
 in memory, 1 is B, G, R, A (both C), 2 and 3 A.
@@ -156,7 +164,7 @@ pixel event program (another one in each context), iterator bits 25:24 and 11.
 
 ## Not supported, and reported
 
-Point sprites and points, YUV formats, PVRTC-II, partial colour masks, masks that
+Point sprites and points, YUV formats but the one above, PVRTC-II, partial colour masks, masks that
 are no rectangle, index offsets, vertex textures, texture state
 in primary attributes, discard together with a depth or stencil test that can
 fail, transfers that are not upright. None of them has been seen so far. Border
