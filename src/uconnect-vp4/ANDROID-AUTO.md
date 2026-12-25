@@ -42,11 +42,12 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
     CMC_VM=NEW_FOLDER ./cmc-vm create UPDATE --overlay OVERLAY   # a second radio beside the stock one
     CMC_VM=NEW_FOLDER ./cmc-vm run
     CMC_VM=NEW_FOLDER ./cmc-vm phone plug                        # prints a socket
-    android-auto/stand_in_app.py SOCKET --video FILE.h264 --sound FILE.raw
+    android-auto/stand_in_app.py SOCKET                          # a stand-in phone to use: android-auto/STAND-IN-PHONE.md
 
-The video is a raw H.264 stream with access unit delimiters, the sound 48 kHz stereo with 16 bits. OVERLAY and the new image
+It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream with access unit delimiters and 48 kHz stereo with
+16 bits. OVERLAY and the new image
 contain the maker's files and your key: do not pass them on. The receiver writes to `/tmp/aa.log` in the radio.
-`tests/test_android_auto.py` tests the protocol on a PC.
+`tests/test_android_auto.py` tests the protocol on a PC, `tests/test_stand_in_app.py` the stand-in phone.
 
 ## What the radio has
 
