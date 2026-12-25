@@ -3,9 +3,9 @@
  * the network inside of this program. See ../CARPLAY.md, "By cable".
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- *   driver (usb_wire.c on a PC) --- role.c      who is host and who is device
- *                                 \- gadget.c    descriptors, requests, iAP2's pipe, network frames in blocks (ncm.c)
- *                                       \- net_usb.c   lwIP, Bonjour (mdns.c), and what the other parts see as a Conn
+ *   driver (port_qnx.c, or usb_wire.c on a PC) --- role.c      who is host and who is device
+ *                                               \- gadget.c    descriptors, requests, iAP2's pipe, network frames in blocks (ncm.c)
+ *                                                     \- net_usb.c   lwIP, Bonjour (mdns.c), and what the other parts see as a Conn
  *
  * Everything here runs under session_lock(), and nothing waits.
  */
@@ -13,12 +13,15 @@
 #define CP_USB_H
 #include "cp.h"
 
-/* ---- the driver of the port. On the radio: one for its OTG controller, which does not exist yet ---- */
+/* ---- the driver of the port. On the radio: port_qnx.c, which shares the port with the stock USB program, and musb.c ---- */
 
-/* The role. As host it reports the phone with role_found(). The phone gets its 5 V from the radio in both roles */
+/*
+ * The role. As host it reports the phone with role_found(). The phone gets its 5 V from the radio in both roles. false comes
+ * also when we are the host already: we want nothing more of the phone, and other programs may have it
+ */
 void port_turn(bool device);
 
-/* As host: one control request of the phone's vendor kind. role_answer() comes later, always, in a second at most */
+/* As host: one control request of the phone's vendor kind. role_answer() comes later, always, in some seconds at most */
 void port_ask(const uint8_t setup[8]);
 
 /*

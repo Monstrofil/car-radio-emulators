@@ -37,13 +37,14 @@ class Unplugged(EOFError):
 
 class Cable:
     """The socket, and the phone's USB port in both roles. @mood: how it takes the wish to change roles, one of MOODS.
-    @stage: called with the name of each step; it may raise, or close the cable"""
+    @stage: called with the name of each step; it may raise, or close the cable. @leave: seconds from its yes until it is off the
+    bus; what an iPhone takes is not known"""
     MOODS = "willing", "cannot", "dumb", "refuses", "stays", "vanishes", "stick"
 
-    def __init__(self, path, mood="willing", stage=lambda name: None, high=True, delay=0):
+    def __init__(self, path, mood="willing", stage=lambda name: None, high=True, delay=0, leave=0.02):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.connect(path)
-        self.mood, self.stage, self.high, self.delay = mood, stage, high, delay
+        self.mood, self.stage, self.high, self.delay, self.leave = mood, stage, high, delay, leave
         self.packet = 512 if high else 64
         self.lock = threading.Condition()
         self.tag = 0
@@ -114,9 +115,17 @@ class Cable:
             status, back = self.answer(data)
             self.send(SWAPPED | DID_SETUP, 0, tag, bytes([status]) + back)
             if data[:4] == b"\x40\x51\1\0" and status == DONE and self.mood != "stays":
-                self.stage("asked to change")
-                self.send(SWAPPED | PULL, 0, 0, b"\0\1")
-                self.left.set()
+                threading.Timer(self.leave, self.go).start() if self.leave else self.go()
+        elif kind in (SWAPPED | OUT, SWAPPED | CANCEL):
+            self.send(kind + DID_SETUP - SETUP if kind == SWAPPED | OUT else SWAPPED | DID_IN, endpoint, tag, bytes([DONE if kind == SWAPPED | OUT else CANCELLED]))
+
+    def go(self):
+        try:
+            self.stage("asked to change")
+            self.send(SWAPPED | PULL, 0, 0, b"\0\1")
+        except Unplugged:
+            pass
+        self.left.set()
 
     # -- as an ordinary device
 
@@ -131,8 +140,11 @@ class Cable:
         vendor = 0x0951 if self.mood == "stick" else 0x05ac
         if (kind, request, value) == (0x80, 6, 0x100):
             return DONE, struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 0, 0, 0, 64, vendor, 0x12a8, 0x100, 0, 0, 0, 1)[:length]
-        if (kind, request) == (0, 5):
+        if (kind, request) in ((0, 5), (0, 9)):
             return DONE, b""
+        if (kind, request, value) == (0x80, 6, 0x200):  # one interface that says nothing; an iPhone has more
+            return DONE, (struct.pack("<BBHBBBBB", 9, 2, 32, 1, 1, 0, 0xc0, 250) + struct.pack("<BBBBBBBBB", 9, 4, 0, 0, 2, 0xff, 0, 0, 0) +
+                          struct.pack("<BBBBHB", 7, 5, 0x81, 2, 512, 0) + struct.pack("<BBBBHB", 7, 5, 0x01, 2, 512, 0))[:length]
         if (kind, request, value, index, length) == (0xc0, 0x53, 0, 0, 4):
             self.stage("asked for CarPlay")
             return (STALLED, b"") if self.mood == "dumb" else (DONE, b"\0\0\0\0" if self.mood == "cannot" else b"\1\0\0\0")
@@ -196,7 +208,8 @@ class Cable:
         """From plugging in to the host"""
         self.plug()
         need(self.left.wait(timeout), "the radio does not ask for the change of roles")
-        need([a[:4] for a in self.asked] == ["8006", "0005", "c053", "4040", "4051"], "requests: %r" % self.asked)
+        asked = [a[:4] for a in self.asked if a[0] in "4c"]     # besides, the radio may look at us as often as it likes
+        need(asked == ["c053", "4040", "4051"], "requests: %r" % self.asked)
         if self.mood == "vanishes":
             return False
         time.sleep(0.05)

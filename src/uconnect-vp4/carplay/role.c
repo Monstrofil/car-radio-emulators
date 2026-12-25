@@ -58,6 +58,7 @@ static void leave_alone(const char *why)
 {
     say("USB: %s: the phone stays an ordinary device", why);
     done_with = true;
+    port_turn(false);
     enter(EMPTY, -1);
 }
 
@@ -121,6 +122,7 @@ void role_left(void)
             say("USB: unplugged");
         }
         done_with = false;
+        port_turn(false);
         enter(EMPTY, EMPTY_MS);
     }
 }

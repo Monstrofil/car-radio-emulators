@@ -1,6 +1,6 @@
 /*
  * The receiver on a PC, for tests: picture and sound go to files in the current directory, and lines on the standard input play
- * the user and the radio. The phone comes by net_sockets.c, or by net_usb.c and usb_wire.c.
+ * the user and the radio. The phone comes by net_sockets.c, or by net_usb.c with usb_wire.c; in the emulated radio with port_qnx.c.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <errno.h>
@@ -102,6 +102,7 @@ int platform_loop(const char *where)
 }
 
 /* ---- picture, sound and radio ---- */
+#ifndef CP_NO_FILES                                 /* tests/cp_radio.c has others */
 
 static FILE *video, *sound[CH_COUNT];
 
@@ -146,3 +147,4 @@ void sound_data(int ch, const uint8_t *data, int size)
 void sound_stop(int ch) { say("sound %d ends", ch); }
 void mic_open(bool on) { say("microphone %s, %d Hz", on ? "on" : "off", sound_rate(CH_MIC)); }
 void control_sound(bool on) { say("sound is %s", on ? "the phone's" : "the radio's"); }
+#endif
