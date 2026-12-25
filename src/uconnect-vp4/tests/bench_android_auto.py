@@ -539,10 +539,13 @@ class Replug(Bench):
         self.app = subprocess.Popen(
             [os.path.join(VP4, "android-auto/stand_in_app.py"), self.file("cable"), "--control", self.file("app"), "--events",
              self.file("events"), "--log", self.file("app.log"), *self.options], stdin=subprocess.DEVNULL)
-        self.until(lambda: os.path.exists(self.file("app")), 10, "the app does not start")
-        self.link = socket.socket(socket.AF_UNIX)
-        self.link.connect(self.file("app"))
-        self.answers = self.link.makefile("r")
+
+        def connect():
+            self.link = socket.socket(socket.AF_UNIX)
+            self.link.connect(self.file("app"))
+            self.answers = self.link.makefile("r")
+            return True
+        self.until(connect, 10, "the app does not start")
 
 
 def replug(car):
@@ -629,26 +632,47 @@ def replug(car):
     car.say("aa-receiver: seconds, kB, threads, open files at first %s, at last %s" % (memory[:1], memory[-1:]))
 
 
+LEAD = .25                                                          # seconds that the stand-in sends its sound ahead, see phone/app.py
+
+
 def tone_gaps(data, rate=48000):
-    """Of a steady tone in stereo: (second, milliseconds) of each stretch that is much more quiet than the rest"""
+    """Of a tone of 1000 Hz in stereo, which is more quiet while somebody speaks: its level, (second, milliseconds) of each silence,
+    and the seconds at which its phase jumps, because a piece of it is lost (a multiple of 1 ms is not seen that way)"""
     left = numpy.frombuffer(data[:len(data) // 4 * 4], "<i2")[::2].astype(float)
-    step = rate // 500                                              # 2 ms: two waves of 1000 Hz
+    step = rate // 500                                              # 2 ms: two waves
     level = numpy.abs(left[:len(left) // step * step].reshape(-1, step)).max(axis=1)
     usual = numpy.median(level)
-    quiet, out, start = level < usual * .3, [], None
-    for i, q in enumerate([*quiet, False]):
-        if q and start is None:
+    out, start = [], None
+    for i, quiet in enumerate([*(level < usual * .1), False]):
+        if quiet and start is None:
             start = i
-        elif not q and start is not None:
+        elif not quiet and start is not None:
             out.append((start / 500, (i - start) * 2))
             start = None
-    return usual, out
+    step = rate // 100
+    left = left[:len(left) // step * step].reshape(-1, step)
+    turn = numpy.exp(-2j * numpy.pi * 1000 / rate * numpy.arange(step))
+    wave = left @ turn * 2 / step
+    rest = numpy.abs(left - (wave[:, None] * turn.conj()).real).max(axis=1)     # speech, or an edge within it
+    clean = (numpy.abs(numpy.abs(wave) / max(usual, 1) - 1) < .05) & (rest < .05 * usual)
+    jumps = []
+    good = numpy.nonzero(clean)[0]
+    for i, k in zip(good, good[1:]):
+        if k - i <= 5 and abs(numpy.angle(wave[k] / wave[i])) > .3:
+            jumps.append(i / 100)
+    return usual, out, jumps
 
 
 def long(car):
     """A long drive: moving map, music, directions, touches. Memory, open files, pictures, gaps in the sound, sound and picture"""
+    def lost_by_emulator():
+        """Frames that the emulator's DSP threw away, or had not in time: the PC was too slow"""
+        return sum(int(car.vm("monitor", "qom-get /machine/dsp " + k).split()[-1]) for k in ("dropped", "starved", "overrun"))
+
     def lag():
         """The telephone goes silent at a known moment: how long do its sound and its picture go on? In ms"""
+        car.tell("drive off")                                         # the route: nobody speaks now
+        time.sleep(5)
         car.tell("show test")
         time.sleep(1.5)
         path, was = car.file("sound.wav"), car.look()
@@ -684,7 +708,7 @@ def long(car):
     tone = n
     car.tell("play")
     time.sleep(4)
-    since, sent, minute, gaps, whole = time.monotonic(), [], 0, [], 0
+    since, sent, minute, gaps, jumps, whole = time.monotonic(), [], 0, [], [], 0
     first = lag()
     car.say("after a stop the sound goes on for %.0f ms, the picture for %.0f ms" % first)
     while time.monotonic() < since + 60 * car.args.minutes:
@@ -693,7 +717,7 @@ def long(car):
         car.tell("track %d" % tone)
         car.tell("play")
         time.sleep(2)
-        begin, size = time.monotonic(), os.path.getsize(car.file("sound.wav"))
+        lost, begin, size = lost_by_emulator(), time.monotonic(), os.path.getsize(car.file("sound.wav"))
         while time.monotonic() < begin + 30:
             if not car.state()["route"]:
                 car.tell("drive lake")
@@ -704,12 +728,14 @@ def long(car):
         with open(car.file("sound.wav"), "rb") as f:
             f.seek(size + -size % 4)
             data = f.read()
-        level, found = tone_gaps(data)
+        level, found, jumped = tone_gaps(data)
+        lost = lost_by_emulator() - lost
         whole += len(data) / 192000
-        gaps += found
+        gaps += [(begin - car.zero + at, ms) for at, ms in found if ms > 2]
+        jumps += [(begin - car.zero + at, lost) for at in jumped]
         if level < 500:
-            car.say("minute %d: the music is not heard, level %d" % (minute, level), True)
-            car.screen("minute-%d" % minute)
+            car.say("round %d: the music is not heard, level %d" % (minute, level), True)
+            car.screen("round-%d" % minute)
         car.tell("say in 300 metres turn left")
         time.sleep(4)
         if minute % 5 == 0:
@@ -725,10 +751,10 @@ def long(car):
             car.ipc("car gear P")
             car.seen()
         if minute % 10 == 0:
-            car.say("minute %d: %s" % (minute, car.uses()[0][-1:]))
+            car.say("round %d: aa-receiver: seconds, kB, threads, open files %s" % (minute, car.uses()[0][-1:]))
     last = lag()
     end = time.monotonic()
-    car.say("after a stop the sound goes on for %.0f ms, the picture for %.0f ms" % last, abs(last[0] - last[1]) > 250)
+    car.say("after a stop the sound goes on for %.0f ms, the picture for %.0f ms" % last, abs(last[0] - 1e3 * LEAD - last[1]) > 150)
     rates = numpy.array([e["rate"] for e in car.events("second", since + 5) if e["rate"] > 2.5])
     car.say("pictures a second with the moving map: half of the time %.0f, 5 %% of the seconds fewer than %.0f; slow seconds: %d" % (
         numpy.median(rates), numpy.percentile(rates, 5), len(car.slow_seconds(since + 5, end, 5))))
@@ -736,9 +762,14 @@ def long(car):
     good = sorted(t for t in took if t is not None)
     car.say("%d touches: %d lost, half within %.0f ms, 99 %% within %.0f ms, the slowest %.0f ms" % (
         len(took), took.count(None), 1e3 * good[len(good) // 2], 1e3 * good[len(good) * 99 // 100], 1e3 * good[-1]), took.count(None) > 0)
-    loud = [g for g in gaps if g[1] >= 4]
-    car.say("the tone was listened to for %.0f s: %d gaps, the longest %d ms" % (whole, len(loud), max([g[1] for g in loud], default=0)),
-            len(loud) > 0)
+    # aa_watch comes before all others in the radio: if it has to wait, the whole emulator stood still
+    still = [float(t) for t, gap in re.findall(r"^WATCH (\S+) gap (\S+)", car.console(), re.M) if float(gap) >= 1.1]
+    ours = [g for g in gaps if not any(-1 < t - g[0] < 3 for t in still)]
+    car.say("the tone was listened to for %.0f s: %d gaps, the longest %d ms; %d of them while the emulator did not stand still: %s" % (
+        whole, len(gaps), max([g[1] for g in gaps], default=0), len(ours), ours[:9]), len(ours) > 0)
+    ours = [round(at) for at, lost in jumps if not lost and not any(-1 < t - at < 3 for t in still)]
+    car.say("%d times a piece of the tone was missing; %d of them while the emulator neither stood still nor lost sound: %s" % (
+        len(jumps), len(ours), ours[:9]), len(ours) > 0)
     for name in "aa-receiver", "lua", "io-audio", "io-usb", "screen", "dbus-daemon", "adl":
         use = car.uses(name)[0]
         if use:
