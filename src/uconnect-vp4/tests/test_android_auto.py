@@ -13,10 +13,14 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "../android-auto")
+sys.path[:0] = [SRC, os.path.join(HERE, "..")]
+import cluster                                                          # noqa: E402
+from stand_in_app import pack                                           # noqa: E402
 HOOK = """#!/bin/sh
 case $1 in
 listen) echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
         echo rubbish; sleep 20 ;;
+car) while IFS= read -r line; do echo "$line" >> car; echo done; done ;;
 *) echo "$@" >> told ;;
 esac
 """
@@ -31,7 +35,7 @@ class AndroidAuto(unittest.TestCase):
         cls.dir = cls.tmp.name
         subprocess.run(["gcc", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-o", cls.path("rx")] +
-                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "control.c", "host.c")] +
+                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "status.c", "control.c", "host.c")] +
                        ["-lssl", "-lcrypto", "-lpthread"], check=True)
         for name in ("cert", "other"):
             subprocess.run([os.path.join(SRC, "make-test-cert.sh"), cls.path(name)], check=True, stdout=subprocess.DEVNULL)
@@ -53,9 +57,12 @@ class AndroidAuto(unittest.TestCase):
     def path(cls, name):
         return os.path.join(cls.dir, name)
 
-    def session(self, trusted, *options, phone=("--insecure",)):
-        """One session. @trusted: the folder of the certificate that the app takes; returns both logs"""
-        for name in ("sock", "app.log", "told", "video.h264", "sound4.raw"):
+    def session(self, trusted, *options, phone=("--insecure",), say=(), seconds=5):
+        """One session. @trusted: the folder of the certificate that the app takes; @say: (seconds, channel, hex) that it
+        sends besides. Returns both logs"""
+        with open(self.path("say"), "w") as f:
+            f.writelines("%s %d %s\n" % line for line in say)
+        for name in ("sock", "app.log", "told", "car", "video.h264", "sound4.raw"):
             if os.path.exists(self.path(name)):
                 os.unlink(self.path(name))
         with open(self.path("rx.log"), "wb") as log:
@@ -67,9 +74,9 @@ class AndroidAuto(unittest.TestCase):
                     break
                 time.sleep(0.05)
             app = subprocess.Popen([sys.executable, os.path.join(SRC, "stand_in_app.py"), "sock", "--video", "v", "--sound", "s",
-                                    "--radio-cert", trusted + "/radio.pem", "--log", "app.log", "--once"], cwd=self.dir)
+                                    "--radio-cert", trusted + "/radio.pem", "--log", "app.log", "--say", "say", "--once"], cwd=self.dir)
             try:
-                app.wait(5)
+                app.wait(seconds)
             except subprocess.TimeoutExpired:
                 app.terminate()
                 app.wait()
@@ -103,6 +110,39 @@ class AndroidAuto(unittest.TestCase):
         told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
         # Parked and day when the app asks; then driving (all but voice is limited) and night, each once
         self.assertEqual(sorted(told), sorted(["driving 0", "night 0", "driving 27", "night 1"]))
+
+    def car(self):
+        """What the car's side was told, as lists of words"""
+        return [line.split("\t") for line in self.read("car").splitlines()]
+
+    def test_now_playing(self):
+        """Title and state, a field that is missing, texts that are none, and the end"""
+        hostile = b"a\tb\nc\xff\xc0\x80\xed\xa0\x80\xe2\x80\xae\x1b[0m\xf0\x9f\x8e\xb5"
+        self.session("cert", "--hook", "./hook", seconds=3, say=[
+            (.2, 9, "80 03 0a 06 53 6f 6e 67 20 41 12 08 41 72 74 69 73 74 20 42 1a 07 41 6c 62 75 6d 20 43 30 d7 01"),
+            (.4, 9, "80 01 08 02 12 0b 54 65 73 74 20 50 6c 61 79 65 72 18 4b 20 00 28 00 30 00"),
+            (.8, 9, "80 01 18 4c"),
+            (1., 9, "80 01 08 03"),
+            (1.2, 9, "8003" + pack((1, hostile), (2, "\u00fc" * 100), (6, 1 << 40)).hex()),
+            (1.4, 9, "80 01 08 09 18 01"),                          # no such state
+            (1.6, 9, "80 03 0a 7f 41"),                             # longer than the message
+            (1.8, 9, "80 01 08 01")])
+        told = self.car()
+        title = ["title", "Song A", "Artist B", "Album C"]
+        self.assertEqual(told[:7], [
+            title + ["", "", "215"], title + ["Test Player", "", "215"], ["play", "playing", "75"], ["play", "playing", "76"],
+            ["play", "paused", "76"],
+            ["title", "a b c?????? [0m\U0001f3b5", "\u00fc" * 79, "", "Test Player", "", "0"],
+            ["title", "", "", "", "Test Player", "", "0"]])
+        self.assertEqual(told[7:], [["play", "stopped", "0"], ["title", "", "", "", "", "", "0"]])
+
+    def test_cluster_log(self):
+        """cluster.py reads what canservice and the text service were seen to send"""
+        log = ("> 18 4a", "> 18 490203004100fc", "> 18 490001", "> 6 04104401", "> 6 04101802052014015e",
+               "> 6 041036010410370104103801096039" "630062006100", "> 6 041036000410370104103800096039" "000000006400",
+               "> 6 0303ff", "> 6 ff", "rubbish")
+        self.assertEqual(list(cluster.told(log)), ['text sound 3: "A\u00fc"', 'text sound 1: ""', "nav NAV_GUIDANCE_MD: on",
+                                                   "nav NAV_ARROW: 2", "nav DIST_TO_TURN: 350", 'nav text 1: "abcd"'])
 
     def test_picture_needs_listener(self):
         """Without somebody who tells of the reversing camera nothing may be shown"""

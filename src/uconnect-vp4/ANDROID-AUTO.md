@@ -28,6 +28,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
 | Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
+| Now playing | title, artist, album, app, state and time go to the radio's interface, which must know what to do with them (a changed one), and title, artist and album to the instrument cluster's text display. Seen in the emulated V850's log; what a car shows is a guess |
 | Phone calls, navigation in the instrument cluster, wireless | missing |
 
 ## Build and run
@@ -70,6 +71,23 @@ the receiver. The service reads them from the CAN bus on the V850's channel 6 (`
 V850 now carries four of those messages, from a made-up car that stands in P by day, and `cmc-vm car` changes them. Android Auto wants
 two sensors: a driving status (a set of bits for what to forbid) and a night-mode flag. The receiver sends the driving bits when the
 car is not plainly parked and at rest, so an unknown state counts as driving, which is the safe side.
+
+**What plays.** The radio has a D-Bus service for the text display of the instrument cluster (`ClusterRepetition`): four lines for
+sound, four for the telephone, up to 48 characters each. It hands them to the V850 on channel 18 and waits for its answer; without one it sends
+nothing at all, so the emulated V850 now has that channel (`hw/cmc_ioc.c`). `car.lua` writes "Android Auto" and then album, title and artist,
+or artist, title and album from model year 2016 on, the order in which the radio's own program would do it. To see them:
+
+    ./cluster.py vm/ioc.log
+    text sound 1: "Android Auto"
+    text sound 3: "Song A"
+
+- That program of the radio (`canreporter`) only writes for a product called "VP3" or "VP4". Here the product is "334", from the
+  made-up product id of `mkfram.py`, and it stays silent: a change from AM to FM sends nothing. So whether a real VP4 fills these
+  lines for its own sources is open, and which cars have such a display too.
+- If it does write, then at each change of the source and after a mute. Our lines are therefore told again a second later.
+- Texts that follow each other within some 30 ms got lost in the service now and then, in the emulator. `car.lua` leaves 60 ms between.
+- The interface gets the same as a D-Bus call `androidAuto` with `song` and `play`. The stock interface ignores it. Its own call for apps
+  (`setAppStatusBarDisplay`) was tried with our source active: no answer, and nothing on the screen; the reason was not found.
 
 **The microphone.** The DSP's program copies two of its serial inputs to the slots of serial output 1, which is McBSP2's receiver;
 `natp.cfg` names those slots MIC1 and MIC2. The emulator feeds serial input 0 of the DSP from a new device (`hw/cmc_mic.c`): a WAV

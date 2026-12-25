@@ -35,7 +35,7 @@ mkdir -p decoder; cd decoder
 $QNX_RUN make -s -j${JOBS:-4} libavcodec/libavcodec.a libavutil/libavutil.a
 cd "$dir"
 $QNX_RUN ${cross}gcc -std=gnu99 -O2 -Wall $flags -mcpu=cortex-a8 -Wno-parentheses -o aa-receiver \
-    "$here"/{main,session,control,usb_qnx,video_qnx,sound_qnx}.c -Iffmpeg -Idecoder \
+    "$here"/{main,session,status,control,usb_qnx,video_qnx,sound_qnx}.c -Iffmpeg -Idecoder \
     decoder/libavcodec/libavcodec.a decoder/libavutil/libavutil.a -lscreen -lusbdi -lasound -lssl -lcrypto -lm
 $QNX_RUN ${cross}strip aa-receiver
 echo "built $dir/aa-receiver"

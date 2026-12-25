@@ -17,11 +17,12 @@
 #include <time.h>
 #include <unistd.h>
 #include "aa.h"
+#include "proto.h"
 
 enum { FIRST = 1, LAST = 2, CONTROL = 4, ENCRYPTED = 8 };
 enum {
     VERSION_REQUEST = 1, VERSION_RESPONSE, HANDSHAKE, AUTH_COMPLETE, DISCOVERY_REQUEST, DISCOVERY_RESPONSE,
-    OPEN_REQUEST, OPEN_RESPONSE, PING_REQUEST = 11, PING_RESPONSE, NAVIGATION_REQUEST, NAVIGATION_RESPONSE,
+    OPEN_REQUEST, OPEN_RESPONSE, CLOSE, PING_REQUEST = 11, PING_RESPONSE, NAVIGATION_REQUEST, NAVIGATION_RESPONSE,
     SHUTDOWN_REQUEST, SHUTDOWN_RESPONSE, VOICE_REQUEST, SOUND_FOCUS_REQUEST, SOUND_FOCUS_RESPONSE,
     MEDIA_TIMED = 0, MEDIA = 1,
     AV_SETUP_REQUEST = 0x8000, AV_START, AV_STOP, AV_SETUP_RESPONSE, AV_ACK, MIC_REQUEST, MIC_RESPONSE,
@@ -54,104 +55,6 @@ static pthread_mutex_t sending = PTHREAD_MUTEX_INITIALIZER, tls = PTHREAD_MUTEX_
 /* The car's state, also without a session. "telling" keeps an older state from being told after a newer one */
 static bool driving, night;
 static pthread_mutex_t telling = PTHREAD_MUTEX_INITIALIZER;
-
-/* ---- protobuf ---- */
-
-typedef struct Out { uint8_t data[1024]; int size; } Out;
-
-static void put(Out *o, const void *data, int size)
-{
-    if (size > (int)sizeof(o->data) - o->size) {
-        abort();                                    /* only our own, short messages are made here */
-    }
-    memcpy(o->data + o->size, data, size);
-    o->size += size;
-}
-
-static void put_varint(Out *o, uint64_t v)
-{
-    do {
-        uint8_t b = (v & 0x7f) | (v > 0x7f ? 0x80 : 0);
-        put(o, &b, 1);
-    } while (v >>= 7);
-}
-
-static void put_number(Out *o, int field, uint64_t v)
-{
-    put_varint(o, field << 3);
-    put_varint(o, v);
-}
-
-static void put_bytes(Out *o, int field, const void *data, int size)
-{
-    put_varint(o, field << 3 | 2);
-    put_varint(o, size);
-    put(o, data, size);
-}
-
-static void put_text(Out *o, int field, const char *text) { put_bytes(o, field, text, strlen(text)); }
-static void put_message(Out *o, int field, const Out *m) { put_bytes(o, field, m->data, m->size); }
-
-typedef struct In { const uint8_t *at, *end; } In;
-
-static bool get_varint(In *in, uint64_t *v)
-{
-    *v = 0;
-    for (int shift = 0; in->at < in->end && shift < 64; shift += 7) {
-        uint8_t b = *in->at++;
-        *v |= (uint64_t)(b & 0x7f) << shift;
-        if (!(b & 0x80)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* The next field: its number, 0 at the end or if it makes no sense. A nested message or text goes to @part */
-static int get_field(In *in, uint64_t *v, In *part)
-{
-    uint64_t tag;
-
-    *v = 0;
-    part->at = part->end = NULL;
-    if (!get_varint(in, &tag)) {
-        return 0;
-    }
-    switch (tag & 7) {
-    case 0:
-        return get_varint(in, v) ? tag >> 3 : 0;
-    case 1:
-    case 5: {
-        int size = (tag & 7) == 1 ? 8 : 4;
-        if (in->end - in->at < size) {
-            return 0;
-        }
-        in->at += size;
-        return tag >> 3;
-    }
-    case 2:
-        if (!get_varint(in, v) || *v > (uint64_t)(in->end - in->at)) {
-            return 0;
-        }
-        part->at = in->at;
-        part->end = in->at += *v;
-        return tag >> 3;
-    }
-    return 0;
-}
-
-static uint64_t field(In in, int number, uint64_t otherwise)
-{
-    uint64_t v;
-    In part;
-
-    for (int f; (f = get_field(&in, &v, &part)); ) {
-        if (f == number) {
-            return v;
-        }
-    }
-    return otherwise;
-}
 
 /* ---- sending ---- */
 
@@ -418,6 +321,7 @@ static void send_discovery(void)
     put_sound(&mic, 2, CH_MIC);
     put_channel(&all, CH_MIC, 5, &mic);
 
+    put_channel(&all, CH_PLAYING, 9, &(Out){ .size = 0 });
     put_text(&all, 2, "Uconnect");
     put_text(&all, 3, "Car");
     put_text(&all, 4, "2018");
@@ -684,6 +588,20 @@ static void sensor_message(int number, In in)
     pthread_mutex_unlock(&telling);
 }
 
+static void close_channel(int ch)
+{
+    s.ch[ch].open = false;
+    if (IS_SOUND(ch)) {
+        sound_stop(ch);
+    } else if (ch == CH_MIC) {
+        mic_open(false);
+    } else if (ch == CH_VIDEO) {
+        s.has_video = false;
+        video_show(false);
+    }
+    status_close(ch);
+}
+
 static bool message(int ch, int flags, const uint8_t *data, int size)
 {
     In in = { data + 2, data + size };
@@ -707,6 +625,9 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         if (number == OPEN_REQUEST) {
             s.ch[ch].open = true;
             send_status(ch, CONTROL, OPEN_RESPONSE, 0);
+        } else if (number == CLOSE) {
+            say("channel %d is closed", ch);
+            close_channel(ch);
         }
         return true;
     }
@@ -721,6 +642,8 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         sensor_message(number, in);
     } else if (ch == CH_INPUT && number == BINDING_REQUEST) {
         send_status(ch, 0, BINDING_RESPONSE, 0);
+    } else if (!status_message(ch, number, in.at, in.end - in.at)) {
+        say("channel %d, message %#x, %d bytes: ignored", ch, number, size - 2);
     }
     return true;
 }
@@ -872,9 +795,8 @@ void session_run(Link *link)
     if (pinging) {
         pthread_join(thread, NULL);
     }
-    mic_open(false);
-    for (int ch = CH_MEDIA; ch <= CH_SYSTEM; ch++) {
-        sound_stop(ch);
+    for (int ch = CH_VIDEO; ch < CH_COUNT; ch++) {
+        close_channel(ch);
     }
     video_end();
     control_sound(false);

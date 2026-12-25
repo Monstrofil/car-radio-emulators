@@ -11,14 +11,23 @@
  *   leave           from Android Auto to the radio's own interface, or back
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
+ *   again           tell the car all once more
+ * "HOOK car" runs all the time too. It reads lines, does what they say and answers each with "done":
+ *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
+ *   play playing|paused|stopped SECONDS                 and how far it is
+ * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
+ * the latest of each kind is told; a hook that starts anew is told all of them.
+ *
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
  * screen is free: without the listener, no picture.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,18 +42,28 @@ static struct {
     pthread_cond_t news;
     bool wanted, told;              /* does the radio play our sound? */
     bool granting;                  /* the phone waits for it */
-    volatile pid_t listener;
+    volatile pid_t listener, car;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
-/* @out: where its output goes, or -1 */
-static pid_t start(const char *what, const char *how, int out)
+enum { LINE = 1024, CAR_SECONDS = 8 };              /* how long the hook may take for a line */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t news;
+    char line[TELL_COUNT][LINE];                    /* empty: never told */
+    bool changed[TELL_COUNT], busy;
+} car = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
+
+/* @in, @out: if not NULL, our ends of pipes to its input and from its output */
+static pid_t start(const char *what, const char *how, int *in, int *out)
 {
+    /* another thread's program must not get these pipes too, or they would not end with this one */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     char *args[] = { (char *)config.hook, (char *)what, (char *)how, NULL };
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how_to;
     sigset_t defaults;
     pid_t pid;
-    int e;
+    int to[2] = { -1, -1 }, from[2] = { -1, -1 }, e;
 
     /* Not ignored as in here: it ends a listener that writes to a receiver which is no more */
     sigemptyset(&defaults);
@@ -53,15 +72,35 @@ static pid_t start(const char *what, const char *how, int out)
     posix_spawnattr_setsigdefault(&how_to, &defaults);
     posix_spawnattr_setflags(&how_to, POSIX_SPAWN_SETSIGDEF);
     posix_spawn_file_actions_init(&files);
-    if (out >= 0) {
-        posix_spawn_file_actions_adddup2(&files, out, STDOUT_FILENO);
+    pthread_mutex_lock(&one);
+    e = (in && pipe(to)) || (out && pipe(from)) ? errno : 0;
+    for (int i = 0; i < 2; i++) {
+        fcntl(to[i], F_SETFD, FD_CLOEXEC);
+        fcntl(from[i], F_SETFD, FD_CLOEXEC);
     }
-    e = posix_spawn(&pid, config.hook, &files, &how_to, args, environ);
+    if (in) {
+        posix_spawn_file_actions_adddup2(&files, to[0], STDIN_FILENO);
+    }
+    if (out) {
+        posix_spawn_file_actions_adddup2(&files, from[1], STDOUT_FILENO);
+    }
+    e = e ? e : posix_spawn(&pid, config.hook, &files, &how_to, args, environ);
+    close(to[0]);
+    close(from[1]);
+    pthread_mutex_unlock(&one);
     posix_spawnattr_destroy(&how_to);
     posix_spawn_file_actions_destroy(&files);
     if (e) {
         say("%s: %s", config.hook, strerror(e));
+        close(to[1]);
+        close(from[0]);
         return -1;
+    }
+    if (in) {
+        *in = to[1];
+    }
+    if (out) {
+        *out = from[0];
     }
     return pid;
 }
@@ -79,7 +118,7 @@ static void *tell_radio(void *unused)
         if (c.wanted != c.told) {
             on = c.told = c.wanted;
             pthread_mutex_unlock(&c.lock);
-            pid = start("sound", on ? "on" : "off", -1);
+            pid = start("sound", on ? "on" : "off", NULL, NULL);
             while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
             }
             pthread_mutex_lock(&c.lock);
@@ -110,6 +149,16 @@ void control_sound(bool on)
     pthread_mutex_unlock(&c.lock);
 }
 
+static void tell_again(void)
+{
+    pthread_mutex_lock(&car.lock);
+    for (int i = 0; i < TELL_COUNT; i++) {
+        car.changed[i] = car.line[i][0];
+    }
+    pthread_cond_signal(&car.news);
+    pthread_mutex_unlock(&car.lock);
+}
+
 static void heard(char *line)
 {
     int key;
@@ -124,6 +173,8 @@ static void heard(char *line)
         video_allow(false);
     } else if (!strcmp(line, "source")) {
         session_sound_lost();
+    } else if (!strcmp(line, "again")) {
+        tell_again();
     } else if (!strcmp(line, "leave")) {
         session_leave();
     } else if (!strcmp(line, "driving yes") || !strcmp(line, "driving no")) {
@@ -133,35 +184,112 @@ static void heard(char *line)
     } else if (sscanf(line, "key %d", &key) == 1) {
         session_press(key);
     } else {
-        say("%s listen: \"%s\" is not known", config.hook, line);
+        say("%s: \"%s\" is not known", config.hook, line);
     }
 }
 
 static void *listen_radio(void *unused)
 {
     for (;;) {
-        int ends[2];
-        pid_t pid;
-        FILE *f;
-        char line[80];
+        int from;
+        pid_t pid = c.listener = start("listen", NULL, NULL, &from);
 
-        if (!pipe(ends)) {
-            fcntl(ends[0], F_SETFD, FD_CLOEXEC);
-            pid = c.listener = start("listen", NULL, ends[1]);
-            close(ends[1]);
-            f = fdopen(ends[0], "r");
-            while (f && pid > 0 && fgets(line, sizeof(line), f)) {
+        if (pid > 0) {
+            FILE *f = fdopen(from, "r");
+            char line[80];
+
+            while (f && fgets(line, sizeof(line), f)) {
                 heard(line);
             }
             video_allow(false);
             session_driving(true);
-            f ? fclose(f) : close(ends[0]);
+            f ? fclose(f) : close(from);
             c.listener = 0;
-            if (pid > 0) {
-                waitpid(pid, NULL, 0);
-            }
+            waitpid(pid, NULL, 0);
         }
         say("%s listen has ended: no picture until it runs again", config.hook);
+        sleep(2);
+    }
+    return NULL;
+}
+
+void control_tell(int kind, const char *format, ...)
+{
+    char line[LINE];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (config.verbose) {
+        say("to the car: %s", line);
+    }
+    pthread_mutex_lock(&car.lock);
+    if (strcmp(car.line[kind], line)) {
+        strcpy(car.line[kind], line);
+        car.changed[kind] = true;
+        pthread_cond_signal(&car.news);
+    }
+    pthread_mutex_unlock(&car.lock);
+}
+
+/* One line of the hook's, within CAR_SECONDS. False: it has ended or hangs */
+static bool answer(int from, char *line, int room)
+{
+    struct pollfd p = { .fd = from, .events = POLLIN };
+
+    for (int n = 0; n < room - 1; n++) {
+        if (poll(&p, 1, CAR_SECONDS * 1000) != 1 || read(from, line + n, 1) != 1) {
+            return false;
+        }
+        if (line[n] == '\n') {
+            line[n] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *tell_car(void *unused)
+{
+    for (;;) {
+        int to, from;
+        pid_t pid = c.car = start("car", NULL, &to, &from);
+        char line[LINE + 1];
+        bool alive = pid > 0;
+
+        tell_again();
+        pthread_mutex_lock(&car.lock);
+        while (alive) {
+            int kind = 0, size;
+
+            while (kind < TELL_COUNT && !car.changed[kind]) {
+                kind++;
+            }
+            if (kind == TELL_COUNT) {
+                pthread_cond_wait(&car.news, &car.lock);
+                continue;
+            }
+            car.changed[kind] = false;
+            car.busy = true;
+            size = sprintf(line, "%s\n", car.line[kind]);
+            pthread_mutex_unlock(&car.lock);
+            alive = write(to, line, size) == size;
+            while (alive && (alive = answer(from, line, sizeof(line))) && strcmp(line, "done")) {
+                heard(line);
+            }
+            pthread_mutex_lock(&car.lock);
+            car.busy = false;
+        }
+        pthread_mutex_unlock(&car.lock);
+        if (pid > 0) {
+            say("%s car has ended or hangs: it is started again", config.hook);
+            close(to);
+            close(from);
+            c.car = 0;
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
         sleep(2);
     }
     return NULL;
@@ -176,12 +304,30 @@ bool control_init(void)
         return true;
     }
     session_driving(true);                          /* until the radio says that it is not so */
-    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL);
+    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL) &&
+        !pthread_create(&thread, NULL, tell_car, NULL);
 }
 
 void control_end(void)
 {
+    /* at last the car hears that nothing plays any more */
+    for (int i = 0; c.car > 0 && i < 20; i++) {
+        bool done = true;
+
+        pthread_mutex_lock(&car.lock);
+        for (int kind = 0; kind < TELL_COUNT; kind++) {
+            done = done && !car.changed[kind] && !car.busy;
+        }
+        pthread_mutex_unlock(&car.lock);
+        if (done) {
+            break;
+        }
+        usleep(50000);
+    }
     if (c.listener > 0) {
         kill(c.listener, SIGTERM);
+    }
+    if (c.car > 0) {
+        kill(c.car, SIGTERM);
     }
 }

@@ -3,7 +3,9 @@
 -- "sound on": the radio's source is ours, "sound off": what it was before.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
+local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
+local HMI = "com.harman.service.HMIGateWay"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
@@ -48,7 +50,12 @@ local function listen()
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen() end)
-    service.subscribe(MANAGER, "audioSource", function(_, d) if d.source ~= OURS then write("source") end end)
+    -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
+    local again = timer.new(function() write("again") end)
+    local function soon() again:stop(); again:start(1000, 1) end
+    service.subscribe(MANAGER, "audioSource", function(_, d) if d.source ~= OURS then write("source") else soon() end end)
+    service.subscribe(MANAGER, "userMuteState", soon)
+    service.subscribe(HMI, "androidAuto", function(_, d) if d.hello then write("again") end end)    -- it has started
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)

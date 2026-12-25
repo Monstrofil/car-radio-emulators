@@ -12,8 +12,9 @@
 enum { PICTURE_W = 800, PICTURE_H = 480, SCREEN_W = 640, SCREEN_H = 480 };
 
 /* Channels, as the receiver announces them to the phone */
-enum { CH_CONTROL, CH_VIDEO, CH_INPUT, CH_SENSOR, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC, CH_COUNT };
-/* The first three are played, the last is recorded; all with 16 bits */
+enum { CH_CONTROL, CH_VIDEO, CH_INPUT, CH_SENSOR, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC,
+       CH_BLUETOOTH, CH_PLAYING, CH_NAVIGATION, CH_PHONE, CH_COUNT };
+/* MEDIA, SPEECH and SYSTEM are played, MIC is recorded; all with 16 bits */
 #define IS_SOUND(ch) ((ch) >= CH_MEDIA && (ch) <= CH_SYSTEM)
 static inline int sound_rate(int ch) { return ch == CH_MEDIA ? 48000 : 16000; }
 static inline int sound_voices(int ch) { return ch == CH_MEDIA ? 2 : 1; }
@@ -52,6 +53,10 @@ void session_sound_lost(void);                      /* the user chose another so
 void session_driving(bool on);                      /* the phone limits what a driver could be distracted by */
 void session_night(bool on);
 
+/* ---- status.c ---- */
+bool status_message(int ch, int number, const uint8_t *data, int size);     /* false: not known */
+void status_close(int ch);                          /* the phone tells no more on this channel */
+
 /* ---- what the platform does with it: none of these may wait for long ---- */
 bool video_init(void);
 void video_data(const uint8_t *data, int size);     /* answer with session_ack(CH_VIDEO) when it is decoded */
@@ -67,5 +72,8 @@ void mic_open(bool on);
 bool control_init(void);
 void control_end(void);
 void control_sound(bool on);                        /* on: answers with session_sound_ready() */
+/* One line for the car's displays. Of each kind only the latest counts */
+enum { TELL_TITLE, TELL_PLAY, TELL_COUNT };
+void control_tell(int kind, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 #endif

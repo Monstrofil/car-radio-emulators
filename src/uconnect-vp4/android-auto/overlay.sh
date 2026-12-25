@@ -13,7 +13,7 @@ mkdir -p "$to/bin" "$to/android-auto"
 { printf 'os.execute("sh /fs/mmc0/app/android-auto/start.sh &")\n'; cat "$script"; } > "$to/bin/enum_devices.lua"
 install -m 755 "$2" "$to/android-auto/aa-receiver"
 install -m 755 "$here"/{start,hook}.sh "$to/android-auto"
-install -m 644 "$here/radio.lua" "$to/android-auto"
+install -m 644 "$here"/{radio,car}.lua "$to/android-auto"
 install -m 644 "$3" "$to/android-auto/radio.pem"
 install -m 600 "$4" "$to/android-auto/radio.key"
 # whom the radio trusts with a phone's certificate. --insecure is for tests: it takes every phone

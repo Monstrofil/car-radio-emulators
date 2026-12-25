@@ -103,6 +103,7 @@ class App(aa_phone.Session):
         self.kinds, self.credit, self.over, self.focus = {}, {}, False, threading.Event()
         self.may_play = threading.Event()
         self.acks, self.heard, self.loudest = {}, 0, 0
+        self.lines = [line.split() for line in open(args.say)] if args.say else []
 
     # ---- both directions encrypted ----
 
@@ -171,6 +172,8 @@ class App(aa_phone.Session):
             self.may_play.clear() if state in (3, 6) else self.may_play.set()
         elif number == 16:
             raise EOFError
+        else:
+            self.log("control message %d: %s" % (number, unpack(data)))
 
     def discovered(self, fields):
         for n, v in fields:
@@ -184,6 +187,19 @@ class App(aa_phone.Session):
         self.say(0, 18, pack((1, 1)))                                       # the sound, please
         for channel in self.kinds:
             self.say(channel, 7, pack((1, 0), (2, channel)), ENCRYPTED | CONTROL)
+        threading.Thread(target=self.script, daemon=True).start()
+
+    def script(self):
+        """--say FILE: "SECONDS CHANNEL HEX" a line, the message with its number, sent so long after the channels are asked for"""
+        start = time.monotonic()
+        try:
+            for at, channel, data in ((float(w[0]), int(w[1]), bytes.fromhex("".join(w[2:]))) for w in self.lines if w):
+                time.sleep(max(0, start + at - time.monotonic()))
+                if self.over:
+                    return
+                self.say(channel, struct.unpack(">H", data[:2])[0], data[2:])
+        except (OSError, ssl.SSLError):
+            pass
 
     def opened(self, channel, fields):
         kind, what = self.kinds[channel]
@@ -265,6 +281,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("socket")
     for name, text in (("video", "H.264 to show"), ("sound", "sound to play"), ("log", "instead of the screen"),
+                       ("say", "messages to send, see script()"),
                        ("mic", "file for what the microphone hears: raw, 16 bit, 16 kHz, mono"),
                        ("radio-cert", "take only a radio with this certificate, or one signed with it")):
         parser.add_argument("--" + name, help=text)
