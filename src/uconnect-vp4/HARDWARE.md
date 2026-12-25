@@ -37,6 +37,7 @@ driver command lines), not from a board inspection.
 | AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
 | Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
 | USB host (EHCI, OHCI) | Tested | a USB stick and a virtual phone (`cmc-vm phone`), hot plugged. Slow devices go to the OHCI companion, which the firmware was not seen to use |
+| USB OTG port, both roles | Tested | `hw/omap3_musb.c`, see below. As a device it needs a program at the other end of the cable |
 | V850 controller ("IOC") | in part | see below |
 
 ### V850 messages
@@ -71,9 +72,48 @@ A real VP4 board has **512 MiB**, on this evidence:
 The model sets the same `MCFG_0` and has 512 MiB. The Android Auto receiver with a running session uses about 8 MiB and the
 system leaves over 300 MiB free, so there was no reason to trim it for a smaller board.
 
+### USB OTG port
+
+The OMAP3730's second USB controller, a dual role core by Mentor at 0x480ab000 (interrupts 92 and 93), from TI's public manuals
+SPRUGN4 (DM37x) and SPRUH77 (OMAP-L138, which has the same core and describes it better) and from what the Linux driver
+`drivers/usb/musb` knows about its DMA registers and role changes. All registers of the common, indexed and per-endpoint banks,
+15 + 15 endpoints with 16 KiB of FIFOs of any size, double buffers, splitting and joining of bulk packets, eight DMA channels in both
+modes, high and full speed, suspend, sessions with ID and VBUS. Not there: isochronous endpoints, the electrical test modes, split
+transactions, and wrong data toggles, which QEMU's devices do not know. Which PHY the board has is not known: its ID registers
+read 0.
+
+**The ID pin** decides the role when the software begins a session. Its level on the real board is not known, so it is an option:
+`-M harman-cmc,otg-id=low` (the default: host), `high` (device), or `open` (reads high only while the software has switched on the
+PHY's pull-up `IdPullup`). In a running machine: `qom-set /machine/otg id-pin high`.
+
+**As a host** it is the QEMU bus `otg.0` with one port: `device_add usb-storage,drive=stick,bus=otg.0,port=1`. Always give the port: without
+it QEMU puts a hub of its own in between. Devices without `bus=` go to the other controller (EHCI), as before.
+
+**As a device** its host is a program outside QEMU, at `-chardev socket,id=otg,path=FILE,server=on,wait=off`. One at a time; closing the
+socket is pulling the plug. Messages, little endian: u32 length of the rest (4 to 65536), u8 kind, u8 endpoint (bit 7: IN), u16 tag, data.
+
+| To QEMU | | From QEMU | |
+|---|---|---|---|
+| 1 | attached, VBUS on; u8 speed: 0 full, 1 high | 0x81 | pull-up; u8 on or off, u8 speed. Again after a reset if the speed is lower than hoped |
+| 2 | detached | 0x82 | answer to 4: u8 status, IN data |
+| 3 | bus reset | 0x83 | answer to 5: u8 status |
+| 4 | control transfer: 8 bytes, then the OUT data | 0x84 | answer to 6: u8 status, data |
+| 5 | OUT transfer, a multiple of the packet size has no end mark; empty: an empty packet | 0x85 | the device asks to be woken |
+| 6 | IN transfer; u32 most bytes (up to 65531). Ends with them or with a short packet | | |
+| 7 | cancel the transfer with this tag | | |
+| 8, 9 | suspend, resume the bus | | |
+
+Status: 0 done, 1 stall, 2 no device, 3 cancelled (also by a bus reset), 4 the device sent more than asked, what fits follows. While the
+device says NAK there is no answer. Like a real device it has to be found at the address that SET_ADDRESS gave it: if the
+software does not write FADDR, transfers fail with 2 after 5 ms.
+
+The same program can begin as an ordinary device, for a phone that changes its role: kinds with bit 4 set, roles exchanged. It sends
+0x91 (on or off, speed), which plugs a device into `otg.0`; it gets 0x13 reset, 0x14 SETUP, 0x15 OUT, 0x16 IN, 0x17 cancel, and answers 0x92 to
+0x94 as above.
+
 ### Not state that can be saved
 
-No device describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
+Only the OTG controller describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
 
 ## Not implemented
 
@@ -93,7 +133,6 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 | Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
 | Apple authentication chip | Missing | iPhone and iPod functions cannot work |
 | SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
-| USB OTG port, device mode | Stub | always shows an empty port |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | OMAP watchdog | Stub | a hung system is not reset |
 | Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead, which works |

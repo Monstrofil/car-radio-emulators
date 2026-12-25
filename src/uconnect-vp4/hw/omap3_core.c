@@ -15,7 +15,13 @@
 #include "system/runstate.h"
 #include "omap3.h"
 
-const VMStateDescription cmc_no_vmstate = { .name = "harman-cmc", .unmigratable = 1 };
+const VMStateDescription cmc_no_vmstate = {
+    .name = "harman-cmc",
+#ifndef CMC_TEST_SNAPSHOT       /* for tests/test_otg.py: the devices that do describe their state are restored */
+    .unmigratable = 1,
+#endif
+    .fields = (const VMStateField[]) { VMSTATE_END_OF_LIST() },
+};
 
 /* ------------------------------------------------------------------ INTC */
 

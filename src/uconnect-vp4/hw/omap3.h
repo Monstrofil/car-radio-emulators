@@ -30,6 +30,7 @@
 #define TYPE_OMAP3_DSS    "omap3-dss"
 #define TYPE_OMAP3_STUB   "omap3-stub"
 #define TYPE_OMAP3_USB    "omap3-usb"
+#define TYPE_OMAP3_MUSB   "omap3-musb"
 #define TYPE_OMAP3_SGX    "omap3-sgx"
 #define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
 /* The next frames of the transmitter at 48 kHz, eight slots of 24 bits from channel "first" on */
