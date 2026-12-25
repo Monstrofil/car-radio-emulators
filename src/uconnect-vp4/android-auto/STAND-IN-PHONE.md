@@ -63,6 +63,9 @@ After a goodbye the phone stays plugged in, and says nothing until the radio res
 If the radio does what it may not (acknowledges what was not sent, a touch outside of the picture, a key that it did not offer, a
 message on a closed channel) the log says `MISTAKE of the radio`, and there is an event `radio_mistake`; the session goes on. A message
 in the clear where it must be encrypted ends it. What a genuine phone does then is not known.
+`broken random 7` sends 400 messages that are nearly right, chosen by chance from the number 7, `broken fast` sound four times as fast as
+it is played, `feed FILE.h264` the pictures of a file (with access unit delimiters), `feed FILE.h264 7` the same with about every
+fourth one damaged. What the radio answers to that may count as its mistake.
 `--leave-out calls` does not open a kind of channel. `--navigation new` sends the newer form of the messages about turns.
 
 `--video FILE.h264 --sound FILE.raw --mic FILE.raw` plays files and writes down what the radio says, as before.

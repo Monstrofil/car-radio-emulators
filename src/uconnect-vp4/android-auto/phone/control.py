@@ -4,6 +4,7 @@
 Each line gets an answer. At the socket it is a line of JSON: {"ok": true, "result": ...} or {"ok": false, "error": ...}."""
 import json
 import os
+import random
 import shlex
 import socket
 import stat
@@ -12,8 +13,8 @@ import threading
 import time
 
 from . import route
-from .session import CONTROL, ENCRYPTED, FIRST, KEYS, KINDS, LAST, NEW_KINDS, REFUSALS, SENSORS, SINK
-from .wire import pack
+from .session import CONTROL, ENCRYPTED, FIRST, KEYS, KINDS, LAST, MIC, MIC_REQUEST, NEW_KINDS, REFUSALS, SENSORS, SINK, STOP
+from .wire import pack, pictures
 
 HELP = """\
 press NAME                 a target on the screen, as "targets" names them
@@ -38,7 +39,8 @@ end [REASON]               say goodbye (1 user, 2 other phone, ...), but stay pl
 cut | connect              pull the cable at the app's side; plug it in, or pull it for a moment
 refuse version|certificate|silence|no    from the next session on
 pings on|off, deaf on|off  stop answering pings, or everything
-broken KIND                unknown, nonsense, long, video, clear, frame, huge, channel, flood
+broken KIND [SEED]         unknown, nonsense, long, video, clear, frame, huge, channel, flood, fast, random
+feed FILE.h264 [SEED]      its pictures in place of the app's own; with SEED about every fourth is damaged
 wait SECONDS
 expect EVENT [NAME=VALUE ...] [within SECONDS]    wait for it; it counts from the last match on (5 s)
 quit"""
@@ -322,7 +324,7 @@ class Control:
     def do_deaf(self, on):
         self.session().deaf = on == "on"
 
-    def do_broken(self, kind):
+    def do_broken(self, kind, seed="1"):
         """Mistakes to try on a radio. After clear, frame, huge and channel it may end the session"""
         s = self.session()
         new = [c for c in sorted(s.open) if s.kinds[c][0] in NEW_KINDS]
@@ -362,9 +364,60 @@ class Control:
             c = self.picture_channel(s)
             for _ in range(40):
                 s.media(c, b"\0\0\0\1\x09\xf0")
+        elif kind == "fast":                                        # sound four times as fast as it is played
+            for c in [c for c in s.flows if c != self.picture_channel(s)]:
+                s.start(c, 77)
+                for i in range(700):
+                    s.media(c, struct.pack("<h", 3000 * (-1) ** (i % 2)) * 8192)
+                    time.sleep(.01)
+                s.tell(c, STOP)
+        elif kind == "random":                                      # nearly right messages on all channels
+            dice = random.Random(int(seed))
+            for _ in range(400):
+                self.nearly_right(s, dice)
         else:
-            raise Mistake("broken unknown, nonsense, long, video, clear, frame, huge, channel or flood")
+            raise Mistake("broken unknown, nonsense, long, video, clear, frame, huge, channel, flood, fast or random")
         self.phone.event("broken", kind=kind)
+
+    @staticmethod
+    def nearly_right(s, dice):
+        """One message, by chance. Only what ends a session is left out"""
+        def anything(depth=0):
+            kinds = [lambda: dice.choice((0, 1, 2, 3, 5, 7, 99, 480, 800, 2 ** 31, 2 ** 64 - 1)), lambda: dice.randbytes(dice.randrange(40)),
+                     lambda: dice.choice(("Ann", "\u00fc" * 90, "a\tb\nc", "12.5", "")), lambda: anything(depth + 1)]
+            data = pack(*((dice.randrange(1, 9), kinds[dice.randrange(4 if depth < 3 else 3)]()) for _ in range(dice.randrange(6))))
+            if data and not dice.randrange(6):                      # cut off, or a wrong byte in it
+                data = data[:dice.randrange(len(data))] if dice.randrange(2) else data.replace(data[:1], dice.randbytes(1), 1)
+            return data
+        c = dice.choice([0, *s.open])
+        number = dice.choice((5, 7, 11, 12, 13, 17, 18, 19, 23, 99)) if not c else dice.choice((0, 1, *range(0x8000, 0x800a)))
+        if c and s.kinds[c][0] == MIC and number == MIC_REQUEST:
+            return                                                  # the car would listen for nothing
+        flags = ENCRYPTED | (CONTROL if c and not dice.randrange(12) else 0)
+        s.say(c, dice.choice((7, 8, 9)) if flags & CONTROL else number, anything(), flags)
+
+    def do_feed(self, path, seed=None):
+        s, p, dice = self.session(), self.phone, seed and random.Random(int(seed))
+        c = self.picture_channel(s)
+        with open(path, "rb") as f:
+            parts = pictures(f.read())
+        p.fed = True
+        try:
+            for i, part in enumerate(parts):
+                if dice and i and not dice.randrange(4):
+                    part = bytearray(part)
+                    for _ in range(dice.choice((1, 3, 30))):
+                        part[dice.randrange(6, len(part))] = dice.randrange(256)
+                    part = bytes(part[:dice.randrange(6, len(part))]) if not dice.randrange(5) else bytes(part)
+                if not s.flows[c].wait(5):
+                    raise Mistake("the radio has stopped to take pictures after %d of %d" % (i, len(parts)))
+                s.media(c, part)
+                time.sleep(1 / p.rate)
+        finally:
+            with p.news:
+                p.fed, p.fresh, p.dirty = False, True, True         # the app's own go on with a whole one
+                p.news.notify_all()
+        return len(parts)
 
     @staticmethod
     def picture_channel(s):

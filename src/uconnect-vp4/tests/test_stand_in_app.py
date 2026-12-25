@@ -810,7 +810,7 @@ class Receiver(Base):
 
     def test_mistakes(self):
         """None of the app's mistakes may crash the receiver; after the harmless ones the session goes on"""
-        for kind in "unknown", "nonsense", "long", "video", "flood", "clear", "frame", "huge", "channel":
+        for kind in "unknown", "nonsense", "long", "video", "flood", "fast", "random", "clear", "frame", "huge", "channel":
             with self.subTest(kind):
                 self.folder = tempfile.TemporaryDirectory()
                 self.addCleanup(self.folder.cleanup)
@@ -818,7 +818,7 @@ class Receiver(Base):
                 app("expect touch action=1 within 10")
                 app("broken " + kind)
                 app("wait 0.5")
-                if kind in ("unknown", "nonsense", "long", "video", "flood"):
+                if kind in ("unknown", "nonsense", "long", "video", "flood", "fast"):
                     self.assertIsNone(rx.poll())
                     app("end")
                 app.close()
