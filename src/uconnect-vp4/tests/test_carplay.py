@@ -336,11 +336,11 @@ class CarPlay(unittest.TestCase):
 
         # the reversing camera: the radio has the screen at once, and again the phone after its answer
         r.tell("transfer screen 3 camera")
+        r.wait("video hidden")
         got = s.next_command(answer={"status": 0, "params": s.modes_now(2, 1)})
         self.assertEqual((got["type"], got["params"]["reasonStr"]), ("changeModes", "camera"))
         self.assertEqual(got["params"]["resources"], [{"resourceID": 1, "transferType": 3, "transferPriority": 500,
                                                        "unborrowConstraint": 500}])
-        r.wait("video hidden")
         self.assertEqual(r.log().count("video shown"), 1)
         r.tell("transfer screen 4 camera")
         self.assertEqual(s.next_command(answer={"status": 0, "params": s.modes_now(1, 1)})["params"]["resources"],
@@ -397,9 +397,20 @@ class CarPlay(unittest.TestCase):
         for state, items in ((3, ((phone.KEY, b"\2"), (phone.PROOF, bytes(64)))), (5, ((phone.SEALED, bytes(40)),))):
             with self.assertRaisesRegex(phone.Wrong, "error 02"):
                 s.pair(state, *items)
-        s.pair(1, (phone.METHOD, 0))
+        # a key that makes the common secret 0 for everybody, with the right proof for that
+        for key in (phone.N, 0):
+            got = s.pair(1, (phone.METHOD, 0))
+            groups = bytes(p ^ q for p, q in zip(phone.sha512(phone.wide(phone.N)), phone.sha512(b"\5")))
+            proof = phone.sha512(groups, phone.sha512(b"Pair-Setup"), got[phone.SALT], phone.short(key), got[phone.KEY], phone.sha512())
+            with self.assertRaisesRegex(phone.Wrong, "error 02"):
+                s.pair(3, (phone.KEY, phone.wide(key)), (phone.PROOF, proof))
+        # a phone that gives another one's key for its own
+        class Liar:
+            key, other = (phone.new_identity()["key"] for _ in range(2))
+            sign, public_key = key.sign, other.public_key
+        s.identity["key"] = Liar
         with self.assertRaisesRegex(phone.Wrong, "error 02"):
-            s.pair(3, (phone.KEY, phone.wide(phone.N)), (phone.PROOF, bytes(64)))
+            s.pair_setup()
         with self.assertRaisesRegex(phone.Wrong, "error 02"):
             s.pair(1, (phone.KEY, bytes(32)), url="/pair-verify")
         self.assertNotIn("a session with", r.log())
