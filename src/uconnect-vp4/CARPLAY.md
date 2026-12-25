@@ -169,6 +169,9 @@ the same neutral sign. The numbers are of a busy PC.
 `io-fs-media` ends by itself when it meets the stand-in for the chip, in the stock image too: it does not know that kind. That an iPod really *plays*
 cannot be tried: nobody has a stand-in for an iPod's messages.
 
+After a refusal the receiver waits up to 10 s for the phone to come back to the port as an ordinary device. Another iPhone that is
+plugged in right then, within half a second of the first one's going, is taken for it and not asked until its next plug.
+
 Not tried: an iPhone at the other controller, or behind a hub in the radio with this image (then the page tells the user to take the other socket); two iPhones.
 
 ### Build it into the radio

@@ -2,6 +2,7 @@
  * The radio's own services and the phone know of each other through one program, platform.hook.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
+ * "HOOK free BUS:DEVICE" ends the radio's own driver for the files of the phone there, which has waited for its turn.
  * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
  * while, without its source or besides it. An exit status other than 0: it does not. "HOOK listen" runs all the time and
  * writes what the radio has to say, a line each:

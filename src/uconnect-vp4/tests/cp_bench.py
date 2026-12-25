@@ -145,7 +145,7 @@ class Bench(unittest.TestCase):
         subprocess.run([os.path.join(SRC, "make-test-chip.sh"), chip, cls.KIND], check=True, stdout=subprocess.DEVNULL)
         cls.chip = phone.Chip(chip + "/test.pem")
         boot = {k: v.replace("CHIP", chip) for k, v in cls.BOOT.items()}
-        if cls.QEMU:
+        if cls.QEMU and PLUGIN:
             shutil.copy(PLUGIN, os.path.join(cls.dir, "profile.so"))
         cls.con = Console(cls.dir, cls.__name__, [a.replace("DIR", cls.dir) for a in cls.QEMU], **boot)
         cls.addClassCleanup(cls.con.close)
@@ -676,8 +676,9 @@ class DeadChip(Bench):
             with self.assertRaises((phone.Wrong, OSError, EOFError)):
                 self.ready(p)
             self.con.wait("the phone's challenge gets no answer", 30, at)
+            self.con.wait(BACK, 15, at)             # refused: the port is the radio's again before the phone goes
             p.close()
-            self.con.wait(BACK, 15, at)
+            time.sleep(12)                          # as after any refusal: for 10 s this one is waited for
         note("a chip that signs nothing: %s", "; ".join(sorted({line.split(None, 2)[-1] for line in self.log() if "Apple chip: no" in line})))
         self.stick()
 
@@ -691,7 +692,8 @@ class Hub(Bench):
         c.plug()
         self.con.wait("USB: a phone", 10, self.at)
         time.sleep(4)
-        self.assertFalse([a for a in c.asked if a[0] in "4c"])
+        # Only whether it could, so that our page can name the other socket. Never to charge or to change
+        self.assertEqual({a[:4] for a in c.asked if a[0] in "4c"}, {"c053"})
         self.assertNotIn(OURS, "\n".join(self.log()))
         c.close()
         self.stick("otg.0,port=otg.2")
