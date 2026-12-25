@@ -1,10 +1,257 @@
 /*
  * Sound of the phone to the radio's mixer, and its microphone to the phone.
  * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * All three kinds of sound go to the input of the media player, where io-audio mixes them. Which input the radio plays is
+ * decided over D-Bus: see the hook in main.c.
  */
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/asoundlib.h>
 #include "aa.h"
 
-void sound_start(int ch) { (void)ch; }
-void sound_data(int ch, const uint8_t *data, int size) { (void)data; (void)size; session_ack(ch); }
-void sound_stop(int ch) { (void)ch; }
-void mic_open(bool on) { (void)on; }
+enum { QUEUE = 16, FRAMES = 768, IDLE_MS = 500, MIC_RATE = 16000, MIC_FRAMES = 320 };
+
+typedef struct Part { uint8_t *data; int size; } Part;
+
+typedef struct Player {
+    int ch;
+    pthread_mutex_t lock;
+    pthread_cond_t news;
+    Part queue[QUEUE];
+    int first, count;
+    bool running, stop;
+} Player;
+
+static Player players[CH_COUNT];
+static struct { pthread_mutex_t lock; pthread_cond_t news; bool running, on; } mic = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER,
+};
+
+/* NULL: no sound, and the reason is in the log. @fragment: bytes to write or read at a time */
+static snd_pcm_t *open_pcm(int channel, int rate, int voices, int frames, int *fragment)
+{
+    bool play = channel == SND_PCM_CHANNEL_PLAYBACK;
+    snd_pcm_channel_params_t p = { .channel = channel, .mode = SND_PCM_MODE_BLOCK };
+    snd_pcm_channel_setup_t setup = { .channel = channel };
+    snd_pcm_t *pcm;
+    int card, device, e;
+
+    e = snd_pcm_open_preferred(&pcm, &card, &device, play ? SND_PCM_OPEN_PLAYBACK : SND_PCM_OPEN_CAPTURE);
+    if (e < 0) {
+        say("no sound device: %s", snd_strerror(e));
+        return NULL;
+    }
+    snd_pcm_plugin_set_disable(pcm, PLUGIN_DISABLE_MMAP);
+    p.start_mode = play ? SND_PCM_START_FULL : SND_PCM_START_DATA;
+    p.stop_mode = SND_PCM_STOP_STOP;
+    p.format.interleave = 1;
+    p.format.format = SND_PCM_SFMT_S16_LE;
+    p.format.rate = rate;
+    p.format.voices = voices;
+    p.buf.block.frag_size = frames * voices * 2;
+    p.buf.block.frags_min = 1;
+    p.buf.block.frags_max = play ? 8 : 4;           /* 128 ms; playing begins when all are full */
+    if ((e = snd_pcm_plugin_params(pcm, &p)) < 0 || (e = snd_pcm_plugin_setup(pcm, &setup)) < 0 ||
+        (e = snd_pcm_plugin_prepare(pcm, channel)) < 0) {
+        say("sound device: %s, reason %d", snd_strerror(e), p.why_failed);
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+    *fragment = setup.buf.block.frag_size;
+    return pcm;
+}
+
+static void write_fragment(snd_pcm_t *pcm, const uint8_t *data, int size, int ch)
+{
+    snd_pcm_channel_status_t status = { .channel = SND_PCM_CHANNEL_PLAYBACK };
+
+    if (snd_pcm_plugin_write(pcm, data, size) == size) {
+        return;
+    }
+    snd_pcm_plugin_status(pcm, &status);
+    if (status.status == SND_PCM_STATUS_UNDERRUN) {
+        say("channel %d: the sound came too late", ch);
+    }
+    snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK);
+    snd_pcm_plugin_write(pcm, data, size);
+}
+
+/* Before the video, which takes what is left of the processor, and before the interface: both have priority 10 */
+static bool start_urgent(void *(*run)(void *), void *what)
+{
+    struct sched_param priority = { .sched_priority = 20 };
+    pthread_attr_t a;
+    pthread_t thread;
+    bool ok;
+
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&a, SCHED_RR);
+    pthread_attr_setschedparam(&a, &priority);
+    ok = !pthread_create(&thread, &a, run, what);
+    pthread_attr_destroy(&a);
+    return ok;
+}
+
+static void *play(void *player)
+{
+    Player *p = player;
+    uint8_t *block = NULL;
+    snd_pcm_t *pcm = NULL;
+    int size = 0, have = 0;
+
+    for (;;) {
+        Part part = { NULL, 0 };
+        struct timespec until;
+
+        pthread_mutex_lock(&p->lock);
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += IDLE_MS * 1000000;
+        until.tv_sec += until.tv_nsec / 1000000000;
+        until.tv_nsec %= 1000000000;
+        while (!p->count && !p->stop) {
+            if (!pcm) {
+                pthread_cond_wait(&p->news, &p->lock);
+            } else if (pthread_cond_timedwait(&p->news, &p->lock, &until)) {
+                break;
+            }
+        }
+        if (p->count) {
+            part = p->queue[p->first];
+            p->first = (p->first + 1) % QUEUE;
+            p->count--;
+        } else {
+            p->stop = false;
+        }
+        pthread_mutex_unlock(&p->lock);
+
+        if (!part.data) {                           /* the end of the sound, or a pause: play what is left */
+            if (pcm) {
+                if (have) {
+                    memset(block + have, 0, size - have);
+                    write_fragment(pcm, block, size, p->ch);
+                }
+                snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK);
+                snd_pcm_close(pcm);
+                pcm = NULL;
+            }
+            have = 0;
+            continue;
+        }
+        if (!pcm) {
+            pcm = open_pcm(SND_PCM_CHANNEL_PLAYBACK, sound_rate(p->ch), sound_voices(p->ch),
+                           FRAMES * sound_rate(p->ch) / 48000, &size);
+            free(block);
+            block = pcm ? malloc(size) : NULL;
+            have = 0;
+        }
+        for (int at = 0, n; block && at < part.size; at += n) {
+            n = part.size - at < size - have ? part.size - at : size - have;
+            memcpy(block + have, part.data + at, n);
+            if ((have += n) == size) {
+                write_fragment(pcm, block, size, p->ch);
+                have = 0;
+            }
+        }
+        free(part.data);
+        session_ack(p->ch);                         /* so the phone never sends more than UNACKED parts ahead */
+    }
+    return NULL;
+}
+
+void sound_start(int ch)
+{
+    Player *p = &players[ch];
+
+    if (!p->running) {
+        p->ch = ch;
+        pthread_mutex_init(&p->lock, NULL);
+        pthread_cond_init(&p->news, NULL);
+        p->running = start_urgent(play, p);
+    }
+}
+
+void sound_data(int ch, const uint8_t *data, int size)
+{
+    Player *p = &players[ch];
+    uint8_t *copy = p->running ? malloc(size + 1) : NULL;
+
+    if (copy) {
+        pthread_mutex_lock(&p->lock);
+        if (p->count < QUEUE) {
+            memcpy(copy, data, size);
+            p->queue[(p->first + p->count++) % QUEUE] = (Part) { copy, size };
+            copy = NULL;
+            pthread_cond_signal(&p->news);
+        }
+        pthread_mutex_unlock(&p->lock);
+        if (!copy) {
+            return;
+        }
+        free(copy);
+    }
+    session_ack(ch);
+}
+
+void sound_stop(int ch)
+{
+    Player *p = &players[ch];
+
+    if (p->running) {
+        pthread_mutex_lock(&p->lock);
+        p->stop = true;
+        pthread_cond_signal(&p->news);
+        pthread_mutex_unlock(&p->lock);
+    }
+}
+
+static void *listen_mic(void *unused)
+{
+    for (;;) {
+        int size;
+        snd_pcm_t *pcm;
+
+        pthread_mutex_lock(&mic.lock);
+        while (!mic.on) {
+            pthread_cond_wait(&mic.news, &mic.lock);
+        }
+        pthread_mutex_unlock(&mic.lock);
+        pcm = open_pcm(SND_PCM_CHANNEL_CAPTURE, MIC_RATE, 1, MIC_FRAMES, &size);
+        if (pcm) {
+            int16_t *block = malloc(size);
+            say("the microphone is open");
+            while (block && mic.on) {
+                if (snd_pcm_plugin_read(pcm, block, size) == size) {
+                    session_mic(block, size / 2);
+                } else if (snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_CAPTURE) < 0) {
+                    break;
+                }
+            }
+            free(block);
+            snd_pcm_close(pcm);
+            say("the microphone is closed");
+        }
+        pthread_mutex_lock(&mic.lock);
+        if (!pcm) {
+            mic.on = false;                         /* not again and again */
+        }
+        pthread_mutex_unlock(&mic.lock);
+    }
+    return NULL;
+}
+
+void mic_open(bool on)
+{
+    pthread_mutex_lock(&mic.lock);
+    mic.on = on;
+    if (on && !mic.running) {
+        mic.running = start_urgent(listen_mic, NULL);
+    }
+    pthread_cond_signal(&mic.news);
+    pthread_mutex_unlock(&mic.lock);
+}

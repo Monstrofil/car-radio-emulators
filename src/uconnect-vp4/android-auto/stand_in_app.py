@@ -100,7 +100,7 @@ class App(aa_phone.Session):
         self.sound = open(args.sound, "rb").read() if args.sound else b""
         self.lock = threading.RLock()       # the TLS object, and the order of frames
         self.kinds, self.credit, self.over, self.focus = {}, {}, False, threading.Event()
-        self.acks = {}
+        self.acks, self.heard, self.loudest = {}, 0, 0
 
     # ---- both directions encrypted ----
 
@@ -145,6 +145,7 @@ class App(aa_phone.Session):
             self.focus.set()
             for c in self.credit.values():
                 c.release()
+            self.log("microphone: %.2f s, loudest %d" % (self.heard / 16000, self.loudest))
             for channel, n in sorted(self.acks.items()):
                 self.log("channel %d: %d messages acknowledged" % (channel, n))
 
@@ -208,9 +209,9 @@ class App(aa_phone.Session):
         elif kind == 5 and number == 0x8003:
             self.say(channel, 0x8005, pack((1, 1), (2, 0), (3, 0), (4, 1)))
         elif kind == 5 and number == 0:
-            samples = data[8:]
-            loudest = max(map(abs, struct.unpack("<%dh" % (len(samples) // 2), samples)), default=0)
-            self.log("microphone: %d bytes, loudest %d" % (len(samples), loudest))
+            samples = struct.unpack("<%dh" % (len(data) // 2 - 4), data[8:])
+            self.heard += len(samples)
+            self.loudest = max(self.loudest, *map(abs, samples))
             self.say(channel, 0x8004, pack((1, 0), (2, 1)))
         elif kind == 2 and number == 0x8003:
             self.log("sensor: %s" % fields)

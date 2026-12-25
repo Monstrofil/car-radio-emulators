@@ -301,6 +301,8 @@ int link_loop(const char *where)
         say("no connection to the USB stack: %s", strerror(e));
         return 1;
     }
+    /* This thread reads what the phone sends: the sound among it must not wait for the decoder */
+    pthread_setschedprio(pthread_self(), 15);
     say("waiting for a phone");
     for (;;) {
         usbd_device_instance_t i;
