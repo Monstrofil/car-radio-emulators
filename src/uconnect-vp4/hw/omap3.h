@@ -30,6 +30,7 @@
 #define TYPE_OMAP3_DSS    "omap3-dss"
 #define TYPE_OMAP3_STUB   "omap3-stub"
 #define TYPE_OMAP3_USB    "omap3-usb"
+#define TYPE_OMAP3_MUSB   "omap3-musb"
 #define TYPE_OMAP3_SGX    "omap3-sgx"
 #define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
 /* The next frames of the transmitter at 48 kHz, eight slots of 24 bits from channel "first" on */
@@ -39,6 +40,7 @@ void omap3_mcbsp_push(void *mcbsp, const int32_t (*slot)[8], int frames);
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
+#define TYPE_CMC_AUTH_CHIP "cmc-auth-chip"
 
 /* Silicon Labs AM/FM tuner */
 #define TYPE_SI476X "si476x"

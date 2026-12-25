@@ -23,7 +23,7 @@ driver command lines), not from a board inspection.
 | UART3, console | Tested | both directions |
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
 | GPIO, 6 banks | Used | the V850 lines and the tuner and audio DSP resets are wired; the other resets and LEDs go nowhere |
-| I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
+| I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer; the authentication chip if it is asked for, see below |
 | SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
 | eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. The model is QEMU's `emmc`, which shares most of its code with the SD card. It knows no 1.8 V supply, so the host controller adds that bit to the card's answer to CMD1 |
@@ -37,6 +37,7 @@ driver command lines), not from a board inspection.
 | AM/FM tuners (Si4761 and Si4769; EU: two Si4766 and Si4769) | Tested | `hw/si476x.c`: power-up, patch, properties, tuning, signal quality, RDS. The stations come from a text file (`air-us.ini`). Seek, RDS name, text and type, presets work. Their sound goes through the audio DSP, see [TUNER.md](TUNER.md) |
 | Touch panel | Tested | one finger; mouse, VNC or `cmc-vm touch` |
 | USB host (EHCI, OHCI) | Tested | a USB stick and a virtual phone (`cmc-vm phone`), hot plugged. Slow devices go to the OHCI companion, which the firmware was not seen to use |
+| USB OTG port, both roles | Tested | `hw/omap3_musb.c`, see below. As a device it needs a program at the other end of the cable |
 | V850 controller ("IOC") | in part | see below |
 
 ### V850 messages
@@ -71,9 +72,99 @@ A real VP4 board has **512 MiB**, on this evidence:
 The model sets the same `MCFG_0` and has 512 MiB. The Android Auto receiver with a running session uses about 8 MiB and the
 system leaves over 300 MiB free, so there was no reason to trim it for a smaller board.
 
-### Not state that can be saved
+### USB OTG port
 
-No device describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
+The OMAP3730's second USB controller, a dual role core by Mentor at 0x480ab000 (interrupts 92 and 93), from TI's public manuals
+SPRUGN4 (DM37x) and SPRUH77 (OMAP-L138, which has the same core and describes it better) and from what the Linux driver
+`drivers/usb/musb` knows about its DMA registers and role changes. All registers of the common, indexed and per-endpoint banks,
+15 + 15 endpoints with 16 KiB of FIFOs of any size, double buffers, splitting and joining of bulk packets, eight DMA channels in both
+modes, high and full speed, suspend, sessions with ID and VBUS. Not there: isochronous endpoints, the electrical test modes, split
+transactions, and wrong data toggles, which QEMU's devices do not know. Which PHY the board has is not known: its ID registers
+read 0.
+
+**The ID pin** decides the role when the software begins a session. Its level on the real board is not known, so it is an option:
+`-M harman-cmc,otg-id=low` (the default: host), `high` (device), or `open` (reads high only while the software has switched on the
+PHY's pull-up `IdPullup`). In a running machine: `qom-set /machine/otg id-pin high`.
+
+**As a host** it is the QEMU bus `otg.0` with one port: `device_add usb-storage,drive=stick,bus=otg.0,port=otg`. Always give the port: without
+it QEMU puts a hub of its own in between. Devices without `bus=` go to the other controller (EHCI), as before.
+
+**As a device** its host is a program outside QEMU, at `-chardev socket,id=otg,path=FILE,server=on,wait=off`. One at a time; closing the
+socket is pulling the plug. Messages, little endian: u32 length of the rest (4 to 65536), u8 kind, u8 endpoint (bit 7: IN), u16 tag, data.
+
+| To QEMU | | From QEMU | |
+|---|---|---|---|
+| 1 | attached, VBUS on; u8 speed: 0 full, 1 high | 0x81 | pull-up; u8 on or off, u8 speed. Again after a reset if the speed is lower than hoped |
+| 2 | detached | 0x82 | answer to 4: u8 status, IN data |
+| 3 | bus reset | 0x83 | answer to 5: u8 status |
+| 4 | control transfer: 8 bytes, then the OUT data | 0x84 | answer to 6: u8 status, data |
+| 5 | OUT transfer, a multiple of the packet size has no end mark; empty: an empty packet | 0x85 | the device asks to be woken |
+| 6 | IN transfer; u32 most bytes (up to 65531). Ends with them or with a short packet | | |
+| 7 | cancel the transfer with this tag | | |
+| 8, 9 | suspend, resume the bus | | |
+
+Status: 0 done, 1 stall, 2 no device, 3 cancelled (also by a bus reset), 4 the device sent more than asked, what fits follows. While the
+device says NAK there is no answer. Like a real device it has to be found at the address that SET_ADDRESS gave it: if the
+software does not write FADDR, transfers fail with 2 after 5 ms.
+
+The same program can begin as an ordinary device, for a phone that changes its role: kinds with bit 4 set, roles exchanged. It sends
+0x91 (on or off, speed), which plugs a device into `otg.0`; it gets 0x13 reset, 0x14 SETUP, 0x15 OUT, 0x16 IN, 0x17 cancel, and answers 0x92 to
+0x94 as above.
+
+**With a hub** between the port and the user's socket, which some cars are said to have: `-device cmc-usb-hub,bus=otg.0,port=otg`, and
+the devices then at `port=otg.1` to `otg.4`. It is a high speed hub with QEMU's own numbers; nothing is known of a real one. A program at the
+socket that begins as a device appears behind it, and the radio can use it. When it then turns into the host nothing reaches the
+radio, because a hub passes no host upwards: that is why a phone that changes its role does not work there. QEMU's `usb-hub` is full
+speed only, and the radio does not notice what is plugged into it later: it announces two bytes for a report of one, and the stock driver
+drops such reports.
+
+**Which port a user's socket is on** in a real radio is not known; probably this one, with the built-in modem at the EHCI. For it: the tool
+`usbPowerSwitch` switches the power of this controller's PHY only. In the emulator devices go to the EHCI unless `bus=otg.0` is given.
+
+**Tried with the stock software**, whose driver `devu-omap3530-mg` is a host only:
+
+- Sticks, read and written, and the virtual Android phone with a whole session work, also behind the hub, also plugged and pulled while it
+  runs. A full speed keyboard is recognized. `usbPowerSwitch -p0` and `-p1` take the stick away and bring it back.
+- The stock driver never reads ID. With ID high and a stick nothing is found; a phone that attaches as a host gets a pull-up, since the
+  driver leaves SOFTCONN on, but no answer to its first request.
+- `umount /dev/io-usb/devu-omap3530-mg.so` ends the driver for this controller alone; the EHCI's goes on. It clears DEVCTL and POWER, and
+  other software can have the registers (tried by hand; the interrupt was not tried). `mount` did not bring it back ("Invalid argument"; the reason was not found). What
+  does: end `io-usb` and start it again with its old arguments, which takes the EHCI's devices away for a moment too.
+
+**When software gets the device role** (its driver gone, written to the registers by hand):
+
+| ID | |
+|---|---|
+| high | at once: a session and SOFTCONN, and the host outside sees the pull-up |
+| open | the same, as long as `IdPullup` in the PHY is on. Without it ID reads low |
+| low | not by a session: that makes a host with VBUS on, and an attached host sees nothing. But by the role change of USB OTG: host first, the phone as a device; the radio suspends the bus (SUSPENDM), the phone lets go, and the core is the device with ID still low. When the phone detaches it is the host again |
+
+The last line is as the Linux driver describes the core. Whether a real phone and the real board do it is not known.
+
+### Authentication chip
+
+Off by default: nothing answers at 0x10 on I2C2, as if it was not fitted. `CMC_CHIP=FOLDER ./cmc-vm run`, or `-M harman-cmc,test-chip=FOLDER`,
+adds a stand-in (`hw/cmc_auth_chip.c`) with the `test.key` and `test.pem` that `carplay/make-test-chip.sh` makes: with an RSA key it speaks
+protocol 2, with a P-256 key protocol 3. **It is not Apple's and cannot be taken for it**: its device version is 0xEE, which no source gives
+for a real one, and it takes only a certificate that "TEST CHIP - NOT APPLE" gave itself. No iPhone accepts it.
+
+The registers are those that Apple's open HomeKitADK lists for a signature and the certificate, with their sizes, access, errors and values
+after a reset. Others give error 1 or 2. While it works, and for a moment after each transfer, it does not answer. **These times are made up**: 400 ms
+and 0.5 ms, `-global cmc-auth-chip.sign-ms=N` and `.access-us=N`. Which chip a real radio has, what the reset line (GPIO 162) does and how long
+a real chip takes is not known.
+
+Seen in the radio:
+
+- The receiver's code (`carplay/chip.c`, `chip_qnx.c`, run by `tests/cp_chip.c`) reads the certificate in 0.3 to 0.8 s and signs with both kinds, 0.6 to
+  0.8 s each. All signatures were good.
+- Two such programs at once: 48 of 48 good, each about twice as slow. The I2C driver's lock keeps those apart that take it, as the
+  stock iPod driver does too. It does not stop others: 400 reads of the FRAM during it were right and took 39 ms at most.
+- The stock iPod driver, started by hand with the chip settings of its rule, refuses it at once ("Not supported"). Without a chip it goes on asking. With a
+  version that it accepts it was not tried, since that would mean to pretend to be a real one.
+
+### State that can not be saved
+
+Only the OTG controller and the chip for tests describe their state for QEMU. `savevm`, `loadvm` and migration are refused.
 
 ## Not implemented
 
@@ -91,9 +182,8 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 | Cellular modem | Missing | no online services |
 | GPS receiver, gyro | Missing | no position |
 | Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
-| Apple authentication chip | Missing | iPhone and iPod functions cannot work |
+| Apple authentication chip | Missing | iPhone and iPod functions cannot work. A stand-in for tests of our own programs: see "Authentication chip" |
 | SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
-| USB OTG port, device mode | Stub | always shows an empty port |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | OMAP watchdog | Stub | a hung system is not reset |
 | Reset by software | Written | the register is in `tests/`; the firmware's `reset` asks the V850 instead, which works |

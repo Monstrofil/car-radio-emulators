@@ -42,7 +42,7 @@ against something independent.
 | Network | IPv6, TCP and UDP (lwIP) and Bonjour inside the program; works with the stand-in's own IPv6 and Bonjour, which share no code with it | RFCs; an iPhone's announcement as recorded [7] |
 | iAP2 link | works: numbers, checksums, repetition, lost and spoiled packets | recorded bytes of a real iPhone with a real car [4] |
 | Identification | the plain part (names, version, language, message lists). **The members that say "CarPlay over USB" are missing**, see "Where the sources end" | order: recorded [4] |
-| Apple's chip | driver for protocol 2 (RSA, SHA-1) and 3 (ECDSA, SHA-256). **Never run against a chip.** In the emulated radio, which has none, it finds no answer and stops after 2.3 s | registers: Apple's open code [3] |
+| Apple's chip | driver for protocol 2 (RSA, SHA-1) and 3 (ECDSA, SHA-256). **Never run against a real chip.** In the emulated radio it works with the stand-in for one, both kinds; without it there is no answer and it stops after 2 s | registers: Apple's open code [3] |
 | Pairing | first pairing with the usual number 3939, later ones with stored keys; at most 16 phones | RFC 7748, 8032, 8439; and the stand-in uses other libraries (Python's `cryptography`) |
 | Second proof with the chip over the network | works | two independent write-ups [5][6] |
 | Control connection | sealed blocks, `GET /info`, SETUP, RECORD, TEARDOWN, commands both ways. A new paired phone ends the old session | |
@@ -200,16 +200,17 @@ maker and number) and `io -a 0x480ab060 -l 1` (the OTG controller's DEVCTL). Its
 while bit 0, "session", is 1** [16]; at 0 the reading says nothing. These two answer much of points 1 and 2. That the ID signal can be changed
 they do not show: bit 7 at 0 is what a fixed wire gives too.
 
-## What the emulator would need
+## What the emulator has for it
 
-Not written yet, and only as faithful hardware:
+All faithful hardware, off or empty by default; `HARDWARE.md` has the options and what was tried:
 
-- **The OTG controller** (Mentor core at 0x480ab000) with registers for both roles, instead of today's always empty port; then a socket to
-  a stand-in host outside. A real phone sits on this port on a real radio (probably), a virtual one now sits on the other.
-- **A hub**, as an option, for cars that have one.
-- **Apple's chip** at 0x10 on I2C2: the registers of `chip.c`, busy times without an answer, a self-made key given by the user.
-  Off by default, with an answer that names no real model, since the real one is not known.
-- The stock iPod function would then see that chip too, and refuse its version: right so.
+- **The OTG controller** for both roles, with a socket for a program that plays the phone, also one that begins as a device and becomes the host.
+- **A hub** at that port, which shows why the change of roles fails behind one.
+- **A stand-in for Apple's chip** at 0x10 on I2C2 with a self-made key. The stock iPod function sees it too and refuses its version: right so.
+
+What was learned with it about point 1 above: the stock driver can be ended for this controller alone (`umount`), and then the port is free. With
+the ID signal high, a driver of our own gets the device role at once. With it low, a session makes the radio the host, and only the role change of
+USB OTG (the radio suspends the bus, the phone lets go) makes it a device. The model follows public descriptions of the core; a board can differ.
 
 ## Sources
 

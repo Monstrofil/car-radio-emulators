@@ -1,21 +1,18 @@
 /*
- * OMAP3730 USB glue: ULPI PHYs behind the OTG core and the EHCI host, the host/TLL wrappers, and
- * enough of the OTG (MUSB) register file for a driver to find an idle port.
+ * OMAP3730 USB glue: the ULPI PHYs behind the EHCI host and the host/TLL wrappers. The OTG core is in omap3_musb.c.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
-#include "qemu/log.h"
 #include "qemu/module.h"
 #include "omap3.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(Omap3Usb, OMAP3_USB)
 struct Omap3Usb {
     SysBusDevice parent_obj;
-    MemoryRegion otg, host, tll, ulpi;
-    uint8_t otg_regs[0x1000];
+    MemoryRegion host, tll, ulpi;
     uint32_t host_regs[0x400 / 4], tll_regs[0x1000 / 4];
     uint32_t insn05;
-    uint8_t phy[4][64];         /* [0] OTG, [1..3] host ports */
+    uint8_t phy[4][64];         /* [1..3] host ports */
 };
 
 static uint8_t phy_read(Omap3Usb *s, int n, uint8_t r)
@@ -44,45 +41,6 @@ static void phy_write(Omap3Usb *s, int n, uint8_t r, uint8_t v)
         s->phy[n][r] = v;
     }
 }
-
-/* ---- OTG core ---- */
-
-static uint64_t otg_read(void *opaque, hwaddr a, unsigned size)
-{
-    Omap3Usb *s = opaque;
-    switch (a) {
-    case 0x0a: return 0;                        /* INTRUSB, clear on read, never raised */
-    case 0x60: return 0x80;                     /* DEVCTL: B device, no session */
-    case 0x6c: return 0x18;
-    case 0x1f: return s->otg_regs[a];
-    case 0x408: return 1;                       /* OTG_SYSSTATUS */
-    }
-    return s->otg_regs[a];
-}
-
-static void otg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-    Omap3Usb *s = opaque;
-    if (a == 0x76) {                            /* ULPI register control */
-        if (v & 1) {
-            if (v & 4) {
-                s->otg_regs[0x74] = phy_read(s, 0, s->otg_regs[0x75]);
-            } else {
-                phy_write(s, 0, s->otg_regs[0x75], s->otg_regs[0x74]);
-            }
-            v = (v & 4) | 2;                    /* complete */
-        }
-        s->otg_regs[a] = v;
-        return;
-    }
-    s->otg_regs[a] = v;
-}
-
-static const MemoryRegionOps otg_ops = {
-    .read = otg_read, .write = otg_write, .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 1, .max_access_size = 1 },
-};
 
 /* ---- host wrapper, TLL ---- */
 
@@ -152,9 +110,6 @@ OMAP3_REG_OPS(ulpi);
 static void usb_reset(DeviceState *dev)
 {
     Omap3Usb *s = OMAP3_USB(dev);
-    memset(s->otg_regs, 0, sizeof(s->otg_regs));
-    s->otg_regs[0x01] = 0x20;
-    s->otg_regs[0x400] = 0x40;
     memset(s->host_regs, 0, sizeof(s->host_regs));
     memset(s->tll_regs, 0, sizeof(s->tll_regs));
     s->host_regs[0] = 0x10;
@@ -174,11 +129,9 @@ static void usb_init(Object *obj)
 {
     Omap3Usb *s = OMAP3_USB(obj);
     SysBusDevice *d = SYS_BUS_DEVICE(obj);
-    memory_region_init_io(&s->otg, obj, &otg_ops, s, "omap3-otg", 0x1000);
     memory_region_init_io(&s->host, obj, &host_ops, s, "omap3-uhh", 0x400);
     memory_region_init_io(&s->tll, obj, &tll_ops, s, "omap3-tll", 0x1000);
     memory_region_init_io(&s->ulpi, obj, &ulpi_ops, s, "omap3-ulpi", 0x10);
-    sysbus_init_mmio(d, &s->otg);
     sysbus_init_mmio(d, &s->host);
     sysbus_init_mmio(d, &s->tll);
     sysbus_init_mmio(d, &s->ulpi);

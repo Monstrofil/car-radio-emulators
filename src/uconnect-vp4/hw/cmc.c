@@ -46,6 +46,7 @@
 
 static DeviceState *intc;
 static bool tuners_eu;
+static char *otg_id, *test_chip;
 
 static qemu_irq irqn(int n)
 {
@@ -400,6 +401,16 @@ static void cmc_init(MachineState *m)
     i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")),
                                 &error_fatal);
 
+    /* The authentication chip: none, or one for tests with the user's own files */
+    if (test_chip) {
+        g_autofree char *key = g_strconcat(test_chip, "/test.key", NULL), *pem = g_strconcat(test_chip, "/test.pem", NULL);
+
+        d = DEVICE(i2c_slave_new(TYPE_CMC_AUTH_CHIP, 0x10));
+        qdev_prop_set_string(d, "key", key);
+        qdev_prop_set_string(d, "certificate", pem);
+        i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")), &error_fatal);
+    }
+
     /* power management chip: the IPL writes and reads back core voltage settings */
     i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
 
@@ -410,6 +421,19 @@ static void cmc_init(MachineState *m)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48050000);
     sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(25));
+    /* the OTG controller, bus otg.0. Before the EHCI: QEMU gives a device without bus= to the last bus, ehci.0 */
+    d = qdev_new(TYPE_OMAP3_MUSB);
+    DEVICE(d)->id = g_strdup("otg");
+    object_property_add_child(OBJECT(m), "otg", OBJECT(d));
+    object_property_set_link(OBJECT(d), "memory", OBJECT(usb_bus), &error_fatal);
+    qdev_prop_set_string(d, "id-pin", otg_id ?: "low");
+    if (qemu_chr_find("otg")) {
+        qdev_prop_set_chr(d, "chardev", qemu_chr_find("otg"));
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x480ab000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(92));
+    sysbus_connect_irq(SYS_BUS_DEVICE(d), 1, irqn(93));
     d = qdev_new(TYPE_EXYNOS4210_EHCI);         /* same register layout as OMAP3 */
     usb_as = g_new(AddressSpace, 1);
     address_space_init(usb_as, usb_bus, "omap3-ehci");
@@ -429,10 +453,9 @@ static void cmc_init(MachineState *m)
     SYSBUS_OHCI(d)->ohci.as = usb_as;
     sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x48064400);
     sysbus_connect_irq(SYS_BUS_DEVICE(d), 0, irqn(76));
-    d = add(TYPE_OMAP3_USB, 0x480ab000, -1);
-    sysbus_mmio_map(SYS_BUS_DEVICE(d), 1, 0x48064000);
-    sysbus_mmio_map(SYS_BUS_DEVICE(d), 2, 0x48062000);
-    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d), 3, 0x480648a0, 1);
+    d = add(TYPE_OMAP3_USB, 0x48064000, -1);
+    sysbus_mmio_map(SYS_BUS_DEVICE(d), 1, 0x48062000);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d), 2, 0x480648a0, 1);
 
     if (m->firmware) {
         g_autofree char *buf = NULL;
@@ -477,6 +500,30 @@ static void set_tuners(Object *obj, const char *v, Error **errp)
     tuners_eu = !strcmp(v, "eu");
 }
 
+/* The level at the ID pin of the OTG port: not known of the real board. At run time: qom-set /machine/otg id-pin */
+static char *get_otg_id(Object *obj, Error **errp)
+{
+    return g_strdup(otg_id ?: "low");
+}
+
+static void set_otg_id(Object *obj, const char *v, Error **errp)
+{
+    if (strcmp(v, "low") && strcmp(v, "high") && strcmp(v, "open")) {
+        error_setg(errp, "otg-id: low, high or open, not %s", v);
+        return;
+    }
+    g_free(otg_id);
+    otg_id = g_strdup(v);
+}
+
+static char *get_test_chip(Object *obj, Error **errp) { return g_strdup(test_chip); }
+
+static void set_test_chip(Object *obj, const char *v, Error **errp)
+{
+    g_free(test_chip);
+    test_chip = *v ? g_strdup(v) : NULL;
+}
+
 static void cmc_machine_init(MachineClass *mc)
 {
     static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
@@ -492,6 +539,8 @@ static void cmc_machine_init(MachineClass *mc)
     mc->minimum_page_bits = 12;     /* else QEMU takes 1 KiB, and every page of the guest for a large one */
     machine_add_audiodev_property(mc);
     object_class_property_add_str(OBJECT_CLASS(mc), "tuners", get_tuners, set_tuners);
+    object_class_property_add_str(OBJECT_CLASS(mc), "otg-id", get_otg_id, set_otg_id);
+    object_class_property_add_str(OBJECT_CLASS(mc), "test-chip", get_test_chip, set_test_chip);
 }
 
 DEFINE_MACHINE("harman-cmc", cmc_machine_init)
