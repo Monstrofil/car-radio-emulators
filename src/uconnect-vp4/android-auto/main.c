@@ -44,6 +44,7 @@ static int usage(void)
 int main(int argc, char **argv)
 {
     const char *where = NULL;
+    int status;
 
     for (int i = 1; i < argc; i++) {
         const char **value = !strcmp(argv[i], "--cert") ? &config.cert : !strcmp(argv[i], "--key") ? &config.key :
@@ -69,5 +70,8 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    return video_init() && control_init() ? link_loop(where) : 1;
+    status = video_init() && control_init() ? link_loop(where) : 1;
+    control_end();
+    fflush(stdout);
+    _exit(status);                                  /* exit() would wait for the file that the listener's thread reads */
 }

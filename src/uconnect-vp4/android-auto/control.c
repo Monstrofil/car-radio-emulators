@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ static struct {
     pthread_cond_t news;
     bool wanted, told;              /* does the radio play our sound? */
     bool granting;                  /* the phone waits for it */
+    volatile pid_t listener;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
 /* @out: where its output goes, or -1 */
@@ -37,14 +39,23 @@ static pid_t start(const char *what, const char *how, int out)
 {
     char *args[] = { (char *)config.hook, (char *)what, (char *)how, NULL };
     posix_spawn_file_actions_t files;
+    posix_spawnattr_t how_to;
+    sigset_t defaults;
     pid_t pid;
     int e;
 
+    /* Not ignored as in here: it ends a listener that writes to a receiver which is no more */
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    posix_spawnattr_init(&how_to);
+    posix_spawnattr_setsigdefault(&how_to, &defaults);
+    posix_spawnattr_setflags(&how_to, POSIX_SPAWN_SETSIGDEF);
     posix_spawn_file_actions_init(&files);
     if (out >= 0) {
         posix_spawn_file_actions_adddup2(&files, out, STDOUT_FILENO);
     }
-    e = posix_spawn(&pid, config.hook, &files, NULL, args, environ);
+    e = posix_spawn(&pid, config.hook, &files, &how_to, args, environ);
+    posix_spawnattr_destroy(&how_to);
     posix_spawn_file_actions_destroy(&files);
     if (e) {
         say("%s: %s", config.hook, strerror(e));
@@ -130,7 +141,7 @@ static void *listen_radio(void *unused)
 
         if (!pipe(ends)) {
             fcntl(ends[0], F_SETFD, FD_CLOEXEC);
-            pid = start("listen", NULL, ends[1]);
+            pid = c.listener = start("listen", NULL, ends[1]);
             close(ends[1]);
             f = fdopen(ends[0], "r");
             while (f && pid > 0 && fgets(line, sizeof(line), f)) {
@@ -138,6 +149,7 @@ static void *listen_radio(void *unused)
             }
             video_allow(false);
             f ? fclose(f) : close(ends[0]);
+            c.listener = 0;
             if (pid > 0) {
                 waitpid(pid, NULL, 0);
             }
@@ -157,4 +169,11 @@ bool control_init(void)
         return true;
     }
     return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL);
+}
+
+void control_end(void)
+{
+    if (c.listener > 0) {
+        kill(c.listener, SIGTERM);
+    }
 }

@@ -62,6 +62,7 @@ void mic_open(bool on);
 
 /* ---- control.c ---- */
 bool control_init(void);
+void control_end(void);
 void control_sound(bool on);                        /* on: answers with session_sound_ready() */
 
 #endif

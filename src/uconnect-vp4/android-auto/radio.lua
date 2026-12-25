@@ -39,8 +39,7 @@ local function sound(on)
 end
 
 local function write(line)
-    io.stdout:write(line, "\n")
-    io.stdout:flush()
+    if not (io.stdout:write(line, "\n") and io.stdout:flush()) then os.exit(1) end     -- aa-receiver is no more
 end
 
 local function listen()
