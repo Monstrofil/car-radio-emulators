@@ -10,6 +10,8 @@
 #   cmc-vm key-off | key-on                     ignition
 #   cmc-vm volume N                             turn the volume knob N steps, negative for down (38 is full, it starts at 0)
 #   cmc-vm wheel BUTTON [long]                 a steering wheel button: next, previous, mode, phone, voice
+#   cmc-vm phone plug | unplug                  a telephone with Android Auto at the USB socket; its app is a program of
+#                                               yours at the socket this prints (android-auto/stand_in_app.py)
 #   cmc-vm shutdown                             let the radio save everything and switch it off (about 40 s)
 #   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
 #   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
@@ -295,6 +297,14 @@ wheel)          # CAN message 0x318 of the steering wheel, as platform/vehicle/k
     talk "$sock.ioc" "6 0318$(printf '%-16s' "$m" | tr ' ' 0)"
     [ "$2" = long ] && sleep 1.5 || sleep .15
     talk "$sock.ioc" "6 03180000000000000000" ;;
+phone)          # the virtual telephone of ../../emu/vp4r/machine/usb_accessory_phone.c, its app at a socket
+    case $1 in
+    plug)   monitor "chardev-add socket,id=phone,path=$sock.phone,server=on,wait=off"
+            monitor "device_add accessory-phone,id=phone,chardev=phone"
+            echo "the app's socket: $sock.phone" ;;
+    unplug) monitor "device_del phone"; sleep 1; monitor "chardev-remove phone" ;;
+    *) echo "plug or unplug" >&2; exit 1 ;;
+    esac ;;
 ipc) talk "$sock.ioc" "$1" ;;
 monitor) monitor "$1" ;;
 *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
