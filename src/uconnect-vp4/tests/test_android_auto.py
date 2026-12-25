@@ -58,7 +58,7 @@ class AndroidAuto(unittest.TestCase):
     def path(cls, name):
         return os.path.join(cls.dir, name)
 
-    def session(self, trusted, *options, phone=("--insecure",), say=(), seconds=5, sound="s"):
+    def session(self, trusted, *options, phone=("--insecure",), say=(), seconds=5, sound="s", app=("--once",)):
         """One session. @trusted: the folder of the certificate that the app takes; @say: (seconds, channel, hex) that it
         sends besides. Returns both logs"""
         with open(self.path("say"), "w") as f:
@@ -76,9 +76,10 @@ class AndroidAuto(unittest.TestCase):
                 if os.path.exists(self.path("sock")):
                     break
                 time.sleep(0.05)
+            options = app
             app = subprocess.Popen([sys.executable, os.path.join(SRC, "stand_in_app.py"), "sock", "--video", "v",
                                     *(("--sound", sound) if sound else ()),
-                                    "--radio-cert", trusted + "/radio.pem", "--log", "app.log", "--say", "say", "--once"], cwd=self.dir)
+                                    "--radio-cert", trusted + "/radio.pem", "--log", "app.log", "--say", "say", *options], cwd=self.dir)
             try:
                 app.wait(seconds)
             except subprocess.TimeoutExpired:
@@ -233,6 +234,68 @@ class AndroidAuto(unittest.TestCase):
                 self.assertIn("pairing: status " + status, app)
             else:
                 self.assertNotIn("channel 8", app)
+
+    def test_goodbye(self):
+        """The user ends it at the radio; the phone ends it; the radio goes off, and on again"""
+        rx, app = self.session("cert", *self.hook("sleep 1; echo end"), seconds=3)
+        self.assertIn("goodbye, reason 1", app)
+        self.assertIn("the phone says goodbye too", rx)
+        self.assertIn("the end: goodbye", rx)
+        self.assertEqual(self.read("told").split(), ["sound", "on", "sound", "off"])
+
+        rx, app = self.session("cert", seconds=3, say=[(.5, 0, "00 0f 08 02")])
+        self.assertIn("the phone ends the session, reason 2", rx)
+        self.assertIn("the end: goodbye", rx)
+
+        # The second session comes at once, not with the app's own next try: that waits for 5 seconds
+        rx, app = self.session("cert", *self.hook("sleep 1; echo power no; echo power no; sleep .5; echo power yes; echo rubbish"),
+                               seconds=9, app=())
+        self.assertEqual(rx.count("TLS handshake done"), 2)
+        self.assertEqual(app.count("goodbye, reason 1"), 1)
+
+    def test_silence(self):
+        """A phone that is as good as dead, without and with a goodbye to it; pings are answered as they are asked"""
+        start = time.monotonic()
+        rx, app = self.session("cert", "--verbose", seconds=25, app=("--once", "--deaf", "2"), say=[(.5, 0, "00 0b 08 05")])
+        self.assertIn("answers a ping encrypted", app)
+        self.assertIn("nothing from the phone for 15 s", rx)
+        self.assertIn("the end: broken", rx)
+        self.assertLess(time.monotonic() - start, 23)
+        rx, app = self.session("cert", *self.hook("sleep 3; echo end"), seconds=8, app=("--once", "--deaf", "1"))
+        self.assertNotIn("goodbye too", rx)
+        self.assertIn("the end: goodbye", rx)
+
+    def test_hanging_listener(self):
+        """It lives, but says nothing any more: no picture, and another one"""
+        with open(self.path("listener"), "w") as f:
+            f.write("if [ -e ran ]; then echo alive; echo screen free; sleep 20; else touch ran; echo screen free; echo alive; sleep 60; fi")
+        rx, _ = self.session("cert", *self.hook(". ./listener"), seconds=11)
+        screen = [line.split("is ")[1] for line in rx.splitlines() if "the screen is" in line]
+        self.assertEqual(screen[:4], ["free", "free", "taken", "free"])
+        self.assertIn("listen has ended or hangs", rx)
+
+    def test_screen_and_sensors(self):
+        """What a phone may ask for: its own screen, another one for a while; a sensor that there is not; none any more"""
+        rx, app = self.session("cert", *self.hook("sleep 3.3; echo driving yes; echo night yes"), seconds=5, say=[
+            (.8, 1, "80 07 08 00 10 03 18 00"), (1, 1, "80 07 08 00 10 04"), (1.2, 1, "80 07 08 00 10 02 18 02"),
+            (1.4, 1, "80 07 08 00 10 01 18 00"), (.5, 3, "80 01 08 03 10 00"), (1.5, 3, "80 01 08 0a 10 ff ff ff ff ff ff ff ff ff 01"),
+            (1.6, 0, "00 11 08 01"), (1.7, 0, "00 17 08 50"), (1.8, 0, "00 11 08 02")])
+        focus = [line.split(":")[1].strip() for line in app.splitlines() if "video focus" in line]
+        self.assertEqual(focus, ["1", "2", "1", "2", "1"])
+        self.assertIn("mode 2, reason 2", rx)
+        self.assertIn("message 0x8002: [(1, %d)]" % ((1 << 64) - 9), app)
+        told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
+        self.assertEqual(sorted(told), sorted(["driving 0", "night 0", "driving 27"]))
+        self.assertEqual([line for line in self.car() if line[0] in ("voice", "battery")], [["voice", "yes"], ["battery", "80"], ["voice", "no"]])
+
+    def test_hostile(self):
+        """Nearly right messages by chance, straight into the code behind TLS"""
+        subprocess.run(["gcc", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
+                        "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-o", self.path("fuzz"),
+                        os.path.join(HERE, "fuzz_android_auto.c"), os.path.join(SRC, "status.c"), "-lssl", "-lcrypto", "-lpthread"], check=True)
+        seed = os.environ.get("FUZZ_SEED", str(int(time.time())))
+        r = subprocess.run([self.path("fuzz"), seed, os.environ.get("FUZZ_SECONDS", "5")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, "seed %s: %s" % (seed, r.stderr[-3000:]))
 
     def test_navigation(self):
         """Both forms of the way, what the radio answers, and who guides"""

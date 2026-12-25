@@ -12,6 +12,7 @@ The video is H.264 with one slice group a picture ("ffmpeg ... -bf 0 -bsf:v h264
 import argparse
 import os
 import re
+import select
 import socket
 import ssl
 import struct
@@ -103,6 +104,7 @@ class App(aa_phone.Session):
         self.lock = threading.RLock()       # the TLS object, and the order of frames
         self.kinds, self.credit, self.over, self.focus = {}, {}, False, threading.Event()
         self.may_play, self.may_speak = threading.Event(), threading.Event()
+        self.deaf = time.monotonic() + float(args.deaf or "inf")
         self.acks, self.heard, self.loudest = {}, 0, 0
         self.lines = [line.split() for line in open(args.say)] if args.say else []
 
@@ -134,12 +136,15 @@ class App(aa_phone.Session):
     def run(self):
         try:
             while True:
+                if time.monotonic() > self.deaf:
+                    self.log("reads and says nothing any more")
+                    self.wait_for_hangup()
                 channel, flags, data = self.message()
                 if flags & ENCRYPTED:
                     data = self.plain(data)
                 number, data = struct.unpack(">H", data[:2])[0], data[2:]
                 if channel == 0:
-                    self.control(number, data)
+                    self.control(number, data, flags)
                 elif flags & CONTROL and number == 8:
                     self.opened(channel, unpack(data))
                 else:
@@ -155,7 +160,15 @@ class App(aa_phone.Session):
             for channel, n in sorted(self.acks.items()):
                 self.log("channel %d: %d messages acknowledged" % (channel, n))
 
-    def control(self, number, data):
+    def wait_for_hangup(self):
+        """The telephone stays plugged in, but the app is as good as gone"""
+        self.over = True
+        hangup = select.poll()
+        hangup.register(self.link, 0)
+        hangup.poll()
+        raise EOFError
+
+    def control(self, number, data, flags=0):
         if number == 1:
             self.log("the radio asks for version %d.%d" % struct.unpack(">2H", data[:4]))
             self.send(2, struct.pack(">3H", 1, 7, 0))
@@ -168,6 +181,12 @@ class App(aa_phone.Session):
             self.discovered(unpack(data))
         elif number == 11:
             self.send(12, data)
+        elif number == 12:
+            self.log("the radio answers a ping %s" % ("encrypted" if flags & ENCRYPTED else "in the clear"))
+        elif number == 15:
+            self.log("the radio says goodbye, reason %d" % first(unpack(data), 1))
+            self.say(0, 16, b"")
+            self.wait_for_hangup()
         elif number == 19:
             state = first(unpack(data), 1)
             self.log("sound focus: %d%s" % (state, " unasked" * first(unpack(data), 2)))
@@ -295,6 +314,7 @@ def main():
     for name, text in (("video", "H.264 to show"), ("sound", "sound to play"),
                        ("speech", "to say, 16 kHz, one voice; --say has to ask for the sound"), ("log", "instead of the screen"),
                        ("say", "messages to send, see script()"),
+                       ("deaf", "after so many seconds, be as good as dead without hanging up"),
                        ("mic", "file for what the microphone hears: raw, 16 bit, 16 kHz, mono"),
                        ("radio-cert", "take only a radio with this certificate, or one signed with it")):
         parser.add_argument("--" + name, help=text)

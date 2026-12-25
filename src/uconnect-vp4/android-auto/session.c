@@ -23,7 +23,7 @@ enum { FIRST = 1, LAST = 2, CONTROL = 4, ENCRYPTED = 8 };
 enum {
     VERSION_REQUEST = 1, VERSION_RESPONSE, HANDSHAKE, AUTH_COMPLETE, DISCOVERY_REQUEST, DISCOVERY_RESPONSE,
     OPEN_REQUEST, OPEN_RESPONSE, CLOSE, PING_REQUEST = 11, PING_RESPONSE, NAVIGATION_REQUEST, NAVIGATION_RESPONSE,
-    SHUTDOWN_REQUEST, SHUTDOWN_RESPONSE, VOICE_REQUEST, SOUND_FOCUS_REQUEST, SOUND_FOCUS_RESPONSE,
+    SHUTDOWN_REQUEST, SHUTDOWN_RESPONSE, VOICE_REQUEST, SOUND_FOCUS_REQUEST, SOUND_FOCUS_RESPONSE, BATTERY = 23,
     MEDIA_TIMED = 0, MEDIA = 1,
     AV_SETUP_REQUEST = 0x8000, AV_START, AV_STOP, AV_SETUP_RESPONSE, AV_ACK, MIC_REQUEST, MIC_RESPONSE,
     VIDEO_FOCUS_REQUEST, VIDEO_FOCUS,
@@ -32,10 +32,11 @@ enum {
     WAY_START = 0x8001, PAIRING_REQUEST = 0x8001, PAIRING_RESPONSE,
 };
 enum { KEY_CALL = 5, KEY_END_CALL, KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
-enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
+enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13, NO_SUCH_SENSOR = -9 };
 /* What a driver may not have. Voice stays: 4 would forbid it */
 enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
-enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4, PING_SECONDS = 5 };
+enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4 };
+enum { TICK_MS = 200, PING_SECONDS = 5, PINGS = 3, GOODBYE_MS = 1000 };     /* three pings without an answer: nobody is there */
 enum { NEW, SHAKING, SECURED };
 enum { THE_RADIO = 1, THE_PHONE };                  /* who guides */
 
@@ -44,7 +45,11 @@ static struct {
     SSL *ssl;
     BIO *in, *out;
     int state;
-    bool failed, has_video;
+    bool failed, has_video, voice;
+    bool ending;                    /* the goodbye is on its way */
+    bool gone;                      /* the link has ended by itself */
+    volatile bool goodbye;          /* one side has said it: nothing more is sent */
+    volatile int silent;            /* ticks since the phone's last message */
     bool wants_driving, wants_night;        /* the phone asked for these sensors */
     int guide;                      /* who shows the way, 0: nobody has asked */
     struct { uint8_t *data; int size, room; bool open; int32_t av_session; } ch[CH_COUNT];
@@ -124,7 +129,8 @@ static void send_message(int ch, int flags, int number, const void *data, int si
     memcpy(m + 2, data, size);
     size += 2;
     pthread_mutex_lock(&sending);
-    if (s.link && !s.failed && (s.state == SECURED || !(flags & ENCRYPTED))) {
+    if (s.link && !s.failed && (!s.goodbye || number == SHUTDOWN_RESPONSE) && (s.state == SECURED || !(flags & ENCRYPTED))) {
+        s.goodbye = s.goodbye || (!ch && (number == SHUTDOWN_REQUEST || number == SHUTDOWN_RESPONSE));
         for (int at = 0, n; at < size; at += n) {
             n = size - at > FRAME_MAX ? FRAME_MAX : size - at;
             if (!send_frame(ch, flags | (at ? 0 : FIRST) | (at + n == size ? LAST : 0), m + at, n, size)) {
@@ -584,7 +590,16 @@ void session_guidance(void)
     }
 }
 
-static bool control_message(int number, In in)
+static void close_channel(int ch);
+
+static void close_all(void)
+{
+    for (int ch = CH_VIDEO; ch < CH_COUNT; ch++) {
+        close_channel(ch);
+    }
+}
+
+static bool control_message(int flags, int number, In in)
 {
     uint64_t v;
 
@@ -622,7 +637,7 @@ static bool control_message(int number, In in)
     case PING_REQUEST: {
         Out o = { .size = 0 };
         put_number(&o, 1, field(in, 1, 0));
-        send_message(CH_CONTROL, 0, PING_RESPONSE, o.data, o.size);
+        send_message(CH_CONTROL, flags & ENCRYPTED, PING_RESPONSE, o.data, o.size);      /* as it was asked */
         break;
     }
     case PING_RESPONSE:
@@ -643,12 +658,23 @@ static bool control_message(int number, In in)
             control_sound(how);
         }
         break;
+    case VOICE_REQUEST:
+        s.voice = field(in, 1, 0) == 1;
+        control_tell(TELL_VOICE, "voice\t%s", s.voice ? "yes" : "no");
+        break;
+    case BATTERY:
+        v = field(in, 1, 0);
+        control_tell(TELL_BATTERY, "battery\t%d", v > 100 ? 100 : (int)v);
+        break;
     case SHUTDOWN_REQUEST:
-        say("the phone ends the session");
+        say("the phone ends the session, reason %d", (int)field(in, 1, 0));
+        close_all();
         send_message(CH_CONTROL, ENCRYPTED, SHUTDOWN_RESPONSE, "", 0);
+        usleep(200000);                             /* so that the answer arrives before the link goes */
         return false;
     case SHUTDOWN_RESPONSE:
-        return false;
+        say("the phone says goodbye too");
+        return !s.goodbye;
     default:
         say("control message %d, %d bytes: ignored", number, (int)(in.end - in.at));
     }
@@ -697,7 +723,9 @@ static void av_message(int ch, int number, In in)
         break;
     case VIDEO_FOCUS_REQUEST:
         if (ch == CH_VIDEO) {
-            video_focus(field(in, 2, 1) != 2, false);
+            int mode = field(in, 2, 1);
+            say("the phone wants the screen: mode %d, reason %d", mode, (int)field(in, 3, 0));
+            video_focus(mode != 2 && mode != 3, false);     /* 2 and 3: the radio's own screen, for good or for a while */
         }
         break;
     default:
@@ -761,18 +789,27 @@ void session_night(bool on)
 static void sensor_message(int number, In in)
 {
     int kind = field(in, 1, 0);
+    bool on = field(in, 2, 0) != ~0ull;             /* -1: no more */
 
     if (number != SENSOR_REQUEST) {
+        return;
+    }
+    if (kind != SENSOR_DRIVING && kind != SENSOR_NIGHT) {
+        send_status(CH_SENSOR, 0, SENSOR_RESPONSE, NO_SUCH_SENSOR);
         return;
     }
     send_status(CH_SENSOR, 0, SENSOR_RESPONSE, 0);
     pthread_mutex_lock(&telling);
     if (kind == SENSOR_DRIVING) {
-        s.wants_driving = true;
-        tell_driving();
-    } else if (kind == SENSOR_NIGHT) {
-        s.wants_night = true;
-        sensor(SENSOR_NIGHT, night);
+        s.wants_driving = on;
+        if (on) {
+            tell_driving();
+        }
+    } else {
+        s.wants_night = on;
+        if (on) {
+            sensor(SENSOR_NIGHT, night);
+        }
     }
     pthread_mutex_unlock(&telling);
 }
@@ -804,7 +841,7 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         say("channel %d, flags %x, message %#x, %d bytes", ch, flags, number, size - 2);
     }
     if (ch == CH_CONTROL) {
-        return control_message(number, in);
+        return control_message(flags, number, in);
     }
     if (s.state != SECURED || !(flags & ENCRYPTED)) {
         say("a message on channel %d comes in the clear", ch);
@@ -851,6 +888,7 @@ static bool take(uint8_t *to, int size)
             s.have = s.link->read(s.link, s.buffer, sizeof(s.buffer));
             if (s.have <= 0) {
                 s.have = 0;
+                s.gone = !s.failed;                 /* nobody has stopped it */
                 return false;
             }
             continue;
@@ -868,8 +906,8 @@ static bool take(uint8_t *to, int size)
 static bool add(int ch, int flags, uint8_t *data, int size)
 {
     if (!(flags & ENCRYPTED)) {
-        if (size > s.ch[ch].room - s.ch[ch].size) {
-            return false;
+        if (!size || size > s.ch[ch].room - s.ch[ch].size) {    /* no message is empty */
+            return !size;
         }
         memcpy(s.ch[ch].data + s.ch[ch].size, data, size);
         s.ch[ch].size += size;
@@ -923,6 +961,7 @@ static bool frame(void)
     if (!take(data, size)) {
         return false;
     }
+    s.silent = 0;
     if (ch >= CH_COUNT) {
         say("a frame on channel %d, which was not offered", ch);
         return s.state != SECURED || !(flags & ENCRYPTED);  /* without decrypting it the next one cannot be read */
@@ -946,29 +985,84 @@ static bool frame(void)
     return !(flags & LAST) || message(ch, flags, s.ch[ch].data, s.ch[ch].size);
 }
 
+/* Asks the phone now and then whether it is still there, and ends the reading when the session has to end */
 static void *pinger(void *running)
 {
-    for (int i = 0; *(volatile bool *)running; i++) {
-        if (i % (PING_SECONDS * 5) == 0 && s.state == SECURED) {
+    int goodbye = 0;
+
+    for (int i = 1; *(volatile bool *)running; i++) {
+        usleep(TICK_MS * 1000);
+        if (s.goodbye && ++goodbye * TICK_MS > GOODBYE_MS) {
+            break;                                  /* no answer to our goodbye */
+        }
+        if (s.failed) {
+            say("the phone takes nothing any more");
+            break;
+        }
+        /* Before the handshake a person may have to unlock the phone first */
+        if (s.state != NEW && ++s.silent * TICK_MS > PINGS * PING_SECONDS * 1000) {
+            say("nothing from the phone for %d s", PINGS * PING_SECONDS);
+            s.failed = true;
+            break;
+        }
+        if (i % (PING_SECONDS * 1000 / TICK_MS) == 0 && s.state == SECURED) {
             Out o = { .size = 0 };
             put_number(&o, 1, microseconds());
             send_message(CH_CONTROL, 0, PING_REQUEST, o.data, o.size);
         }
-        usleep(200000);
+    }
+    for (; *(volatile bool *)running; usleep(TICK_MS * 1000)) {
+        s.link->stop(s.link);                       /* again, if it came between two transfers */
     }
     return NULL;
 }
 
-void session_run(Link *link)
+/* The radio's power, and a goodbye that came between two sessions */
+static volatile bool power_off;
+
+void session_end(void)
+{
+    Out o = { .size = 0 };
+    bool now;
+
+    pthread_mutex_lock(&sending);
+    now = s.link && s.state == SECURED && !s.goodbye && !s.ending;
+    s.ending = s.ending || now;                     /* two threads may want it */
+    pthread_mutex_unlock(&sending);
+    if (now) {
+        say("goodbye to the phone");
+        put_number(&o, 1, 1);                       /* the user wants it so */
+        send_message(CH_CONTROL, ENCRYPTED, SHUTDOWN_REQUEST, o.data, o.size);
+    }
+}
+
+void session_power(bool on)
+{
+    if (on == !power_off) {
+        return;
+    }
+    power_off = !on;
+    if (on) {
+        link_again();
+    } else {
+        session_end();
+    }
+}
+
+End session_run(Link *link)
 {
     static const uint8_t version[4] = { 0, 1, 0, 3 };
-    SSL_CTX *context = make_context();
     volatile bool running = true;
+    SSL_CTX *context;
     pthread_t thread;
-    bool pinging;
+    End end;
 
-    if (!context) {
-        return;
+    if (power_off) {
+        say("no session while the radio is off");
+        return END_GOODBYE;
+    }
+    if (!(context = make_context())) {
+        return END_GOODBYE;
     }
     pthread_mutex_lock(&sending);
     memset(&s, 0, sizeof(s));
@@ -979,21 +1073,28 @@ void session_run(Link *link)
     SSL_set_connect_state(s.ssl);
     s.link = link;
     pthread_mutex_unlock(&sending);
-    pinging = !pthread_create(&thread, NULL, pinger, (void *)&running);
+    if (pthread_create(&thread, NULL, pinger, (void *)&running)) {
+        running = false;
+    }
 
     send_message(CH_CONTROL, 0, VERSION_REQUEST, version, sizeof(version));
     while (!s.failed && frame()) {
+        if (power_off) {
+            session_end();                          /* it went off during the handshake */
+        }
     }
+    end = s.goodbye ? END_GOODBYE : s.gone ? END_GONE : END_BROKEN;
     say("the session is over");
-    running = false;
-    if (pinging) {
+    if (running) {
+        running = false;
         pthread_join(thread, NULL);
     }
-    for (int ch = CH_VIDEO; ch < CH_COUNT; ch++) {
-        close_channel(ch);
-    }
+    close_all();
     if (s.guide) {
         control_tell(TELL_FOCUS, "focus\tnobody");
+    }
+    if (s.voice) {
+        control_tell(TELL_VOICE, "voice\tno");
     }
     video_end();
     pthread_mutex_lock(&sounding);
@@ -1015,4 +1116,5 @@ void session_run(Link *link)
         s.ch[ch].room = 0;
         s.ch[ch].open = false;
     }
+    return end;
 }

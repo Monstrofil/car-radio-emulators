@@ -35,14 +35,20 @@ void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 typedef struct Link Link;
 struct Link {
     int (*read)(Link *, uint8_t *, int);            /* what there is, at least one byte; 0 or less: the end */
-    bool (*write)(Link *, const uint8_t *, int);    /* all of it */
+    bool (*write)(Link *, const uint8_t *, int);    /* all of it, or false after some seconds */
+    void (*stop)(Link *);                           /* from another thread: read ends now */
 };
 
 int link_loop(const char *where);                   /* a session with each phone that comes; returns on errors only */
+void link_again(void);                              /* from any thread: another session with the phone that is still there */
 
 /* ---- session.c ---- */
-void session_run(Link *link);                       /* until the phone goes */
+/* Until the phone goes, one of both sides says goodbye, or the phone does not answer or makes no sense */
+typedef enum { END_GONE, END_GOODBYE, END_BROKEN } End;
+End session_run(Link *link);
 /* From any thread, also without a session */
+void session_end(void);                             /* say goodbye to the phone */
+void session_power(bool on);                        /* off: goodbye, and no session until the radio is on again */
 void session_ack(int ch);                           /* one message of video or sound is used up */
 void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in the picture's coordinates */
 void session_key(int code, bool down);
@@ -89,7 +95,7 @@ void control_end(void);
 typedef enum { SOUND_OFF, SOUND_SOURCE, SOUND_ALONE, SOUND_BESIDE } Sound;
 void control_sound(Sound how);
 /* One line for the car's displays. Of each kind only the latest counts, and they are told in this order */
-enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_CALL, TELL_TITLE, TELL_PLAY, TELL_COUNT };
+enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_CALL, TELL_VOICE, TELL_BATTERY, TELL_TITLE, TELL_PLAY, TELL_COUNT };
 void control_tell(int kind, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 #endif

@@ -7,7 +7,7 @@ local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
 local MIXER = "com.harman.service.AudioMixerManager"
 local BLUETOOTH = "com.harman.service.BluetoothService"
-local HMI = "com.harman.service.HMIGateWay"
+local HMI, POWER = "com.harman.service.HMIGateWay", "com.harman.service.onOff"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
@@ -37,6 +37,7 @@ end
 local SHORT = {beside = "nav", alone = "app_high_tts"}
 
 local function remember(what)
+    if what == "poweroff" then return end       -- the radio's word while it is off; nobody can go back to that
     local f = io.open(BEFORE, "w")
     if f then f:write(what or "fm"); f:close() end
 end
@@ -84,7 +85,11 @@ local function listen()
     end)
     service.subscribe(MANAGER, "userMuteState", soon)
     service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
-    service.subscribe(HMI, "androidAuto", function(_, d) if d.hello then write("again") end end)    -- it has started
+    service.subscribe(HMI, "androidAuto", function(_, d) 
+        if d.hello then write("again") end          -- it has started
+        if d.stop then write("end") end             -- the user wants so
+        if d.start then write("start") end
+    end)
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
@@ -99,6 +104,12 @@ local function listen()
     service.subscribe(BLUETOOTH, "serviceConnected", function(_, d) if d.service == "HFPGW" then write("handsfree linked") end end)
     service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
     bluetooth(service.nameHasOwner(BLUETOOTH))
+
+    -- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
+    local OFF = {standby = true, idle = true, partial_mode = true}
+    local function power(state) write(OFF[state] and "power no" or "power yes") end
+    service.subscribe(POWER, "powerModeState", function(_, d) power(d.value) end)
+    power(get(POWER, "powerModeState"))
 
     -- What the radio itself goes by. In P and at rest, all else is driving, also what is not known
     local car = {}
@@ -119,6 +130,7 @@ local function listen()
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
+    timer.new(function() write("alive") end):start(1000)
 end
 
 if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen() end

@@ -8,6 +8,7 @@
 #include <semaphore.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/usb100.h>
 #include <sys/usbdi.h>
@@ -15,6 +16,8 @@
 
 enum { GOOGLE = 0x18d1, ACCESSORY = 0x2d00, ACCESSORY_LAST = 0x2d05 };
 enum { AOA_VERSION = 51, AOA_STRING = 52, AOA_START = 53 };
+/* After a goodbye the phone may leave the accessory mode by itself. Back at the same port so soon nobody has plugged it in anew */
+enum { SAME_PHONE_SECONDS = 3, BROKEN_MOST = 3, LONG_SESSION = 60 };
 enum { READ_SIZE = 0x4000, WRITE_SIZE = 0x5000, CONTROL_MS = 2000, WRITE_MS = 10000 };
 
 static struct {
@@ -26,6 +29,11 @@ static struct {
     usbd_device_instance_t phone;       /* in the session */
     struct usbd_pipe *in, *out;
     bool running, gone;
+    volatile bool stop;                 /* the session has to end */
+    bool left, again;                   /* a phone without a session is still there; it is to have one */
+    int left_path;
+    bool said_goodbye;
+    time_t left_at;
 } u = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
 static bool same(const usbd_device_instance_t *a, const usbd_device_instance_t *b)
@@ -57,6 +65,9 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
         if (same(&u.wait[k], i)) {
             memmove(u.wait + k, u.wait + k + 1, (--u.waiting - k) * sizeof(*u.wait));
         }
+    }
+    if (u.left && same(&u.phone, i)) {
+        u.left = u.again = false;
     }
     if (u.running && !u.gone && same(&u.phone, i)) {
         u.gone = true;
@@ -175,14 +186,14 @@ static int usb_read(Link *link, uint8_t *data, int size)
     int n;
 
     do {
-        if (u.gone) {
+        if (u.gone || u.stop) {
             return 0;
         }
         usbd_setup_bulk(l->in, URB_DIR_IN | URB_SHORT_XFER_OK, l->from, size < READ_SIZE ? size : READ_SIZE);
         n = transfer(l->in, u.in, USBD_TIME_INFINITY);
     } while (!n);
     if (n < 0) {
-        if (!u.gone) {
+        if (!u.gone && !u.stop) {
             say("USB read: %s", strerror(errno));
         }
         return 0;
@@ -216,9 +227,57 @@ static bool usb_write(Link *link, const uint8_t *data, int size)
     return true;
 }
 
+static void usb_stop(Link *link)
+{
+    pthread_mutex_lock(&u.lock);
+    if (u.running && !u.gone) {
+        u.stop = true;
+        usbd_abort_pipe(u.in);
+        usbd_abort_pipe(u.out);
+    }
+    pthread_mutex_unlock(&u.lock);
+}
+
+/* @again: it is to have another session at once */
+static void leave(const usbd_device_instance_t *i, bool again)
+{
+    pthread_mutex_lock(&u.lock);
+    u.phone = *i;
+    u.left = true;
+    u.again = again;
+    u.left_path = i->path;
+    u.left_at = time(NULL);
+    pthread_mutex_unlock(&u.lock);
+}
+
+/* What went wrong may go well the next time, but not for ever */
+static void after_session(const usbd_device_instance_t *i, End end, bool was_long)
+{
+    static int broken;
+
+    broken = was_long || end == END_GOODBYE ? 0 : broken;
+    if (end == END_BROKEN && ++broken <= BROKEN_MOST) {
+        say("another try, %d of %d", broken, BROKEN_MOST);
+        sleep(2);
+    }
+    u.said_goodbye = end == END_GOODBYE;
+    leave(i, end == END_BROKEN && broken <= BROKEN_MOST);
+}
+
+void link_again(void)
+{
+    pthread_mutex_lock(&u.lock);
+    u.again = u.left;
+    pthread_cond_signal(&u.news);
+    pthread_mutex_unlock(&u.lock);
+}
+
 static void accessory_session(struct usbd_device *dev, const usbd_device_instance_t *i)
 {
-    UsbLink l = { .link = { usb_read, usb_write } };
+    UsbLink l = { .link = { usb_read, usb_write, usb_stop } };
+    time_t since = time(NULL);
+    End end = END_BROKEN;
+    bool gone = false;
     struct usbd_pipe *in = NULL, *out = NULL;
     usbd_descriptors_t *d;
     struct usbd_desc_node *node = NULL;
@@ -244,13 +303,14 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
         u.phone = *i;
         u.in = in;
         u.out = out;
-        u.gone = false;
+        u.gone = u.stop = u.left = false;
         u.running = true;
         pthread_mutex_unlock(&u.lock);
         say("a phone in accessory mode");
-        session_run(&l.link);
+        end = session_run(&l.link);
         pthread_mutex_lock(&u.lock);
         u.running = false;
+        gone = u.gone;
         pthread_mutex_unlock(&u.lock);
     } else {
         say("the accessory has no pair of bulk pipes, or there is no memory for them");
@@ -267,6 +327,14 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
     if (l.out) usbd_free_urb(l.out);
     if (l.from) usbd_free(l.from);
     if (l.to) usbd_free(l.to);
+    if (!gone) {
+        after_session(i, end, time(NULL) - since > LONG_SESSION);
+    }
+}
+
+static bool just_left(const usbd_device_instance_t *i)
+{
+    return u.said_goodbye && i->path == u.left_path && time(NULL) - u.left_at < SAME_PHONE_SECONDS;
 }
 
 static void look_at(usbd_device_instance_t *i)
@@ -281,11 +349,41 @@ static void look_at(usbd_device_instance_t *i)
     }
     if (accessory) {
         accessory_session(dev, i);
+    } else if (just_left(i)) {
+        say("USB device %04x:%04x: the phone that has just said goodbye", i->ident.vendor, i->ident.device);
+        leave(i, false);
     } else if (may_be_phone(dev, i)) {
         say("USB device %04x:%04x: is it a phone?", i->ident.vendor, i->ident.device);
         ask_for_accessory(dev);
     }
     usbd_detach(dev);
+}
+
+/*
+ * As if it were plugged in anew: that ends the accessory mode, and it comes as the telephone that it was. A phone that
+ * nobody has talked to stays as it is, and the USB stack says nothing then.
+ */
+static void begin_again(usbd_device_instance_t *i)
+{
+    struct usbd_device *dev;
+    bool here = true;
+    int e = usbd_attach(u.bus, i, 0, &dev);
+
+    if (!e) {
+        e = usbd_reset_device(dev);
+        usbd_detach(dev);
+        e = e == ENODEV ? 0 : e;                    /* it is gone at once */
+    }
+    say("the phone is reset: %s", strerror(e));
+    for (int k = 0; here && k < 20; k++) {
+        usleep(100000);
+        pthread_mutex_lock(&u.lock);
+        here = u.left;
+        pthread_mutex_unlock(&u.lock);
+    }
+    if (here) {
+        look_at(i);
+    }
 }
 
 int link_loop(const char *where)
@@ -310,8 +408,15 @@ int link_loop(const char *where)
     for (;;) {
         usbd_device_instance_t i;
         pthread_mutex_lock(&u.lock);
-        while (!u.waiting) {
+        while (!u.waiting && !u.again) {
             pthread_cond_wait(&u.news, &u.lock);
+        }
+        if (u.again) {
+            i = u.phone;
+            u.again = u.said_goodbye = false;             /* removed() clears u.left */
+            pthread_mutex_unlock(&u.lock);
+            begin_again(&i);
+            continue;
         }
         i = u.wait[0];
         memmove(u.wait, u.wait + 1, --u.waiting * sizeof(*u.wait));

@@ -31,6 +31,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Now playing | title, artist, album, app, state and time go to the radio's interface, which must know what to do with them (a changed one), and title, artist and album to the instrument cluster's text display. Seen in the emulated V850's log; what a car shows is a guess |
 | Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
 | Phone calls | **shown, not heard**: the radio knows of a call and who calls, keeps quiet, and takes or ends it with the phone button. The voices do not come over the cable, see below |
+| The end | by the user (`androidAuto {stop = true}` from the interface), by the phone, by the radio's power, by a phone that says nothing for 15 s. Each side says goodbye if it can; see below |
 | Wireless | missing |
 
 ## Build and run
@@ -163,6 +164,19 @@ file said once (`cmc-vm mic`) or the PC's own microphone (`CMC_MIC=live`). The l
 full scale in equals full scale out. The receiver opens `pcmPreferredc` at 16 kHz as the speech software does, and the samples reach
 the phone unchanged.
 
+**The end of a session, and what goes wrong.** Seen in the running radio, all with the stand-in, unless it says otherwise:
+
+| What | What happens |
+|---|---|
+| The user ends it | goodbye (reason 1) to the phone; it answers, the radio has its own source back. No new session until the phone is plugged in again, or the interface sends `androidAuto {start = true}`: then the phone's USB is reset, it comes as a telephone and is asked for accessory mode anew. The two words were given to the receiver by hand, as no interface sends them yet. How a genuine phone takes the reset is not known |
+| The phone ends it | its goodbye is answered, picture and sound stop, the reason is in the log (only tested on a PC) |
+| Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew, with sound about 14 s later. The words `idle` and `partial_mode` are taken for off too: read, not seen |
+| Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
+| Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
+| Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture would cover the camera: that is the gap that is left |
+| `hook.sh sound` hangs | ended after 20 s (not tested); a line for `hook.sh car` has 8 s |
+| Broken and hostile messages | `tests/fuzz_android_auto.c` makes frames and messages that are nearly right and gives them to the code behind TLS, with gcc's address and undefined-behaviour sanitizers. The first run found a `memcpy` of nothing to a null pointer, which does no harm in practice; it is gone. After that 28 million frames in two runs, no finding. `FUZZ_SECONDS` and `FUZZ_SEED` for the test make it longer, or do it again. ffmpeg's decoder and OpenSSL are not part of this |
+
 **Video.** ffmpeg's H.264 decoder (version 4.4.6, only this decoder, with its NEON code) runs in the radio. 299 pictures
 of 800x480 come out **bit for bit** as on a PC. The window with the video lies above the interface, scaled to the screen.
 
@@ -208,7 +222,8 @@ One program of our own, `aa-receiver`, and a small Lua script between it and the
 4. Sound: Android Auto also sends plain PCM, so no decoder is needed.
 5. The radio shows the reversing camera *below* its interface, which becomes transparent there. So the window of Android Auto would
    cover it, and has to go away. The Lua script listens for this. The window is only shown while the script runs and has said
-   that the screen is free: if it dies, there is no picture. A script that hangs without dying is not noticed.
+   that the screen is free: if it dies, there is no picture. It also has to say each second that it is alive. After 6 s
+   without a word it counts as hanging: the picture goes, the car counts as driving, and a new one is started.
 
 ### Which code
 

@@ -14,10 +14,14 @@
  *   leave           from Android Auto to the radio's own interface, or back; no to a call that comes in
  *   phone, phone accept, phone end      the buttons for calls: some cars have one, some two
  *   handsfree none|here|linked          the radio's Bluetooth runs; a phone's calls go over it
+ *   end, start      the user wants Android Auto to end, or to begin again without the phone being plugged in anew
+ *   power yes|no    is the radio on? Off ends the session, on begins one
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
  *   guidance        the radio's own navigation begins to guide
  *   again           tell the car all once more
+ *   alive           once a second at least, from its first time on. A listener that says nothing for LISTEN_MS hangs, and
+ *                   is replaced: it could not say that the camera needs the screen
  * "HOOK car" runs all the time too. It reads lines, does what they say and answers each with "done":
  *   focus phone|radio|nobody                            who shows the way. phone: the radio's own navigation has to stop
  *   guide on|off|rerouting                              does the phone show a way? If not, the next three are empty
@@ -28,13 +32,15 @@
  *   goal THOUSANDTHS UNIT SECONDS ARRIVAL ADDRESS ROAD  the end of the way; ROAD is the one the car is on
  *   call none|incoming|active|hold NAME NUMBER TYPE SECONDS WHERE   WHERE radio: over the radio's Bluetooth, which shows and
  *                   plays it by itself; phone: the call is heard at the phone only
+ *   voice yes|no    the phone's assistant listens or speaks
+ *   battery PERCENT of the phone
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
  *   play playing|paused|stopped SECONDS                 and how far it is
  * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
  * the latest of each kind is told; a hook that starts anew is told all of them.
  *
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
- * screen is free: without the listener, no picture.
+ * screen is free: without the listener, no picture. Its first line may take START_MS, before that there is no picture either.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -61,8 +67,8 @@ static struct {
     volatile pid_t listener, car;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
-enum { TAIL_MS = 300 };
-enum { LINE = 1024, CAR_SECONDS = 8 };              /* how long the hook may take for a line */
+enum { TAIL_MS = 300, LISTEN_MS = 6000, START_MS = 20000, SOUND_MS = 20000 };
+enum { LINE = 1024, CAR_MS = 8000 };              /* how long the hook may take for a line */
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t news;
@@ -122,6 +128,24 @@ static pid_t start(const char *what, const char *how, int *in, int *out)
     return pid;
 }
 
+/* Its exit status, but no longer than SOUND_MS */
+static int finish(pid_t pid)
+{
+    enum { STEP_MS = 10 };
+    int status = 0;
+
+    for (int ms = 0; waitpid(pid, &status, WNOHANG) != pid; ms += STEP_MS) {
+        if (ms == SOUND_MS) {
+            say("%s sound hangs", config.hook);
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        usleep(STEP_MS * 1000);
+    }
+    return status;
+}
+
 static void *tell_radio(void *unused)
 {
     static const char *const words[] = { "off", "on", "alone", "beside" };
@@ -142,8 +166,7 @@ static void *tell_radio(void *unused)
                 usleep(TAIL_MS * 1000);             /* the end of an announcement is still on its way to the speakers */
             }
             pid = start("sound", words[how], NULL, NULL);
-            while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
+            status = pid > 0 ? finish(pid) : 0;
             if (how == SOUND_SOURCE && status) {
                 session_sound_lost();               /* the user was faster */
             }
@@ -223,6 +246,12 @@ static void heard(char *line)
         session_guidance();
     } else if (!strcmp(line, "again")) {
         tell_again();
+    } else if (!strcmp(line, "end")) {
+        session_end();
+    } else if (!strcmp(line, "start")) {
+        link_again();
+    } else if (!strcmp(line, "power yes") || !strcmp(line, "power no")) {
+        session_power(line[6] == 'y');
     } else if (!strcmp(line, "leave")) {
         session_leave();
     } else if (!strcmp(line, "phone")) {
@@ -248,6 +277,27 @@ static void heard(char *line)
     }
 }
 
+/* A line of @from, each part of it within @ms. False: its program has ended, or hangs */
+static bool get_line(int from, char *line, int room, int ms)
+{
+    struct pollfd p = { .fd = from, .events = POLLIN };
+
+    for (int n = 0; n < room - 1; n++) {
+        int e;
+
+        while ((e = poll(&p, 1, ms)) < 0 && errno == EINTR) {
+        }
+        if (e != 1 || read(from, line + n, 1) != 1) {
+            return false;
+        }
+        if (line[n] == '\n') {
+            line[n] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void *listen_radio(void *unused)
 {
     for (;;) {
@@ -255,20 +305,25 @@ static void *listen_radio(void *unused)
         pid_t pid = c.listener = start("listen", NULL, NULL, &from);
 
         if (pid > 0) {
-            FILE *f = fdopen(from, "r");
             char line[80];
+            bool alive = false;
 
-            while (f && fgets(line, sizeof(line), f)) {
-                heard(line);
+            while (get_line(from, line, sizeof(line), alive ? LISTEN_MS : START_MS)) {
+                if (!strcmp(line, "alive")) {
+                    alive = true;
+                } else {
+                    heard(line);
+                }
             }
             video_allow(false);
             session_driving(true);
             session_sound_pause(PAUSE_RADIO, false);
-            f ? fclose(f) : close(from);
+            close(from);
             c.listener = 0;
+            kill(pid, SIGKILL);
             waitpid(pid, NULL, 0);
         }
-        say("%s listen has ended: no picture until it runs again", config.hook);
+        say("%s listen has ended or hangs: no picture until it runs again", config.hook);
         sleep(2);
     }
     return NULL;
@@ -292,23 +347,6 @@ void control_tell(int kind, const char *format, ...)
         pthread_cond_signal(&car.news);
     }
     pthread_mutex_unlock(&car.lock);
-}
-
-/* One line of the hook's, within CAR_SECONDS. False: it has ended or hangs */
-static bool answer(int from, char *line, int room)
-{
-    struct pollfd p = { .fd = from, .events = POLLIN };
-
-    for (int n = 0; n < room - 1; n++) {
-        if (poll(&p, 1, CAR_SECONDS * 1000) != 1 || read(from, line + n, 1) != 1) {
-            return false;
-        }
-        if (line[n] == '\n') {
-            line[n] = 0;
-            return true;
-        }
-    }
-    return false;
 }
 
 static void *tell_car(void *unused)
@@ -336,7 +374,7 @@ static void *tell_car(void *unused)
             size = sprintf(line, "%s\n", car.line[kind]);
             pthread_mutex_unlock(&car.lock);
             alive = write(to, line, size) == size;
-            while (alive && (alive = answer(from, line, sizeof(line))) && strcmp(line, "done")) {
+            while (alive && (alive = get_line(from, line, sizeof(line), CAR_MS)) && strcmp(line, "done")) {
                 heard(line);
             }
             pthread_mutex_lock(&car.lock);

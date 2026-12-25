@@ -138,6 +138,9 @@ end
 
 local does = {}
 
+function does.voice(on) show {voice = on == "yes"} end
+function does.battery(percent) show {battery = tonumber(percent)} end
+
 function does.call(state, name, number, kind, seconds, where)
     show {call = {state = state, name = name, number = number, type = kind, seconds = tonumber(seconds), where = where}}
     local who, busy = name ~= "" and name or number, where == "phone" and state ~= "none" and state ~= "hold"
@@ -160,7 +163,7 @@ function does.guide(state)
 end
 
 function does.turn(kind, side, angle, exit, text)
-    show {turn = {kind = kind, side = side, angle = tonumber(angle), exit = tonumber(exit), road = text}}
+    show {step = {kind = kind, side = side, angle = tonumber(angle), exit = tonumber(exit), road = text}}
     if kind ~= "" then turn(arrow(kind, side, tonumber(angle)), text)
     elseif not shown:find("^" .. REROUTING .. " ") then turn() end
 end
