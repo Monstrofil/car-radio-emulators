@@ -304,6 +304,9 @@ class Session(aa_phone.Session):
 
     def opened(self, channel, kind, what):
         if kind == SINK:
+            mode = unpack(first(what, 4, b""))
+            if mode:
+                self.log("the picture: size %d, margins %d and %d, %d dots an inch" % tuple(first(mode, n) for n in (1, 3, 4, 5)))
             self.say(channel, SETUP, pack((1, first(what, 1, 1))))      # the kind of code: 1 plain sound, 3 H.264
         elif kind == MIC:
             self.say(channel, SETUP, pack((1, 1)))

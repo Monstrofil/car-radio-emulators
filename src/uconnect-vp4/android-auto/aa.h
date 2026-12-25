@@ -8,8 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The picture of Android Auto, and the part of it that fits the 4:3 screen */
-enum { PICTURE_W = 800, PICTURE_H = 480, SCREEN_W = 640, SCREEN_H = 480 };
+/* The picture of Android Auto, and the window for it: above the radio's bar with the buttons to its own pages */
+enum { PICTURE_W = 800, PICTURE_H = 480, WINDOW_W = 640, WINDOW_H = 396 };
 
 /* Channels, as the receiver announces them to the phone */
 enum { CH_CONTROL, CH_VIDEO, CH_INPUT, CH_SENSOR, CH_MEDIA, CH_SPEECH, CH_SYSTEM, CH_MIC,
@@ -25,6 +25,7 @@ typedef struct Config {
     bool insecure;              /* for tests: every phone is taken. main() wants this or phone_ca */
     const char *bluetooth;      /* the radio's address, or a file with it; may be NULL */
     const char *hook;           /* the program between this one and the radio, see control.c; may be NULL */
+    bool cropped;               /* only the middle of the picture is seen, dot by dot; otherwise all of it, scaled */
     bool verbose;
 } Config;
 extern Config config;
@@ -58,7 +59,7 @@ void session_mic(const int16_t *samples, int count);
 void session_press(int code);                       /* a button of the car, pressed and released */
 typedef enum { PHONE_BUTTON, PHONE_ACCEPT, PHONE_END } PhoneButton;
 void session_phone(PhoneButton button);             /* for a call */
-void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
+void session_page(bool on);                         /* the user has Android Auto's page before him, or another one */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
 void session_sound_chosen(void);                    /* the user chose ours */
@@ -83,6 +84,7 @@ bool video_init(void);
 void video_data(const uint8_t *data, int size);     /* answer with session_ack(CH_VIDEO) when it is decoded */
 void video_show(bool on);                           /* Android Auto has something to show */
 void video_allow(bool on);                          /* the radio does not need the screen: at first it does */
+void video_bar(bool on);                            /* leave the radio's bar at the top free */
 void video_end(void);                               /* the session is over */
 void sound_start(int ch);
 void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch) */
@@ -96,8 +98,15 @@ void control_end(void);
    When it does, all but the first answer with session_sound_ready(), or true at once. This one calls nothing of session.c */
 typedef enum { SOUND_OFF, SOUND_SOURCE, SOUND_ALONE, SOUND_BESIDE } Sound;
 bool control_sound(Sound how);
+void control_run(const char *what, const char *how);    /* the hook with these arguments, until it has ended */
 /* One line for the car's displays. Of each kind only the latest counts, and they are told in this order */
 enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_CALL, TELL_VOICE, TELL_BATTERY, TELL_TITLE, TELL_PLAY, TELL_COUNT };
 void control_tell(int kind, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
+/* ---- show.c: from any thread, at once ---- */
+bool show_init(void);
+void show_state(const char *state);                 /* one of the words there */
+bool show_runs(void);                               /* did the last one get as far as "running"? */
+void show_leave(void);
 
 #endif

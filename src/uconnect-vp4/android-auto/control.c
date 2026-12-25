@@ -5,13 +5,14 @@
  * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
  * while, without its source or besides it. An exit status other than 0: it does not. "HOOK listen" runs all the time and
  * writes what the radio has to say, a line each:
- *   screen free     Android Auto may be seen
+ *   screen free     Android Auto may be seen: its page is open and nothing of the radio is above it
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   source          the user chose another source of sound
  *   ours            the source of sound is ours now
  *   busy yes|no     a call or the speech of the radio's own goes before all other sound
  *   key N           a button, by Android's key codes, was pressed
- *   leave           from Android Auto to the radio's own interface, or back; no to a call that comes in
+ *   page yes|no     the user has opened Android Auto's page in the radio's interface, or another one
+ *   bar yes|no      yes: the radio shows something in its bar at the top, like the volume
  *   phone, phone accept, phone end      the buttons for calls: some cars have one, some two
  *   handsfree none|here|linked          the radio's Bluetooth runs; a phone's calls go over it
  *   end, start      the user wants Android Auto to end, or to begin again without the phone being plugged in anew
@@ -36,6 +37,7 @@
  *   battery PERCENT of the phone
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
  *   play playing|paused|stopped SECONDS                 and how far it is
+ * What it is told for the page itself: see show.c.
  * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
  * the latest of each kind is told; a hook that starts anew is told all of them.
  *
@@ -147,7 +149,7 @@ static int finish(pid_t pid)
 
     for (int ms = 0; waitpid(pid, &status, WNOHANG) != pid; ms += STEP_MS) {
         if (ms == SOUND_MS) {
-            say("%s sound hangs", config.hook);
+            say("%s hangs", config.hook);
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
             break;
@@ -155,6 +157,15 @@ static int finish(pid_t pid)
         usleep(STEP_MS * 1000);
     }
     return status;
+}
+
+void control_run(const char *what, const char *how)
+{
+    pid_t pid = start(what, how, NULL, NULL);
+
+    if (pid > 0) {
+        finish(pid);
+    }
 }
 
 static void *tell_radio(void *unused)
@@ -264,8 +275,10 @@ static void heard(char *line)
         session_again();
     } else if (!strcmp(line, "power yes") || !strcmp(line, "power no")) {
         session_power(line[6] == 'y');
-    } else if (!strcmp(line, "leave")) {
-        session_leave();
+    } else if (!strcmp(line, "page yes") || !strcmp(line, "page no")) {
+        session_page(line[5] == 'y');
+    } else if (!strcmp(line, "bar yes") || !strcmp(line, "bar no")) {
+        video_bar(line[4] == 'y');
     } else if (!strcmp(line, "phone")) {
         session_phone(PHONE_BUTTON);
     } else if (!strcmp(line, "phone accept")) {
@@ -449,6 +462,7 @@ bool control_init(void)
 
     if (!config.hook) {
         video_allow(true);
+        session_page(true);
         return true;
     }
     session_driving(true);                          /* until the radio says that it is not so */

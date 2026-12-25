@@ -19,7 +19,8 @@ import cluster                                                          # noqa: 
 from phone.wire import pack                                             # noqa: E402
 HOOK = """#!/bin/sh
 case $1 in
-listen) echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
+listen) echo page yes; echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo page no; echo bar yes; sleep .3; echo page yes; echo bar no
+        sleep 2; echo source; echo key 88
         echo rubbish; sleep 20 ;;
 car) while IFS= read -r line; do echo "$line" >> car; echo done; done ;;
 *) echo "$@" >> told; [ ! -e slow ] || . ./slow ;;
@@ -36,7 +37,7 @@ class AndroidAuto(unittest.TestCase):
         cls.dir = cls.tmp.name
         subprocess.run(["gcc", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-o", cls.path("rx")] +
-                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "status.c", "control.c", "host.c")] +
+                       [os.path.join(SRC, f) for f in ("main.c", "session.c", "status.c", "control.c", "show.c", "host.c")] +
                        ["-lssl", "-lcrypto", "-lpthread"], check=True)
         for name in ("cert", "other"):
             subprocess.run([os.path.join(SRC, "make-test-cert.sh"), cls.path(name)], check=True, stdout=subprocess.DEVNULL)
@@ -98,7 +99,7 @@ class AndroidAuto(unittest.TestCase):
     def hook(self, listen):
         """A hook with other news from the radio, a shell script"""
         with open(self.path("hook2"), "w") as f:
-            f.write(re.sub("^listen.*?;;", lambda _: "listen) echo driving no; echo screen free; %s; sleep 20 ;;" % listen, HOOK,
+            f.write(re.sub("^listen.*?;;", lambda _: "listen) echo page yes; echo driving no; echo screen free; %s; sleep 20 ;;" % listen, HOOK,
                            flags=re.S | re.M))
         os.chmod(self.path("hook2"), 0o755)
         return "--hook", "./hook2"
@@ -118,7 +119,10 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(focus, ["1", "2", "1"])                    # left, and came back
         focus = [line.split(":")[1].strip() for line in app.splitlines() if "sound focus" in line]
         self.assertEqual(focus, ["1", "3 unasked"])
-        self.assertEqual(self.read("told").split("\n"), ["sound on", "sound off", ""])
+        told = self.read("told").splitlines()
+        self.assertEqual([line for line in told if "sound" in line], ["sound on", "sound off"])
+        self.assertEqual([line for line in told if "sound" not in line], ["state none", "state connecting", "state running", "state ended"])
+        self.assertLess(rx.index("the bar is seen"), rx.index("the bar is covered"))
         self.assertIn('"rubbish" is not known', rx)
         told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
         # Parked and day when the app asks; then driving (all but voice is limited) and night, each once
@@ -154,7 +158,7 @@ class AndroidAuto(unittest.TestCase):
         _, app = self.session("cert", *self.hook(listen), seconds=seconds, sound=sound,
                               say=[(at, 0, "0012 08%02x" % what) for at, what in say])
         return ([line.split("focus: ")[1] for line in app.splitlines() if "sound focus" in line],
-                [line.split()[1] for line in self.read("told").splitlines()])
+                [line.split()[1] for line in self.read("told").splitlines() if line.startswith("sound")])
 
     def test_announcement(self):
         """Over the radio's own source, for a while instead of it, and with the phone's music"""
@@ -213,7 +217,7 @@ class AndroidAuto(unittest.TestCase):
             return ([line[1:3] for line in self.car() if line[0] == "call"][0],
                     [int(line.split()[2]) for line in app.splitlines() if " key " in line and "down" in line][1:])
         self.assertEqual(session("echo phone", 1, 4), (["incoming", "Caller 1"], [5]))
-        self.assertEqual(session("echo leave", 2, 4), (["incoming", "Caller 1"], [6]))
+        self.assertEqual(session("echo phone end", 2, 4), (["incoming", "Caller 1"], [6]))
         self.assertEqual(session("echo phone accept; echo phone end", 1, 2), (["active", "Caller 0"], [6]))
         self.assertEqual(session("echo phone", 2), (["hold", "Caller 0"], []))
         self.assertEqual(session("echo phone", 0, 3, 9, 1 << 40), (["none", ""], []))
@@ -242,7 +246,7 @@ class AndroidAuto(unittest.TestCase):
         self.assertIn("the radio ends the session, reason 1", app)
         self.assertIn("the phone says goodbye too", rx)
         self.assertIn("the end: goodbye", rx)
-        self.assertEqual(self.read("told").split(), ["sound", "on", "sound", "off"])
+        self.assertEqual([line for line in self.read("told").splitlines() if "sound" in line], ["sound on", "sound off"])
 
         rx, app = self.session("cert", seconds=3, say=[(.5, 0, "00 0f 08 02")])
         self.assertIn("the phone ends the session, reason 2", rx)
@@ -298,7 +302,7 @@ class AndroidAuto(unittest.TestCase):
         """The end of the call that comes with it does not bring the music back"""
         _, app = self.session("cert", *self.hook(":"), seconds=2, sound=None, say=[(.2, 11, self.INCOMING), (.6, 0, "0012 0801")])
         self.assertIn("sound focus: 5", app)
-        self.assertEqual(self.read("told"), "")
+        self.assertNotIn("sound", self.read("told"))
         self.assertEqual([line[1] for line in self.car() if line[0] == "call"], ["incoming", "none"])
 
     def test_screen_and_sensors(self):
@@ -383,9 +387,43 @@ class AndroidAuto(unittest.TestCase):
         self.assertIn("no picture until it runs again", rx)
         self.assertIn("sensor: driving 27", app)
 
+    def test_other_page(self):
+        """While the user is at another page of the radio the phone is told so from the start, and cannot open ours itself"""
+        with open(self.path("away"), "w") as f:
+            f.write(HOOK.replace("echo page yes;", "echo page no;", 1).replace("echo page no; echo bar yes; sleep .3; echo page yes;", ""))
+        os.chmod(self.path("away"), 0o755)
+        _, app = self.session("cert", "--hook", "./away", seconds=3, say=[(1, 1, "80 07 08 00 10 01 18 00")])
+        self.assertEqual([line.split(":")[1].strip() for line in app.splitlines() if "video focus" in line], ["2", "2"])
+
+    def test_way_out(self):
+        """The phone's own "exit" leads to the radio's page from before"""
+        self.session("cert", *self.hook(":"), seconds=2, say=[(.8, 1, "80 07 08 00 10 02 18 02")])
+        self.assertIn("leave", self.read("told").splitlines())
+
+    def test_camera_while_the_phone_hangs(self):
+        """The line about the screen does not wait for the phone, and neither does the picture"""
+        with open(self.path("camera"), "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = listen ] || exit
+echo page yes; echo screen free; sleep 1; touch stall; echo page no; echo screen taken; sleep 1.5; rm stall; sleep 20
+""")
+        os.chmod(self.path("camera"), 0o755)
+        rx, _ = self.session("cert", "--verbose", "--hook", "./camera")
+        lines = [line.split(" ", 2) for line in rx.splitlines() if line.startswith("aa ")]
+        when = {text: float(at) for _, at, text in reversed(lines)}         # the first of each: the end hides it once more
+        self.assertLess(when["the screen is taken"] - when["the radio: page no"], 0.5, rx)
+        self.assertLess(when["video hidden"] - when["the radio: page no"], 0.5, rx)
+
+    def test_scaled_or_cropped(self):
+        """What the phone is told of the margins, and how large it should draw"""
+        for options, words in ((), "margins 0 and 0, 175 dots"), (("--cropped",), "margins 160 and 84, 140 dots"):
+            _, app = self.session("cert", *options, seconds=2, app=("--once", "--deaf", ".5"))
+            self.assertIn("the picture: size 1, " + words, app)
+
     def test_unknown_certificate(self):
         """An app that does not trust the radio ends the session, and gets no picture channel"""
-        _, app = self.session("other")
+        _, app = self.session("other", "--hook", "./hook")
+        self.assertEqual(self.read("told").splitlines()[-1], "state refused")
         self.assertNotIn("is offered", app)
         self.assertFalse(os.path.exists(self.path("video.h264")) and self.read("video.h264", "rb"))
 

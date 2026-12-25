@@ -189,7 +189,6 @@ class Phone(User):
             size = SIZES.get(first(mode, 1, 1), SIZES[1])
             self.margin_x, self.margin_y = (0, 0) if self.ignore_margins else (first(mode, 3), first(mode, 4))
             self.unit = first(mode, 5) / DENSITY or None
-            self.log("the picture: %dx%d, margins %d and %d, %d dots an inch" % (*size, first(mode, 3), first(mode, 4), first(mode, 5)))
             if size != (self.width, self.height):
                 self.width, self.height = size
                 self.canvas = Canvas(*size)

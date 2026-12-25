@@ -19,6 +19,9 @@ static int host_read(Link *l, uint8_t *data, int size) { (void)l; return read(ph
 static bool host_write(Link *l, const uint8_t *data, int size)
 {
     (void)l;
+    while (!access("stall", F_OK)) {                /* a phone that hangs, and takes nothing */
+        usleep(10000);
+    }
     for (int n; size > 0; data += n, size -= n) {
         if ((n = write(phone, data, size)) <= 0) {
             return false;
@@ -56,13 +59,16 @@ int link_loop(const char *where)
         }
         setsockopt(phone, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof(most));
         setsockopt(phone, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
+        show_state("connecting");
         end = session_run(&link);
+        show_state(end == END_GOODBYE || show_runs() ? "ended" : "refused");
         say("the end: %s", end == END_GONE ? "gone" : end == END_GOODBYE ? "goodbye" : "broken");
         close(phone);
         for (int i = 0; i < 10 && end == END_GOODBYE && !again; i++) {
             usleep(100000);
         }
     } while (again);
+    sleep(1);                                       /* for the hook */
     return 0;
 }
 
@@ -84,6 +90,7 @@ void video_data(const uint8_t *data, int size)
     }
 }
 
+void video_bar(bool on) { say("the bar is %s", on ? "seen" : "covered"); }
 void video_show(bool on) { say("video %s", on ? "shown" : "hidden"); }
 void video_allow(bool on) { say("the screen is %s", on ? "free" : "taken"); }
 void video_end(void) { fflush(video); }

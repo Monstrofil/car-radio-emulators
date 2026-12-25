@@ -121,6 +121,8 @@ void sound_stop(int ch) { }
 void mic_open(bool on) { }
 bool control_sound(Sound how) { return how != SOUND_OFF; }
 void link_again(void) { }
+void show_state(const char *state) { }
+void show_leave(void) { }
 
 /* ---- the phone ---- */
 
@@ -301,7 +303,7 @@ int main(int argc, char **argv)
             case 4: session_sound_pause(PAUSE_RADIO, chance(2)); break;
             case 5: session_phone(chance(3)); break;
             case 6: session_guidance(); break;
-            case 7: session_leave(); break;
+            case 7: session_page(chance(2)); break;
             case 8: session_touch(chance(3), (int)chance(900) - 50, chance(480)); break;
             case 9: session_press(KEY_NEXT); break;
             case 10: session_mic(samples, chance(3000)); break;

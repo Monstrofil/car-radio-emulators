@@ -35,12 +35,13 @@ void say(const char *format, ...)
 static int usage(void)
 {
     fputs("usage: aa-receiver --cert PEM --key PEM (--phone-ca PEM | --insecure) [--hook PROGRAM] [--bluetooth ADDRESS|FILE]\n"
-          "                   [--verbose] [WHERE]\n"
+          "                   [--cropped] [--verbose] [WHERE]\n"
           "  --cert, --key  certificate (with its chain) and key of this radio. None are built in\n"
           "  --phone-ca     whom to trust with a phone's certificate\n"
           "  --insecure     only for tests: take every phone, its certificate is not checked\n"
           "  --hook         path of the program between this one and the radio: see control.c\n"
-          "  --bluetooth    the radio's Bluetooth address, AA:BB:CC:DD:EE:FF, or the path of a file with the digits\n", stderr);
+          "  --bluetooth    the radio's Bluetooth address, AA:BB:CC:DD:EE:FF, or the path of a file with the digits\n"
+          "  --cropped      show only the middle of the picture, dot by dot, and not all of it, scaled to 80 %\n", stderr);
     return 2;
 }
 
@@ -60,6 +61,8 @@ int main(int argc, char **argv)
             *value = argv[i];
         } else if (!strcmp(argv[i], "--verbose")) {
             config.verbose = true;
+        } else if (!strcmp(argv[i], "--cropped")) {
+            config.cropped = true;
         } else if (!strcmp(argv[i], "--insecure")) {
             config.insecure = true;
         } else if (argv[i][0] != '-' && !where) {
@@ -79,7 +82,7 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    status = video_init() && control_init() ? link_loop(where) : 1;
+    status = video_init() && show_init() && control_init() ? link_loop(where) : 1;
     control_end();
     fflush(stdout);
     _exit(status);                                  /* exit() would wait for the file that the listener's thread reads */

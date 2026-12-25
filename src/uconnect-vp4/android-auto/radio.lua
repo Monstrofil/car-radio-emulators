@@ -1,5 +1,6 @@
 -- Between aa-receiver and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
+-- "state STATE", "leave": to the radio's interface, see show.c and flash/android_auto.py.
 -- "sound on": the radio's source is ours, "sound off": what it was before. "sound beside|alone": ours for a short while.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
@@ -7,7 +8,8 @@ local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
 local MIXER = "com.harman.service.AudioMixerManager"
 local BLUETOOTH = "com.harman.service.BluetoothService"
-local HMI, POWER = "com.harman.service.HMIGateWay", "com.harman.service.onOff"
+-- The radio's interface passes any call on to its Flash part, as changed by flash/build.py, and nobody answers it
+local HMI, POWER, STATE = "com.harman.service.HMIGateWay", "com.harman.service.onOff", "/tmp/aa-state"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
@@ -72,13 +74,39 @@ local function sound(how)
     if not done then os.exit(1) end             -- aa-receiver tries again, or tells the phone
 end
 
+local function tell(what) service.asyncInvoke(HMI, "androidAuto", what, function() end) end
+
+local function state(now)
+    local f = io.open(STATE, "w")               -- for an interface that starts later
+    if f then f:write(now); f:close() end
+    tell {state = now}
+end
+
 local function write(line)
     if not (io.stdout:write(line, "\n") and io.stdout:flush()) then os.exit(1) end     -- aa-receiver is no more
 end
 
 local function listen()
     local layers = {}                           -- of the reversing camera and other video of the car
-    local function screen() write(next(layers) and "screen taken" or "screen free") end
+    local shown = {}                            -- what the interface says: page, free, bar
+    local function screen() write(shown.free and not next(layers) and "screen free" or "screen taken") end
+
+    service.subscribe(HMI, "androidAuto", function(_, d)
+        if d.page ~= nil then
+            shown = d
+            screen()                            -- first: nothing else is urgent
+            write(d.page and "page yes" or "page no")
+            write(d.bar and "bar yes" or "bar no")
+        end
+        if d.hello then                         -- it has started
+            local f = io.open(STATE)
+            if f then tell {state = f:read("*l")}; f:close() end
+            write("again")
+        end
+        if d.key then write("key " .. d.key) end
+        if d.stop then write("end") end         -- the user wants so
+        if d.start then write("start") end
+    end)
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen() end)
@@ -98,16 +126,11 @@ local function listen()
     end)
     service.subscribe(MANAGER, "userMuteState", soon)
     service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
-    service.subscribe(HMI, "androidAuto", function(_, d)
-        if d.hello then write("again") end          -- it has started
-        if d.stop then write("end") end             -- the user wants so
-        if d.start then write("start") end
-    end)
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
     service.subscribe(WHEEL, "PTT_Press", function(_, d) if d.press == "long" then write("key 84") end end)
-    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") else write("phone") end end)
+    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then tell {turn = true} else write("phone") end end)
     service.subscribe(WHEEL, "phonePickUp", function() write("phone accept") end)
     service.subscribe(WHEEL, "phoneHangUp", function() write("phone end") end)
 
@@ -144,6 +167,7 @@ local function listen()
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
+    tell {ask = true}                           -- the interface says again what is shown
     -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
     timer.new(function()
         write("alive")
@@ -157,4 +181,5 @@ local function listen()
     end):start(1000)
 end
 
-if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen() end
+if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen()
+elseif arg[1] == "state" then state(arg[2]) elseif arg[1] == "leave" then tell {leave = true} end

@@ -18,6 +18,14 @@
  */
 enum { ORDER = 6, QUEUE = 16, BUFFERS = 3 };
 
+/*
+ * The whole picture is shown as 640x384: the compositor makes 4 dots of 5, both ways. The window is 12 rows higher, so its
+ * buffer has 15 black rows more, above the picture. With --cropped the middle of the picture is shown dot by dot.
+ * BAR: the radio's bar at the top, 42 rows, is left free while the radio shows something there. The picture keeps its place
+ * then, so the number of rows has to be a whole one also in the buffer.
+ */
+enum { BLACK = 15, BAR_SCALED = 44, BAR_CROPPED = 42 };
+
 typedef struct Part { uint8_t *data; int size; } Part;
 
 static struct {
@@ -80,6 +88,32 @@ static void set(int property, int a, int b)
     }
 }
 
+static int black_rows(void) { return config.cropped ? 0 : BLACK; }
+
+/* The picture keeps its place, only its upper edge moves */
+static void place(bool bar)
+{
+    int top = !bar ? 0 : config.cropped ? BAR_CROPPED : BAR_SCALED;
+
+    if (config.cropped) {
+        set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - WINDOW_W) / 2, (PICTURE_H - WINDOW_H) / 2 + top);
+        set(SCREEN_PROPERTY_SOURCE_SIZE, WINDOW_W, WINDOW_H - top);
+    } else {
+        set(SCREEN_PROPERTY_SOURCE_POSITION, 0, top * PICTURE_W / WINDOW_W);
+        set(SCREEN_PROPERTY_SOURCE_SIZE, PICTURE_W, (WINDOW_H - top) * PICTURE_W / WINDOW_W);
+    }
+    set(SCREEN_PROPERTY_POSITION, 0, top);
+    set(SCREEN_PROPERTY_SIZE, WINDOW_W, WINDOW_H - top);
+}
+
+void video_bar(bool on)
+{
+    pthread_mutex_lock(&v.lock);
+    place(on);
+    screen_flush_context(v.context, 0);
+    pthread_mutex_unlock(&v.lock);
+}
+
 static void change(bool *what, bool on)
 {
     pthread_mutex_lock(&v.lock);
@@ -108,10 +142,18 @@ static void convert(uint8_t *to, int stride, const AVFrame *f)
     }
 }
 
+static void black_row(uint8_t *to)
+{
+    for (int x = 0; x < 2 * PICTURE_W; x += 2) {
+        to[x] = 0x80;
+        to[x + 1] = 0x10;
+    }
+}
+
 static void show(const AVFrame *f)
 {
     screen_buffer_t buffer[BUFFERS];
-    int stride, all[4] = { 0, 0, PICTURE_W, PICTURE_H };
+    int stride, all[4] = { 0, 0, PICTURE_W, PICTURE_H + black_rows() };
     void *to;
 
     if (f->width != PICTURE_W || f->height != PICTURE_H || f->format != AV_PIX_FMT_YUV420P) {
@@ -124,7 +166,10 @@ static void show(const AVFrame *f)
         say("no buffer for a picture: %s", strerror(errno));
         return;
     }
-    convert(to, stride, f);
+    for (int y = 0; y < black_rows(); y++) {
+        black_row((uint8_t *)to + y * stride);
+    }
+    convert((uint8_t *)to + black_rows() * stride, stride, f);
     pthread_mutex_lock(&v.lock);
     if (v.wanted) {                                 /* also when hidden, so that it is new when it comes back */
         if (!v.shown++) {
@@ -203,6 +248,7 @@ static void *decode(void *unused)
 static void *touch(void *unused)
 {
     screen_event_t event;
+    bool held = false;                              /* a finger that came down on the picture, not on the black rows */
 
     screen_create_event(&event);
     while (!screen_get_event(v.context, event, ~0ull)) {
@@ -213,7 +259,12 @@ static void *touch(void *unused)
             screen_get_event_property_iv(event, SCREEN_PROPERTY_SOURCE_POSITION, at);
             screen_get_event_property_iv(event, SCREEN_PROPERTY_TOUCH_ID, &id);
             if (id == 0) {                          /* the panel knows one finger */
-                session_touch(action[type - SCREEN_EVENT_MTOUCH_TOUCH], at[0], at[1]);
+                int what = action[type - SCREEN_EVENT_MTOUCH_TOUCH], y = at[1] - black_rows();
+
+                held = what ? held : y >= 0;
+                if (held) {
+                    session_touch(what, at[0] < PICTURE_W ? at[0] : PICTURE_W - 1, y < 0 ? 0 : y < PICTURE_H ? y : PICTURE_H - 1);
+                }
             }
         }
     }
@@ -235,11 +286,8 @@ bool video_init(void)
     set(SCREEN_PROPERTY_FORMAT, SCREEN_FORMAT_UYVY, 0);
     set(SCREEN_PROPERTY_USAGE, SCREEN_USAGE_WRITE, 0);
     set(SCREEN_PROPERTY_TRANSPARENCY, SCREEN_TRANSPARENCY_NONE, 0);
-    set(SCREEN_PROPERTY_BUFFER_SIZE, PICTURE_W, PICTURE_H);
-    set(SCREEN_PROPERTY_SOURCE_POSITION, (PICTURE_W - SCREEN_W) / 2, (PICTURE_H - SCREEN_H) / 2);
-    set(SCREEN_PROPERTY_SOURCE_SIZE, SCREEN_W, SCREEN_H);
-    set(SCREEN_PROPERTY_POSITION, 0, 0);
-    set(SCREEN_PROPERTY_SIZE, SCREEN_W, SCREEN_H);
+    set(SCREEN_PROPERTY_BUFFER_SIZE, PICTURE_W, PICTURE_H + black_rows());
+    place(false);
     set(SCREEN_PROPERTY_ZORDER, ORDER, 0);
     if (screen_create_window_buffers(v.window, BUFFERS)) {
         say("no memory for the window: %s", strerror(errno));

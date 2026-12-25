@@ -3,11 +3,18 @@
 # Runs in the radio from its start on: keeps aa-receiver going. overlay.sh puts it there
 here=${0%/*}
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/proc/boot:/lib:/usr/lib:/lib/dll}
+# The radio starts to look for USB devices right after this. files.sh is to come before its driver for the files of a phone
+rules=/etc/system/enum/devices/usb/mtp
+while IFS= read -r line; do
+    case $line in *"driver(io-fs-media "*) line="${line%%io-fs-media *}$here/files.sh ${line#*io-fs-media }" ;; esac
+    print -r -- "$line"
+done < $rules > /tmp/aa-mtp && ln -sP /tmp/aa-mtp $rules
 # overlay.sh puts one of the two there; without phone-ca.pem the receiver would not start by itself
 if [ -e "$here/insecure" ]; then set -- --insecure; else set -- --phone-ca "$here/phone-ca.pem"; fi
+if [ -e "$here/cropped" ]; then set -- "$@" --cropped; fi
 while :; do
     # needs the compositor, the sound and USB, which start at about the same time
     [ -e /dev/screen ] && [ -e /dev/snd/pcmPreferredp ] && [ -e /dev/io-usb/io-usb ] &&
         "$here/aa-receiver" --cert "$here/radio.pem" --key "$here/radio.key" "$@" --hook "$here/hook.sh" --bluetooth /dev/mmap/BT_ID > /tmp/aa.log 2>&1
     sleep 3
-done
+done &

@@ -38,6 +38,7 @@ enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
 enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4 };
 enum { TICK_MS = 200, PING_SECONDS = 5, PINGS = 3, GOODBYE_MS = 1000 };     /* three pings without an answer: nobody is there */
 enum { NEW, SHAKING, SECURED };
+enum { DENSITY = 140 };
 enum { THE_RADIO = 1, THE_PHONE };                  /* who guides */
 
 static struct {
@@ -46,6 +47,7 @@ static struct {
     BIO *in, *out;
     int state;
     bool failed, has_video, voice;
+    bool video_ready;               /* the phone may be told whether its picture is seen */
     bool ending;                    /* the goodbye is on its way */
     bool gone;                      /* the link has ended by itself */
     volatile bool goodbye;          /* one side has said it: nothing more is sent */
@@ -58,6 +60,10 @@ static struct {
 } s;
 /* "sending" keeps the order of frames and guards s.link; "tls" guards the SSL object, and is never held in a link's functions */
 static pthread_mutex_t sending = PTHREAD_MUTEX_INITIALIZER, tls = PTHREAD_MUTEX_INITIALIZER;
+
+/* Is Android Auto's page open in the radio's interface? Also without a session */
+static bool page;
+static pthread_mutex_t seeing = PTHREAD_MUTEX_INITIALIZER;
 
 /* The sound: what the radio was asked for, the answer that the phone gets when it is so (0: none), and why it has to wait.
    From several threads: "sounding" guards it, and keeps the order of what the phone is told */
@@ -219,14 +225,26 @@ void session_mic(const int16_t *samples, int count)
     send_message(CH_MIC, ENCRYPTED, MEDIA_TIMED, m, 8 + 2 * count);
 }
 
+/* Whoever calls this holds "seeing". The picture first: a phone that hangs can hold up the message for seconds */
 static void video_focus(bool on, bool unrequested)
 {
     Out o = { .size = 0 };
+
+    s.has_video = on;
+    video_show(on);
     put_number(&o, 1, on ? 1 : 2);
     put_number(&o, 2, unrequested);
     send_out(CH_VIDEO, VIDEO_FOCUS, &o);
-    s.has_video = on;
-    video_show(on);
+}
+
+void session_page(bool on)
+{
+    pthread_mutex_lock(&seeing);
+    page = on;
+    if (s.video_ready && s.has_video != on) {
+        video_focus(on, true);
+    }
+    pthread_mutex_unlock(&seeing);
 }
 
 void session_press(int code)
@@ -251,15 +269,6 @@ void session_phone(PhoneButton button)
         session_press(KEY_CALL);
     } else if (button != PHONE_ACCEPT) {
         session_press(KEY_END_CALL);
-    }
-}
-
-void session_leave(void)
-{
-    if (status_call() == INCOMING_CALL) {           /* the same button, held: no, thank you */
-        session_phone(PHONE_END);
-    } else if (s.ch[CH_VIDEO].open) {
-        video_focus(!s.has_video, true);
     }
 }
 
@@ -461,9 +470,11 @@ static void send_discovery(void)
 
     put_number(&mode, 1, 1);                        /* 800x480 */
     put_number(&mode, 2, 1);                        /* 30 a second */
-    put_number(&mode, 3, PICTURE_W - SCREEN_W);     /* columns that nobody sees, half on each side */
-    put_number(&mode, 4, PICTURE_H - SCREEN_H);
-    put_number(&mode, 5, 140);                      /* dots an inch: how large things are drawn */
+    /* Columns and rows that nobody sees, half on each side. And dots an inch, which say how large things are drawn: more of
+       them if the picture is made smaller, so that things are as large as before */
+    put_number(&mode, 3, config.cropped ? PICTURE_W - WINDOW_W : 0);
+    put_number(&mode, 4, config.cropped ? PICTURE_H - WINDOW_H : 0);
+    put_number(&mode, 5, config.cropped ? DENSITY : DENSITY * PICTURE_W / WINDOW_W);
     put_number(&video, 1, 3);                       /* video */
     put_message(&video, 4, &mode);
     put_number(&video, 5, 1);                       /* also during a call */
@@ -641,6 +652,7 @@ static bool control_message(int flags, int number, In in)
             }
         }
         send_discovery();
+        show_state("running");
         break;
     }
     case PING_REQUEST: {
@@ -711,7 +723,10 @@ static void av_message(int ch, int number, In in)
         put_number(&o, 3, 0);                       /* the first and only configuration */
         send_out(ch, AV_SETUP_RESPONSE, &o);
         if (ch == CH_VIDEO) {
-            video_focus(true, false);
+            pthread_mutex_lock(&seeing);
+            s.video_ready = true;
+            video_focus(page, false);
+            pthread_mutex_unlock(&seeing);
         }
         break;
     }
@@ -731,8 +746,15 @@ static void av_message(int ch, int number, In in)
     case VIDEO_FOCUS_REQUEST:
         if (ch == CH_VIDEO) {
             int mode = field(in, 2, 1);
+            bool away = mode == 2 || mode == 3;     /* the radio's own screen, for good or for a while */
+
             say("the phone wants the screen: mode %d, reason %d", mode, (int)field(in, 3, 0));
-            video_focus(mode != 2 && mode != 3, false);     /* 2 and 3: the radio's own screen, for good or for a while */
+            pthread_mutex_lock(&seeing);
+            video_focus(page && !away, false);      /* the page is the user's choice: the phone cannot open it */
+            pthread_mutex_unlock(&seeing);
+            if (away) {
+                show_leave();
+            }
         }
         break;
     default:
@@ -829,8 +851,10 @@ static void close_channel(int ch)
     } else if (ch == CH_MIC) {
         mic_open(false);
     } else if (ch == CH_VIDEO) {
-        s.has_video = false;
+        pthread_mutex_lock(&seeing);
+        s.has_video = s.video_ready = false;
         video_show(false);
+        pthread_mutex_unlock(&seeing);
     }
     status_close(ch);
 }

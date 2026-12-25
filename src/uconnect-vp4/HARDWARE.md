@@ -52,7 +52,7 @@ only for these:
 | 4 | reset, which software the V850 runs, power off | Tested; its boot loader, which an update uses, has no model |
 | 9 | the clock, which the V850 keeps while the radio is off | Tested. It starts with the PC's local time; what is set on the radio is lost when QEMU ends |
 | 18 | texts for the instrument cluster: which source, title, caller | Tested. Each text is taken and logged, `cluster.py` makes it readable, and the navigation's fields on channel 6 too. What a car shows is not modelled |
-| 5 GPS and dead reckoning, 6 CAN (the volume knob and the steering wheel buttons can be sent, `cmc-vm volume` and `cmc-vm wheel`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+| 5 GPS and dead reckoning, 6 CAN (the volume knob, buttons beside the screen and the steering wheel buttons can be sent, `cmc-vm volume`, `button` and `wheel`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
@@ -80,7 +80,7 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 
 | Hardware | State | What you see |
 |---|---|---|
-| CAN and vehicle data: temperatures, climate, the other faceplate buttons, camera trigger | Missing | temperatures `--`, climate off |
+| CAN and vehicle data: temperatures, climate, its buttons beside the screen, camera trigger | Missing | temperatures `--`, climate off |
 | CAN gear, speed, day/night (V850 channel 6) | in part | `cmc-vm car` sends a made-up car's gear, speed and light; the radio's own services read them (used for Android Auto's driving state). Other CAN signals on the channel are logged and not answered |
 | Vehicle configuration in FRAM | in part | `mkfram.py` stores the sockets (USB, SD, AUX) and the default car line; the rest is the firmware's defaults |
 | Microphone (McBSP2 receiver) | in part | the audio DSP copies serial input 0 to McBSP2's receiver; `hw/cmc_mic.c` feeds that input from a WAV file or the PC's microphone, so the speech software and Android Auto hear it. The level of a real microphone is not known. Bluetooth voice (McBSP4/5) still records silence |
