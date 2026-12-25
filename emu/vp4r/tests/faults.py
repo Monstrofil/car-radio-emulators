@@ -1853,7 +1853,7 @@ def test_slow_picture():
 
 # ------------------------------------------------------- video accelerator
 
-IVA_RESET, SL2 = 0x4ae06f10, 0x5b000000
+IVA_RESET, SL2, SL2_SIZE = 0x4ae06f10, 0x5b000000, 0x40000
 ECD3, ECD3_BOX = 0x5a059800, 0x5a063800
 ICONT1_IRQ, ICONT1_TASKS = 0x5a070424, 0x5a070c50
 IVA_ERROR, IVA_SLICE, IVA_HALF = 1 << 12, 1 << 14, 1 << 15
@@ -1898,15 +1898,16 @@ class Decoder:
         self.m.store(SL2 + 0xe34 + 0xae0, struct.pack("<2I", luma, chroma))
         self.m.write(SL2 + 0xe34 + 0xae0 + 0x3c, motion)
 
-    def slice(self, data, first=0, kind=0, place=0, size=SIDE << 16 | SIDE):
-        m, self.half, self.place = self.m, place // 1024, place
+    def slice(self, data, first=0, kind=0, place=0, size=SIDE << 16 | SIDE,
+              buffer=0):
+        m, self.buffer, self.place = self.m, buffer, place
         self.data = data + b"\0\0\1\x1f"
         for _ in range(2):
             self.fill()
         # no deblocking; the type; CAVLC
         m.store(SL2 + 0xe4b0 + first % 20 * 0x30,
                 struct.pack("<2I", 1 << 22, kind << 28 | 26 << 8))
-        m.write(ECD3 + 0x18, 0)
+        m.write(ECD3 + 0x18, buffer)
         m.write(ECD3 + 0x40, size)
         m.write(ECD3 + 0x58, first)
         m.write(ECD3 + 0x5c, 0)
@@ -1917,7 +1918,11 @@ class Decoder:
         """The next part of the data, up to the end of a half of the buffer"""
         count = 1024 - self.place % 1024
         part, self.data = self.data[:count], self.data[count:]
-        self.m.store(SL2 + self.place, part.ljust(count, b"\xff"))
+        part = part.ljust(count, b"\xff")
+        start = (self.buffer + self.place) % SL2_SIZE
+        self.m.store(SL2 + start, part[:SL2_SIZE - start])
+        if len(part) > SL2_SIZE - start:
+            self.m.store(SL2, part[SL2_SIZE - start:])
         self.place = (self.place + count) % 2048
 
     def go(self, macroblocks):
@@ -2007,6 +2012,19 @@ def test_iva_damaged():
         equal_picture("after the errors", m, A_LUMA, A_CHROMA, luma, chroma)
 
 
+def test_iva_buffer_end():
+    """a bitstream buffer that reaches over the end of the shared memory"""
+    blocks, luma, chroma = pcm_picture(6)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for buffer in (SL2_SIZE - 1024, SL2_SIZE - 16):
+            decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+            decoder.slice(pcm_slice(blocks), buffer=buffer)
+            decoder.go(len(blocks))
+            equal("slice at 0x%x" % buffer, decoder.run(), IVA_SLICE)
+            equal_picture("picture", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
 def test_iva_random():
     """streams, tables and registers at random: nothing ends or hangs QEMU"""
     rng = random.Random(3)
@@ -2024,7 +2042,8 @@ def test_iva_random():
                         struct.pack("<2I", *rng.choices(addresses, k=2)))
             size = rng.choice((0x00030003, 0x00800080, 0x00010080, 0x001e0032))
             decoder.slice(rng.randbytes(3000), 0, size=size,
-                          place=rng.randrange(2048))
+                          place=rng.randrange(2048),
+                          buffer=rng.choice((0, SL2_SIZE - 16)))
             m.store(SL2 + 0xe4b0, rng.randbytes(0x30))
             m.write(SL2 + 0xe4b0, rng.getrandbits(32) & ~(1 << 20))
             m.write(SL2 + 0xe4b4, rng.getrandbits(32) & ~(3 << 26))

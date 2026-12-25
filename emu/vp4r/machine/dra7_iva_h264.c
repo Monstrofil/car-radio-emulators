@@ -154,9 +154,11 @@ static void feed(IvaH264 *h, const uint8_t *sl2)
 
     while (h->taken < limit) {
         uint32_t place = (h->start + h->taken) % (2 * HALF);
+        uint32_t offset = (h->buffer + place) & SL2_MASK;
         uint32_t count = MIN(limit - h->taken, 2 * HALF - place), taken;
 
-        taken = h264_feed(&h->d, sl2 + ((h->buffer + place) & SL2_MASK), count);
+        count = MIN(count, SL2_MASK + 1 - offset);
+        taken = h264_feed(&h->d, sl2 + offset, count);
         h->taken += taken;
         if (taken < count) {
             break;
