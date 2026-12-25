@@ -73,7 +73,7 @@ static struct {
     volatile pid_t listener, car;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
-enum { OFF_TRIES = 3, TAIL_MS = 300, LISTEN_MS = 6000, START_MS = 20000, SOUND_MS = 20000 };
+enum { TRIES = 3, TAIL_MS = 300, LISTEN_MS = 6000, START_MS = 20000, SOUND_MS = 20000 };
 enum { LINE = 1024, CAR_MS = 8000 };              /* how long the hook may take for a line */
 static struct {
     pthread_mutex_t lock;
@@ -196,7 +196,7 @@ static void *tell_radio(void *unused)
                 sleep(1);                           /* our input of the mixer may still silence the radio */
             }
             pthread_mutex_lock(&c.lock);
-            c.again = how == SOUND_OFF && status && c.again + 1 < OFF_TRIES ? c.again + 1 : 0;
+            c.again = how != SOUND_SOURCE && how == c.wanted && status && c.again + 1 < TRIES ? c.again + 1 : 0;
             c.doing = false;
         } else if (c.granting) {
             c.granting = false;

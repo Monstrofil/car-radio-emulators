@@ -138,10 +138,11 @@ void radio_screen(bool on, bool by_phone)
     }
     if (!on && by_phone && r.page && session_runs()) {
         r.leaves = clock_ms() + LEAVE_MS;           /* a radio that is busy takes some seconds */
-        show_leave();
-    }
-    if (!on || (by_phone && !r.page)) {
+        control_tell(TELL_VOICE, "voice\tleave");   /* not show_leave(): that one could come after the next "yes" */
+    } else if (!on || (by_phone && !r.page)) {
         control_tell(TELL_VOICE, "voice\t%s", on ? "yes" : "no");
+    } else if (r.page) {
+        control_tell(TELL_VOICE, "voice\there");    /* instead of a "leave" that is still on its way */
     }
 }
 
@@ -168,8 +169,12 @@ void session_page(bool on)
         r.leaves = 0;
         if (asked && r.screen && session_runs()) {  /* the phone has taken the screen again meanwhile: not the user has left */
             control_tell(TELL_VOICE, "voice\tyes");
-        } else if (!r.page_due) {                          /* the camera has gone, and its page only goes: see session_camera() */
+            say("the page closes late, and opens again");
+        } else if (!r.page_due) {                   /* the camera has gone, and its page only goes: see session_camera() */
             screen_look();
+        }
+        if (!on && !r.screen) {
+            control_tell(TELL_VOICE, "voice\tno");  /* the "leave" is done, and is not to be told again */
         }
     }
     session_lock(false);

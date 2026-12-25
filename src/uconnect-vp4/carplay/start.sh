@@ -18,7 +18,9 @@ while [ $n -lt 3 ]; do
     # needs the compositor, the sound, USB and the bus of the chip, which start at about the same time
     if [ -e /dev/screen ] && [ -e /dev/snd/pcmPreferredp ] && [ -e /dev/io-usb/io-usb ] && [ -e /dev/i2c2 ] && [ -e /fs/etfs ]; then
         [ -d $state ] || mkdir -m 700 $state
-        "$here/cp-receiver" --state $state "$@" --hook "$here/../android-auto/hook.sh" --turns /tmp > /tmp/cp.log 2>&1
+        # One step before the usual priority, as boot.sh starts the radio's own interface: its last services need all of the
+        # processor for a while after a start, and pictures, sound and touches would wait for them
+        nice -n-1 "$here/cp-receiver" --state $state "$@" --hook "$here/../android-auto/hook.sh" --turns /tmp > /tmp/cp.log 2>&1
         if [ $? = 3 ]; then n=$((n + 1)); else n=0; fi      # 3: no chip
     fi
     sleep 3

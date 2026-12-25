@@ -148,7 +148,10 @@ end
 
 local does = {}
 
-function does.voice(on) show {voice = on == "yes"} end
+-- yes, no: our page opens, and goes again if it had opened for this. leave: it goes in any case. here: it is there already
+function does.voice(on)
+    if on == "leave" then show {voice = false, leave = true} elseif on ~= "here" then show {voice = on == "yes"} end
+end
 function does.battery(percent) show {battery = tonumber(percent)} end
 
 function does.call(state, name, number, kind, seconds, where)

@@ -97,6 +97,7 @@ nothing waits needlessly. The numbers of instructions are the radio's own.
 | 600 pictures of 800x480, High Profile, 3 Mbit/s, sent at 30 a second with 48 kHz stereo sound | all decoded at that pace, all bytes and pixels right |
 | The same film as below with sound, decoded and **drawn**, 70 s | 29.6 pictures a second decoded; about 24 of them drawn, since late ones are left out. 63 % of the emulated processor for the pictures, 19 % for the rest of the receiver |
 | The same with Android Auto (its Baseline Profile, 3 Mbit/s) | 30.0 a second, 28 of them drawn; 31 to 41 % and 14 to 19 % |
+| A call in the busiest seconds, 90 to 105 s after a cold start, when the radio's last services start and the processor is full | its voice is heard after 0.7 to 2.8 s (four starts). Before the receiver ran one priority step higher and asked the mixer again: up to 4 s, and once not within 10 s, with FM instead. Why it was so long that once is a guess: an answer that did not come in time. A short press of the wheel's phone button may count as a long one then; the radio decides that |
 | The moving map of the stand-in | 20 pictures a second sent and shown, as with Android Auto; 21 % and 4 % |
 | Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 75 sessions later the same. `io-usb`, a stock program, grows by about half a KB with each change of the driver |
 | Waiting for a phone | 0.1 million instructions a second |
@@ -157,9 +158,9 @@ the same neutral sign. The numbers are of a busy PC.
 | | Seen |
 |---|---|
 | Both plugged in before the start | whoever asks first gets the screen, seen with either one; the other stays an ordinary device |
-| The one with the screen is pulled out | the other one has a session 3.5 to 5 s later |
-| It says goodbye, but stays plugged in | the other one has a session 5.5 s later. The first one waits for "Start again" or its plug |
-| Pulled out and the other one in at once, nine times | a session after 4.5 to 5.5 s each time |
+| The one with the screen is pulled out | the other one has a session 3.5 to 5 s later. Its files, if it is an Android phone and the radio had begun to read them, go |
+| It says goodbye, but stays plugged in | the other one has a session 3.5 to 5.5 s later. The first one waits for "Start again" or its plug |
+| Pulled out and the other one in at once, nine times | a session after 4 to 5.5 s each time |
 | The second one is plugged in or pulled out meanwhile | the session of the first goes on |
 | A stick at the other port during CarPlay | mounted and read |
 | An iPhone while the ignition is off | gets the stock programs; ignition on: it leaves them for CarPlay |

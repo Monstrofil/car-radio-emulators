@@ -60,7 +60,8 @@ end
 
 local function sound(how)
     local now, done = source(), true
-    if SHORT[how] then service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
+    -- A radio that is busy may not answer in time; what it answers may be a no
+    if SHORT[how] then done = service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
     for name, input in pairs(SHORT) do
         if name ~= how then done = service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) and done end
     end
