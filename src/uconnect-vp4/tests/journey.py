@@ -178,6 +178,20 @@ class Car:
                     raise
                 self.lost += 1
 
+    def phone_button(self, state, again=None):
+        """The wheel's phone button, pressed for a moment, for a call. While the radio is busy it may count that as a long press, which
+        refuses the call, or closes the page: then once more, for another call"""
+        for i in range(3):
+            self.vm("wheel", "phone")
+            try:
+                return self.expect("call state=" + state, 6)
+            except Wrong:
+                if i == 2:
+                    raise
+                self.lost += 1
+                if again and not self.state()["call"]:
+                    self.tell(again)
+
     def press(self, name):
         self.finger(self.place(name), "press target=" + name)
 
@@ -441,15 +455,13 @@ class Car:
         self.expect("video_focus focus=1")
         self.seen()
         self.picture("call-comes")
-        self.vm("wheel", "phone")
-        self.expect("call state=answered")
+        self.phone_button("answered", again="call Ann")
         time.sleep(1.5)
         self.picture("call")
         silent = self.sound()
         if self.carplay:                                    # it brings the voice too
             silent = "that of the call, %s" % self.hears(220, "a voice")
-        self.vm("wheel", "phone")
-        self.expect("call state=ended")
+        self.phone_button("ended")
         self.expect("video_focus focus=2")
         time.sleep(1.5)
         self.picture("after-the-call")

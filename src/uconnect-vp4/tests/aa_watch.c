@@ -3,7 +3,7 @@
  * second in which less than a fifth of it is left, and now and then how much memory, how many threads and files programs have.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * "aa_watch SECONDS LOG": every SECONDS the second kind, with the size of LOG; and what is new in LOG, as it is. A line each:
+ * "aa_watch SECONDS LOG...": every SECONDS the second kind, with the size of all LOGs; and what is new in them, as it is. A line each:
  *   WATCH time gap idle  name/thread(priority) ms ...        gap: how long this second was. More than 1.1: even we had to wait
  *   USE time free  name=anonymous-kB/threads/files ... log=bytes
  */
@@ -24,7 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { THREADS = 3000, TOP = 6 };
+enum { THREADS = 3000, TOP = 6, MOST_LOGS = 4 };
 typedef struct Thread { int pid, tid, priority; uint64_t used; } Thread;
 static Thread old[THREADS], new[THREADS];
 static int olds, news;
@@ -136,15 +136,14 @@ static void memory(int fd, int count)
 }
 
 /* What is new in the log since the last time. A receiver that starts anew empties it */
-static void follow(const char *path)
+static off_t follow(const char *path, off_t at)
 {
     static char part[4096];
-    static off_t at;
     struct stat s;
     int fd = open(path, O_RDONLY), n;
 
     if (fd < 0) {
-        return;
+        return 0;
     }
     if (!fstat(fd, &s) && s.st_size < at) {
         at = 0;
@@ -155,6 +154,7 @@ static void follow(const char *path)
         at += n;
     }
     close(fd);
+    return at;
 }
 
 int main(int argc, char **argv)
@@ -162,14 +162,16 @@ int main(int argc, char **argv)
     struct sched_param urgent = { .sched_priority = 60 };
     int every = argc > 1 ? atoi(argv[1]) : 60;
     uint64_t last = now();
+    off_t at[MOST_LOGS] = { 0 };
+    int logs = argc - 2 < MOST_LOGS ? argc - 2 : MOST_LOGS;
 
     sched_setscheduler(0, SCHED_RR, &urgent);
     setvbuf(stdout, NULL, _IOFBF, 16384);
     for (int second = 1; ; second++) {
         for (int i = 0; i < 10; i++) {
             usleep(100000);
-            if (argc > 2) {
-                follow(argv[2]);
+            for (int k = 0; k < logs; k++) {
+                at[k] = follow(argv[2 + k], at[k]);
                 fflush(stdout);
             }
         }
@@ -197,7 +199,11 @@ int main(int argc, char **argv)
             closedir(d);
         }
         if (all) {
-            printf(" log=%lld\n", argc > 2 && !stat(argv[2], &s) ? (long long)s.st_size : -1LL);
+            long long size = 0;
+            for (int k = 0; k < logs; k++) {
+                size += stat(argv[2 + k], &s) ? 0 : (long long)s.st_size;
+            }
+            printf(" log=%lld\n", size);
         }
         processor(t / 1e9, (t - last) / 1e9);
         fflush(stdout);
