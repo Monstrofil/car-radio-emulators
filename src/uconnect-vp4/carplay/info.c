@@ -9,6 +9,7 @@
  * Other receivers send more, among it the driver's side and numbers for the input devices. Those names were found only in projects
  * that do not say where they have them from: left out.
  */
+#include <stdio.h>
 #include <string.h>
 #include "cp.h"
 
@@ -138,6 +139,27 @@ Plist *info_modes(void)
     return modes;
 }
 
+#define FEATURES (BIT(SCREEN) | BIT(SOUND) | BIT(SOUND_PCM) | BIT(CHIP) | BIT(ONE_SERVICE) | BIT(CARPLAY) | BIT(SEALED_CONTROL))
+
+/* Names and form [air], and a real car's list has the first five [car]. "pi", a number for a group of receivers, is left out: what an
+ * iPhone wants to see there is not known */
+int info_texts(char (*texts)[100], int most)
+{
+    char key[65];
+    int n = 0;
+
+    for (int i = 0; i < 32; i++) {
+        snprintf(key + 2 * i, 3, "%02x", pair_public()[i]);
+    }
+    snprintf(texts[n++], 100, "deviceid=%s", pair_device());
+    snprintf(texts[n++], 100, "features=0x%X,0x%X", (unsigned)FEATURES, (unsigned)(FEATURES >> 32));
+    snprintf(texts[n++], 100, "flags=0x4");
+    snprintf(texts[n++], 100, "model=%.80s", config.model);
+    snprintf(texts[n++], 100, "srcvers=" SOURCE_VERSION);
+    snprintf(texts[n++], 100, "pk=%s", key);
+    return n;
+}
+
 Plist *info_make(void)
 {
     Plist *p = plist_dict(), *list, *d;
@@ -148,8 +170,7 @@ Plist *info_make(void)
     plist_text(p, "model", config.model);
     plist_text(p, "manufacturer", config.maker);
     plist_text(p, "sourceVersion", SOURCE_VERSION); /* what a car of 2020 says [car] */
-    plist_int(p, "features", BIT(SCREEN) | BIT(SOUND) | BIT(SOUND_PCM) | BIT(CHIP) | BIT(ONE_SERVICE) | BIT(CARPLAY) |
-              BIT(SEALED_CONTROL));
+    plist_int(p, "features", FEATURES);
     plist_int(p, "statusFlags", 4);                 /* [car] */
 
     list = plist_add(p, "displays", plist_array()); /* [air], [car] */

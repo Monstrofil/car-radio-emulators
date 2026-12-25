@@ -47,7 +47,7 @@ int64_t clock_ms(void)
 static int usage(void)
 {
     fputs("usage: cp-receiver [--name TEXT] [--model TEXT] [--maker TEXT] [--serial TEXT] [--firmware TEXT] [--hardware TEXT]\n"
-          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--verbose]\n"
+          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--port NUMBER] [--only-device] [--verbose]\n"
 #ifdef CP_TEST_CHIP
           "    --test-chip FOLDER [WHERE]\n"
           "  --test-chip   key and certificate of make-test-chip.sh. No iPhone accepts them, only stand_in_iphone.py\n"
@@ -56,7 +56,9 @@ static int usage(void)
 #endif
           "  --components  more parameters of the identification: see accessory.c\n"
           "  --state       folder for this radio's key and the phones it knows\n"
-          "  --size        the picture that the phone is asked for\n", stderr);
+          "  --size        the picture that the phone is asked for\n"
+          "  --port        where the phone connects to; else 7000 by cable\n"
+          "  --only-device the USB port is never the host: the phone needs no change of roles\n", stderr);
     return 2;
 }
 
@@ -87,6 +89,13 @@ int main(int argc, char **argv)
                 config.width > 4096 || config.height > 4096) {
                 return usage();
             }
+        } else if (!strcmp(argv[i], "--port") && i + 1 < argc) {
+            config.port = atoi(argv[++i]);
+            if (config.port < 1 || config.port > 65535) {
+                return usage();
+            }
+        } else if (!strcmp(argv[i], "--only-device")) {
+            config.only_device = true;
         } else if (!strcmp(argv[i], "--verbose")) {
             config.verbose = true;
         } else if (argv[i][0] != '-' && !where) {

@@ -39,6 +39,7 @@ typedef struct Control {
 
 static struct {
     Conn *listener;
+    Conn *invite;                                   /* to the phone's own service */
     Control *control[CONTROLS];
     Control *active;                                /* the one that is paired */
     Conn *event_listener, *timing;
@@ -868,9 +869,50 @@ static void control_accepted(Conn *c, void *user)
     conn_close(c);
 }
 
+/* ---- the invitation ---- */
+
+bool session_expects(void) { return s.listener && !s.active; }
+
+static void invite_data(Conn *c, const uint8_t *data, int size)
+{
+    char text[40];
+    int status = 0;
+
+    snprintf(text, sizeof(text), "%.*s", size, (const char *)data);     /* the first bytes are enough */
+    if (sscanf(text, "HTTP/1.%*d %d", &status) != 1 || status != 200) {
+        say("the phone answers our invitation with %d", status);
+    }
+    s.invite = NULL;
+    conn_close(c);
+}
+
+static void invite_closed(Conn *c)
+{
+    say("the phone does not answer our invitation");
+    s.invite = NULL;
+}
+
+/* Path and header as others recorded them. The header's form was in no recording that we may use: that it is the name of the radio's
+ * Bonjour text is a guess */
+void session_invite(Conn *c)
+{
+    char b[200];
+    int n = snprintf(b, sizeof(b), "GET /ctrl-int/1/connect HTTP/1.1\r\nHost: phone.local\r\nAirPlay-Receiver-Device-ID: %s\r\n"
+                     "Connection: close\r\n\r\n", pair_device());
+
+    if (s.invite) {
+        conn_close(s.invite);
+    }
+    s.invite = c;
+    c->data = invite_data;
+    c->closed = invite_closed;
+    say("the phone is invited");
+    conn_send(c, b, n);
+}
+
 int session_open(void)
 {
-    int port = 0;
+    int port = config.port;
 
     session_close();
     if (!(s.listener = net_listen(&port, control_accepted, NULL))) {
@@ -890,6 +932,10 @@ void session_close(void)
         if (s.control[i]) {
             control_end(s.control[i]);
         }
+    }
+    if (s.invite) {
+        conn_close(s.invite);
+        s.invite = NULL;
     }
     if (s.listener) {
         conn_close(s.listener);

@@ -1,140 +1,23 @@
 /*
- * The receiver on a PC, for tests: the phone's USB pipes are a UNIX socket, its network is 127.0.0.1, picture and sound go
- * to files in the current directory, and lines on the standard input play the user and the radio.
+ * The receiver on a PC, for tests: picture and sound go to files in the current directory, and lines on the standard input play
+ * the user and the radio. The phone comes by net_sockets.c, or by net_usb.c and usb_wire.c.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
-#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
 #include <unistd.h>
 #include "cp.h"
 
 enum { MOST = 32 };
-typedef struct Host {
-    Conn c;                                         /* first: a Conn is its Host */
-    int fd;
-    bool listens, udp, dead;
-    void (*accepted)(Conn *, void *);
-    void *user;
-} Host;
-static Host *hosts[MOST];
 static int wake[2] = { -1, -1 };
-
-/* ---- network ---- */
-
-static Conn *add(int fd)
-{
-    struct timeval second = { 1, 0 };
-    int room = 65536;
-
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &second, sizeof(second));   /* a phone that does not read stops nobody */
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
-    for (int i = 0; fd >= 0 && i < MOST; i++) {
-        if (!hosts[i]) {
-            hosts[i] = calloc(1, sizeof(Host));
-            hosts[i]->fd = fd;
-            return &hosts[i]->c;
-        }
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
-    return NULL;
-}
-
-bool conn_send(Conn *c, const void *data, int size)
-{
-    const char *at = data;
-
-    for (int n; size > 0; at += n, size -= n) {
-        if ((n = send(((Host *)c)->fd, at, size, 0)) <= 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static struct sockaddr_in here(int port)
-{
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    return a;
-}
-
-bool conn_send_to(Conn *c, int port, const void *data, int size)
-{
-    struct sockaddr_in a = here(port);
-    return sendto(((Host *)c)->fd, data, size, 0, (struct sockaddr *)&a, sizeof(a)) == size;
-}
-
-void conn_close(Conn *c) { ((Host *)c)->dead = true; }     /* freed by the loop: its data() may be at work */
-
-static Conn *open_port(int kind, int *port)
-{
-    int fd = socket(AF_INET, kind, 0);
-    struct sockaddr_in a = here(*port);
-    socklen_t size = sizeof(a);
-
-    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) || (kind == SOCK_STREAM && listen(fd, 4)) ||
-        getsockname(fd, (struct sockaddr *)&a, &size)) {
-        say("port: %s", strerror(errno));
-        if (fd >= 0) {
-            close(fd);
-        }
-        return NULL;
-    }
-    *port = ntohs(a.sin_port);
-    return add(fd);
-}
-
-Conn *net_listen(int *port, void (*accepted)(Conn *, void *), void *user)
-{
-    Host *h = (Host *)open_port(SOCK_STREAM, port);
-
-    if (!h) {
-        return NULL;
-    }
-    h->listens = true;
-    h->accepted = accepted;
-    h->user = user;
-    return &h->c;
-}
-
-Conn *net_udp(int *port)
-{
-    Host *h = (Host *)open_port(SOCK_DGRAM, port);
-
-    if (!h) {
-        return NULL;
-    }
-    h->udp = true;
-    return &h->c;
-}
-
-/* The stand-in has no Bonjour: it reads the file */
-void net_announce(int port)
-{
-    FILE *f = port ? fopen("port.new", "w") : NULL;
-
-    if (f) {
-        fprintf(f, "%d\n", port);
-        fclose(f);
-        rename("port.new", "port");
-    } else {
-        unlink("port");
-    }
-}
 
 void net_wake(void)
 {
     if (wake[1] >= 0 && write(wake[1], "", 1) < 0) {
-        return;
+        return;                                     /* it is full, so the loop wakes anyway */
     }
 }
 
@@ -156,6 +39,8 @@ static void line(char *text)
         session_show();
     } else if (!strncmp(text, "key-frame", 9)) {
         session_key_frame();
+    } else if (sscanf(text, "sleep %d", &a) == 1) {     /* a radio that is busy with something else */
+        usleep(a * 1000);
     } else if (!strncmp(text, "say", 3)) {
         for (int i = 0; i < 800; i++) {
             ramp[i] = i * 37;
@@ -166,51 +51,39 @@ static void line(char *text)
     }
 }
 
-static void phone_came(Conn *c, void *user)
-{
-    accessory_run(c);
-}
-
 static int sooner(int a, int b) { return a < 0 ? b : b < 0 || a < b ? a : b; }
 
 int platform_loop(const char *where)
 {
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    int s = socket(AF_UNIX, SOCK_STREAM, 0), input = 0;
-    Host *h;
-    static uint8_t b[65536];
+    static uint8_t b[1001];
+    int input = 0;
 
-    strncpy(a.sun_path, where ? where : "phone", sizeof(a.sun_path) - 1);
-    unlink(a.sun_path);
-    if (pipe(wake) || bind(s, (struct sockaddr *)&a, sizeof(a)) || listen(s, 1) || !(h = (Host *)add(s))) {
-        perror(a.sun_path);
+    if (pipe(wake) || fcntl(wake[0], F_SETFL, O_NONBLOCK) || fcntl(wake[1], F_SETFL, O_NONBLOCK)) {
         return 1;
     }
-    h->listens = true;
-    h->accepted = phone_came;
+    session_lock(true);
+    if (!net_start(where)) {
+        return 1;
+    }
+    session_lock(false);
     for (;;) {
         struct pollfd p[MOST + 2] = { { wake[0], POLLIN, 0 }, { input, POLLIN, 0 } };
-        int next;
+        int next, files;
 
         session_lock(true);
-        next = sooner(accessory_poll(), session_poll());
-        for (int i = 0; i < MOST; i++) {
-            if (hosts[i] && hosts[i]->dead) {
-                close(hosts[i]->fd);
-                free(hosts[i]);
-                hosts[i] = NULL;
-            }
-            p[i + 2].fd = hosts[i] && !hosts[i]->c.paused ? hosts[i]->fd : -1;
-            p[i + 2].events = POLLIN;
-        }
+        next = sooner(net_poll(), sooner(accessory_poll(), session_poll()));
+        files = net_files(p + 2, MOST);
         session_lock(false);
-        if (poll(p, MOST + 2, next) < 0 && errno != EINTR) {
-            return 1;
+        if (poll(p, files + 2, next) < 0) {
+            if (errno != EINTR) {
+                return 1;
+            }
+            continue;
         }
         session_lock(true);
         if (p[0].revents) {
-            int n = read(wake[0], b, 100);
-            (void)n;
+            while (read(wake[0], b, 1000) > 0) {
+            }
         }
         if (p[1].revents) {                         /* one line at a time: a line is one write of the test */
             int n = read(input, b, 1000);
@@ -223,26 +96,7 @@ int platform_loop(const char *where)
                 }
             }
         }
-        for (int i = 0; i < MOST; i++) {
-            if (!(h = hosts[i]) || h->dead || h->fd != p[i + 2].fd || !p[i + 2].revents) {
-                continue;
-            }
-            if (h->listens) {
-                int fd = accept(h->fd, NULL, NULL);
-                Conn *c = add(fd);
-                if (c) {
-                    h->accepted(c, h->user);
-                }
-                continue;
-            }
-            int n = recv(h->fd, b, sizeof(b), 0);
-            if (n > 0 || (n == 0 && h->udp)) {
-                h->c.data(&h->c, b, n);
-            } else if (!h->udp) {
-                h->dead = true;
-                h->c.closed(&h->c);
-            }
-        }
+        net_take(p + 2, files);
         session_lock(false);
     }
 }

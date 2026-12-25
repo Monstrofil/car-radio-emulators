@@ -125,6 +125,7 @@ bool pair_init(void)
 }
 
 const char *pair_device(void) { return device; }
+const uint8_t *pair_public(void) { return public; }
 
 static void remember(const uint8_t *name, int size, const uint8_t key[32])
 {

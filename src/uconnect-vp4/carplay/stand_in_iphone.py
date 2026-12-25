@@ -396,19 +396,33 @@ class Sealed:
 PLIST = "application/x-apple-binary-plist"
 
 
+class Local:
+    """The radio's network when both are programs on one PC. iphone_usb.py has another one, behind a USB cable"""
+
+    def connect(self, port):
+        return socket.create_connection(self.where(port), 5)
+
+    def where(self, port):
+        return "127.0.0.1", port
+
+    def udp(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(self.where(0))
+        return s
+
+
 class Session:
     """The phone's side of the network"""
 
-    def __init__(self, port, chip, identity, log=print):
-        self.port, self.chip, self.identity, self.log = port, chip, identity, log
-        self.control = Sealed(socket.create_connection(("127.0.0.1", port), 5))
+    def __init__(self, port, chip, identity, log=print, net=None):
+        self.port, self.chip, self.identity, self.log, self.net = port, chip, identity, log, net or Local()
+        self.control = Sealed(self.net.connect(port))
         self.cseq = 0
         self.event = None
         self.reports = []                           # (uuid, bytes) of touch and keys
         self.commands = []
         self.asked = 0
-        self.timing = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.timing.bind(("127.0.0.1", 0))
+        self.timing = self.net.udp()
         threading.Thread(target=self.clock, daemon=True).start()
 
     def close(self):
@@ -513,7 +527,7 @@ class Session:
         got = self.request("SETUP", "/setup", {
             "deviceID": "02:00:00:00:00:01", "name": "stand-in", "model": "none", "osName": "none", "osVersion": "0",
             "sourceVersion": "0", "sessionUUID": str(uuid.uuid4()).upper(), "timingPort": self.timing.getsockname()[1]})
-        self.event = Sealed(socket.create_connection(("127.0.0.1", got["eventPort"]), 5))
+        self.event = Sealed(self.net.connect(got["eventPort"]))
         self.event.key(hkdf(self.shared, "Events-Salt", "Events-Read-Encryption-Key"),
                        hkdf(self.shared, "Events-Salt", "Events-Write-Encryption-Key"))
         return got
@@ -559,7 +573,7 @@ class Picture:
     """The stream of pictures"""
 
     def __init__(self, session, port, stream):
-        self.sock = socket.create_connection(("127.0.0.1", port), 5)
+        self.sock = session.net.connect(port)
         self.key, self.count = ChaCha20Poly1305(session.stream_key(stream)), 0
 
     def head(self, kind, size, w=0, h=0):
@@ -583,9 +597,7 @@ class Sound:
     """The stream of sound, and the microphone's way back"""
 
     def __init__(self, session, port, stream, sock=None):
-        self.sock, self.to = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ("127.0.0.1", port)
-        if not sock:
-            self.sock.bind(("127.0.0.1", 0))
+        self.sock, self.to = sock or session.net.udp(), session.net.where(port)
         self.key, self.mic = (ChaCha20Poly1305(session.stream_key(stream, d)) for d in ("Output", "Input"))
         self.seq, self.time, self.count = 65530, 0, 0
 
@@ -672,14 +684,19 @@ def wait_port(path, timeout=10):
     raise Wrong("the radio does not appear in the network")
 
 
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def options(about):
+    a = argparse.ArgumentParser(description=about, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("socket")
     a.add_argument("--trust", required=True)
-    a.add_argument("--port-file", help="where the receiver writes its port; without it only iAP2 is done")
     a.add_argument("--state")
     a.add_argument("--video")
     a.add_argument("--sound")
+    return a
+
+
+def main():
+    a = options(__doc__)
+    a.add_argument("--port-file", help="where the receiver writes its port; without it only iAP2 is done")
     a = a.parse_args()
     sock = socket.socket(socket.AF_UNIX)
     sock.connect(a.socket)
@@ -688,8 +705,13 @@ def main():
     if not a.port_file:
         link.pump(1)
         return
+    play(a, chip, wait_port(a.port_file))
+
+
+def play(a, chip, port, net=None):
+    """A session with the files of the options @a, until the radio ends it"""
     identity = load_identity(a.state)
-    s = Session(wait_port(a.port_file), chip, identity)
+    s = Session(port, chip, identity, net=net)
     if "radio" not in identity:
         s.pair_setup()
         if a.state:

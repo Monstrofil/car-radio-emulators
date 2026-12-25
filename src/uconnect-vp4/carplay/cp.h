@@ -24,6 +24,8 @@ typedef struct Config {
     const char *i2c;            /* bus of the Apple chip */
     const char *test_chip;      /* folder with test.key and test.pem: only in a program built with CP_TEST_CHIP */
     int width, height;
+    int port;                   /* where the phone connects to; 0: as the platform likes it */
+    bool only_device;           /* the USB port is never the host: no change of roles */
     bool verbose;
 } Config;
 extern Config config;
@@ -46,6 +48,12 @@ Conn *net_listen(int *port, void (*accepted)(Conn *new, void *user), void *user)
 Conn *net_udp(int *port);
 void net_announce(int port);                        /* tell the phone's network (Bonjour) where the radio listens; 0: no more */
 void net_wake(void);                                /* from any thread: look at paused and the times again */
+/* The network of the platform: net_sockets.c with 127.0.0.1, or net_usb.c with the phone behind its cable. For the loop: */
+struct pollfd;
+bool net_start(const char *where);
+int net_poll(void);                                 /* does what is due; milliseconds until the next time, or -1 */
+int net_files(struct pollfd *p, int most);          /* what to wait for; how many. Then, with the same, */
+void net_take(const struct pollfd *p, int count);
 
 /* ---- iap2.c: link and messages ---- */
 enum { IAP2_PACKET = 4096, IAP2_MESSAGE = 16384, IAP2_WAITING = 16 };
@@ -138,6 +146,7 @@ typedef struct Exchange { uint8_t ours[32], shared[32]; } Exchange;
 int auth_begin(Exchange *x, const uint8_t *in, int size, uint8_t digest[32]);
 int auth_finish(const Exchange *x, const uint8_t *signature, int length, uint8_t *out, int room);
 void pair_free(Pair *p);
+const uint8_t *pair_public(void);                   /* this radio's public key, 32 bytes */
 const char *pair_device(void);                      /* this radio's name for the phone, like 02:11:22:33:44:55 */
 
 /* ---- plist.c: Apple's binary property lists ---- */
@@ -169,6 +178,8 @@ extern int64_t clock_offset;                        /* the phone's clock minus o
 int session_open(void);                             /* waits for the phone in the network; the port, or -1 */
 void session_close(void);
 int session_poll(void);
+bool session_expects(void);                         /* the phone may come and has not yet */
+void session_invite(Conn *c);                       /* a connection to the phone's own service: ask it to come */
 /* From any thread, also without a session. The same names and meaning as in ../android-auto/aa.h where there is one */
 void session_ack(int ch);                           /* one picture is used up */
 void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in the picture's coordinates */
@@ -190,6 +201,7 @@ void session_lock(bool on);                         /* the platform's thread hol
 #define SOURCE_VERSION "320.17"
 Plist *info_make(void);
 Plist *info_modes(void);
+int info_texts(char (*texts)[100], int most);       /* the same in short, for Bonjour; how many */
 int64_t info_sound(int ch, int type);               /* the formats for a type of sound, as bits */
 bool format_known(int64_t format, int *rate, int *voices);
 int hid_touch(uint8_t report[5], bool down, int x, int y);
