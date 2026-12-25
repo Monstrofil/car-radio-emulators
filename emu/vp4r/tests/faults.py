@@ -175,6 +175,7 @@ def equal(what, value, expected):
 # ---------------------------------------------------------------------- DMM
 
 DMM, VIEW = 0x4e000000, 0x78000000
+PAGES = 0x80008000      # an area of one slot: the page view starts in row 128
 
 
 def refill(m, area, data, descriptor=0):
@@ -188,14 +189,14 @@ def test_dmm_view_of_itself():
     """a page slot that leads back into the page view"""
     with Machine("subaru-gen3") as m:
         m.write(RAM + 0x1000, VIEW)
-        refill(m, 0, RAM + 0x1000)
+        refill(m, PAGES, RAM + 0x1000)
         equal("slot to itself", m.read(VIEW), 0)
 
 
 def test_dmm_view_of_registers():
     with Machine("subaru-gen3") as m:
         m.store(RAM + 0x1000, struct.pack("<2I", 0x48032000, RAM + 0x5000))
-        refill(m, 0x00010000, RAM + 0x1000)
+        refill(m, PAGES | 0x00010000, RAM + 0x1000)
         m.write(RAM + 0x5004, 0x12345678)
         equal("slot to RAM", m.read(VIEW + 0x1004), 0x12345678)
         m.write(VIEW + 0x40, 0x55)
@@ -205,16 +206,16 @@ def test_dmm_view_of_registers():
 def test_dmm_endless_chain():
     """a descriptor that is its own successor"""
     with Machine("subaru-gen3") as m:
-        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0x7fff0000, 0,
+        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0xffff8000, 0,
                                           RAM + 0x100000))
         start = time.monotonic()
-        refill(m, 0x7fff0000, RAM + 0x100000, RAM + 0x1000)
+        refill(m, 0xffff8000, RAM + 0x100000, RAM + 0x1000)
         took = time.monotonic() - start
         assert took < 0.2, "one register write took %.2f s" % took
         m.qmp("query-status")
         m.write(RAM + 0x2000, RAM + 0x5000)     # a new refill replaces it
         m.write(RAM + 0x5000, 0xcafe)
-        refill(m, 0, RAM + 0x2000)
+        refill(m, PAGES, RAM + 0x2000)
         time.sleep(0.2)
         equal("after a new refill", m.read(VIEW), 0xcafe)
 
@@ -222,13 +223,26 @@ def test_dmm_endless_chain():
 def test_dmm_chain():
     """two linked refills"""
     with Machine("subaru-gen3") as m:
-        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x00010001, 0,
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, PAGES | 0x00010001, 0,
                                           RAM + 0x2004))
         m.store(RAM + 0x2000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
         m.write(RAM + 0x6000, 0xbeef)
-        refill(m, 0, RAM + 0x2000, RAM + 0x1000)
+        refill(m, PAGES, RAM + 0x2000, RAM + 0x1000)
         equal("status", m.read(DMM + 0x480), 3)
         equal("second area", m.read(VIEW + 0x1000), 0xbeef)
+
+
+def test_dmm_rows():
+    """rows 0 to 127 are the tiled views' and leave the page view alone"""
+    with Machine("vp4r") as m:
+        m.store(RAM + 0x1000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
+        m.write(RAM + 0x5000, 0x1111)
+        m.write(RAM + 0x6000, 0x2222)
+        refill(m, 0xffffffff, RAM + 0x1000)     # the last slot
+        refill(m, PAGES, RAM + 0x1004)
+        refill(m, 0, RAM + 0x1000)
+        equal("the first page", m.read(VIEW), 0x2222)
+        equal("the last page", m.read(VIEW + 0x7fff000), 0x1111)
 
 
 # ------------------------------------------------------------------ sandbox
@@ -1816,22 +1830,358 @@ def test_slow_picture():
              (0x14c, 0x158, 0x15c, 0x168, 0x16c, 0x174),
              (0x308, 0x3a8, 0x370, 0x3a4, 0x398, 0x394))
     with Machine("vp4r") as m:
-        for source in (RAM + 0x100000, 0x4a002000):
+        for source, scale in ((RAM + 0x100000, 0), (0x4a002000, 0),
+                              (RAM + 0x100000, 3 << 5)):
             m.write(dispc + 0x834, 2047 << 16 | 2047)
             m.write(dispc + 0x848, 1)
             for base, size, attributes, row, pixel, picture in pipes:
                 m.write(dispc + base, source)
                 m.write(dispc + size, 2047 << 16 | 2047)
                 if picture:
-                    m.write(dispc + picture, 2047 << 16 | 2047)
+                    m.write(dispc + picture, 2047 << 16 | 2047 if not scale
+                            else 1000 << 16 | 1000)
                 m.write(dispc + row, 1)
                 m.write(dispc + pixel, 5)
-                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1)
+                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1 |
+                        (scale if picture else 0))
             start = time.monotonic()
             for _ in range(10):
                 m.qmp("screendump", filename=m.directory.name + "/screen")
             taken = time.monotonic() - start
             assert taken < 4, "%.1f s for ten pictures" % taken
+
+
+# ------------------------------------------------------- video accelerator
+
+IVA_RESET, SL2 = 0x4ae06f10, 0x5b000000
+ECD3, ECD3_BOX = 0x5a059800, 0x5a063800
+ICONT1_IRQ, ICONT1_TASKS = 0x5a070424, 0x5a070c50
+IVA_ERROR, IVA_SLICE, IVA_HALF = 1 << 12, 1 << 14, 1 << 15
+SIDE, LINE = 3, 128             # a small picture, in macroblocks; bytes to a line
+
+
+def pcm_picture(seed):
+    """Macroblocks as raw samples (luma, Cb, Cr), and the picture that they make"""
+    rng = random.Random(seed)
+    blocks = [bytes(rng.randrange(4, 256) for _ in range(384))
+              for _ in range(SIDE * SIDE)]
+    luma, chroma = b"", b""
+    for y in range(SIDE * 16):
+        for block in blocks[y // 16 * SIDE:][:SIDE]:
+            luma += block[y % 16 * 16:][:16]
+    for y in range(SIDE * 8):
+        for block in blocks[y // 8 * SIDE:][:SIDE]:
+            cb, cr = block[256 + y % 8 * 8:][:8], block[320 + y % 8 * 8:][:8]
+            chroma += bytes(value for pair in zip(cb, cr) for value in pair)
+    return blocks, luma, chroma
+
+
+def pcm_slice(blocks):
+    """Slice data without a header: mb_type I_PCM, then the samples"""
+    return b"".join(b"\x0d\x00" + block for block in blocks) + b"\x80"
+
+
+class Decoder:
+    """Does what the firmware's programs do to have a slice decoded."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def picture(self, luma, chroma, motion):
+        self.m.write(IVA_RESET, 3)
+        self.m.write(ECD3_BOX + 0x110, 0xfff0)  # one source: ICONT1's task 0
+        self.m.store(SL2 + 0x366c0, struct.pack("<2I", LINE, luma))
+        self.m.store(SL2 + 0x366e0, struct.pack("<2I", LINE, chroma))
+        self.m.write(SL2 + 0xe34 + 0x1f4, motion)
+
+    def reference(self, luma, chroma, motion):
+        self.m.store(SL2 + 0xe34 + 0xae0, struct.pack("<2I", luma, chroma))
+        self.m.write(SL2 + 0xe34 + 0xae0 + 0x3c, motion)
+
+    def slice(self, data, first=0, kind=0, place=0, size=SIDE << 16 | SIDE):
+        m, self.half, self.place = self.m, place // 1024, place
+        self.data = data + b"\0\0\1\x1f"
+        for _ in range(2):
+            self.fill()
+        # no deblocking; the type; CAVLC
+        m.store(SL2 + 0xe4b0 + first % 20 * 0x30,
+                struct.pack("<2I", 1 << 22, kind << 28 | 26 << 8))
+        m.write(ECD3 + 0x18, 0)
+        m.write(ECD3 + 0x40, size)
+        m.write(ECD3 + 0x58, first)
+        m.write(ECD3 + 0x5c, 0)
+        m.write(ECD3 + 0x54, first % SIDE | first // SIDE << 16)
+        m.write(ECD3 + 0x1c, place << 8)
+
+    def fill(self):
+        """The next part of the data, up to the end of a half of the buffer"""
+        count = 1024 - self.place % 1024
+        part, self.data = self.data[:count], self.data[count:]
+        self.m.store(SL2 + self.place, part.ljust(count, b"\xff"))
+        self.place = (self.place + count) % 2048
+
+    def go(self, macroblocks):
+        self.m.commands(*["writel 0x%x 0" % (ECD3_BOX + 0x40)] * macroblocks)
+
+    def run(self, steps=200):
+        """Until the slice has ended; returns the interrupts at the end"""
+        m = self.m
+        for _ in range(steps):
+            m.step(10000)
+            status = m.read(ICONT1_IRQ)
+            m.write(ICONT1_IRQ + 4, status)
+            if status & IVA_HALF:
+                self.fill()
+                m.write(ECD3 + 0x40c, 6)
+            if status & (IVA_SLICE | IVA_ERROR):
+                m.write(ECD3 + 0x40c, 5 if status & IVA_SLICE else 4)
+                return status & (IVA_SLICE | IVA_ERROR)
+        return 0
+
+
+def equal_picture(what, m, luma, chroma, expected_luma, expected_chroma):
+    width = SIDE * 16
+    for name, base, data, above in (("luma", luma, expected_luma, 24),
+                                    ("chroma", chroma, expected_chroma, 12)):
+        for y in range(len(data) // width):
+            line = m.load(base + (above + y) * LINE + 32, width)
+            assert line == data[y * width:][:width], (
+                "%s: %s, line %d" % (what, name, y))
+        unit = 24 // above
+        top = m.load(base, width + 64)          # the corner of the border
+        equal("%s: %s, border" % (what, name), top,
+              data[:unit] * (32 // unit) + data[:width]
+              + data[width - unit:width] * (32 // unit))
+        last = data[-width:]
+        equal("%s: %s, border below" % (what, name),
+              m.load(base + (2 * above + len(data) // width - 1) * LINE + 32,
+                     width + 32), last + last[-unit:] * (32 // unit))
+
+
+A_LUMA, A_CHROMA, A_MOTION = RAM + 0x100000, RAM + 0x110000, RAM + 0x120000
+B_LUMA, B_CHROMA, B_MOTION = RAM + 0x130000, RAM + 0x140000, RAM + 0x150000
+SKIP_ALL = b"\x15"                      # mb_skip_run 9, and the end
+
+
+def test_iva_pictures():
+    """raw macroblocks in two slices, then a picture that repeats the first"""
+    blocks, luma, chroma = pcm_picture(1)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(pcm_slice(blocks[:5]), 0, place=1000)
+        decoder.go(len(blocks))
+        equal("first slice", decoder.run(), IVA_SLICE)
+        equal("macroblocks", m.read(ECD3 + 0x58), 5)
+        decoder.slice(pcm_slice(blocks[5:]), 5, place=2046)
+        equal("second slice", decoder.run(), IVA_SLICE)
+        equal("macroblocks at the end", m.read(ECD3 + 0x58), 0)
+        equal_picture("first", m, A_LUMA, A_CHROMA, luma, chroma)
+        decoder.picture(B_LUMA, B_CHROMA, B_MOTION)
+        decoder.reference(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(SKIP_ALL, kind=1)
+        decoder.go(len(blocks))
+        equal("skipped slice", decoder.run(), IVA_SLICE)
+        equal_picture("second", m, B_LUMA, B_CHROMA, luma, chroma)
+
+
+def test_iva_damaged():
+    """a slice that breaks off, one of nonsense, a wrong size; then a good one"""
+    blocks, luma, chroma = pcm_picture(2)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        for what, data, size in (
+                ("broken off", pcm_slice(blocks)[:700], SIDE << 16 | SIDE),
+                ("nonsense", bytes(1) + b"\x01" * 50, SIDE << 16 | SIDE),
+                ("no size", pcm_slice(blocks), 0),
+                ("too large", pcm_slice(blocks), 0x3fff3fff)):
+            decoder.slice(data, size=size)
+            decoder.go(len(blocks))
+            equal(what, decoder.run(), IVA_ERROR)
+            m.write(ECD3_BOX + 0x10, 6)         # resets of SyncBox and ECD3
+            m.write(ECD3 + 0x408, 1)
+        decoder.slice(pcm_slice(blocks))
+        decoder.go(len(blocks))
+        equal("good slice", decoder.run(), IVA_SLICE)
+        equal_picture("after the errors", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
+def test_iva_random():
+    """streams, tables and registers at random: nothing ends or hangs QEMU"""
+    rng = random.Random(3)
+    addresses = (0, 0x5a000000, 0x4e000000, 0xfffffff0, RAM + 0x1000, 0x40000000)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for turn in range(150):
+            m.store(SL2, rng.randbytes(0x8000))
+            m.store(SL2 + 0xe34, rng.randbytes(0x1400))
+            m.store(SL2 + 0x2b900, rng.randbytes(0x100))
+            decoder.picture(*rng.choices(addresses, k=3))
+            m.write(SL2 + 0x366c0, rng.getrandbits(32))
+            for i in range(16):
+                m.store(SL2 + 0x1914 + i * 0x80,
+                        struct.pack("<2I", *rng.choices(addresses, k=2)))
+            size = rng.choice((0x00030003, 0x00800080, 0x00010080, 0x001e0032))
+            decoder.slice(rng.randbytes(3000), 0, size=size,
+                          place=rng.randrange(2048))
+            m.store(SL2 + 0xe4b0, rng.randbytes(0x30))
+            m.write(SL2 + 0xe4b0, rng.getrandbits(32) & ~(1 << 20))
+            m.write(SL2 + 0xe4b4, rng.getrandbits(32) & ~(3 << 26))
+            decoder.go(30)
+            decoder.run(8)
+            for _ in range(60):                 # then any register
+                m.write(0x5a040000 + rng.choice((
+                    rng.randrange(0x10000), rng.randrange(0x11000, 0x12000),
+                    rng.randrange(0x19800, 0x19c10), rng.randrange(0x20000, 0x24000),
+                    rng.randrange(0x30000, 0x32000))) // 4 * 4,
+                    rng.choice((rng.getrandbits(32), 1 << rng.randrange(32),
+                                rng.choice(addresses))))
+            m.step(100000)
+        m.qmp("query-status")
+
+
+def test_iva_circle():
+    """two tasks that start each other, each with the largest vDMA transfers"""
+    icont2 = 0x5a060800
+    with Machine("vp4r") as m:
+        for i in range(128):
+            m.store(0x5a051000 + i * 0x20, struct.pack(
+                "<8I", 0, 0, 0, 0, 0, 0x00800000, RAM,
+                1 << 31 | 2 << 29 | (i == 127) << 22 | 0xffff))
+        for box, other in ((0x5a060000, 1), (icont2, 0)):
+            m.write(box + 0x300, 0x140 | other)
+            m.write(box + 0x310, 0x0004fff0 | other)
+        for tasks in (ICONT1_TASKS, ICONT1_TASKS + 0x1000):
+            m.write(tasks + 4 * 4, 1 << 13 | 2)
+        start = time.monotonic()
+        m.write(icont2 + 0x40, 0x440)
+        for _ in range(20):
+            m.step(10000)
+        took = time.monotonic() - start
+        assert took < 3, "%.1f s for 0.2 ms" % took
+        m.write(IVA_RESET, 3)
+        m.write(IVA_RESET, 7)
+        m.step(10000)
+        equal("progress after a reset", m.read(icont2 + 0x314), 0)
+
+
+def test_iva_reset():
+    """a reset in the middle of a slice, by the reset line and of the machine"""
+    blocks, luma, chroma = pcm_picture(4)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for reset in (lambda: m.write(IVA_RESET, 7), m.reset, lambda: None):
+            decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+            decoder.slice(pcm_slice(blocks))
+            decoder.go(2)
+            equal("end of a slice after two macroblocks", decoder.run(5), 0)
+            equal("macroblocks", m.read(ECD3 + 0x58), 2)
+            reset()
+            if m.read(ECD3 + 0x40):
+                break
+            equal("interrupts after the reset", m.read(ICONT1_IRQ), 0)
+        decoder.go(len(blocks) - 2)
+        equal("the rest", decoder.run(), IVA_SLICE)
+        equal_picture("last", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
+def test_iva_snapshot():
+    """in the middle of a slice"""
+    blocks, luma, chroma = pcm_picture(5)
+    decoder = Decoder(None)
+
+    def before(m):
+        decoder.m = m
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(pcm_slice(blocks), place=1500)
+        decoder.go(4)
+        equal("end of a slice after four macroblocks", decoder.run(5), 0)
+
+    def after(m):
+        decoder.m = m
+        equal("macroblocks", m.read(ECD3 + 0x58), 4)
+        decoder.go(len(blocks) - 4)
+        equal("the rest", decoder.run(), IVA_SLICE)
+        equal_picture("after the snapshot", m, A_LUMA, A_CHROMA, luma, chroma)
+
+    snapshot((), before, after)
+
+
+# Allows the interrupt of task 0, then writes 0x77 to SL2 + 0x100 and waits. The
+# FIQ handler, at 0x60, copies the interrupts to SL2 + 0x104 and clears them.
+ICONT_PROGRAM = struct.pack(
+    "<8I", 0xea000006, *[0xeafffffe] * 6, 0xea00000f) + struct.pack(
+    "<16I", 0xe3a00502, 0xe280480f, 0xe3a03801, 0xe584342c, 0xe10f2000,
+    0xe3c22040, 0xe121f002, 0xe3a01077, 0xe5801100, *[0xeafffffe] * 7
+    ) + struct.pack(
+    "<6I", 0xe3a08502, 0xe288980f, 0xe599a424, 0xe588a104, 0xe589a428, 0xe25ef004)
+
+
+def test_iva_core():
+    """a program on ICONT1, started twice, with a task that the SyncBox starts"""
+    idle = struct.pack("<I", 0xeafffffe)        # b .
+    with Machine("vp4r", program=idle) as m:
+        for life in range(2):
+            m.write(IVA_RESET, 7)
+            m.store(SL2 + 0x100, bytes(8))
+            m.write(IVA_RESET, 3)
+            m.store(0x5a008000, ICONT_PROGRAM)
+            time.sleep(0.1)
+            equal("in reset", m.read(SL2 + 0x100), 0)
+            m.write(ICONT1_TASKS, 1)            # ask the program
+            m.write(0x5a060110, 0xfff7)         # one source: ECD3's task 0
+            m.write(IVA_RESET, 2)
+            wait_for("the program", lambda: m.read(SL2 + 0x100) == 0x77)
+            m.write(0x5a060040, 7)
+            wait_for("its interrupt", lambda: m.read(SL2 + 0x104) == 0x10000)
+
+
+# ---------------------------------------------------------- video pipelines
+
+def screen_line(m, y):
+    """A line of the screen as (red, green, blue)"""
+    name = m.directory.name + "/screen"
+    m.qmp("screendump", filename=name)
+    with open(name, "rb") as f:
+        kind, size, _ = f.readline(), f.readline(), f.readline()
+        assert kind == b"P6\n", kind
+        width = int(size.split()[0])
+        f.seek(y * width * 3, 1)
+        data = f.read(width * 3)
+    return [tuple(data[x:x + 3]) for x in range(0, len(data), 3)]
+
+
+def test_video_pipeline():
+    """NV12 with the driver's conversion factors, and twice as large"""
+    dispc = 0x58001000
+    with Machine("vp4r") as m:
+        m.store(RAM + 0x1000, bytes((16, 16, 235, 235)) * 2)
+        m.store(RAM + 0x2000, bytes((128, 128, 128, 128)))
+        m.write(dispc + 0x834, 63 << 16 | 63)
+        # BT.601: RCR RY, GY RCB, GCB GCR, BCR BY, BCB
+        for i, value in enumerate((409 << 16 | 298, 298 << 16, 0x79c0730, 298,
+                                   516)):
+            m.write(dispc + 0x130 + i * 4, value)
+        m.write(dispc + 0x0bc, RAM + 0x1000)
+        m.write(dispc + 0x600, RAM + 0x2000)
+        m.write(dispc + 0x0c8, 1 << 16 | 3)
+        m.write(dispc + 0x0e4, 1 << 16 | 3)
+        m.write(dispc + 0x0d8, 1)
+        m.write(dispc + 0x0dc, 1)
+        m.write(dispc + 0x0cc, 2 << 30 | 1)
+        m.write(dispc + 0x848, 1)
+        black, white = (0, 0, 0), (255, 255, 255)
+        equal("grey", screen_line(m, 0)[:4], [black, black, white, white])
+        m.store(RAM + 0x2000, bytes((128, 240, 128, 240)))
+        equal("red", screen_line(m, 0)[0], (179, 0, 0))
+        m.store(RAM + 0x2000, bytes((128, 128, 128, 128)))
+        m.write(dispc + 0x0c8, 3 << 16 | 7)
+        m.write(dispc + 0x0cc, 2 << 30 | 3 << 5 | 1)
+        line = [pixel[0] for pixel in screen_line(m, 1)[:8]]
+        equal("scaled", line, sorted(line))
+        equal("ends", (line[0], line[7]), (0, 255))
+        assert 40 < line[3] < 90 and 160 < line[4] < 215, line
 
 
 # ----------------------------------------------------------- other screens
