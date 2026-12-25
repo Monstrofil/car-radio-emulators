@@ -334,6 +334,9 @@ def snapshot_key(command, *options):
         with open(path, "rb") as f:
             while chunk := f.read(1 << 20):
                 digest.update(chunk)
+    # which sound the microphone hears is no part of the state
+    command = [word.replace(",microphone=" + MICROPHONE_FILE, "")
+               for word in command]
     digest.update(repr((command, options, dump_identity())).encode())
     return digest.hexdigest()
 

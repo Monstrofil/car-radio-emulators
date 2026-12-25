@@ -226,7 +226,7 @@ static uint32_t receive(Dra7McaspState *s)
     }
     if (++s->received >= frame_words(s, &s->rx)) {
         s->received = 0;
-        s->heard++;
+        s->heard += s->sound != NULL;
     }
     return word;
 }
@@ -716,7 +716,8 @@ bool dra7_mcasp_hear(DeviceState *mcasp, const char *name, Error **errp)
     advance_both(s);                    /* so far with the one before */
     wav_sound_free(s->sound);
     s->sound = sound;
-    s->heard = 0;
+    /* within a frame: silence for the rest of it, frame 0 is the next one */
+    s->heard = running(s, &s->rx) && sound && s->received ? UINT64_MAX : 0;
     return true;
 }
 

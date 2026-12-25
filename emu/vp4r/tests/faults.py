@@ -7,6 +7,7 @@ Runs the machines without any firmware, and mostly without a CPU (-accel
 qtest): all data and programs here are made up.
 Usage: ./vp4r-vm check [NAME...]
 """
+import itertools
 import json
 import math
 import os
@@ -1591,6 +1592,17 @@ def test_microphone():
             equal("right", list(right[begin:begin + 1000]), sound[1::2])
             assert not any(left[:begin] + left[begin + 1000:]), "no silence"
 
+            for part in range(8):               # wherever in a frame it is given
+                say(m, "")
+                ear.hear(3)
+                m.step(1 + part * 2604)
+                say(m, path + "/a.wav")
+                left, right = ear.hear(4)
+                begin = left.index(sound[0])
+                for name, heard in (("left", left), ("right", right)):
+                    equal(name, list(heard[begin:begin + 700]), sound[:700])
+                    assert not any(heard[:begin]), "no silence before it"
+
             for pause, first in ((100000, None), (1500000000, sound[0])):
                 say(m, path + "/a.wav")
                 ear.hear(3)
@@ -1604,6 +1616,14 @@ def test_microphone():
                     assert left[0] > sound[400], "begins again"
                 else:
                     equal("begins again", left[0], first)
+            for part in range(8):               # given in a short break
+                m.step(1 + part * 2604)
+                ear.open(False)
+                say(m, path + "/a.wav")
+                m.step(100000000)
+                ear = Ear(m)
+                ear.open()
+                equal("begins with the first", list(ear.hear(1)[0]), sound[:256])
             say(m, "")
             ear.hear(2)
             assert not any(ear.hear(4)[0]), "not silent"
@@ -1724,8 +1744,54 @@ def test_microphone_bad_files():
         assert b"not a WAV file" in done.stdout, done.stdout
 
 
+def test_microphone_odd_settings():
+    """slots and serializers of any number, also ones that change at any time: never a
+    standstill"""
+    rng = random.Random(1)
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(bytes(384000 * 2), rate=192000))
+        say(m, path + "/a.wav")
+        ear = Ear(m)
+        # without an interrupt, for which the port would wait
+        param(m, 59, 1 << 2, MCASP3_DATA, 4, 32, RAM + 0x20000, 0, 0,
+              0x4000 + 32 * 59, 0, c=0xffff)
+        ear.open()
+        for slots, size in itertools.product((0, 1, 2, 0x1ff), (0, 5, 15)):
+            for dma in (0x1034, 0x102c):        # with it, and without: overruns
+                m.write(EDMA + dma, 1 << 27)
+                for i in range(16):
+                    m.write(MCASP3 + 0x180 + 4 * i, 2)
+                m.write(MCASP3 + 0x68, size << 4)
+                m.write(MCASP3 + 0x6c, slots << 7)
+                m.write(MCASP3 + 0x78, 0xffffffff)
+                start = time.monotonic()
+                m.step(20000000)
+                m.qmp("query-status")
+                took = time.monotonic() - start
+                assert took < 3, "%d slots: 20 ms take %.1f s" % (slots, took)
+        for _ in range(3000):
+            offset = rng.choice((0x60, 0x68, 0x6c, 0x78, 0x180, 0x184, 0x1bc, 0x1008))
+            m.write(MCASP3 + offset, rng.choice((0, 0xc, 2, 0x111, 0x1000c, 0x12001,
+                                                 rng.getrandbits(32))))
+            m.step(rng.randrange(1, 60000))
+        m.write(MCASP3 + 0x1bc, 0)
+        for i in range(16):
+            m.write(MCASP3 + 0x180 + 4 * i, 0)
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm([1234] * 48000)))
+        ear = Ear(m)
+        ear.open(False)
+        ear = Ear(m)
+        say(m, path + "/a.wav")
+        ear.open()
+        ear.hear(2)
+        equal("works again", set(ear.hear(2)[0]), {1234})
+
+
 def test_microphone_snapshot():
-    """a snapshot in the middle of the sound: it goes on there"""
+    """a snapshot in the middle of the sound: it goes on there. One without a sound:
+    what the next start brings begins at its beginning"""
     sound = [n * 3 - 9000 for n in range(6000)]
     with tempfile.TemporaryDirectory() as path:
         with open(path + "/a.wav", "wb") as f:
@@ -1738,14 +1804,23 @@ def test_microphone_snapshot():
             last.append(ear.hear(4)[0][-1])
             last.append(int(m.commands("clock_step 1")))
 
-        def after(m):
+        def resumed(m):
             m.step(last[1] - int(m.commands("clock_step 1")))   # it starts at 0
             ear = Ear.__new__(Ear)
             ear.m, ear.half = m, 0
-            equal("goes on", list(ear.hear(4)[0]),
+            return ear
+
+        def after(m):
+            equal("goes on", list(resumed(m).hear(4)[0]),
                   sound[sound.index(last[0]) + 1:][:1024])
 
-        snapshot(("-machine", "microphone=%s/a.wav" % path), before, after)
+        def begins(m):
+            equal("begins", list(resumed(m).hear(4)[0]), sound[:1024])
+
+        file = "-machine", "microphone=%s/a.wav" % path
+        snapshot(file, before, after)
+        last.clear()
+        snapshot((), before, begins, file)
 
 
 def tuner_write(m, *data):
@@ -2698,7 +2773,7 @@ def line_fell(m):
     return fell
 
 
-def snapshot(options, before, after):
+def snapshot(options, before, after, later=()):
     """before(m) in one machine, after(m) in another that goes on from there"""
     with tempfile.TemporaryDirectory() as directory:
         state = "file:%s/state" % directory
@@ -2707,7 +2782,7 @@ def snapshot(options, before, after):
             m.qmp("migrate", uri=state)
             wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
                      .get("status") == "completed", 60)
-        with Machine("vp4r", *options, "-incoming", state) as m:
+        with Machine("vp4r", *options, *later, "-incoming", state) as m:
             wait_for("the start", lambda: m.qmp("query-status")["return"]
                      ["status"] not in ("inmigrate", "prelaunch"), 60)
             after(m)

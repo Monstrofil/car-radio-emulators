@@ -108,10 +108,10 @@ What the ports receive is silence, except for the microphone:
 
 A file has 1 to 16 channels of 8, 16, 24 or 32 bits or float, 4 to 192 kHz, and at most
 64 MiB. Another rate than the port's 48 kHz is interpolated. The first channel goes into the
-left slot, the second into the right one, a single one into both. The level stays as it is.
-Before the file and after it there is silence. When the radio stops listening for a second or
-more, the file begins again at the next time; a shorter break, as after an overrun, does not
-stop its time.
+left slot, the second into the right one, a single one into both; others are not heard. The
+level stays as it is. Before the file and after it there is silence. When the radio stops
+listening for a second or more, the file begins again at the next time; a shorter break, as
+after an overrun, does not stop its time.
 
 **For Android Auto keep the peaks below -12 dB of the full scale.** The radio's service
 multiplies each sample by 4 and lets it wrap around, so a louder sound is distorted. That is
@@ -125,7 +125,7 @@ it says otherwise:
 
 | | |
 |---|---|
-| device | `pcmC2D0c`, McASP3's receiver. Read from the programs: Android Auto, CarPlay, the voice control and a line test of `as_audio_service` name it |
+| device | `pcmC2D0c`, McASP3's receiver. Read from the programs: Android Auto, CarPlay and a line test of `as_audio_service` name it; so do the settings of the voice control and of the hands-free telephone (`vr_config.cfg`, `vr_hf.cfg`, `audioconfig.json`). None of them was seen recording since there is `--mic` |
 | port | I2S: 2 slots of 32 bits, the sample in the upper 16; serializer 1, clocked from outside at 48 kHz (from the driver's command line). The receiver runs only while a program records |
 | Android Auto | asks for 16 kHz, mono, 16 bits, in blocks of 10 ms (read from the program) |
 | from 48 to 16 kHz | done by the stock sound library: the mean of left and right; level even up to 6 kHz, -3 dB at 7, -14 dB at 8 and -32 dB at 8.5 kHz (measured) |
@@ -150,6 +150,8 @@ rest are the unit's own.
 | the same, taken as Android Auto does | both, each at half its level |
 | 437 and 2503 Hz, -20 dB each, 48 kHz mono, taken as Android Auto does | 6.00 of 6 s, both pitches and levels right (0.0001 Hz, 0.01 %), the rest at -100 dB: no gap. The same with both clocks |
 | the same at 44.1 kHz | the same, the rest at -94 dB |
+| noise of full scale, another on each side, 48 kHz; taken as 48 kHz stereo | 384,000 frames from the first one on, all equal bit for bit, then zeros. The same after `run --resume` |
+| 55 s like a voice, 22.05 kHz mono, 24 bits, taken as Android Auto does | in each of 53 seconds the same delay to 0.001 sample of 16 kHz: no gap, no drift. Below 4 kHz it differs from the file by -65 dB. The same with both clocks; with `--clock host` the port's clock waited 26 times in that run |
 | a sweep from 100 Hz to 20 kHz, said by `vp4r-vm mic` while the program recorded | right pitches at the right times, levels as in the table above |
 
 **Not tested:** the last step, through Android Auto's service to a telephone. The stand-in
