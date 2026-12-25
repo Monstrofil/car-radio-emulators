@@ -165,6 +165,7 @@ struct AccessoryPhone {
     QEMUTimer *change;          /* it leaves the bus or comes back */
     QEMUTimer *room;            /* the car may go on sending */
     bool connected;             /* a program is at the other end */
+    bool unplugged;             /* somebody pulled the cable out */
     bool accessory;             /* what it is */
     bool next;                  /* ... and will be when it comes back */
     bool named;                 /* maker or model was told */
@@ -176,7 +177,8 @@ struct AccessoryPhone {
 /* Would somebody plug it in? */
 static bool phone_wanted(AccessoryPhone *s)
 {
-    return s->connected || !qemu_chr_fe_backend_connected(&s->chr);
+    return !s->unplugged &&
+           (s->connected || !qemu_chr_fe_backend_connected(&s->chr));
 }
 
 static void phone_change_in(AccessoryPhone *s, int ms)
@@ -518,6 +520,31 @@ static void phone_unrealize(USBDevice *dev)
     fifo8_destroy(&s->from_app);
 }
 
+static bool phone_get_unplugged(Object *obj, Error **errp)
+{
+    return ACCESSORY_PHONE(obj)->unplugged;
+}
+
+/* The hand at the cable. It stays out until it is put in again. */
+static void phone_set_unplugged(Object *obj, bool unplugged, Error **errp)
+{
+    AccessoryPhone *s = ACCESSORY_PHONE(obj);
+    USBDevice *dev = USB_DEVICE(obj);
+
+    s->unplugged = unplugged;
+    if (!qdev_is_realized(&dev->qdev)) {
+        return;
+    }
+    if (unplugged && dev->attached) {
+        timer_del(s->change);
+        s->next = false;
+        usb_device_detach(dev);
+        phone_end_session(s);
+    } else if (!dev->attached && !timer_pending(s->change)) {
+        phone_change_in(s, AWAY_MS);
+    }
+}
+
 static int phone_pre_save(void *opaque)
 {
     AccessoryPhone *s = opaque;
@@ -602,6 +629,8 @@ static void phone_class_init(ObjectClass *klass, void *data)
     DEVICE_CLASS(klass)->vmsd = &phone_vmstate;
     device_class_set_legacy_reset(DEVICE_CLASS(klass), phone_reset);
     device_class_set_props(DEVICE_CLASS(klass), phone_properties);
+    object_class_property_add_bool(klass, "unplugged", phone_get_unplugged,
+                                   phone_set_unplugged);
     set_bit(DEVICE_CATEGORY_USB, DEVICE_CLASS(klass)->categories);
 }
 

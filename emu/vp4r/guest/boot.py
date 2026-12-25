@@ -40,6 +40,7 @@ CONSOLE = "/tmp/console"
 RH850_UART = "/tmp/rh850-uart"
 RH850_SPI = "/tmp/rh850-spi"
 RH850_PANEL = "/tmp/rh850-panel"
+RH850_CONTROL = "/tmp/rh850-control"    # for drive.py
 # the devices with a console: the radio's screen, and that with the front panel
 SCREEN, PANEL = "screen", "panel"
 INPUT_QMP = "/tmp/input-qmp"      # for tap.py and panel.py, while `run` runs
@@ -57,8 +58,9 @@ FORWARD_PORT = int(os.environ.get("VP4R_VM_SSH_PORT") or 2222)
 PHONE_SOCKET = "/cable/usb"
 PHONE = ["-device", "vp4r-media-hub,bus=usb-bus.0,port=1,ports=4",
          "-chardev", "socket,id=phone,server=on,wait=off,path=" + PHONE_SOCKET,
-         "-device", "accessory-phone,bus=usb-bus.0,port=1.3,vendorid=0x18d1,"
-                    "chardev=phone"]
+         "-device", "accessory-phone,id=telephone,bus=usb-bus.0,port=1.3,"
+                    "vendorid=0x18d1,chardev=phone"]
+TELEPHONE = "/machine/peripheral/telephone"     # for drive.py
 # to the second request of this run: a resumed guest may still answer an old one
 HEARTBEAT_ANSWER = r"heartbeat answered \(\d+ of (?!1\))[1-9]"
 SETTLE_TIME = 30            # QEMU must survive this long after the last stage
@@ -256,7 +258,7 @@ def start_companions(rh850_options):
     rh850 = subprocess.Popen(
         [sys.executable, os.path.join(os.path.dirname(__file__), "rh850.py"),
          "--uart", RH850_UART, "--spi", RH850_SPI, "--log", "/work/rh850.log",
-         "--panel", RH850_PANEL] + rh850_options,
+         "--panel", RH850_PANEL, "--control", RH850_CONTROL] + rh850_options,
         stdout=subprocess.PIPE, text=True)
     if rh850.stdout.readline().strip() != "ready":
         sys.exit("the virtual RH850 did not start")

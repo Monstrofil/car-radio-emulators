@@ -1243,6 +1243,32 @@ def test_car():
     equal("saved and loaded", copy.save() == r.car.save(), True)
 
 
+def test_car_driving():
+    """What "vp4r-vm car" says reaches vs_can, at once and then again and again;
+    what it cannot mean is left out."""
+    r = rh850()
+    r.drive(b"gear D")
+    equal("vs_can is not up yet", len(r.queue), 0)
+    r.message(6, 0x96, b"\0\0\0\1")
+    r.queue.clear()
+    for text, signal, value in ((b"gear R", 385, "01000000"),
+                                (b"light day", 391, "01000000"),
+                                (b"light night", 391, "00000000"),
+                                (b"speed 50", 55, "0000000000" "0000190000000000")):
+        r.drive(text)
+        data = bytes.fromhex(value)
+        equal(text, r.queue.pop(), (6, 0x97, struct.pack("<HB", signal, len(data))
+                                    + data))
+    r.signal_at = 0
+    r.periodic(time.monotonic())
+    equal("repeated", sum(message[1] == 0x97 for message in r.queue), 3)
+    r.queue.clear()
+    for odd in (b"", b"gear", b"gear X", b"speed -1", b"speed nan", b"speed inf",
+                b"light 1", b"wing up", b"\xff\xfe up", b"gear D D"):
+        r.drive(odd)
+        equal(odd, len(r.queue), 0)
+
+
 # ------------------------------------------------------ Bluetooth
 
 def test_bluetooth_vendor_commands():
@@ -2843,6 +2869,45 @@ def test_phone_unplugged():
             car.forget()
             car.start()
         assert phone.m.memory() < 1000
+
+
+def test_phone_cable():
+    """The cable is pulled out in a session, and as long as it is out nothing
+    brings the telephone back."""
+    with Phone() as phone:
+        path = phone.m.qmp("qom-list",
+                           path="/machine/peripheral-anon")["return"]
+        path = "/machine/peripheral-anon/" + next(
+            entry["name"] for entry in path
+            if entry["type"] == "child<accessory-phone>")
+
+        def cable(out):
+            phone.m.qmp("qom-set", path=path, property="unplugged", value=out)
+
+        def stays_out():
+            for _ in range(100):
+                phone.m.step(100000000)
+                assert not phone.car.plugged(), "it came back by itself"
+
+        for _ in range(3):
+            phone.connect()
+            phone.begin()
+            equal("sending", phone.car.send(b"version?"), Xhci.SUCCESS)
+            phone.car.submit(Xhci.IN, Xhci.BUFFER, 16384)
+            cable(out=True)
+            phone.car.wait_plugged(False)
+            phone.app_is_gone()
+            phone.app.close()
+            stays_out()
+            app = socket.socket(socket.AF_UNIX)
+            app.connect(phone.path)             # a relay that tries again
+            stays_out()
+            cable(out=False)
+            phone.car.wait_plugged(True)
+            app.close()
+            phone.car.wait_plugged(False)
+            phone.car.forget()
+            phone.car.start()
 
 
 def test_phone_bad_requests():

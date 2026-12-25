@@ -13,6 +13,8 @@ connects to:
                        machine/rh850_spi.c for the socket format.
   panel                what is pressed and which lamps are lit, see
                        machine/vp4r_panel.c for the format
+  control              datagrams of "vp4r-vm car" (guest/drive.py): gear, speed,
+                       day or night
 
 What the RH850 says is in the tables UART_REPLIES and IPC_REPLIES. A request that
 is in no table is logged as UNKNOWN and left unanswered. CAN_SIGNALS says what a
@@ -185,6 +187,14 @@ VEHICLE_SIGNAL = 0x97
 # to vs_vp4_diag (ReceiveVehicleServiceNotification): u16 CAN id, the 8 bytes of
 # a frame with the car's configuration, which vs_cal stores
 VEHICLE_CONFIGURATION = 0x2B
+# Signals of vs_can that Android Auto's service in the radio subscribes to. The
+# numbers are from vs_can's table (USA 40.1, 396 entries of 52 bytes) joined with
+# the event numbers of libvs_can_if.so. 385 and 391 are passed on as they are.
+# 55 is a CAN frame behind 5 bytes that its handler (0x80bdb30) does not read:
+# bytes 2 and 3 are the speed in 1/128 km/h
+GEAR_SIGNAL, DAY_SIGNAL, SPEED_SIGNAL = 385, 391, 55
+GEARS = {"P": 0, "R": 1, "N": 2, "D": 4}    # as mm_gal_service translates them
+SPEED_MAX = 500                 # km/h; two bytes hold a little more
 KEY = 0x8A                      # to ps_key_handler (InterpretKeyPress)
 KNOB_TURNED = 0x8B              # to ps_key_handler (InterpretRotaryKey)
 # The numbers are those of the table in the HMI's libui_gtf_plugin.so. What they
@@ -446,6 +456,21 @@ CAN_SIGNALS = {
 }
 
 
+def drive_signal(name, value):
+    """What "vp4r-vm car" asks for, as (vs_can signal id, data bytes)."""
+    if name == "gear":
+        return GEAR_SIGNAL, struct.pack("<I", GEARS[value])
+    if name == "light":
+        return DAY_SIGNAL, struct.pack("<I", {"night": 0, "day": 1}[value])
+    if name == "speed":
+        speed = float(value)
+        if not 0 <= speed <= SPEED_MAX:
+            raise ValueError(value)
+        return SPEED_SIGNAL, bytes(5) + struct.pack(">HHI", 0,
+                                                    round(speed * 128), 0)
+    raise KeyError(name)
+
+
 class CanLog:
     """Follows a candump-style file: "(time) iface ID [dlc] xx xx ..."."""
 
@@ -497,7 +522,7 @@ class Rh850:
         self.no_startup = no_startup
         self.honour_reset = honour_reset
         self.reset_at = None
-        self.signals = ()               # (vs_can signal id, data bytes)
+        self.signals = {}               # vs_can signal id: data bytes
         self.configuration = ()         # (CAN id, 8 data bytes)
         self.vehicle = Vehicle()
         self.wall_clock = Clock()
@@ -539,6 +564,24 @@ class Rh850:
         self.log("can %03x: %s = %d" % (can_id, attribute, value), True)
         if attribute == "ignition_status" and self.started:
             self.send(MODULE_POWER, IGNITION_STATUS, ignition_status(self))
+
+    def drive(self, text):
+        """A datagram of "vp4r-vm car": it lasts, and is repeated as the others"""
+        try:
+            name, value = text.decode("ascii").split()
+            signal, data = drive_signal(name, value)
+        except (KeyError, ValueError, UnicodeDecodeError):
+            self.log("UNKNOWN request to the car: %r" % text[:40])
+            return
+        self.log("the car: %s %s" % (name, value))
+        self.signals[signal] = data
+        if self.clock_wanted:           # vs_can is up
+            self.send_signal(signal, data)
+
+    def send_signal(self, signal, data):
+        self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
+        self.send(MODULE_CAN, VEHICLE_SIGNAL,
+                  struct.pack("<HB", signal, len(data)) + data)
 
     def send_clock(self, kind):
         self.clock_minute = self.wall_clock.shown().minute
@@ -691,10 +734,8 @@ class Rh850:
         vs_can signals, repeated like the cyclic CAN frames behind them)."""
         if self.signal_at is not None and now >= self.signal_at:
             self.signal_at = now + SIGNAL_PERIOD
-            for signal, data in self.signals:
-                self.log("vs_can signal 0x%x: %s" % (signal, hexdump(data)))
-                self.send(MODULE_CAN, VEHICLE_SIGNAL,
-                          struct.pack("<HB", signal, len(data)) + data)
+            for signal, data in self.signals.items():
+                self.send_signal(signal, data)
         if self.car.climate.periodic(now):
             self.send_climate()
         # The HMI shows what the last message said until the next one comes
@@ -726,6 +767,14 @@ def listen(path):
     return server
 
 
+def listen_control(path):
+    if os.path.exists(path):
+        os.unlink(path)
+    control = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    control.bind(path)
+    return control
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--uart", required=True, help="socket path for UART4")
@@ -752,6 +801,8 @@ def main():
                              "the country (docs/tuner.md)")
     parser.add_argument("--panel", metavar="SOCKET",
                         help="socket path for the front panel")
+    parser.add_argument("--control", metavar="SOCKET",
+                        help='socket path for "vp4r-vm car"')
     parser.add_argument("--save-state", metavar="FILE",
                         help="when the emulator ends, write the state of the "
                              "IPC link for --load-state")
@@ -770,7 +821,7 @@ def main():
             setattr(rh850, name, value)
     for signal in args.signal:
         signal_id, data = signal.split("=")
-        rh850.signals += ((int(signal_id, 0), bytes.fromhex(data)),)
+        rh850.signals[int(signal_id, 0)] = bytes.fromhex(data)
     for frame in args.vehicle_config:
         can_id, data = frame.split("=")
         if len(bytes.fromhex(data)) != 8:
@@ -786,6 +837,9 @@ def main():
         connection = server.accept()[0]
         setattr(rh850, name + "_socket", connection)
         selector.register(connection, selectors.EVENT_READ, name)
+    if args.control:
+        selector.register(listen_control(args.control), selectors.EVENT_READ,
+                          "control")
     uart = Uart(rh850)
     handlers = {"uart": uart.receive, "spi": rh850.spi_receive,
                 "panel": rh850.panel_receive}
@@ -805,6 +859,9 @@ def main():
             wait = max(0, min(wait, rh850.clock_at - now))
         for key, _ in selector.select(wait):
             data = key.fileobj.recv(4096)
+            if key.data == "control":
+                rh850.drive(data)
+                continue
             if not data:                # QEMU is gone
                 if args.save_state:
                     state = {name: getattr(rh850, name) for name in LINK_STATE}
