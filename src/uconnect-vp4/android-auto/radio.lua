@@ -66,9 +66,9 @@ local function listen()
         if d.key then write("key " .. d.key) end
         if d.page == nil then return end
         shown = d
+        screen()                                -- first: nothing else is urgent
         write(d.page and "page yes" or "page no")
         write(d.bar and "bar yes" or "bar no")
-        screen()
     end)
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen() end)

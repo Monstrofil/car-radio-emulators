@@ -14,7 +14,8 @@
  *   night yes|no
  * More of the hook: see show.c.
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
- * screen is free: without the listener, no picture.
+ * screen is free: without the listener, no picture. The two lines about the screen are obeyed at once, all others in a
+ * thread of their own, since they may have to wait for the phone: up to 10 s, if it hangs.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +37,7 @@ static struct {
     bool wanted, told;              /* does the radio play our sound? */
     bool granting;                  /* the phone waits for it */
     volatile pid_t listener;
+    int lines[2];                   /* a pipe with what else the listener says */
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
 /* @out: where its output goes, or -1 */
@@ -146,6 +148,27 @@ static void heard(char *line)
     }
 }
 
+static void *obey(void *unused)
+{
+    FILE *f = fdopen(c.lines[0], "r");
+    char line[80];
+
+    while (f && fgets(line, sizeof(line), f)) {
+        heard(line);
+    }
+    return NULL;
+}
+
+/* Never waits. A pipe takes 4 KB and more, so what is lost comes after hundreds of lines that nobody could obey */
+static void later(const char *line)
+{
+    if (!strncmp(line, "screen ", 7)) {
+        heard((char *)line);
+    } else if (write(c.lines[1], line, strlen(line)) < 0) {
+        say("too late for: %s", line);
+    }
+}
+
 static void *listen_radio(void *unused)
 {
     for (;;) {
@@ -160,10 +183,10 @@ static void *listen_radio(void *unused)
             close(ends[1]);
             f = fdopen(ends[0], "r");
             while (f && pid > 0 && fgets(line, sizeof(line), f)) {
-                heard(line);
+                later(line);
             }
             video_allow(false);
-            session_driving(true);
+            later("driving yes\n");
             f ? fclose(f) : close(ends[0]);
             c.listener = 0;
             if (pid > 0) {
@@ -186,7 +209,16 @@ bool control_init(void)
         return true;
     }
     session_driving(true);                          /* until the radio says that it is not so */
-    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL);
+    if (pipe(c.lines)) {
+        say("no pipe: %s", strerror(errno));
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        fcntl(c.lines[i], F_SETFD, FD_CLOEXEC);
+    }
+    fcntl(c.lines[1], F_SETFL, O_NONBLOCK);
+    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, obey, NULL) &&
+        !pthread_create(&thread, NULL, listen_radio, NULL);
 }
 
 void control_end(void)

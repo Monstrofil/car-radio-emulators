@@ -18,7 +18,8 @@ from swf import Bad, Swf            # noqa: E402
 SCREENS = "skins/default/swf/"
 # file: (SHA-256, the classes that changes.py changes in it)
 KNOWN = {
-    "MainSupplement.swf": ("e9d796ea4b4c83ed518bfe3b3c341e54e510a1ae0f78ebbffbd655b7c36a3258", ["peripheral.TaskBarManager", "com.nfuzion.moduleLink.AudioManager"]),
+    "MainSupplement.swf": ("e9d796ea4b4c83ed518bfe3b3c341e54e510a1ae0f78ebbffbd655b7c36a3258", ["peripheral.TaskBarManager",
+                            "peripheral.AppStateManager", "com.nfuzion.moduleLink.AudioManager"]),
     SCREENS + "MediaHomeScreen.swf": ("cf61efff95334b720e0e9ad99cfea7da65fe8a46ae23a8cf11ba44bcdb703371", ["screens.NA_EU.RES_640x480.MediaHomeScreen"]),
     SCREENS + "StatusBar.swf": ("d8a9715d818f3f29752f62160234a3f4c53bcb0efc0f354274f29f8b1abb1c9f", ["screens.NA_EU.RES_640x480.StatusBar"]),
 }

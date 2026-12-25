@@ -147,8 +147,11 @@ class Player:
             return {"String": lambda x: str(x).lower() if x is True or x is False else str(x), "Array": lambda *a: list(a),
                     "int": int}.get(full) or self.statics[full]
 
+        def same(x, y):                                     # nothing at all is also equal to null
+            return x == y or x in (None, UNDEFINED) and y in (None, UNDEFINED)
+
         two = {0xa0: lambda x, y: x + y, 0xa1: lambda x, y: x - y, 0xa2: lambda x, y: x * y, 0xa3: lambda x, y: x / y,
-               0xa4: lambda x, y: x % y, 0xa8: lambda x, y: x & y, 0xa9: lambda x, y: x | y, 0xab: lambda x, y: x == y,
+               0xa4: lambda x, y: x % y, 0xa8: lambda x, y: x & y, 0xa9: lambda x, y: x | y, 0xab: same,
                0xac: lambda x, y: x is y, 0xad: lambda x, y: x < y, 0xae: lambda x, y: x <= y, 0xaf: lambda x, y: x > y,
                0xb0: lambda x, y: x >= y, 0xb4: lambda x, y: x in y}
         while True:
@@ -495,7 +498,7 @@ class Behaviour(unittest.TestCase):
         player.statics = collections.defaultdict(mock.MagicMock, {
             "androidauto.AndroidAuto": ours, "com.nfuzion.framework.global.Framework": radio,
             "com.nfuzion.moduleLink.Connection": connection,
-            "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf")})
+            "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf", SCREEN_CAMERA="Camera.swf")})
         self.aa = player.new("androidauto.AndroidAuto")
         self.aa["dispatchEvent"] = mock.Mock()
         player.run(abc, abc.classes[0]["init"], ours, [])
@@ -574,15 +577,129 @@ class Behaviour(unittest.TestCase):
         self.call("onBar", None)
         self.assertEqual(self.last(), '"page":true,"free":true,"bar":false')
         self.say(ask=True)
-        self.assertEqual(len(self.sent), count + 4)         # said again when radio.lua starts anew
+        self.assertEqual(len(self.sent), count + 5)         # said again when radio.lua starts anew
+        self.assertIn('"hello":true', self.sent[-2])        # and asked for the state, which it may have missed
 
     def test_slow(self):
-        """A phone that never comes back in the accessory mode does not stay "found" for ever"""
+        """The page does not stay for a phone that never comes back in the accessory mode"""
+        self.call("onAccept", None)
         self.say(state="found")
         self.call("onSlow", None)
-        self.assertEqual((self.aa["state"], self.aa["slow"]), ("found", True))
+        self.assertEqual((self.page, self.aa["slow"]), ("AndroidAuto.swf", True))
         self.call("onSlow", None)
-        self.assertEqual((self.aa["state"], self.aa["slow"]), ("none", False))
+        self.assertEqual(self.page, "Media.swf")
+
+    def test_late_interface(self):
+        """An interface that starts late hears of the phone only that it runs"""
+        self.call("onAccept", None)
+        self.say(state="running")
+        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.say(leave=True)
+        for state in "ended", "connecting", "running":      # another try with the same phone
+            self.say(state=state)
+        self.assertEqual(self.page, "Media.swf")
+
+    def test_over_the_page(self):
+        """A camera or a call comes over the page and goes: back leads to where the page was opened, not to the camera"""
+        self.goto("Apps.swf")
+        self.say(turn=True)
+        for page in "Camera.swf", "Phone.swf", "Off.swf":
+            self.goto(page)
+            self.call("look")
+            self.assertEqual(self.last(), '"page":false,"free":false,"bar":false')
+            self.return_to("AndroidAuto.swf")
+            self.call("look")
+        self.say(turn=True)
+        self.assertEqual(self.page, "Apps.swf")
+
+    def test_nothing_is_covered(self):
+        """Neither a phone that comes nor the button at the wheel brings the page over a camera, a call or a dark screen"""
+        self.call("onAccept", None)
+        for page in "Camera.swf", "mainbackground/menu/emergencycall", "Off.swf":
+            with self.subTest(page):
+                self.goto(page)
+                self.say(turn=True)
+                self.say(state="unplugged")
+                self.say(state="connecting")
+                self.assertEqual(self.page, page)
+                self.goto("Radio.swf")
+                self.call("look")
+                self.assertEqual(self.page, "Radio.swf" if page == "Off.swf" else "AndroidAuto.swf")
+        self.goto("Radio.swf")
+        self.radio.popupManager.active = 3                  # the reversing camera is a popup
+        self.say(state="unplugged")
+        self.say(state="found")
+        self.assertEqual(self.page, "Radio.swf")
+        self.radio.popupManager.active = -1
+        self.call("look")
+        self.assertEqual(self.page, "AndroidAuto.swf")
+
+
+SOURCES = """
+package("com.nfuzion.moduleLink")
+class AudioManager:
+    source = "fm"
+    heard = None
+    asked = None
+    def onAudioManagerMessage(self, e):
+        self.heard = self.isSOURCE_HTTPSTREAMER(e.data.audioSource.source)
+        self.source = e.data.audioSource.source
+    def isSOURCE_HTTPSTREAMER(self, source=""):
+        return (source or self.source) == "audioApp1"
+    def isSourceMedia(self, source=""):
+        return (source or self.source) == "usb1"
+    def isSourceAvailable(self, source):
+        return source == "usb1"
+    def setSource(self, source):
+        self.asked = source
+    def cacheLastSourceDomain(self, source):
+        self.asked = "last " + source
+    @property
+    def mediaSources(self):
+        return ["usb1"]
+package("peripheral")
+class AppStateManager:
+    def branchNameFromSource(self, source):
+        return "page of " + source
+"""
+
+
+class Sources(unittest.TestCase):
+    def test_our_source(self):
+        """The radio's own apps with sound share the source with Android Auto. Theirs come with a name"""
+        abc = compiled(SOURCES)
+        with open(os.path.join(FLASH, "changes.py")) as f:
+            Module(f.read(), "changes.py", abc).run(["com.nfuzion.moduleLink.AudioManager", "peripheral.AppStateManager"])
+        player = Player(abc)
+        ours = mock.Mock(SOURCE="audioApp1", bare=False, pressed=[])
+        ours.here = lambda: ours.phone
+        ours.ours = lambda source: source == "audioApp1" and ours.bare
+        ours.press = ours.pressed.append
+
+        class Statics(dict):
+            __missing__ = {"androidauto.AndroidAuto": ours, "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf")}.get
+        player.statics = Statics(player.statics)
+        player.set = lambda thing, name, value, *a, old=player.set: (
+            setattr(thing, name, value) if thing is ours else old(thing, name, value, *a))
+        audio, pages = player.new("com.nfuzion.moduleLink.AudioManager"), player.new("peripheral.AppStateManager")
+
+        def comes(source, **app):
+            player.call(audio, "onAudioManagerMessage", {"data": {"audioSource": {"source": source, source: None, **app}}})
+            return (audio["heard"], player.call(audio, "isSourceMedia"), player.call(audio, "isSourceAvailable", source),
+                    player.call(pages, "branchNameFromSource", source))
+
+        ours.phone = True
+        self.assertEqual(comes("audioApp1", audioApp1={"name": "Tunes"}), (True, False, False, "page of audioApp1"))
+        self.assertEqual(comes("audioApp1", audioApp1={"available": False}), (False, True, True, "Media.swf"))
+        ours.phone = False                                  # unplugged: the radio is still on its way to another source
+        self.assertEqual(comes("audioApp1"), (False, True, False, "Media.swf"))
+        self.assertEqual(comes("fm"), (False, False, False, "page of fm"))
+        for phone, asked, pressed in (False, "audioApp1", []), (True, None, [126]):
+            ours.phone, audio["asked"] = phone, None
+            player.call(audio, "setSource", "audioApp1")
+            self.assertEqual((audio["asked"], ours.pressed), (asked, pressed))
+        player.call(audio, "cacheLastSourceDomain", "audioApp1")
+        self.assertIsNone(audio["asked"])
 
 
 if __name__ == "__main__":

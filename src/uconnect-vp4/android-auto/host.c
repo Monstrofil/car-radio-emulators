@@ -18,6 +18,9 @@ static int host_read(Link *l, uint8_t *data, int size) { (void)l; return read(ph
 static bool host_write(Link *l, const uint8_t *data, int size)
 {
     (void)l;
+    while (!access("stall", F_OK)) {                /* a phone that hangs, and takes nothing */
+        usleep(10000);
+    }
     for (int n; size > 0; data += n, size -= n) {
         if ((n = write(phone, data, size)) <= 0) {
             return false;

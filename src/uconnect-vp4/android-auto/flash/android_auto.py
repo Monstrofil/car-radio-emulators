@@ -32,7 +32,9 @@ class AndroidAuto(EventDispatcher):
     NAME = static("Android Auto")
     PAGE = static("AndroidAuto.swf")                # beside the radio's screens
     SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
-    CHANGE = static("AndroidAuto.change")
+    CHANGE = static("AndroidAuto.change")           # the phone's state or its song
+    EMERGENCY = static("mainbackground/menu/emergencycall")
+    bare = static(False)                            # SOURCE plays, and it is not one of the radio's own apps
 
     state = "none"                                  # from aa-receiver: see control.c
     slow = False                                    # nothing new for a while
@@ -41,7 +43,7 @@ class AndroidAuto(EventDispatcher):
     album = ""
     accepted = False                                # the user has closed the page with the warning at the start
     due = False                                     # a phone has come: show the page once
-    before = None                                   # the screen that was left for the page
+    before = None                                   # the screen from which the page was opened
     told = ""
     bar = False
     looks = None                                    # timers
@@ -71,6 +73,7 @@ class AndroidAuto(EventDispatcher):
 
     @staticmethod
     def start():
+        """Before the first use of "shared": the bars come in any order"""
         if AndroidAuto.shared == None:
             AndroidAuto.shared = AndroidAuto()
 
@@ -81,11 +84,12 @@ class AndroidAuto(EventDispatcher):
 
     @staticmethod
     def ours(source):
-        return source == AndroidAuto.SOURCE and AndroidAuto.here()
+        """Also for a moment after the phone has gone, until the radio plays something else"""
+        return source == AndroidAuto.SOURCE and AndroidAuto.bare
 
     @staticmethod
     def playing():
-        return AndroidAuto.ours(Peripheral.audioManager.source)
+        return AndroidAuto.here() and AndroidAuto.ours(Peripheral.audioManager.source)
 
     @staticmethod
     def song():
@@ -94,7 +98,7 @@ class AndroidAuto(EventDispatcher):
     @staticmethod
     def open():
         Framework.popupManager.exit()
-        Framework.structure.goto(AndroidAuto.PAGE)
+        AndroidAuto.shared.show()
 
     @staticmethod
     def press(key):
@@ -144,37 +148,41 @@ class AndroidAuto(EventDispatcher):
         if what.turn:                               # a button for both ways
             if self.onPage():
                 self.leave()
-            else:
+            elif not self.taken():
                 AndroidAuto.open()
-        if what.ask:
-            self.told = ""
+        if what.ask:                                # radio.lua has just started: it may have missed the first hello
+            self.hello()
         self.look()
 
     def change(self, state):
         if state == self.state:
             return
-        before = self.state
+        came = self.state == "none" or self.state == "unplugged"   # not another try with the phone that is there
         self.state = state
         self.slow = False
         self.waits.reset()
         self.leaves.reset()
-        if state == "found" or state == "connecting":
-            self.waits.start()
-            if before != "found":
+        if self.busy():
+            if came:                                # with any state: those that are over at once are not told
                 self.due = True
-        elif state != "running":
+            if state != "running":
+                self.waits.start()
+        else:
             self.due = False
             self.title = self.artist = self.album = ""
         if state == "unplugged" or state == "none":
             self.leaves.start()
+        if state == "running" and Peripheral.audioManager.source == AndroidAuto.SOURCE:
+            AndroidAuto.bare = True                 # the interface has started anew while the phone played
+        # Not as an event of the radio's sources: with one of these it goes to the page of the present source
         self.dispatchEvent(Event(AndroidAuto.CHANGE))
-        # The list of the sources and their names have changed with it
-        Peripheral.audioManager.dispatchEvent(AudioEvent(AudioEvent.AVAILABILITY))
-        Peripheral.audioManager.dispatchEvent(AudioEvent(AudioEvent.SOURCE))
+
+    def busy(self):
+        return self.state == "found" or self.state == "connecting" or self.state == "running"
 
     def onSlow(self, e):
         if self.slow:                               # the phone never came back in the accessory mode
-            self.change("none")
+            self.leave()
             return
         self.slow = True
         if self.state == "found":
@@ -189,6 +197,17 @@ class AndroidAuto(EventDispatcher):
 
     def onPage(self):
         return Framework.structure.currentBranch == AndroidAuto.PAGE
+
+    def taken(self):
+        """The screen is off, or there is something that nobody may cover"""
+        now = Framework.structure.currentBranch
+        return now == Screens.DISPLAY_OFF or now == Screens.SCREEN_CAMERA or now == AndroidAuto.EMERGENCY
+
+    def show(self):
+        """The camera or a call can come over the page and go again: "before" stays what it was then"""
+        if not self.onPage() and not self.taken():
+            self.before = Framework.structure.currentBranch
+        Framework.structure.goto(AndroidAuto.PAGE)
 
     def leave(self):
         """Not with the radio's back(): the screen it shows after its start is not always in its history"""
@@ -216,13 +235,12 @@ class AndroidAuto(EventDispatcher):
 
     def look(self, e=None):
         """Says who has the screen when that is new. Also every 300 ms: not every way to a popup has an event"""
-        now = Framework.structure.currentBranch
-        if now != None and now != "" and now != AndroidAuto.PAGE and now != Screens.DISPLAY_OFF:
-            self.before = now
         if self.due and self.accepted and Peripheral.taskBarManager.ready:
-            self.due = False
-            if now != AndroidAuto.PAGE and now != Screens.DISPLAY_OFF:      # off: the user wants it dark
-                Framework.structure.goto(AndroidAuto.PAGE)
+            if Framework.structure.currentBranch == Screens.DISPLAY_OFF:    # the user wants it dark
+                self.due = False
+            elif Framework.popupManager.active == -1 and not self.taken():  # else after the camera or the popup
+                self.due = False
+                self.show()
         page = self.onPage()
         text = '"page":' + String(page) + ',"free":' + String(page and Framework.popupManager.active == -1)
         text += ',"bar":' + String(self.bar)

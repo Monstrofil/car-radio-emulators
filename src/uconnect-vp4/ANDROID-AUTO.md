@@ -29,7 +29,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long opens Android Auto's page, or leaves it |
-| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times, with the older window over the whole screen), and came back when it was over. Asked over D-Bus, since the emulator has no camera; its picture is black there |
+| Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times, with the older window over the whole screen), and came back when it was over. It does not wait for the phone: with a stand-in that had stopped altogether the window still went away, and a test on the PC holds the cable for 1.5 s. Asked over D-Bus, since the emulator has no camera; its picture is black there. The front camera, another page of the radio, was not tried |
 | Phone calls, navigation in the instrument cluster, wireless | missing |
 
 ## Build and run
@@ -53,13 +53,13 @@ Seen in the emulator with the stand-in, from a cold start.
 
 | | |
 |---|---|
-| The way in | "Android Auto" on the page of the apps, with a neutral sign of our own (a telephone with a steering wheel). It can be dragged into the bar below like the others (not tried). Without a phone it is grey, and pressing it opens the page, which says what to do. When a phone comes, the page opens by itself, once; not while the user has the screen off |
-| The way back | the picture ends above the radio's bar with Radio, Media, Settings, Apps, Climate, Off and Phone, so each is one touch away. The back button beside the screen, the phone's own "exit" and the wheel's phone button held long go to the screen from before |
+| The way in | "Android Auto" on the page of the apps, with a neutral sign of our own (a telephone with a steering wheel). It can be dragged into the bar below like the others, and is there again after a restart (its name is cut to "Android..."). Take it out of the bar before going back to the original firmware: there its place says "Loading..." and does nothing, the rest works. Without a phone it is grey, and pressing it opens the page, which says what to do. When a phone comes, the page opens by itself, once: after the camera or a popup, if there is one; not while the user has the screen off. It opens for every phone that knows the accessory mode, also one without Android Auto |
+| The way back | the picture ends above the radio's bar with Radio, Media, Settings, Apps, Climate, Off and Phone, so each is one touch away. The back button beside the screen, the phone's own "exit" and the wheel's phone button held long go to the screen from which the page was opened |
 | Buttons beside the screen | back, screen off and on, mute: as on the radio's other pages. This firmware also knows names for hard keys like RADIO or PHONE, but only its other main menu, which this radio does not show, does something with them |
-| Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. Five seconds after the phone was unplugged the radio goes back to the screen from before. In English only |
+| Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. The radio goes back to the screen from before after 30 s if a phone was found and never came back in the accessory mode, and five seconds after it was unplugged. In English only |
 | Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s |
 | Reversing camera | goes before everything |
-| Source | on the media page Android Auto is the first source, with its sign, the name and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. Title, artist and album are shown when somebody tells them (`song`, below): tried with a made-up song, the receiver does not do it yet |
+| Source | on the media page Android Auto is the first source, with its sign, the name and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. Title, artist and album are shown, also when they change, if somebody tells them (`song`, below): tried with made-up songs, the receiver does not do it yet. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
 ### How the films are changed
@@ -72,7 +72,7 @@ Seen in the emulator with the stand-in, from a cold start.
 | `compiler.py` | a small compiler from a language that looks like Python to the code of the Flash player. It can replace a method of a class of the radio and call the old one from the new |
 | `android_auto.py` | the middle of it: decides what is seen. The entry among the apps |
 | `page.py` | the page with the texts, a film of its own |
-| `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources), `MediaHomeScreen.swf` and `StatusBar.swf` |
+| `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources, which page belongs to a source), `MediaHomeScreen.swf` and `StatusBar.swf` |
 
 The interface and `radio.lua` talk over the D-Bus service of the interface. It passes a call that it does not know on to the films, but
 never answers it. So the calls are asynchronous:

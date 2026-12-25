@@ -304,15 +304,16 @@ void session_mic(const int16_t *samples, int count)
     send_message(CH_MIC, ENCRYPTED, MEDIA_TIMED, m, 8 + 2 * count);
 }
 
-/* Whoever calls this holds "seeing" */
+/* Whoever calls this holds "seeing". The picture first: a phone that hangs can hold up the message for seconds */
 static void video_focus(bool on, bool unrequested)
 {
     Out o = { .size = 0 };
+
+    s.has_video = on;
+    video_show(on);
     put_number(&o, 1, on ? 1 : 2);
     put_number(&o, 2, unrequested);
     send_out(CH_VIDEO, VIDEO_FOCUS, &o);
-    s.has_video = on;
-    video_show(on);
 }
 
 void session_press(int code)

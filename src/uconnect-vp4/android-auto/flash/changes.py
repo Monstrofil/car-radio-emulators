@@ -2,6 +2,7 @@
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
+use("ancillary.Screens")
 use("androidauto.AndroidAuto")
 use("androidauto.AppAndroidAuto")
 use("com.nfuzion.framework.global.Framework")
@@ -23,6 +24,12 @@ class _(change("peripheral.TaskBarManager")):
         self.mFeatures.push(self.FEATURES["AndroidAuto"])
 
 
+class _(change("peripheral.AppStateManager")):
+    def branchNameFromSource(self, source):
+        """The radio goes from the page of one source to that of the next. For its own apps with sound it would start one"""
+        return Screens.MAIN_MEDIA if AndroidAuto.ours(source) else original(source)
+
+
 class _(change("com.nfuzion.moduleLink.AudioManager")):
     """The phone's sound is one of the media sources as long as Android Auto runs"""
 
@@ -34,17 +41,27 @@ class _(change("com.nfuzion.moduleLink.AudioManager")):
         return sources
 
     def onAudioManagerMessage(self, e):
-        # For this source the radio expects the name of an app. It fails without, and stays with the source before
+        # The radio's own apps with sound have this source too, but with their name
         news = e.data.audioSource
-        if news != None and news.source == AndroidAuto.SOURCE and news[AndroidAuto.SOURCE] == None:
-            news[AndroidAuto.SOURCE] = {"name": AndroidAuto.NAME}
+        if news != None and news.source == AndroidAuto.SOURCE:
+            app = news[AndroidAuto.SOURCE]          # as seen in the radio for ours: {"available": false}
+            AndroidAuto.bare = app == None or app.name == None
         original(e)
+
+    def isSOURCE_HTTPSTREAMER(self, source):
+        return original(source) and not AndroidAuto.ours(source or self.source)
+
+    def setSource(self, source):
+        if source == AndroidAuto.SOURCE and AndroidAuto.here():
+            AndroidAuto.press(126)                  # play: with the phone's music the radio changes the source
+        else:
+            original(source)
 
     def isSourceMedia(self, source):
         return original(source) or AndroidAuto.ours(source or self.source)
 
     def isSourceAvailable(self, source):
-        return original(source) or AndroidAuto.ours(source)
+        return original(source) or AndroidAuto.here() and AndroidAuto.ours(source)
 
     def cacheLastSourceDomain(self, source):
         if not AndroidAuto.ours(source):            # or the radio would look for it when the phone is gone
@@ -53,6 +70,22 @@ class _(change("com.nfuzion.moduleLink.AudioManager")):
 
 # ---- MediaHomeScreen.swf ----
 class _(change("screens.NA_EU.RES_640x480.MediaHomeScreen")):
+    @protected
+    def addListeners(self):
+        original()
+        AndroidAuto.start()
+        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onAndroidAuto, False, 0, True)
+
+    @protected
+    def removeListeners(self):
+        original()
+        AndroidAuto.shared.removeEventListener(AndroidAuto.CHANGE, self.onAndroidAuto)
+
+    def onAndroidAuto(self, e):
+        self.onSources(None)
+        if AndroidAuto.playing():
+            self.showCurrentSource()
+
     def updateSourceButton(self, button, type):
         mark = button.getChildByName("androidAuto")
         if type != AndroidAuto.SOURCE:
@@ -89,7 +122,7 @@ class _(change("screens.NA_EU.RES_640x480.MediaHomeScreen")):
     def onSourceClick(self, e):
         if e.data.type == AndroidAuto.SOURCE:
             if not AndroidAuto.playing():
-                AndroidAuto.press(126)              # play: with the phone's music the radio changes the source
+                Peripheral.audioManager.setSource(AndroidAuto.SOURCE)
             AndroidAuto.open()
         else:
             original(e)
@@ -133,6 +166,15 @@ class _(change("screens.NA_EU.RES_640x480.MediaHomeScreen")):
 # ---- StatusBar.swf ----
 class _(change("screens.NA_EU.RES_640x480.StatusBar")):
     """The name of what is heard"""
+
+    @protected
+    def addListeners(self):
+        original()
+        AndroidAuto.start()
+        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onAndroidAuto, False, 0, True)
+
+    def onAndroidAuto(self, e):
+        self.setStatusBarState("AndroidAuto")
 
     @property
     def mediaSourceDisplayText(self):

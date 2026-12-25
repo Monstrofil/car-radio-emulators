@@ -122,6 +122,19 @@ class AndroidAuto(unittest.TestCase):
         _, app = self.session("cert", "--hook", "./away")
         self.assertEqual([line.split(":")[1].strip() for line in app.splitlines() if "video focus" in line], ["2"])
 
+    def test_camera_while_the_phone_hangs(self):
+        """The line about the screen does not wait for the phone, and neither does the picture"""
+        with open(self.path("camera"), "w") as f:
+            f.write("""#!/bin/sh
+[ "$1" = listen ] || exit
+echo page yes; echo screen free; sleep 1; touch stall; echo page no; echo screen taken; sleep 1.5; rm stall; sleep 20
+""")
+        os.chmod(self.path("camera"), 0o755)
+        rx, _ = self.session("cert", "--verbose", "--hook", "./camera")
+        when = {line.split(" ", 2)[2]: float(line.split()[1]) for line in rx.splitlines() if line.startswith("aa ")}
+        self.assertLess(when["the screen is taken"] - when["the radio: page no"], 0.5, rx)
+        self.assertLess(when["video hidden"] - when["the radio: page no"], 0.5, rx)
+
     def test_unknown_certificate(self):
         """An app that does not trust the radio ends the session, and gets no picture channel"""
         _, app = self.session("other", "--hook", "./hook")
