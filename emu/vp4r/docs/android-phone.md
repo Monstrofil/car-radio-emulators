@@ -21,6 +21,9 @@ It needs Docker, `/dev/kvm`, `curl`, `ssh` and Python 3. Disk, keys and tools ar
 `~/.cache/vp4r-phone`, or in `VP4R_PHONE_HOME`. Whoever installs apps there or signs in
 has their data in that folder: it is private.
 
+The first start inside `build` fetches much from the internet. If that fails, `build` once
+more: it begins again with a new disk, and keeps what was downloaded on the computer.
+
 ## How it is built
 
 [Redroid](https://github.com/remote-android/redroid-doc) is Android in a container. It

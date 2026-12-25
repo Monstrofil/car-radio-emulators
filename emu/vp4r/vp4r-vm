@@ -291,7 +291,9 @@ enter() {
     case "$phone" in *:*)       # the VM itself stays without a network
         (share_net=1; cage "$source" --ro-bind "$here/guest" /vm \
             --ro-bind "$state/cable" /cable \
-            -- python3 /vm/aa_relay.py /cable/usb "$phone") & ;;
+            -- python3 /vm/aa_relay.py /cable/usb "$phone" &
+         # not longer than this script, also if the VM does not start
+         tail --pid=$$ -f /dev/null; kill $! 2>/dev/null) & ;;
     esac
     cage "$source" --bind "$state/tmp" /tmp --ro-bind "$here" /vm \
         --setenv VP4R_GPU_SERVER /src/build/$gpu_server \

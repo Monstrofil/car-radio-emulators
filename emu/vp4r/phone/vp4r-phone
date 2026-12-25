@@ -60,8 +60,10 @@ libraries() {
 uid=$(id -u); [ "$uid" != 0 ] || uid=26277
 
 running() {
-    [ -s "$home/container" ] &&
-        [ "$(docker inspect -f '{{.State.Running}}' "$(cat "$home/container")" 2>/dev/null)" = true ]
+    [ -s "$home/container" ] || return 1
+    found=$(docker ps --quiet --filter "id=$(cat "$home/container")") ||
+        die "Docker does not answer, so whether the telephone runs is not known"
+    [ "$found" ]
 }
 
 remove() {          # the container that ended; the disk stays
@@ -139,7 +141,12 @@ stop() {
 }
 
 build() {
-    [ ! -e "$home/disk/phone.qcow2" ] || die "$home/disk/phone.qcow2 is there already"
+    if [ -e "$home/unfinished" ]; then
+        say "the last installation did not finish; once more, with a new disk"
+        stop
+    elif [ -e "$home/disk/phone.qcow2" ]; then
+        die "$home/disk/phone.qcow2 is there already"
+    fi
     mkdir -p "$home"; chmod 700 "$home"
     mkdir -p "$home/disk" "$home/seed" "$home/ssh" "$home/adb/.android" "$home/tools"
 
@@ -175,17 +182,20 @@ build() {
     LD_LIBRARY_PATH=$(libraries "$home/tools") "$home/tools/usr/bin/qemu-img" resize -q "$home/disk/new.qcow2" "$disk_size"
     chmod -R go+rX "$home/seed" "$home/tools"
     [ "$(id -u)" != 0 ] || chown -R "$uid" "$home/disk"
-    mv "$home/disk/new.qcow2" "$home/disk/phone.qcow2"
+    touch "$home/unfinished"                    # until the first start has done its work
+    mv -f "$home/disk/new.qcow2" "$home/disk/phone.qcow2"
 
     say "first start: the machine fetches Docker, the binder module and Redroid"
     start_vm
     wait_for 1800 "the installation" guest test -e /var/lib/phone-ready
+    rm "$home/unfinished"
     stop
     say "ready; now: vp4r-phone start"
 }
 
 start() {
-    [ -e "$home/disk/phone.qcow2" ] || die "first: vp4r-phone build"
+    [ -e "$home/disk/phone.qcow2" ] && [ ! -e "$home/unfinished" ] ||
+        die "first: vp4r-phone build"
     start_vm
     wait_for 300 "Android" android_is_up
     status
