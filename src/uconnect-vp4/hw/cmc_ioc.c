@@ -34,6 +34,16 @@
  * How the V850 resets the board is not known (it owns the power supply); here it is a power-on reset.
  * The boot loader has no model: only the answer to 21 fe is different until the next 11.
  *
+ * Channel 6 is the car's CAN bus. To the radio: identifier (16 bit, high byte first) and data. The radio puts
+ * the length in front; with 3 there is no data, and it is a request:
+ *   03 03ff         which car? -> ffff and its family (bin/canservice: 1 PowerNet, 2 CUSW, 3 Fiat 330,
+ *                   4 Fiat 520, 5 Fiat 940, 7 MP). It is asked ten times in 0.1 s; without an answer
+ *                   canservice ends, and nobody publishes what the car sends
+ * The car itself is four messages that a real bus repeats all the time, here once a second and when they
+ * change, as long as a program of the radio has the channel open. "car gear P|R|N|D", "car speed KMH" and
+ * "car light day|night" from the host change them. The fields are those of canservice's table; what is not
+ * described at car_messages is zero.
+ *
  * Channel 9 is the clock, which the V850 keeps while the unit is off (platform/clock/clock.lua): the time
  * on the display as seconds since 1970 (32 bit), year (16 bit), month, day, hour, minute, second. The radio
  * asks for nothing, it opens the channel, waits up to 2 s for this message and sets its clock by it; so it
@@ -41,7 +51,7 @@
  * ff would be a clock that was never set. Here the clock starts as QEMU's (-rtc) and a setting is lost with QEMU.
  *
  * chardev: text, one message per line, "<channel> <hex bytes>". Lines starting with ">" are what
- * the radio sent; a line without it, written by the host, is delivered to the radio.
+ * the radio sent; a line without it, written by the host, is delivered to the radio, or is a "car" line.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -69,6 +79,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(CmcIoc, CMC_IOC)
 #define OUT_BYTES 65536         /* that wait for a program that reads slowly; more are dropped */
 #define ACK_NS 20000
 #define REQ_NS 100000
+#define CAR_NS (1 * NANOSECONDS_PER_SECOND)
 
 typedef struct { uint8_t len, d[255]; } IocMsg;         /* len counts channel and data */
 
@@ -94,10 +105,27 @@ struct CmcIoc {
     bool boot_loader;                                   /* not the application */
     uint8_t clients;                                    /* flow control byte of channel 2 */
     uint8_t clock_clients;                              /* the same of channel 9 */
+    uint8_t can_clients;                                /* and of channel 6 */
+    uint8_t family;                                     /* of the car */
+    uint8_t car[4][11];                                 /* its messages: channel, identifier, data */
+    QEMUTimer *car_timer;
     time_t clock_offset;                                /* against QEMU's clock */
 };
 
 static const uint8_t power_on[12] = { 2, 2, 1, 0, 3, 0, 0, 3, 0, 0, 0, 4 };
+
+/* A car with an automatic gearbox that stands in P by day. In the order of enum car_message */
+enum car_message { CAR_ENGINE, CAR_GEARBOX, CAR_BODY, CAR_CONFIG };
+static const uint8_t car_messages[4][11] = {
+    { 6, 0x03, 0x22, 0, 0, 0, 0, 13 },                  /* engine speed, km/h * 128 (low byte first), gear engaged (13 P) */
+    { 6, 0x03, 0x32, 0, 'P', 0, 0, 0, 0, 0xf8 },        /* gear shown, gear chosen (0 P), language (31 no change) */
+    { 6, 0x02, 0xfa, 0, 1, 0xff },                      /* doors, bit 0 day, light of the buttons, bit 0 reverse */
+    { 6, 0x03, 0x0a, 0, 0, 0, 0, 0, 1 },                /* byte 5: automatic gearbox */
+};
+/* Shown, chosen, engaged. The numbers of those chosen but P are the ones of the VP4R, another radio of the same cars */
+static const struct { char name; uint8_t chosen, engaged; } gears[] = {
+    { 'P', 0, 13 }, { 'R', 1, 11 }, { 'N', 2, 0 }, { 'D', 4, 1 },
+};
 
 static void ioc_kick(CmcIoc *s)
 {
@@ -188,6 +216,57 @@ static void ioc_set_clock(CmcIoc *s, const uint8_t *d, int len)
     s->clock_offset = (uint32_t)ldl_le_p(d) - mktimegm(&t);
 }
 
+/* Channel 6 */
+static void ioc_car(CmcIoc *s)
+{
+    timer_mod(s->car_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CAR_NS);
+    if (!s->up || !s->can_clients || s->boot_loader || s->power[4] < 2 || s->tail - s->head > QUEUE / 2) {
+        return;                                         /* nobody listens, or the car is off */
+    }
+    for (int i = 0; i < ARRAY_SIZE(s->car); i++) {
+        ioc_send(s, s->car[i], sizeof(s->car[i]));
+    }
+}
+
+static void ioc_car_timer(void *opaque)
+{
+    ioc_car(opaque);
+}
+
+static void ioc_can(CmcIoc *s, const uint8_t *d, int len)
+{
+    if (len == 3 && d[0] == 3 && lduw_be_p(d + 1) == 0x3ff && !s->boot_loader) {
+        ioc_send(s, (uint8_t[]){ 6, 0xff, 0xff, s->family }, 4);
+    }
+}
+
+/* "car gear D" and so on, from the host */
+static void ioc_set_car(CmcIoc *s, const char *line)
+{
+    char gear, light[6];
+    unsigned speed;
+    int end = 0;
+
+    if (sscanf(line, "car gear %c%n", &gear, &end) == 1 && !line[end]) {
+        for (int i = 0; i < ARRAY_SIZE(gears); i++) {
+            if (gears[i].name == gear) {
+                s->car[CAR_GEARBOX][4] = gear;
+                s->car[CAR_GEARBOX][5] = gears[i].chosen;
+                s->car[CAR_ENGINE][7] = gears[i].engaged;
+                s->car[CAR_BODY][6] = gear == 'R';
+            }
+        }
+    } else if (sscanf(line, "car speed %u%n", &speed, &end) == 1 && !line[end]) {
+        stw_le_p(s->car[CAR_ENGINE] + 5, MIN(speed, 500) * 128);
+    } else if (sscanf(line, "car light %5s%n", light, &end) == 1 && !line[end]) {
+        s->car[CAR_BODY][4] = strcmp(light, "night") != 0;
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "cmc-ioc: not known: %s\n", line);
+        return;
+    }
+    ioc_car(s);
+}
+
 static void ioc_message(CmcIoc *s)
 {
     g_autoptr(GString) t = g_string_new(NULL);
@@ -198,6 +277,7 @@ static void ioc_message(CmcIoc *s)
         /* flow control: same channels, everything may be sent, one client each */
         clients = s->need > 5 ? s->buf[5] : 0;
         clock_clients = s->need > 12 ? s->buf[12] & 0x7f : 0;
+        s->can_clients = s->need > 9 ? s->buf[9] & 0x7f : 0;
         for (int i = 3; i < s->need; i++) {
             s->buf[i] = 0x81;
         }
@@ -234,6 +314,8 @@ static void ioc_message(CmcIoc *s)
         ioc_software(s, s->buf + 1, s->need - 1);
     } else if (s->buf[0] == 9) {
         ioc_set_clock(s, s->buf + 1, s->need - 1);
+    } else if (s->buf[0] == 6) {
+        ioc_can(s, s->buf + 1, s->need - 1);
     }
 }
 
@@ -320,6 +402,9 @@ static void ioc_receive(void *opaque, const uint8_t *b, int n)
         int len = 1;
         s->line[s->line_len] = 0;
         s->line_len = 0;
+        if (g_str_has_prefix(p, "car ")) {
+            ioc_set_car(s, p);
+        }
         if (!g_ascii_isdigit(*p)) {
             continue;
         }
@@ -396,6 +481,8 @@ static void ioc_realize(SSIPeripheral *p, Error **errp)
     CmcIoc *s = CMC_IOC(p);
 
     memcpy(s->power, power_on, sizeof(s->power));
+    memcpy(s->car, car_messages, sizeof(s->car));
+    s->car_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_car_timer, s);
     s->ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_ack, s);
     s->req_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ioc_req, s);
     qdev_init_gpio_out_named(DEVICE(s), &s->req, "req", 1);
@@ -411,15 +498,17 @@ static void ioc_reset(DeviceState *dev)
     s->state = IDLE;
     s->up = false;
     s->head = s->tail = 0;
-    s->clients = s->clock_clients = 0;
+    s->clients = s->clock_clients = s->can_clients = 0;
     s->last_len = 0;
     s->down = s->sent_down = false;
     timer_del(s->ack_timer);                /* the ignition stays as the car has it, the V850 its mode and its clock */
     timer_del(s->req_timer);
+    timer_mod(s->car_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CAR_NS);
 }
 
 static const Property ioc_props[] = {
     DEFINE_PROP_CHR("chardev", CmcIoc, chr),
+    DEFINE_PROP_UINT8("family", CmcIoc, family, 1),     /* -global cmc-ioc.family=N */
 };
 
 static void ioc_class_init(ObjectClass *oc, void *data)

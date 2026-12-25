@@ -89,15 +89,19 @@ static void cmc_reset(MachineState *m, ResetType type)
     qemu_devices_reset(type);
     cpu_reset(first_cpu);
     cpu_set_pc(first_cpu, ROM_BASE + 0x40);
-    /* System control: general purpose OMAP3730, 1 GHz, SDRC as the IPL would leave it */
+    /* System control: general purpose OMAP3730, 1 GHz; SDRC with what the IPL (nand-ipl-omap3730cmc.bin) writes */
     poke(0x480022f0, 0x0000030f);
     poke(0x4800244c, 0x00000e00);
     poke(0x4830a204, 0x2b89102f);
+    poke(0x6d000010, 0x10);
     poke(0x6d000014, 1);
-    poke(0x6d000060, 4);
-    poke(0x6d000068, 4);
-    poke(0x6d000040, 2);
-    poke(0x6d000080, 0x02000000 | (128 << 8) | 0x99);
+    poke(0x6d000044, 0x100);
+    poke(0x6d000060, 0x4a);
+    poke(0x6d000080, 0x03690019);               /* 512 MiB: size in bits 8 to 17, 2 MiB each; 14 row, 11 column bits */
+    poke(0x6d000084, 0x32);
+    poke(0x6d00009c, 0x7ae1b4c6);
+    poke(0x6d0000a0, 0x00021216);
+    poke(0x6d0000a4, 0x0002da01);
     poke(0x6d0000b0, 0x02000000 | (128 << 8) | 0x99);
 }
 
@@ -309,9 +313,9 @@ static void cmc_init(MachineState *m)
 
     /*
      * Audio DSP. Reset is GPIO 92, its request GPIO 41 (audioCtrlSvc). The driver enables MP0 and MP1 as outputs,
-     * and the program it loads drives MP0. Serial input 1 is the slave that takes McBSP2's eight slots, serial
-     * input 2 the stereo I2S that the mixer calls TUN. Inputs 0, 3 and 4 (AUX and others, satellite radio) have no
-     * source here.
+     * and the program it loads drives MP0. Serial input 0 has the microphones in two of its slots. Serial input 1 is
+     * the slave that takes McBSP2's eight slots, serial input 2 the stereo I2S that the mixer calls TUN. The other slots of input 0 (AUX and others) and inputs 3 and 4
+     * (satellite radio) have no source here. Serial output 1 is on the clock of input 1: McBSP2's receiver.
      */
     d = dsp = qdev_new(TYPE_ADAU144X);
     object_property_add_child(OBJECT(m), "dsp", OBJECT(d));
@@ -324,6 +328,14 @@ static void cmc_init(MachineState *m)
     qdev_connect_gpio_out(gpio[2], 28, qdev_get_gpio_in_named(d, "reset", 0));
     qdev_connect_gpio_out_named(d, "mp", 0, qdev_get_gpio_in(gpio[1], 9));      /* GPIO 41 */
     adau144x_set_source(d, 1, omap3_mcbsp_pull, mcbsp2, true);
+    adau144x_set_sink(d, omap3_mcbsp_push, mcbsp2);
+    d = qdev_new(TYPE_CMC_MIC);
+    object_property_add_child(OBJECT(m), "mic", OBJECT(d));
+    if (m->audiodev) {
+        qdev_prop_set_string(d, "audiodev", m->audiodev);
+    }
+    qdev_realize_and_unref(d, NULL, &error_fatal);
+    adau144x_set_source(dsp, 0, cmc_mic_slots, d, false);
 
     for (i = 0; i < ARRAY_SIZE(mmcs); i++) {
         mmc[i] = qdev_new(TYPE_OMAP3_HSMMC);

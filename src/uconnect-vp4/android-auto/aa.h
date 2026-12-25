@@ -48,6 +48,8 @@ void session_press(int code);                       /* a button of the car, pres
 void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
+void session_driving(bool on);                      /* the phone limits what a driver could be distracted by */
+void session_night(bool on);
 
 /* ---- what the platform does with it: none of these may wait for long ---- */
 bool video_init(void);

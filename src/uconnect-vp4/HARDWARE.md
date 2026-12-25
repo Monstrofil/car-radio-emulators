@@ -15,7 +15,7 @@ driver command lines), not from a board inspection.
 | Hardware | State | Notes |
 |---|---|---|
 | CPU: OMAP3730, Cortex-A8 | Tested | QEMU's own core. Not cycle accurate |
-| RAM | Tested | 512 MiB set in the model; the size on the real board is not recovered |
+| RAM | Tested | 512 MiB. The IPL writes the SDRC for this size (register MCFG_0 = 0x03690019: 14 row and 11 column bits, two banks), and the start program of the IFS reads that size back, accepting also 256 and 128 MiB (`startup-omap3730cmc`, the error "failed to init RAM"). A real 2014 Jeep unit showed `FreeMem:91Mb/512Mb` in the published IOActive research (`pidin info`). See the memory note below |
 | Boot ROM | Tested | small stand-in that starts the IPL in SRAM; no boot device search |
 | Interrupt controller, 11 timers, 32 kHz counter | Tested | |
 | Clocks and power (PRCM) | Used | enough for the drivers; no real power saving |
@@ -55,6 +55,22 @@ only for these:
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
+### Memory size
+
+A real VP4 board has **512 MiB**, on this evidence:
+
+- The initial program loader (`nand-ipl-omap3730cmc.bin`) writes the SDRC controller for one chip select with
+  `MCFG_0 = 0x03690019`: RAM size field 0x369 (two 2-MiB-per-bit halves giving 512 MiB over two internal banks), 14 row and
+  11 column address bits. That describes a 512 MiB low-power DDR part.
+- The IFS start program (`startup-omap3730cmc`, source path `.../boards/omap3730cmc/init_hwinfo.c` in its strings) branches on
+  a stored size and accepts only 128, 256 or 512 MiB, printing "ERROR: failed to init RAM -- invalid size specified." otherwise.
+  So the family has board variants, but this image's IPL sets up 512 MiB.
+- Published security research on a 2014 Jeep Uconnect of this family (IOActive, Miller and Valasek) shows `pidin info` with
+  `FreeMem:91Mb/512Mb` on the real unit.
+
+The model sets the same `MCFG_0` and has 512 MiB. The Android Auto receiver with a running session uses about 8 MiB and the
+system leaves over 300 MiB free, so there was no reason to trim it for a smaller board.
+
 ### Not state that can be saved
 
 No device describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
@@ -63,9 +79,10 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 
 | Hardware | State | What you see |
 |---|---|---|
-| CAN and vehicle data: speed, temperatures, climate, the other faceplate buttons, camera trigger | Missing | temperatures `--`, climate off |
+| CAN and vehicle data: temperatures, climate, the other faceplate buttons, camera trigger | Missing | temperatures `--`, climate off |
+| CAN gear, speed, day/night (V850 channel 6) | in part | `cmc-vm car` sends a made-up car's gear, speed and light; the radio's own services read them (used for Android Auto's driving state). Other CAN signals on the channel are logged and not answered |
 | Vehicle configuration in FRAM | in part | `mkfram.py` stores the sockets (USB, SD, AUX) and the default car line; the rest is the firmware's defaults |
-| Microphone, Bluetooth voice (McBSP) | Stub | the ports exist; they record silence |
+| Microphone (McBSP2 receiver) | in part | the audio DSP copies serial input 0 to McBSP2's receiver; `hw/cmc_mic.c` feeds that input from a WAV file or the PC's microphone, so the speech software and Android Auto hear it. The level of a real microphone is not known. Bluetooth voice (McBSP4/5) still records silence |
 | Amplifier, and the DSP's analogue side | Missing | what the DSP sends out is what you hear |
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
 | HD Radio processor (I2C1, 0x17) / second DAB receiver | Missing | `dev-tuner` asks for it now and then; HD stays off |
@@ -87,7 +104,7 @@ No device describes its state for QEMU. `savevm`, `loadvm` and migration are ref
 - **Good to test here:** HMI screens and themes, Lua and native services, boot scripts, settings and
   databases, files on USB.
 - **Good to test here:** how the radio tunes, seeks and shows stations as a US or a European unit.
-- **Needs the real radio:** real reception and the tuner's sound, Bluetooth, Wi-Fi, the car's CAN data, 3D maps,
+- **Needs the real radio:** real reception and the tuner's sound, Bluetooth, Wi-Fi, most of the car's CAN data, 3D maps,
   timing or speed, and installing an update. Sound output works (`CMC_AUDIO`, see `cmc-vm`).
 
 Open work, with unfinished drafts for Wi-Fi and Bluetooth: `TODO.md`.

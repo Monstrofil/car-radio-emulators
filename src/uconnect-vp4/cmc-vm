@@ -10,6 +10,10 @@
 #   cmc-vm key-off | key-on                     ignition
 #   cmc-vm volume N                             turn the volume knob N steps, negative for down (38 is full, it starts at 0)
 #   cmc-vm wheel BUTTON [long]                 a steering wheel button: next, previous, mode, phone, voice
+#   cmc-vm car gear P|R|N|D                     what the car says on its bus: at first it stands in P, by day
+#   cmc-vm car speed KMH
+#   cmc-vm car light day|night
+#   cmc-vm mic FILE.wav                         say this into the car's microphone (16 bit, 48 kHz)
 #   cmc-vm phone plug | unplug                  a telephone with Android Auto at the USB socket; its app is a program of
 #                                               yours at the socket this prints (android-auto/stand_in_app.py)
 #   cmc-vm shutdown                             let the radio save everything and switch it off (about 40 s)
@@ -22,6 +26,7 @@
 # CMC_DISPLAY  QEMU display             (a window; without a desktop vnc, which is on a UNIX socket that run names)
 # CMC_AUDIO    QEMU audiodev, or none   (auto: PulseAudio if a server answers, else none)
 #              e.g. pa; sdl; wav,path=radio.wav, which grows by 11 MB a minute as long as the radio runs
+# CMC_MIC      live: the car's microphone is the one of this PC, through the same audiodev. Else it hears only "mic"
 # CMC_TUNERS   us or eu: tuner chips on the board (us). For a European radio make the FRAM too, see mkfram.py
 # CMC_AIR      file with the stations to receive, or none   (air-us.ini or air-eu.ini, made-up stations)
 #              The sandbox contains its folder, read-only: give it one of its own
@@ -230,6 +235,8 @@ run)
     air=$(realpath "${CMC_AIR:-$here/air-$tuners.ini}")
     [ "$CMC_AIR" != none ] || air=
     wav=; pick_audio
+    mic=; [ "$CMC_MIC" != live ] || mic=live
+    [ -z "$mic" ] || [ -n "$audio" ] || { echo "CMC_MIC=live needs sound: CMC_AUDIO" >&2; exit 1; }
     mkdir -p "$vm/tmp"          # for the changes that run -n discards
     program=$(realpath "$qemu"); tree=$(dirname "$program")
     view=(--ro-bind "$program" "$program" --bind "$run/s" "$run/s" --bind "$vm/tmp" /var/tmp --setenv TMPDIR /var/tmp
@@ -247,7 +254,7 @@ run)
     echo "screen: $CMC_DISPLAY   audio: ${audio:-none}   console: this terminal, Ctrl-A X quits" >&2
     exec 7> >(log "$vm/ioc.log" 9>&-) 8> >(log "$vm/qemu.log" 9>&-)
     cage "${view[@]}" -- "$program" -M harman-cmc,tuners="$tuners"${audio:+,audiodev=snd} \
-        ${air:+-global "si476x.air=$air"} -bios "$vm/ipl.bin" \
+        ${air:+-global "si476x.air=$air"} ${mic:+-global cmc-mic.live=on} -bios "$vm/ipl.bin" \
         -drive if=mtd,index=0,format=raw,file="$vm/nand.img"$snap \
         -drive if=mtd,index=1,format=raw,file="$vm/fram.img"$snap \
         -drive if=sd,index=0,format=qcow2,file="$vm/emmc.qcow2"$snap \
@@ -297,6 +304,17 @@ wheel)          # CAN message 0x318 of the steering wheel, as platform/vehicle/k
     talk "$sock.ioc" "6 0318$(printf '%-16s' "$m" | tr ' ' 0)"
     [ "$2" = long ] && sleep 1.5 || sleep .15
     talk "$sock.ioc" "6 03180000000000000000" ;;
+car)            # hw/cmc_ioc.c keeps the car's messages and repeats them
+    case "$1 $2" in
+    "gear "[PRND] | "light day" | "light night") ;;
+    "speed "*) [[ $2 =~ ^[0-9]{1,3}$ ]] && [ "$((10#$2))" -le 500 ] || { echo "km/h, at most 500" >&2; exit 1; } ;;
+    *) echo "gear P, R, N or D; speed KMH; light day or night" >&2; exit 1 ;;
+    esac
+    talk "$sock.ioc" "car $1 $2" ;;
+mic)            # QEMU sees only the folder of the sockets
+    [ -f "$1" ] || { echo "no file $1" >&2; exit 1; }
+    dd if="$1" of="$sock.mic" bs=1M status=none
+    monitor "qom-set /machine/mic file $sock.mic" ;;
 phone)          # the virtual telephone of ../../emu/vp4r/machine/usb_accessory_phone.c, its app at a socket
     case $1 in
     plug)   monitor "chardev-add socket,id=phone,path=$sock.phone,server=on,wait=off"

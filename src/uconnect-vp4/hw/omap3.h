@@ -34,6 +34,8 @@
 #define TYPE_OMAP3_MCBSP  "omap3-mcbsp"
 /* The next frames of the transmitter at 48 kHz, eight slots of 24 bits from channel "first" on */
 void omap3_mcbsp_pull(void *mcbsp, int32_t (*in)[24], int first, int frames);
+/* What arrives at its receiver at 48 kHz, eight slots of 24 bits */
+void omap3_mcbsp_push(void *mcbsp, const int32_t (*slot)[8], int frames);
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
@@ -48,6 +50,16 @@ void si476x_i2s(void *opaque, int32_t (*out)[24], int first, int frames);
 /* What is wired to a serial input. The DSP ticks for all of them, whoever drives the clock on the board */
 typedef void Adau144xSource(void *opaque, int32_t (*in)[24], int first, int frames);
 void adau144x_set_source(DeviceState *dsp, int port, Adau144xSource *fn, void *opaque, bool drives_clock);
+/* What is wired to serial output 1, with eight slots */
+typedef void Adau144xSink(void *opaque, const int32_t (*slot)[8], int frames);
+void adau144x_set_sink(DeviceState *dsp, Adau144xSink *fn, void *opaque);
+
+/* The microphones of the car, an Adau144xSource */
+#define TYPE_CMC_MIC "cmc-mic"
+void cmc_mic_slots(void *mic, int32_t (*in)[24], int first, int frames);
+
+/* PCM WAV with 16 bits, mono or stereo: always two voices, or NULL */
+int16_t *cmc_wav_read(const char *file, uint32_t *frames, uint32_t *rate, Error **errp);
 
 /* V850 companion controller on SPI3 */
 #define TYPE_CMC_IOC "cmc-ioc"

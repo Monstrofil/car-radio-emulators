@@ -4,13 +4,13 @@
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
-local WHEEL, BEFORE = "com.harman.service.SWC", "/tmp/aa-source"
+local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
 local OURS = "audioApp1"
 
 local function get(name, property)
     local r = service.invoke(name, "getProperties", {props = {property}}, 3000)
-    return type(r) == "table" and r[property] or nil
+    if type(r) == "table" then return r[property] end               -- may be false
 end
 
 local function source() return (service.invoke(MANAGER, "getAudioSource", {}, 3000) or {}).source end
@@ -54,6 +54,21 @@ local function listen()
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
     service.subscribe(WHEEL, "PTT_Press", function(_, d) if d.press == "long" then write("key 84") end end)
     service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") end end)
+
+    -- What the radio itself goes by. In P and at rest, all else is driving, also what is not known
+    local car = {}
+    local function heard(name, value)
+        car[name] = value
+        if name == "headlightsOn" then
+            write(value == true and "night yes" or "night no")
+        else
+            write(car.vehicleInPark == "true" and car.vehicleInMotion == false and "driving no" or "driving yes")
+        end
+    end
+    for _, name in ipairs {"vehicleInMotion", "vehicleInPark", "headlightsOn"} do
+        service.subscribe(CAR, name, function(_, d) heard(name, d[name]) end)
+        heard(name, get(CAR, name))
+    end
 
     local now = get(LAYERS, "activeVideoLayers")
     if not now then error("no answer from " .. LAYERS) end      -- aa-receiver tries again

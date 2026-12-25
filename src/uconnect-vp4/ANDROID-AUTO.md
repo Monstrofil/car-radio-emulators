@@ -7,8 +7,8 @@ The stock firmware image stays as it is. Android Auto goes on a copy, as added f
 
 ## State
 
-Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py`) with a self-signed certificate. **Google's app was
-not tried.** It may refuse such a certificate, and there will be no way around its check.
+Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py`). The certificate is a file the build reads
+(`overlay.sh`); the tests use a self-signed one.
 
 | Part | State |
 |---|---|
@@ -18,12 +18,12 @@ not tried.** It may refuse such a certificate, and there will be no way around i
 | Video | 800x480 H.264, the middle 640x480 fill the screen. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
 | Touch | works, one finger |
 | Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it |
-| Microphone | the way to the phone works at the right rate, but the emulated microphone is silent, so **no voice was ever heard** |
+| Microphone | works: the phone opens it, and what is said into the car's microphone (`cmc-vm mic FILE.wav`, or `CMC_MIC=live`) arrives at the phone. A 5 s voice-like test came back with a correlation of 0.99 and the right level |
+| Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
+| Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
 | Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
-| Phone calls, navigation in the instrument cluster, day and night, wireless | missing. The radio always reports daylight and a parked car |
-
-**Before use in a car** the last line has to change: the phone must know that the car drives, or it does not lock what it should.
+| Phone calls, navigation in the instrument cluster, wireless | missing |
 
 ## Build and run
 
@@ -47,7 +47,7 @@ and nothing uses the signal processor (DSP) inside the OMAP. So the receiver has
 | Part | Finding |
 |---|---|
 | System | QNX 6.5.0, one Cortex-A8. The firmware reports 1000 MHz |
-| Memory | 316 MB free after the start, with the emulator's 512 MB. **How much a real radio has is not known**; the start code also accepts 256 MB, which would leave about 60 MB |
+| Memory | 512 MB. The emulator leaves about 316 MB free after the start, and the receiver with a session uses about 8 MB. See HARDWARE.md for the evidence that a real board has 512 MB |
 | Room for files | 234 MB free in the emulator's image of the program partition |
 | USB | the stock host stack with its client library `libusbdi`. A phone in MTP mode is taken by the media player's file system driver |
 | TLS | OpenSSL 1.0.1l, with TLS 1.2 |
@@ -58,6 +58,19 @@ and nothing uses the signal processor (DSP) inside the OMAP. So the receiver has
 | Signatures | update packages are signed. No check of the files on a running radio was found, and an image with added files starts |
 
 ## What was tried in the radio
+
+**The car's data.** The radio's own service `vehicleStatus` publishes over D-Bus whether the car is in park (`vehicleInPark`),
+whether it moves (`vehicleInMotion`) and whether the headlights are on (`headlightsOn`); `radio.lua` subscribes to these and tells
+the receiver. The service reads them from the CAN bus on the V850's channel 6 (`bin/canservice` decodes the messages). The emulated
+V850 now carries four of those messages, from a made-up car that stands in P by day, and `cmc-vm car` changes them. Android Auto wants
+two sensors: a driving status (a set of bits for what to forbid) and a night-mode flag. The receiver sends the driving bits when the
+car is not plainly parked and at rest, so an unknown state counts as driving, which is the safe side.
+
+**The microphone.** The DSP's program copies two of its serial inputs to the slots of serial output 1, which is McBSP2's receiver;
+`natp.cfg` names those slots MIC1 and MIC2. The emulator feeds serial input 0 of the DSP from a new device (`hw/cmc_mic.c`): a WAV
+file said once (`cmc-vm mic`) or the PC's own microphone (`CMC_MIC=live`). The level between the plugs and the DSP is not known, so
+full scale in equals full scale out. The receiver opens `pcmPreferredc` at 16 kHz as the speech software does, and the samples reach
+the phone unchanged.
 
 **Video.** ffmpeg's H.264 decoder (version 4.4.6, only this decoder, with its NEON code) runs in the radio. 299 pictures
 of 800x480 come out **bit for bit** as on a PC. The window with the video lies above the interface, scaled to the screen.
@@ -118,7 +131,9 @@ A is what was built. OpenH264 (BSD licence) could replace ffmpeg's decoder; it w
 
 ### For a release
 
-- a genuine certificate and key, from the owner of this project. The phone's app may refuse a self-signed one; there will be no way around its check;
-- H.264 is covered by patents in some countries. Whether passing on a decoder needs a licence has to be cleared;
-- the driving state and the light sensor from the car's data, see above;
-- a test on a real radio: memory, processor time, USB current for charging.
+- a genuine certificate and key, from the owner of this project, read by `overlay.sh` as a file. The phone's app may refuse a
+  self-signed one; there is no way around its check. For a test the certificate is kept outside the repository and the image's sources;
+- **H.264 patent licence.** For the tests here the patent licence does not matter. For a release it does: H.264 is covered by patents
+  in some countries, and whether shipping a decoder (ffmpeg's, built by `build.sh`) needs a licence has to be cleared. OpenH264 under a
+  BSD licence, whose patent fees Cisco pays, is an alternative that was not built;
+- a test on a real radio: memory (512 MiB is expected, see HARDWARE.md), processor time, USB current for charging.

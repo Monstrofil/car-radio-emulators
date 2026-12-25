@@ -142,18 +142,15 @@ static void station_free(void *p)
     g_free(t);
 }
 
-/* PCM WAV, 16 bit, mono or stereo */
-static void station_audio(Station *t, const char *air)
+int16_t *cmc_wav_read(const char *file, uint32_t *frames, uint32_t *rate, Error **errp)
 {
-    g_autofree char *dir = g_path_get_dirname(air);
-    g_autofree char *fn = g_canonicalize_filename(t->audio, dir);
     g_autofree char *b = NULL;
     gsize len, at = 12;
     int channels = 0;
 
-    if (!g_file_get_contents(fn, &b, &len, NULL) || len < 44 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) {
-        warn_report("air: [%s] cannot read %s as WAV", t->name, fn);
-        return;
+    if (!g_file_get_contents(file, &b, &len, NULL) || len < 44 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) {
+        error_setg(errp, "cannot read %s as WAV", file);
+        return NULL;
     }
     while (at + 8 <= len) {
         gsize n = ldl_le_p(b + at + 4);
@@ -161,22 +158,37 @@ static void station_audio(Station *t, const char *air)
         n = MIN(n, len - at - 8);
         if (!memcmp(b + at, "fmt ", 4) && n >= 16) {
             channels = lduw_le_p(d + 2);
-            t->rate = ldl_le_p(d + 4);
-            if (lduw_le_p(d) != 1 || lduw_le_p(d + 14) != 16 || channels < 1 || channels > 2 || !t->rate) {
+            *rate = ldl_le_p(d + 4);
+            if (lduw_le_p(d) != 1 || lduw_le_p(d + 14) != 16 || channels < 1 || channels > 2 || !*rate) {
                 break;
             }
         } else if (!memcmp(b + at, "data", 4) && channels) {
-            t->frames = n / 2 / channels;
-            t->pcm = g_new(int16_t, t->frames * 2 + 2);
-            for (uint32_t i = 0; i < t->frames; i++) {
-                t->pcm[2 * i] = lduw_le_p(d + 2 * channels * i);
-                t->pcm[2 * i + 1] = lduw_le_p(d + 2 * channels * i + 2 * (channels - 1));
+            int16_t *pcm;
+            *frames = n / 2 / channels;
+            pcm = g_new(int16_t, *frames * 2 + 2);
+            for (uint32_t i = 0; i < *frames; i++) {
+                pcm[2 * i] = lduw_le_p(d + 2 * channels * i);
+                pcm[2 * i + 1] = lduw_le_p(d + 2 * channels * i + 2 * (channels - 1));
             }
-            return;
+            return pcm;
         }
         at += 8 + n + (n & 1);
     }
-    warn_report("air: [%s] %s is not 16 bit PCM", t->name, fn);
+    error_setg(errp, "%s is not 16 bit PCM", file);
+    return NULL;
+}
+
+static void station_audio(Station *t, const char *air)
+{
+    g_autofree char *dir = g_path_get_dirname(air);
+    g_autofree char *fn = g_canonicalize_filename(t->audio, dir);
+    g_autoptr(Error) e = NULL;
+
+    t->pcm = cmc_wav_read(fn, &t->frames, &t->rate, &e);
+    if (!t->pcm) {
+        t->frames = 0;
+        warn_report("air: [%s] %s", t->name, error_get_pretty(e));
+    }
 }
 
 static int key_int(GKeyFile *k, const char *g, const char *name, int def)

@@ -9,6 +9,8 @@
  *   source          the user chose another source of sound
  *   key N           a button, by Android's key codes, was pressed
  *   leave           from Android Auto to the radio's own interface, or back
+ *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
+ *   night yes|no
  * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
  * screen is free: without the listener, no picture.
  */
@@ -124,6 +126,10 @@ static void heard(char *line)
         session_sound_lost();
     } else if (!strcmp(line, "leave")) {
         session_leave();
+    } else if (!strcmp(line, "driving yes") || !strcmp(line, "driving no")) {
+        session_driving(line[8] == 'y');
+    } else if (!strcmp(line, "night yes") || !strcmp(line, "night no")) {
+        session_night(line[6] == 'y');
     } else if (sscanf(line, "key %d", &key) == 1) {
         session_press(key);
     } else {
@@ -148,6 +154,7 @@ static void *listen_radio(void *unused)
                 heard(line);
             }
             video_allow(false);
+            session_driving(true);
             f ? fclose(f) : close(ends[0]);
             c.listener = 0;
             if (pid > 0) {
@@ -168,6 +175,7 @@ bool control_init(void)
         video_allow(true);
         return true;
     }
+    session_driving(true);                          /* until the radio says that it is not so */
     return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL);
 }
 

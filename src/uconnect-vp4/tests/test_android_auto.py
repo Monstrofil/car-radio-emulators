@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "../android-auto")
 HOOK = """#!/bin/sh
 case $1 in
-listen) echo screen free; sleep 1; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
+listen) echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
         echo rubbish; sleep 20 ;;
 *) echo "$@" >> told ;;
 esac
@@ -100,12 +100,16 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(focus, ["1", "3"])
         self.assertEqual(self.read("told").split("\n"), ["sound on", "sound off", ""])
         self.assertIn('"rubbish" is not known', rx)
+        told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
+        # Parked and day when the app asks; then driving (all but voice is limited) and night, each once
+        self.assertEqual(sorted(told), sorted(["driving 0", "night 0", "driving 27", "night 1"]))
 
     def test_picture_needs_listener(self):
         """Without somebody who tells of the reversing camera nothing may be shown"""
-        rx, _ = self.session("cert", "--hook", "/bin/false")
+        rx, app = self.session("cert", "--hook", "/bin/false")
         self.assertNotIn("the screen is free", rx)
         self.assertIn("no picture until it runs again", rx)
+        self.assertIn("sensor: driving 27", app)
 
     def test_unknown_certificate(self):
         """An app that does not trust the radio ends the session, and gets no picture channel"""

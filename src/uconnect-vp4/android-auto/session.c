@@ -31,6 +31,8 @@ enum {
 };
 enum { KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
 enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
+/* What a driver may not have. Voice stays: 4 would forbid it */
+enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
 enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4, PING_SECONDS = 5 };
 enum { NEW, SHAKING, SECURED };
 
@@ -40,6 +42,7 @@ static struct {
     BIO *in, *out;
     int state;
     bool failed, has_sound, has_video;
+    bool wants_driving, wants_night;        /* the phone asked for these sensors */
     int grant;                      /* answer to the phone's wish for the sound, once the radio is ready; 0: none */
     struct { uint8_t *data; int size, room; bool open; int32_t av_session; } ch[CH_COUNT];
     uint8_t buffer[FRAME_MAX * 2];
@@ -47,6 +50,10 @@ static struct {
 } s;
 /* "sending" keeps the order of frames and guards s.link; "tls" guards the SSL object, and is never held in a link's functions */
 static pthread_mutex_t sending = PTHREAD_MUTEX_INITIALIZER, tls = PTHREAD_MUTEX_INITIALIZER;
+
+/* The car's state, also without a session. "telling" keeps an older state from being told after a newer one */
+static bool driving, night;
+static pthread_mutex_t telling = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- protobuf ---- */
 
@@ -617,20 +624,62 @@ static void mic_message(int number, In in)
     }                                               /* AV_ACK: nobody waits for it */
 }
 
-static void sensor_message(int number, In in)
+static void sensor(int kind, int value)
 {
     Out o = { .size = 0 }, event = { .size = 0 };
+    put_number(&event, 1, value);
+    put_message(&o, kind, &event);
+    send_out(CH_SENSOR, SENSOR_EVENT, &o);
+}
+
+static void tell_driving(void)
+{
+    sensor(SENSOR_DRIVING, driving ? NO_VIDEO | NO_KEYBOARD | NO_SETTINGS | SHORT_MESSAGES : 0);
+}
+
+void session_driving(bool on)
+{
+    bool news;
+
+    pthread_mutex_lock(&telling);
+    news = driving != on;
+    driving = on;
+    if (news && s.wants_driving) {
+        tell_driving();
+    }
+    pthread_mutex_unlock(&telling);
+}
+
+void session_night(bool on)
+{
+    bool news;
+
+    pthread_mutex_lock(&telling);
+    news = night != on;
+    night = on;
+    if (news && s.wants_night) {
+        sensor(SENSOR_NIGHT, night);
+    }
+    pthread_mutex_unlock(&telling);
+}
+
+static void sensor_message(int number, In in)
+{
     int kind = field(in, 1, 0);
 
     if (number != SENSOR_REQUEST) {
         return;
     }
     send_status(CH_SENSOR, 0, SENSOR_RESPONSE, 0);
-    if (kind == SENSOR_DRIVING || kind == SENSOR_NIGHT) {
-        put_number(&event, 1, 0);                   /* standing still, and by day */
-        put_message(&o, kind, &event);
-        send_out(CH_SENSOR, SENSOR_EVENT, &o);
+    pthread_mutex_lock(&telling);
+    if (kind == SENSOR_DRIVING) {
+        s.wants_driving = true;
+        tell_driving();
+    } else if (kind == SENSOR_NIGHT) {
+        s.wants_night = true;
+        sensor(SENSOR_NIGHT, night);
     }
+    pthread_mutex_unlock(&telling);
 }
 
 static bool message(int ch, int flags, const uint8_t *data, int size)

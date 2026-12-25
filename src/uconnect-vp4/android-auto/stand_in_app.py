@@ -96,6 +96,7 @@ class App(aa_phone.Session):
             context.load_verify_locations(args.radio_cert)
             context.verify_mode = ssl.CERT_REQUIRED
             self.tls = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
+        self.mic = open(args.mic, "wb", 0) if args.mic else None
         self.video = pictures(open(args.video, "rb").read()) if args.video else []
         self.sound = open(args.sound, "rb").read() if args.sound else b""
         self.lock = threading.RLock()       # the TLS object, and the order of frames
@@ -215,10 +216,13 @@ class App(aa_phone.Session):
         elif kind == 5 and number == 0:
             samples = struct.unpack("<%dh" % (len(data) // 2 - 4), data[8:])
             self.heard += len(samples)
+            if self.mic:
+                self.mic.write(data[8:])
             self.loudest = max(self.loudest, *map(abs, samples))
             self.say(channel, 0x8004, pack((1, 0), (2, 1)))
         elif kind == 2 and number == 0x8003:
-            self.log("sensor: %s" % fields)
+            for n, v in fields:
+                self.log("sensor: %s %d" % ({10: "night", 13: "driving"}.get(n, n), first(unpack(v), 1)))
         elif kind == 4 and number == 0x8001:
             for n, v in fields:
                 if n == 3:
@@ -261,6 +265,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("socket")
     for name, text in (("video", "H.264 to show"), ("sound", "sound to play"), ("log", "instead of the screen"),
+                       ("mic", "file for what the microphone hears: raw, 16 bit, 16 kHz, mono"),
                        ("radio-cert", "take only a radio with this certificate, or one signed with it")):
         parser.add_argument("--" + name, help=text)
     parser.add_argument("--once", action="store_true", help="end after the first session")
