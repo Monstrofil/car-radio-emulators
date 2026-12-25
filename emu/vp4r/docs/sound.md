@@ -73,7 +73,7 @@ zero: its `mcasp=6` is McASP7. All ports are clocked from outside
 | McASP5 | `mcasp=4` | PCM, 8 or 16 kHz, 2 channels | phone, Bluetooth |
 | McASP6 | `mcasp=5` | PCM, 8 kHz, mono | phone |
 | McASP7 | `mcasp=6` | TDM, 48 kHz, 8 slots of 32 bits, out | media from the HMI, in slots 0 and 1 [seen]; `RadioApp` names it the output for the radio board |
-| McASP8 | `mcasp=7` | 48 kHz, 2 channels | navigation, phone projection |
+| McASP8 | `mcasp=7` | 48 kHz, 2 channels | navigation, phone projection; Android Auto's guidance [seen], its media goes to McASP7 [seen] |
 
 Formats are from the driver's command line. The uses follow from the device names
 inside the programs and are partly inferred, except where it says seen.

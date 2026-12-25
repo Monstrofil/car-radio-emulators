@@ -1809,6 +1809,39 @@ def test_ipu2_signal_before_release():
         wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
 
 
+# Core 0 signals core 1 without a pause; the handler, at 0x40, starts a timer. Core 1
+# stops the timer, forbids interrupts with the next instruction and looks: at 0x1010
+# it counts its rounds, at 0x1014 the signals, at 0x1018 how often the timer ran.
+M4_STOP_PROGRAM = bytes.fromhex(
+    "0548006820bb054901224a8000224a802823013bfdd1f7e7e0ff0fe000100040000000000000"
+    "00000000000000000000000000000000000000000000000000008a6b42f001028a6362680132"
+    "626070470a4941f210040a4a0823136062b6886b20f00100886372b6886b10f00100a3680344"
+    "a360236801332360efe70060034800e100e0")
+
+
+def test_ipu2_interrupt_before_access():
+    """A core that waited for its turn at a device takes an interrupt first.
+    The radio's program stops its watchdog like this before it sleeps."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_STOP_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(table + 0x480 * 4, 0x48000000 | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("10000 signals", lambda: m.read(memory + 0x1014) > 10000, 30)
+        signals, late = m.read(memory + 0x1014), m.read(memory + 0x1018)
+        # some do come in between; without patches/0014 it was one in 14
+        assert late < signals / 50, "%d of %d too late" % (late, signals)
+
+
 def test_ipu2_fast_reset():
     """The reset of a core goes on and off again within a few instructions."""
     reset, mmu = 0x4ae06910, 0x55082000

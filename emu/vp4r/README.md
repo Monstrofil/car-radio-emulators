@@ -18,6 +18,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm knob volume 3                 # second terminal: turn a knob
 ./vp4r-vm run --display external-10     # another screen, with its own touch driver
 ./vp4r-vm run --android-auto stand-in   # an Android telephone in the car's USB socket
+./vp4r-vm car speed 50                  # second terminal: drive; also gear, light and the telephone's cable
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
@@ -90,7 +91,8 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - the other screens that the firmware can drive, each with the touch driver that goes with
   it: 10 and 12 inch with USB touch; two of them behind a video cable, only in diagnostic
   starts: [docs/displays.md](docs/displays.md);
-- Android Auto by cable, with the genuine app up to its video, which needs a decoder: [docs/android-auto.md](docs/android-auto.md).
+- Android Auto by cable with the genuine app: picture, touch, buttons, sound, microphone,
+  day and night, driving, unplugging: [docs/android-auto.md](docs/android-auto.md).
 
 ## Answers that do not come from the hardware
 
@@ -189,7 +191,7 @@ pictures, nothing else of them.
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound of the stations, HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
-| Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | with the genuine app 18.1 also all channels, and its video arrives; a picture needs the video decoder (IVA-HD) |
+| Android Auto | by cable, a session with the genuine app 18.1 on a virtual telephone, see [docs/android-auto.md](docs/android-auto.md) | slow with the counted clock, breaks off under load with `--clock host`; Google Maps, calls and everything that needs an account; without a cable |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
 | Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
 | IPU2 | its two Cortex-M4 cores run the stock program, which decodes H.264 with IVA-HD, see [docs/video-decoder.md](docs/video-decoder.md) | codecs other than H.264, the encoder |
@@ -219,7 +221,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -229,6 +231,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_panel.c`, `panel_draw.c` | the front panel: picture, buttons, knobs, lamps |
 | `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
 | `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
+| `guest/drive.py` | `vp4r-vm car`: gear, speed, day or night, the telephone's cable |
 | `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
 | `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |
 | `guest/aa_phone.py`, `aa_relay.py` | a stand-in for its Android Auto app, and the way to a genuine one |
@@ -583,9 +586,18 @@ number, length, value); `--rh850=--signal=3=01000000` sends number 3
 (`USMetricSts`, 1 = metric) every 10 s. The CAN frames behind the signal numbers
 are not mapped, so no CAN frame reaches `vs_can` yet.
 
+`vp4r-vm car` sends three signals to a running VM. Their numbers are from the
+firmware's tables:
+
+| command | signal | |
+|---|---|---|
+| `car gear P\|R\|N\|D` | 385 | 0, 1, 2, 4 |
+| `car speed KMH` | 55 | bytes 2 and 3 of a CAN frame, 1/128 km/h |
+| `car light day\|night` | 391 | 1 is day, 0 is night: seen in what the radio then tells Android Auto |
+
 ## Faults found in QEMU
 
-Both looked like faults of the guest and came and went from boot to boot.
+They looked like faults of the guest and came and went from boot to boot.
 
 - **The TLB of the other CPU was flushed from the wrong thread** (`patches/0005`).
   The DMM is a QEMU IOMMU; when the guest refills it, QEMU flushes the TLBs of all
@@ -604,6 +616,18 @@ Both looked like faults of the guest and came and went from boot to boot.
   about half of the boots (SIGSEGV, `ip=78011a6e`, `ref=4809b11c`: exactly what the
   old instruction computes from the new library's data). `minimum_page_bits` is
   now set as well.
+
+- **A Cortex-M took an interrupt after a device access instead of before it**
+  (`patches/0014`, only with `--clock host`). Each CPU has a thread, and waits for QEMU's
+  global lock at every access to a device. An interrupt that came meanwhile was taken
+  after the access. IPU2's second core stops its watchdog (GPTimer 4) and then sleeps, and an
+  interrupt starts the watchdog again. In the wrong order the core slept with the watchdog
+  running, and 5 s later the radio restarted IPU2 ("GPTimer 4 expired!"). In a test program with the
+  same steps (`check ipu2_interrupt_before_access`) 7 to 10 % of the interrupts came in
+  a gap of one instruction, now 0.3 %. The gap in the radio's program is longer and has two
+  accesses to the core's own registers in it, so it can still happen, and did once.
+
+The effect of the first two:
 
 | cold boots, 2026-12-24 | before | after |
 |---|---|---|

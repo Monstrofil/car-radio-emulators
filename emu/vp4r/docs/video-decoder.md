@@ -82,7 +82,8 @@ accesses, a bitstream buffer at the end of SL2, reset and snapshot.
   slices; from large to small, pictures are wrong until the next I picture, because
   the first one of the new size never reaches IVA-HD. Both are taken for the stock
   software's behaviour, which nobody has compared with a radio.
-- Video through Android Auto, CarPlay or the HMI's Media page was not tried.
+- Video through CarPlay or the HMI's Media page was not tried. Android Auto's (1280x720)
+  works, see [android-auto.md](android-auto.md); it was looked at, not compared.
 
 ## On the screen
 

@@ -104,6 +104,7 @@ What the app was seen to demand (15.1.653424 and 18.1.664404 for arm64-v8a, 2026
 | a current version | the car refuses the certificate in an old app, see [android-auto.md](android-auto.md) |
 | Google Text-to-speech | the first setup stops at "Download apps from Google Play" |
 | notification access | the setup stays at its first page and asks for nothing; "Timed out while getting permissions" in its log |
+| `RECORD_AUDIO` for the Google app | the Assistant opens, but the microphone does not. `pm grant com.google.android.googlequicksearchbox android.permission.RECORD_AUDIO`, or allow it in Android's settings |
 | Bluetooth, an account | not demanded; the app keeps trying to switch Bluetooth on, which this telephone does not have |
 
 - Its ARM code runs, translated by Redroid. A build for x86_64 was not tried.
@@ -134,6 +135,28 @@ Whether the setup demands Maps and the Google app was not tried.
    `cmd notification allow_listener` with
    `com.google.android.projection.gearhead/com.google.android.gearhead.notifications.SharedNotificationListenerManager$ListenerService`
    in a shell of the telephone, with the `$` quoted. Then the setup closes.
+
+### Apps for a test
+
+From [F-Droid](https://f-droid.org), without an account; each file compared with the checksum and
+the signer in F-Droid's signed index:
+
+| app | for |
+|---|---|
+| VLC 3.7.2 | media. Android Auto shows it after "Unknown sources" is switched on in its development settings |
+| Organic Maps 2026.12.02 | guidance, on the telephone's own screen only: Android Auto takes navigation apps from Google Play alone |
+| RHVoice, with a voice that it downloads | speech. Google's own speech program crashes in this telephone when it speaks with the downloaded English voice; the cause was not looked for |
+
+eSpeak from F-Droid is made for an old Android; Play Protect refuses it.
+
+- The voice instructions of Organic Maps are off after its first start; the loudspeaker in
+  the panel at the bottom of the navigation switches them.
+- A trip needs a position: `appops set com.android.shell android:mock_location allow`,
+  `cmd location providers add-test-provider gps`, then
+  `set-test-provider-enabled gps true` and, once a second,
+  `set-test-provider-location gps --location LAT,LON`.
+- Google Maps starts on the telephone but not on the car's screen, see
+  [android-auto.md](android-auto.md#a-session-item-by-item).
 
 What others report:
 

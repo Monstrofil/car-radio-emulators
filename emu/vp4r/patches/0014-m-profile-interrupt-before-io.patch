@@ -1,0 +1,86 @@
+A Cortex-M takes an interrupt before a device access, not after it
+
+With a thread for each CPU, a CPU waits for the BQL at every access to a device.
+An interrupt that came meanwhile was taken at the end of the translated block, so
+after the access. The radio's IPU2 stops a watchdog with such an access and then
+sleeps; the interrupt's handler starts the watchdog again. The wrong order left it
+running, and 5 s later the radio restarted the IPU.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1973,6 +1973,20 @@
+     return ret_be;
+ }
+ 
++/*
++ * While this CPU waited for the BQL, a device or another CPU may have raised an
++ * interrupt. Real hardware takes it before the access; without this it is taken
++ * at the end of the block, after the access and what follows it.
++ */
++static void take_interrupt_before_io(CPUState *cpu, uintptr_t ra)
++{
++    const TCGCPUOps *ops = cpu->cc->tcg_ops;
++
++    if (ra && ops->interrupt_before_io && ops->interrupt_before_io(cpu)) {
++        cpu_loop_exit_restore(cpu, ra);
++    }
++}
++
+ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+                                uint64_t ret_be, vaddr addr, int size,
+                                int mmu_idx, MMUAccessType type, uintptr_t ra)
+@@ -1987,6 +2001,7 @@
+     mr = section->mr;
+ 
+     BQL_LOCK_GUARD();
++    take_interrupt_before_io(cpu, ra);
+     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+ }
+@@ -2524,6 +2539,7 @@
+     mr = section->mr;
+ 
+     BQL_LOCK_GUARD();
++    take_interrupt_before_io(cpu, ra);
+     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
+ }
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -130,6 +130,12 @@
+     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
+     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
+     /**
++     * @interrupt_before_io: May be NULL. Return true if cpu_exec_interrupt
++     * would take an interrupt now. Then the CPU does that before the access to
++     * a device for which it has just got the BQL, and repeats the instruction.
++     */
++    bool (*interrupt_before_io)(CPUState *cpu);
++    /**
+      * @cpu_exec_halt: Callback for handling halt in cpu_exec.
+      *
+      * The target CPU should do any special processing here that it needs
+--- a/target/arm/tcg/cpu-v7m.c
++++ b/target/arm/tcg/cpu-v7m.c
+@@ -40,6 +40,13 @@
+     return ret;
+ }
+ 
++static bool arm_v7m_interrupt_before_io(CPUState *cs)
++{
++    return (cs->interrupt_request & CPU_INTERRUPT_HARD) &&
++           !(cs->singlestep_enabled & SSTEP_NOIRQ) &&
++           armv7m_nvic_can_take_pending_exception(ARM_CPU(cs)->env.nvic);
++}
++
+ #endif /* !CONFIG_USER_ONLY */
+ 
+ static void cortex_m0_initfn(Object *obj)
+@@ -244,6 +251,7 @@
+ #else
+     .tlb_fill_align = arm_cpu_tlb_fill_align,
+     .cpu_exec_interrupt = arm_v7m_cpu_exec_interrupt,
++    .interrupt_before_io = arm_v7m_interrupt_before_io,
+     .cpu_exec_halt = arm_cpu_exec_halt,
+     .do_interrupt = arm_v7m_cpu_do_interrupt,
+     .do_transaction_failed = arm_cpu_do_transaction_failed,
