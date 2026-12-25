@@ -1,6 +1,6 @@
 /*
  * TI DRA74x display controller (DISPC): four overlay pipelines composed into a
- * QEMU console, and the vsync interrupt. Scaling is nearest-neighbour; color
+ * QEMU console, and the vsync interrupt. Scaling is bilinear; color
  * keys, gamma tables, writeback and interlacing are not modelled.
  * Register layout: Linux drivers/gpu/drm/omapdrm/dss/dispc.h and dispc.c.
  *
@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -42,6 +43,8 @@
 #define IRQ_FRAMEDONE3        (1u << 30)
 
 #define ATTR_ENABLE           (1u << 0)
+#define ATTR_SCALE            (3u << 5)     /* across, down */
+#define ATTR_FULL_RANGE       (1u << 11)
 #define ATTR_PREMULT          (1u << 28)
 
 #define FRAME_NS              (NANOSECONDS_PER_SECOND / 60)
@@ -77,6 +80,8 @@ static const struct {
 };
 /* NV12 chroma base address; GFX has none */
 static const uint32_t ba0_uv[] = { 0, 0x600, 0x608, 0x610 };
+/* The first of five registers for the conversion from YUV to RGB */
+static const uint32_t conversions[] = { 0, 0x130, 0x1c0, 0x374 };
 
 enum pixel_format {
     FMT_NONE, FMT_NV12, FMT_XRGB4444, FMT_RGBA4444, FMT_RGBX4444,
@@ -215,32 +220,57 @@ static uint32_t argb(unsigned a, unsigned r, unsigned g, unsigned b)
     return a << 24 | r << 16 | g << 8 | b;
 }
 
-static uint32_t yuv(int y, int u, int v)
-{
-    int c = 298 * (y - 16), d = u - 128, e = v - 128;
-    int r = (c + 409 * e + 128) >> 8;
-    int g = (c - 100 * d - 208 * e + 128) >> 8;
-    int b = (c + 516 * d + 128) >> 8;
+/* Factors of 1/256, in the order Y, Cb, Cr for each of red, green and blue */
+typedef struct Conversion {
+    int factor[3][3], black;
+} Conversion;
 
-    return argb(255, CLAMP(r, 0, 255), CLAMP(g, 0, 255), CLAMP(b, 0, 255));
+/*
+ * The registers, as the OMAP display drivers name their fields: RCR RY, GY RCB,
+ * GCB GCR, BCR BY, BCB, each with 11 bits, two to a register.
+ */
+static void get_conversion(Vp4rDispcState *s, int n, Conversion *c)
+{
+    static const uint8_t place[9][2] = {    /* red, green, blue; Y, Cb, Cr */
+        { 0, 0 }, { 1, 0 }, { 0, 16 }, { 1, 16 }, { 2, 16 }, { 2, 0 },
+        { 3, 0 }, { 4, 0 }, { 3, 16 },
+    };
+
+    for (int i = 0; i < 9; i++) {
+        c->factor[i / 3][i % 3] = !n ? 0 :
+            sextract32(REG(s, conversions[n] + place[i][0] * 4), place[i][1], 11);
+    }
+    c->black = REG(s, pipes[n].attributes) & ATTR_FULL_RANGE ? 0 : 16;
+}
+
+static uint32_t yuv(const Conversion *c, int y, int u, int v)
+{
+    int out[3];
+
+    for (int i = 0; i < 3; i++) {
+        out[i] = (c->factor[i][0] * (y - c->black) + c->factor[i][1] * (u - 128) +
+                  c->factor[i][2] * (v - 128) + 128) >> 8;
+        out[i] = CLAMP(out[i], 0, 255);
+    }
+    return argb(255, out[0], out[1], out[2]);
 }
 
 /* One source pixel as ARGB8888. */
-static uint32_t decode(enum pixel_format f, const uint8_t *line,
-                       const uint8_t *chroma, unsigned x)
+static uint32_t decode(enum pixel_format f, const Conversion *c,
+                       const uint8_t *line, const uint8_t *chroma, unsigned x)
 {
     const uint8_t *p = line + x * format_bytes(f);
     uint32_t v;
 
     switch (f) {
     case FMT_NV12:
-        return yuv(line[x], chroma[x & ~1u], chroma[x | 1]);
+        return yuv(c, line[x], chroma[x & ~1u], chroma[x | 1]);
     case FMT_YUYV:
         p = line + (x & ~1u) * 2;
-        return yuv(p[(x & 1) * 2], p[1], p[3]);
+        return yuv(c, p[(x & 1) * 2], p[1], p[3]);
     case FMT_UYVY:
         p = line + (x & ~1u) * 2;
-        return yuv(p[(x & 1) * 2 + 1], p[0], p[2]);
+        return yuv(c, p[(x & 1) * 2 + 1], p[0], p[2]);
     case FMT_RGB888:
         return argb(255, p[2], p[1], p[0]);
     case FMT_ARGB8888:
@@ -298,23 +328,101 @@ static void blend(uint32_t *dst, uint32_t src, unsigned global, bool premult)
 /* Scan-out reads memory; registers of devices are nobody's picture */
 static const MemTxAttrs ram_only = { .memory = 1 };
 
+/* A pipeline's source */
+typedef struct Source {
+    enum pixel_format format;
+    Conversion conversion;
+    hwaddr base, chroma_base;
+    unsigned width, bpp;
+    int64_t pixel_step, line_step;
+    uint8_t *line, *chroma;
+    /* the last two lines that were decoded, and their numbers */
+    uint32_t *pixels[2];
+    int64_t number[2];
+} Source;
+
+static void read_line(Source *src, unsigned y, uint32_t *pixels)
+{
+    hwaddr addr = src->base + (int64_t)y * src->line_step;
+    unsigned bpp = src->bpp;
+
+    if (src->pixel_step == bpp) {
+        address_space_read(&address_space_memory, addr, ram_only, src->line,
+                           src->width * bpp);
+    } else if (src->pixel_step > bpp && src->pixel_step <= MAX_PIXEL_STEP) {
+        /* pixels with a gap between them, near enough to be read together */
+        address_space_read(&address_space_memory, addr, ram_only, src->line,
+                           (src->width - 1) * src->pixel_step + bpp);
+        for (unsigned x = 1; x < src->width; x++) {
+            memmove(src->line + x * bpp, src->line + x * src->pixel_step, bpp);
+        }
+    } else {
+        for (unsigned x = 0; x < src->width; x++) {
+            address_space_read(&address_space_memory, addr + x * src->pixel_step,
+                               ram_only, src->line + x * bpp, bpp);
+        }
+    }
+    if (src->format == FMT_NV12) {
+        address_space_read(&address_space_memory,
+                           src->chroma_base + (int64_t)(y / 2) * src->line_step,
+                           ram_only, src->chroma, (src->width + 1) & ~1u);
+    }
+    for (unsigned x = 0; x < src->width; x++) {
+        pixels[x] = decode(src->format, &src->conversion, src->line, src->chroma,
+                           x);
+    }
+}
+
+/* Neighbours are asked for one after the other, so they never share a place */
+static const uint32_t *get_line(Source *src, unsigned y)
+{
+    if (src->number[y & 1] != y) {
+        read_line(src, y, src->pixels[y & 1]);
+        src->number[y & 1] = y;
+    }
+    return src->pixels[y & 1];
+}
+
+/* part of 256: how much of b */
+static uint32_t mix(uint32_t a, uint32_t b, unsigned part)
+{
+    uint32_t even = 0xff00ff, low, high;
+
+    low = ((a & even) * (256 - part) + (b & even) * part) >> 8 & even;
+    high = (a >> 8 & even) * (256 - part) + (b >> 8 & even) * part;
+    return low | (high & ~even);
+}
+
+/* Where an output pixel's middle lies in the source, in 1/256 pixels */
+static unsigned scaled(unsigned at, unsigned in, unsigned out)
+{
+    int64_t place = ((2 * (int64_t)at + 1) * in * 256 / out - 256) / 2;
+
+    return CLAMP(place, 0, (int64_t)(in - 1) * 256);
+}
+
+/*
+ * A pipeline that scales takes the mean of the two nearest pixels and lines, by
+ * distance. The chip has a filter of up to 5 lines and 8 pixels instead, whose
+ * coefficients the driver loads; they are not looked at.
+ */
 static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
                             unsigned width, unsigned height)
 {
     uint32_t attr = REG(s, pipes[n].attributes);
-    enum pixel_format f;
     uint32_t pos, out, in;
-    unsigned x0, y0, w, h, src_w, src_h, bpp, global;
-    int64_t pixel_step, line_step;
-    bool spread;
+    unsigned x0, y0, w, h, src_h, global;
+    bool smooth;
+    Source src;
     g_autofree uint8_t *line = NULL, *chroma = NULL;
+    g_autofree uint32_t *pixels = NULL;
 
     if (!(attr & ATTR_ENABLE) ||
         ((attr >> (n ? 16 : 8)) & 1) != managers[m].chout ||
         attr >> 30 != managers[m].chout2) {
         return;
     }
-    f = (n ? video_formats : gfx_formats)[(attr >> 1) & 15];
+    src.format = (n ? video_formats : gfx_formats)[(attr >> 1) & 15];
     pos = REG(s, pipes[n].position);
     out = REG(s, pipes[n].size);
     in = n ? REG(s, pipes[n].picture) : out;
@@ -322,49 +430,50 @@ static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
     y0 = (pos >> 16) & 0x7ff;
     w = (out & 0x7ff) + 1;
     h = ((out >> 16) & 0x7ff) + 1;
-    src_w = (in & 0x7ff) + 1;
+    src.width = (in & 0x7ff) + 1;
     src_h = ((in >> 16) & 0x7ff) + 1;
     global = (REG(s, DISPC_GLOBAL_ALPHA) >> (n * 8)) & 0xff;
-    if (f == FMT_NONE) {
+    if (src.format == FMT_NONE) {
         return;
     }
-    bpp = format_bytes(f);
-    pixel_step = bpp + (int32_t)REG(s, pipes[n].pixel_inc) - 1;
-    line_step = src_w * pixel_step + (int32_t)REG(s, pipes[n].row_inc) - 1;
-    /* pixels with a gap between them, near enough to be read together */
-    spread = pixel_step > bpp && pixel_step <= MAX_PIXEL_STEP;
-    line = g_malloc0(MAX_WIDTH * (spread ? MAX_PIXEL_STEP : 4));
-    chroma = g_malloc0(MAX_WIDTH * 2);
+    smooth = n && (attr & ATTR_SCALE) && (src.width != w || src_h != h);
+    get_conversion(s, n, &src.conversion);
+    src.base = REG(s, pipes[n].ba0);
+    src.chroma_base = REG(s, ba0_uv[n]);
+    src.bpp = format_bytes(src.format);
+    src.pixel_step = src.bpp + (int32_t)REG(s, pipes[n].pixel_inc) - 1;
+    src.line_step = src.width * src.pixel_step +
+                    (int32_t)REG(s, pipes[n].row_inc) - 1;
+    src.line = line = g_malloc0(MAX_WIDTH * MAX_PIXEL_STEP);
+    src.chroma = chroma = g_malloc0(MAX_WIDTH * 2);
+    pixels = g_new(uint32_t, 2 * MAX_WIDTH);
+    src.pixels[0] = pixels;
+    src.pixels[1] = pixels + MAX_WIDTH;
+    src.number[0] = src.number[1] = -1;
 
     for (unsigned y = 0; y < h && y0 + y < height; y++) {
-        unsigned sy = y * src_h / h;
-        hwaddr addr = REG(s, pipes[n].ba0) + (int64_t)sy * line_step;
+        uint32_t *to = &frame[(y0 + y) * width + x0];
+        const uint32_t *a, *b;
+        unsigned at;
 
-        if (pixel_step == bpp) {
-            address_space_read(&address_space_memory, addr, ram_only, line,
-                               src_w * bpp);
-        } else if (spread) {
-            address_space_read(&address_space_memory, addr, ram_only, line,
-                               (src_w - 1) * pixel_step + bpp);
-            for (unsigned x = 1; x < src_w; x++) {
-                memmove(line + x * bpp, line + x * pixel_step, bpp);
+        if (!smooth) {
+            a = get_line(&src, y * src_h / h);
+            for (unsigned x = 0; x < w && x0 + x < width; x++) {
+                blend(&to[x], a[x * src.width / w], global, attr & ATTR_PREMULT);
             }
-        } else {
-            for (unsigned x = 0; x < src_w; x++) {
-                address_space_read(&address_space_memory,
-                                   addr + x * pixel_step, ram_only,
-                                   line + x * bpp, bpp);
-            }
+            continue;
         }
-        if (f == FMT_NV12) {
-            address_space_read(&address_space_memory,
-                               REG(s, ba0_uv[n]) + (int64_t)(sy / 2) * line_step,
-                               ram_only, chroma, src_w);
-        }
+        at = scaled(y, src_h, h);
+        a = get_line(&src, at >> 8);
+        b = at & 255 ? get_line(&src, (at >> 8) + 1) : a;
         for (unsigned x = 0; x < w && x0 + x < width; x++) {
-            blend(&frame[(y0 + y) * width + x0 + x],
-                  decode(f, line, chroma, x * src_w / w), global,
-                  attr & ATTR_PREMULT);
+            unsigned ax = scaled(x, src.width, w), i = ax >> 8;
+            uint32_t p = mix(a[i], b[i], at & 255);
+
+            if (ax & 255) {
+                p = mix(p, mix(a[i + 1], b[i + 1], at & 255), ax & 255);
+            }
+            blend(&to[x], p, global, attr & ATTR_PREMULT);
         }
     }
 }
