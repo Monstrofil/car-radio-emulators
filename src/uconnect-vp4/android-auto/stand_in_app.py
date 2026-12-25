@@ -99,9 +99,10 @@ class App(aa_phone.Session):
         self.mic = open(args.mic, "wb", 0) if args.mic else None
         self.video = pictures(open(args.video, "rb").read()) if args.video else []
         self.sound = open(args.sound, "rb").read() if args.sound else b""
+        self.speech = open(args.speech, "rb").read() if args.speech else b""
         self.lock = threading.RLock()       # the TLS object, and the order of frames
         self.kinds, self.credit, self.over, self.focus = {}, {}, False, threading.Event()
-        self.may_play = threading.Event()
+        self.may_play, self.may_speak = threading.Event(), threading.Event()
         self.acks, self.heard, self.loudest = {}, 0, 0
         self.lines = [line.split() for line in open(args.say)] if args.say else []
 
@@ -147,6 +148,7 @@ class App(aa_phone.Session):
             self.over = True
             self.focus.set()
             self.may_play.set()
+            self.may_speak.set()
             for c in self.credit.values():
                 c.release()
             self.log("microphone: %.2f s, loudest %d" % (self.heard / 16000, self.loudest))
@@ -168,8 +170,9 @@ class App(aa_phone.Session):
             self.send(12, data)
         elif number == 19:
             state = first(unpack(data), 1)
-            self.log("sound focus: %d" % state)
-            self.may_play.clear() if state in (3, 6) else self.may_play.set()
+            self.log("sound focus: %d%s" % (state, " unasked" * first(unpack(data), 2)))
+            for gate, states in (self.may_play, (1, 4, 6)), (self.may_speak, (1, 2, 7)):
+                gate.set() if state in states else gate.clear()
         elif number == 14:
             self.log("the %s guides" % ("phone" if first(unpack(data), 1) == 2 else "radio"))
         elif number == 16:
@@ -186,7 +189,8 @@ class App(aa_phone.Session):
                 self.log("channel %d is offered: kind %d, %s" % (channel, kind, unpack(what)))
             elif isinstance(v, bytes):
                 self.log("radio, field %d: %s" % (n, v.decode()))
-        self.say(0, 18, pack((1, 1)))                                       # the sound, please
+        if self.sound:
+            self.say(0, 18, pack((1, 1)))                                   # the sound, please
         for channel in self.kinds:
             self.say(channel, 7, pack((1, 0), (2, channel)), ENCRYPTED | CONTROL)
         threading.Thread(target=self.script, daemon=True).start()
@@ -221,7 +225,7 @@ class App(aa_phone.Session):
             self.credit[channel] = threading.Semaphore(first(fields, 2))
             video = first(what, 1) == 3
             self.say(channel, 0x8001, pack((1, channel), (2, 0)))
-            if video or first(what, 2) == 3:
+            if video or first(what, 2) == 3 or self.speech and first(what, 2) == 1:
                 threading.Thread(target=self.play, args=(channel, video), daemon=True).start()
         elif kind == 3 and number == 0x8004:
             self.acks[channel] = self.acks.get(channel, 0) + first(fields, 2)
@@ -257,12 +261,14 @@ class App(aa_phone.Session):
 
     def play(self, channel, video):
         """Sends as fast as a phone does it: by the clock, and never more than the radio allows"""
-        parts = self.video if video else [self.sound[i:i + 8192] for i in range(0, len(self.sound), 8192)]
-        step = 1 / VIDEO_FPS if video else 8192 / 192000
+        speech = first(self.kinds[channel][1], 2) == 1
+        sound, size, rate = (self.speech, 2048, 32000) if speech else (self.sound, 8192, 192000)
+        parts = self.video if video else [sound[i:i + size] for i in range(0, len(sound), size)]
+        step = 1 / VIDEO_FPS if video else size / rate
         start, late = time.monotonic(), 0
         try:
             for i, part in enumerate(parts):
-                gate = self.focus if video else self.may_play
+                gate = self.focus if video else self.may_speak if speech else self.may_play
                 if not gate.is_set():
                     gate.wait()
                     start = time.monotonic() - i * step
@@ -284,7 +290,8 @@ class App(aa_phone.Session):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("socket")
-    for name, text in (("video", "H.264 to show"), ("sound", "sound to play"), ("log", "instead of the screen"),
+    for name, text in (("video", "H.264 to show"), ("sound", "sound to play"),
+                       ("speech", "to say, 16 kHz, one voice; --say has to ask for the sound"), ("log", "instead of the screen"),
                        ("say", "messages to send, see script()"),
                        ("mic", "file for what the microphone hears: raw, 16 bit, 16 kHz, mono"),
                        ("radio-cert", "take only a radio with this certificate, or one signed with it")):

@@ -1,10 +1,11 @@
 -- Between aa-receiver and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
--- "sound on": the radio's source is ours, "sound off": what it was before.
+-- "sound on": the radio's source is ours, "sound off": what it was before. "sound beside|alone": ours for a short while.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
 local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
+local MIXER = "com.harman.service.AudioMixerManager"
 local HMI = "com.harman.service.HMIGateWay"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
@@ -25,13 +26,29 @@ local function change(to)
         os.execute("sleep 0.2")
     end
     io.stderr:write("the radio does not change its source to ", to, "\n")
+    os.exit(1)
 end
 
-local function sound(on)
-    local now = source()
+-- Other sounds than the radio's source are on a stack of its mixer, the most urgent one is heard. Seen with FM:
+--   nav            ours comes from the left side only, FM goes on at the right. So the radio's own navigation speaks
+--   app_high_tts   ours comes from all sides at the volume of the radio's own voice, FM is silent
+-- To take away what is not there does no harm
+local SHORT = {beside = "nav", alone = "app_high_tts"}
+
+local function remember(what)
+    local f = io.open(BEFORE, "w")
+    if f then f:write(what or "fm"); f:close() end
+end
+
+local function sound(how)
+    local now, on = source(), how == "on"
+    if SHORT[how] then service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
+    for name, input in pairs(SHORT) do
+        if name ~= how then service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) end
+    end
+    if SHORT[how] then return end
     if on and now ~= OURS then
-        local f = io.open(BEFORE, "w")
-        if f then f:write(now or "fm"); f:close() end
+        remember(now)
         change(OURS)
     elseif not on and now == OURS then          -- otherwise the user chose another source
         local f = io.open(BEFORE)
@@ -53,7 +70,17 @@ local function listen()
     -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
     local again = timer.new(function() write("again") end)
     local function soon() again:stop(); again:start(1000, 1) end
-    service.subscribe(MANAGER, "audioSource", function(_, d) if d.source ~= OURS then write("source") else soon() end end)
+    service.subscribe(MANAGER, "audioSource", function(_, d)
+        if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
+    end)
+    -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
+    local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true}, {}
+    service.subscribe(MIXER, "interruptSrc", function(_, d)
+        if urgent[d.source] then
+            sounds[d.source] = d.action == "added" or nil
+            write(next(sounds) and "busy yes" or "busy no")
+        end
+    end)
     service.subscribe(MANAGER, "userMuteState", soon)
     service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
     service.subscribe(HMI, "androidAuto", function(_, d) if d.hello then write("again") end end)    -- it has started
@@ -84,4 +111,4 @@ local function listen()
     screen()
 end
 
-if arg[1] == "sound" then sound(arg[2] == "on") elseif arg[1] == "listen" then listen() end
+if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen() end

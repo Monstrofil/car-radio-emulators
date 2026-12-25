@@ -50,6 +50,9 @@ void session_press(int code);                       /* a button of the car, pres
 void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
+void session_sound_chosen(void);                    /* the user chose ours */
+void session_sound_pause(int why, bool on);         /* something of the radio goes before all other sound */
+enum { PAUSE_RADIO = 1, PAUSE_CALL = 2 };
 void session_guidance(void);                        /* the radio's own navigation begins to guide */
 void session_driving(bool on);                      /* the phone limits what a driver could be distracted by */
 void session_night(bool on);
@@ -72,7 +75,10 @@ void mic_open(bool on);
 /* ---- control.c ---- */
 bool control_init(void);
 void control_end(void);
-void control_sound(bool on);                        /* on: answers with session_sound_ready() */
+/* What the radio plays: its own source; our sound as its source; ours for a short while instead of its source, or besides it.
+   When it does, all but the first answer with session_sound_ready() */
+typedef enum { SOUND_OFF, SOUND_SOURCE, SOUND_ALONE, SOUND_BESIDE } Sound;
+void control_sound(Sound how);
 /* One line for the car's displays. Of each kind only the latest counts, and they are told in this order */
 enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_TITLE, TELL_PLAY, TELL_COUNT };
 void control_tell(int kind, const char *format, ...) __attribute__((format(printf, 2, 3)));

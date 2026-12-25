@@ -22,7 +22,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Security | TLS 1.2. The receiver checks the phone's certificate against `--phone-ca`, and does not start without it. `--insecure` (`SSL_VERIFY_NONE`) turns that check off, only for tests; the log says so. The phone's own check of the radio is another matter: nothing here changes it |
 | Video | 800x480 H.264, the middle 640x480 fill the screen. In the emulator the picture skips when the PC is busy: a picture takes 18 to 80 ms there |
 | Touch | works, one finger |
-| Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it |
+| Sound | works: a tone comes out whole and even. It is a source of the radio like any other ("audioApp1"): choosing FM takes the sound from the phone, and tells it; choosing it again gives it back. Announcements over the radio's own source, short sounds instead of it, music and an announcement at once: see below |
 | Microphone | works: the phone opens it, and what is said into the car's microphone (`cmc-vm mic FILE.wav`, or `CMC_MIC=live`) arrives at the phone. A 5 s voice-like test came back with a correlation of 0.99 and the right level |
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
@@ -72,6 +72,25 @@ the receiver. The service reads them from the CAN bus on the V850's channel 6 (`
 V850 now carries four of those messages, from a made-up car that stands in P by day, and `cmc-vm car` changes them. Android Auto wants
 two sensors: a driving status (a set of bits for what to forbid) and a night-mode flag. The receiver sends the driving bits when the
 car is not plainly parked and at rest, so an unknown state counts as driving, which is the safe side.
+
+**Who is heard.** The phone asks for the sound for long (music), for a short while (its assistant) or for an announcement beside other
+sound. The radio's mixer has a stack for sounds that go before the source (D-Bus, `requestInformationSource`). Measured at the
+speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
+
+| The phone wants | The radio is asked for | Left, right |
+|---|---|---|
+| nothing | | FM 505, 505 |
+| an announcement | `nav`, as for its own navigation | the phone 315 on the left only; FM goes on **as loud as before** at the right, 505, and stops at the left |
+| a short sound | `app_high_tts` | the phone 112, 112 at the volume of the radio's own voice; FM silent |
+| music, and an announcement with it | the source `audioApp1` | both of the phone's tones on both sides, 450 and 397 |
+
+- So FM does **not** get quieter during an announcement: this radio splits the sides. Two inputs of the stack do lower FM by 16 dB
+  (`signal`, `traffic`), but there our sound is not heard.
+- FM was back 0.5 to 1 s after the phone gave the sound back, with all of the announcement said before.
+- The phone gets its answer when the radio has changed over: after about 0.3 s for the short ones, 1 s for the source.
+- Choosing FM tells the phone "lost", choosing `audioApp1` again "yours again", both unasked, and the music goes on.
+- A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause, and to go on after it. The signal was seen in the
+  radio, made by hand; the rest is tested on a PC.
 
 **What plays.** The radio has a D-Bus service for the text display of the instrument cluster (`ClusterRepetition`): four lines for
 sound, four for the telephone, up to 48 characters each. It hands them to the V850 on channel 18 and waits for its answer; without one it sends

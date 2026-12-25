@@ -4,6 +4,7 @@
 Needs gcc, the OpenSSL headers and the openssl program. All data is made here."""
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ case $1 in
 listen) echo driving no; echo screen free; sleep 1; echo driving yes; echo night yes; echo night yes; echo key 87; echo leave; sleep .3; echo leave; sleep 2; echo source; echo key 88
         echo rubbish; sleep 20 ;;
 car) while IFS= read -r line; do echo "$line" >> car; echo done; done ;;
-*) echo "$@" >> told ;;
+*) echo "$@" >> told; [ ! -e slow ] || . ./slow ;;
 esac
 """
 
@@ -57,14 +58,16 @@ class AndroidAuto(unittest.TestCase):
     def path(cls, name):
         return os.path.join(cls.dir, name)
 
-    def session(self, trusted, *options, phone=("--insecure",), say=(), seconds=5):
+    def session(self, trusted, *options, phone=("--insecure",), say=(), seconds=5, sound="s"):
         """One session. @trusted: the folder of the certificate that the app takes; @say: (seconds, channel, hex) that it
         sends besides. Returns both logs"""
         with open(self.path("say"), "w") as f:
             f.writelines("%s %d %s\n" % line for line in say)
-        for name in ("sock", "app.log", "told", "car", "video.h264", "sound4.raw"):
+        for name in ("sock", "app.log", "video.h264", "sound4.raw"):
             if os.path.exists(self.path(name)):
                 os.unlink(self.path(name))
+        for name in ("told", "car"):
+            open(self.path(name), "w").close()
         with open(self.path("rx.log"), "wb") as log:
             rx = subprocess.Popen([self.path("rx"), "--cert", "cert/radio.pem", "--key", "cert/radio.key", *phone, *options, "sock"],
                                   cwd=self.dir, stdout=log, stderr=log)
@@ -73,7 +76,8 @@ class AndroidAuto(unittest.TestCase):
                 if os.path.exists(self.path("sock")):
                     break
                 time.sleep(0.05)
-            app = subprocess.Popen([sys.executable, os.path.join(SRC, "stand_in_app.py"), "sock", "--video", "v", "--sound", "s",
+            app = subprocess.Popen([sys.executable, os.path.join(SRC, "stand_in_app.py"), "sock", "--video", "v",
+                                    *(("--sound", sound) if sound else ()),
                                     "--radio-cert", trusted + "/radio.pem", "--log", "app.log", "--say", "say", "--once"], cwd=self.dir)
             try:
                 app.wait(seconds)
@@ -90,6 +94,14 @@ class AndroidAuto(unittest.TestCase):
         self.assertNotIn("runtime error", logs[0])
         return logs
 
+    def hook(self, listen):
+        """A hook with other news from the radio, a shell script"""
+        with open(self.path("hook2"), "w") as f:
+            f.write(re.sub("^listen.*?;;", lambda _: "listen) echo driving no; echo screen free; %s; sleep 20 ;;" % listen, HOOK,
+                           flags=re.S | re.M))
+        os.chmod(self.path("hook2"), 0o755)
+        return "--hook", "./hook2"
+
     def read(self, name, mode="r"):
         with open(self.path(name), mode) as f:
             return f.read()
@@ -104,7 +116,7 @@ class AndroidAuto(unittest.TestCase):
         focus = [line.split(":")[1].strip() for line in app.splitlines() if "video focus" in line]
         self.assertEqual(focus, ["1", "2", "1"])                    # left, and came back
         focus = [line.split(":")[1].strip() for line in app.splitlines() if "sound focus" in line]
-        self.assertEqual(focus, ["1", "3"])
+        self.assertEqual(focus, ["1", "3 unasked"])
         self.assertEqual(self.read("told").split("\n"), ["sound on", "sound off", ""])
         self.assertIn('"rubbish" is not known', rx)
         told = [line.split("sensor: ")[1] for line in app.splitlines() if "sensor: " in line]
@@ -135,6 +147,41 @@ class AndroidAuto(unittest.TestCase):
             ["title", "a b c?????? [0m\U0001f3b5", "\u00fc" * 79, "", "Test Player", "", "0"],
             ["title", "", "", "", "Test Player", "", "0"]])
         self.assertEqual(told[7:], [["play", "stopped", "0"], ["title", "", "", "", "", "", "0"]])
+
+    def sounds(self, listen, *say, seconds=3, sound=None):
+        """What the phone hears about the sound, and what the radio is asked for. @say: (seconds, what the phone wants)"""
+        _, app = self.session("cert", *self.hook(listen), seconds=seconds, sound=sound,
+                              say=[(at, 0, "0012 08%02x" % what) for at, what in say])
+        return ([line.split("focus: ")[1] for line in app.splitlines() if "sound focus" in line],
+                [line.split()[1] for line in self.read("told").splitlines()])
+
+    def test_announcement(self):
+        """Over the radio's own source, for a while instead of it, and with the phone's music"""
+        self.assertEqual(self.sounds(":", (.2, 3), (.8, 4), (1.4, 2), (2, 4)),
+                         (["7", "3", "2", "3"], ["beside", "off", "alone", "off"]))
+        self.assertEqual(self.sounds(":", (.2, 1), (.8, 3), (1.2, 2), (1.6, 1), (2, 4)), (["1", "7", "2", "1", "3"], ["on", "off"]))
+        self.assertEqual(self.sounds(":", (.2, 3), (.8, 2), (1.4, 1)), (["7", "2", "1"], ["beside", "alone", "on", "off"]))
+        self.assertEqual(self.sounds(":", (.2, 0), (.3, 5), (.4, 1 << 6)), ([], []))        # no such wishes
+
+    def test_sound_gives_way(self):
+        """To another source and back, and to a call of the radio's own"""
+        self.assertEqual(self.sounds("sleep 1.5; echo source; sleep .5; echo ours", (.2, 1)),
+                         (["1", "3 unasked", "1 unasked"], ["on", "off", "on", "off"]))
+        self.assertEqual(self.sounds("sleep 1.5; echo busy yes; echo busy yes; sleep 2; echo busy no", (.2, 1), (2, 1), seconds=5),
+                         (["1", "5 unasked", "5", "1 unasked"], ["on", "off"]))
+        # An announcement is not said later, and nothing starts if the phone wants nothing
+        self.assertEqual(self.sounds("sleep 1.5; echo busy yes; sleep 1; echo busy no", (.2, 3)), (["7", "5 unasked"], ["beside", "off"]))
+        self.assertEqual(self.sounds("sleep 1; echo busy yes; sleep 1; echo source; echo busy no", (.2, 1), (1.9, 4)),
+                         (["1", "5 unasked", "3 unasked", "3"], ["on", "off"]))
+
+    def test_source_race(self):
+        """The radio tells of the source that we took ourselves only after the phone has given it back"""
+        with open(self.path("slow"), "w") as f:
+            f.write("sleep .6")
+        try:
+            self.assertEqual(self.sounds("sleep 1; echo ours; echo source", (.3, 1), (.5, 4)), (["3"], ["on", "off"]))
+        finally:
+            os.unlink(self.path("slow"))
 
     def test_navigation(self):
         """Both forms of the way, what the radio answers, and who guides"""
@@ -173,10 +220,8 @@ class AndroidAuto(unittest.TestCase):
 
     def test_own_navigation(self):
         """The radio's own navigation begins to guide while the phone does"""
-        with open(self.path("hook-guidance"), "w") as f:
-            f.write(HOOK.replace("sleep 1;", "sleep 1.5; echo guidance; echo guidance;", 1))
-        os.chmod(self.path("hook-guidance"), 0o755)
-        _, app = self.session("cert", "--hook", "./hook-guidance", seconds=3, say=[(.2, 0, "00 0d 08 02")])
+        hook = self.hook("sleep 1.5; echo guidance; echo guidance")
+        _, app = self.session("cert", *hook, seconds=3, say=[(.2, 0, "00 0d 08 02")])
         self.assertEqual([line.split(maxsplit=1)[1] for line in app.splitlines() if "guides" in line],
                          ["the phone guides", "the radio guides"])
         self.assertEqual([line[1] for line in self.car() if line[0] == "focus"], ["phone", "radio", "nobody"])

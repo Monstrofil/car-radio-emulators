@@ -2,11 +2,14 @@
  * The radio's own services and Android Auto know of each other through one program, config.hook.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * "HOOK sound on|off" has the radio play our sound or its own again. "HOOK listen" runs all the time and writes what the
+ * "HOOK sound off|on|alone|beside" has the radio play its own source, our sound as its source, or our sound for a short
+ * while, without its source or besides it. "HOOK listen" runs all the time and writes what the
  * radio has to say, a line each:
  *   screen free     Android Auto may be seen
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   source          the user chose another source of sound
+ *   ours            the source of sound is ours now
+ *   busy yes|no     a call or the speech of the radio's own goes before all other sound
  *   key N           a button, by Android's key codes, was pressed
  *   leave           from Android Auto to the radio's own interface, or back
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
@@ -48,11 +51,13 @@ extern char **environ;
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t news;
-    bool wanted, told;              /* does the radio play our sound? */
+    Sound wanted, told;             /* what does the radio play? */
     bool granting;                  /* the phone waits for it */
+    bool doing;                     /* the radio is on its way there */
     volatile pid_t listener, car;
 } c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
 
+enum { TAIL_MS = 300 };
 enum { LINE = 1024, CAR_SECONDS = 8 };              /* how long the hook may take for a line */
 static struct {
     pthread_mutex_t lock;
@@ -115,46 +120,66 @@ static pid_t start(const char *what, const char *how, int *in, int *out)
 
 static void *tell_radio(void *unused)
 {
-    for (;;) {
-        bool on, grant;
-        pid_t pid;
+    static const char *const words[] = { "off", "on", "alone", "beside" };
 
-        pthread_mutex_lock(&c.lock);
-        while (c.wanted == c.told && !c.granting) {
-            pthread_cond_wait(&c.news, &c.lock);
-        }
-        if (c.wanted != c.told) {
-            on = c.told = c.wanted;
+    pthread_mutex_lock(&c.lock);
+    for (;;) {
+        Sound how = c.wanted;
+
+        if (how != c.told) {
+            bool tail = how == SOUND_OFF && c.told != SOUND_SOURCE;
+            int status = 0;
+            pid_t pid;
+
+            c.told = how;
+            c.doing = true;
             pthread_mutex_unlock(&c.lock);
-            pid = start("sound", on ? "on" : "off", NULL, NULL);
-            while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            if (tail) {
+                usleep(TAIL_MS * 1000);             /* the end of an announcement is still on its way to the speakers */
+            }
+            pid = start("sound", words[how], NULL, NULL);
+            while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            if (how == SOUND_SOURCE && status) {
+                session_sound_lost();               /* the user was faster */
             }
             pthread_mutex_lock(&c.lock);
-        }
-        grant = c.granting && c.wanted && c.told;
-        if (c.wanted == c.told) {
+            c.doing = false;
+        } else if (c.granting) {
             c.granting = false;
-        }
-        pthread_mutex_unlock(&c.lock);
-        if (grant) {
+            pthread_mutex_unlock(&c.lock);
             session_sound_ready();
+            pthread_mutex_lock(&c.lock);
+        } else {
+            pthread_cond_wait(&c.news, &c.lock);
         }
     }
     return NULL;
 }
 
-void control_sound(bool on)
+void control_sound(Sound how)
 {
     if (!config.hook) {
-        if (on) {
+        if (how != SOUND_OFF) {
             session_sound_ready();
         }
         return;
     }
     pthread_mutex_lock(&c.lock);
-    c.wanted = c.granting = on;
+    c.wanted = how;
+    c.granting = how != SOUND_OFF;
     pthread_cond_signal(&c.news);
     pthread_mutex_unlock(&c.lock);
+}
+
+static bool radio_plays(Sound how)
+{
+    bool so;
+
+    pthread_mutex_lock(&c.lock);
+    so = !c.doing && (c.told == SOUND_SOURCE) == (how == SOUND_SOURCE);
+    pthread_mutex_unlock(&c.lock);
+    return so;
 }
 
 static void tell_again(void)
@@ -180,7 +205,16 @@ static void heard(char *line)
     } else if (!strcmp(line, "screen taken")) {
         video_allow(false);
     } else if (!strcmp(line, "source")) {
-        session_sound_lost();
+        /* A source that we took or left ourselves is no news */
+        if (radio_plays(SOUND_SOURCE)) {
+            session_sound_lost();
+        }
+    } else if (!strcmp(line, "ours")) {
+        if (radio_plays(SOUND_OFF)) {
+            session_sound_chosen();
+        }
+    } else if (!strcmp(line, "busy yes") || !strcmp(line, "busy no")) {
+        session_sound_pause(PAUSE_RADIO, line[5] == 'y');
     } else if (!strcmp(line, "guidance")) {
         session_guidance();
     } else if (!strcmp(line, "again")) {
@@ -213,6 +247,7 @@ static void *listen_radio(void *unused)
             }
             video_allow(false);
             session_driving(true);
+            session_sound_pause(PAUSE_RADIO, false);
             f ? fclose(f) : close(from);
             c.listener = 0;
             waitpid(pid, NULL, 0);
@@ -320,13 +355,16 @@ bool control_init(void)
 
 void control_end(void)
 {
-    /* at last the car hears that nothing plays any more */
-    for (int i = 0; c.car > 0 && i < 20; i++) {
-        bool done = true;
+    /* at last the radio gets its own sound back, and the car hears that nothing plays any more */
+    for (int i = 0; config.hook && i < 40; i++) {
+        bool done;
 
+        pthread_mutex_lock(&c.lock);
+        done = c.told == c.wanted && !c.doing;
+        pthread_mutex_unlock(&c.lock);
         pthread_mutex_lock(&car.lock);
         for (int kind = 0; kind < TELL_COUNT; kind++) {
-            done = done && !car.changed[kind] && !car.busy;
+            done = done && !(car.changed[kind] && c.car > 0) && !car.busy;
         }
         pthread_mutex_unlock(&car.lock);
         if (done) {
