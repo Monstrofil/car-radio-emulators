@@ -62,6 +62,7 @@ void video_data(const uint8_t *data, int size)
 }
 
 void video_show(bool on) { say("video %s", on ? "shown" : "hidden"); }
+void video_allow(bool on) { say("the screen is %s", on ? "free" : "taken"); }
 void video_end(void) { fflush(video); }
 
 void sound_start(int ch)

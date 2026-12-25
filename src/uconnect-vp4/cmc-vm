@@ -9,6 +9,7 @@
 #   cmc-vm touch X Y [SECONDS]                  touch the 640x480 screen for a moment, or hold the finger there
 #   cmc-vm key-off | key-on                     ignition
 #   cmc-vm volume N                             turn the volume knob N steps, negative for down (38 is full, it starts at 0)
+#   cmc-vm wheel BUTTON [long]                 a steering wheel button: next, previous, mode, phone, voice
 #   cmc-vm shutdown                             let the radio save everything and switch it off (about 40 s)
 #   cmc-vm ipc 'CHANNEL HEX...'                 send any message as the V850 controller
 #   cmc-vm monitor 'COMMAND'                    any QEMU monitor command
@@ -286,6 +287,14 @@ volume)         # CAN message 0x273 of the faceplate: steps << 2 | direction, 1 
     n=$1; d=1; [ "$n" -ge 0 ] || { n=$((-n)); d=2; }
     [ "$n" -le 63 ] || { echo "at most 63 steps" >&2; exit 1; }
     talk "$sock.ioc" "6 0273$(printf %02x $((n << 2 | d)))" ;;
+wheel)          # CAN message 0x318 of the steering wheel, as platform/vehicle/keys.lua decodes it
+    case $1 in
+    next) m=00000010 ;; previous) m=00000020 ;; mode) m=00000001 ;; phone) m=000000000001 ;; voice) m=000000000002 ;;
+    *) echo "a button: next, previous, mode, phone, voice" >&2; exit 1 ;;
+    esac
+    talk "$sock.ioc" "6 0318$(printf '%-16s' "$m" | tr ' ' 0)"
+    [ "$2" = long ] && sleep 1.5 || sleep .15
+    talk "$sock.ioc" "6 03180000000000000000" ;;
 ipc) talk "$sock.ioc" "$1" ;;
 monitor) monitor "$1" ;;
 *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;

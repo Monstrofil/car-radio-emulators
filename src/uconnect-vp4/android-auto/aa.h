@@ -21,7 +21,7 @@ static inline int sound_voices(int ch) { return ch == CH_MEDIA ? 2 : 1; }
 typedef struct Config {
     const char *cert, *key;     /* PEM files of this radio */
     const char *phone_ca;       /* PEM file: whom to trust with a phone's certificate; NULL: every phone */
-    const char *hook;           /* program that is told "sound on", "video off", ...; may be NULL */
+    const char *hook;           /* the program between this one and the radio, see control.c; may be NULL */
     bool verbose;
 } Config;
 extern Config config;
@@ -44,17 +44,23 @@ void session_ack(int ch);                           /* one message of video or s
 void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in the picture's coordinates */
 void session_key(int code, bool down);
 void session_mic(const int16_t *samples, int count);
-void session_want_video(bool on);                   /* the user leaves Android Auto, or comes back */
+void session_press(int code);                       /* a button of the car, pressed and released */
+void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
+void session_sound_lost(void);                      /* the user chose another source of sound */
 
 /* ---- what the platform does with it: none of these may wait for long ---- */
 bool video_init(void);
 void video_data(const uint8_t *data, int size);     /* answer with session_ack(CH_VIDEO) when it is decoded */
-void video_show(bool on);
+void video_show(bool on);                           /* Android Auto has something to show */
+void video_allow(bool on);                          /* the radio does not need the screen: at first it does */
 void video_end(void);                               /* the session is over */
 void sound_start(int ch);
 void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch) */
 void sound_stop(int ch);
 void mic_open(bool on);
-void hook(const char *what, bool on);
+
+/* ---- control.c ---- */
+bool control_init(void);
+void hook(const char *what, bool on);               /* what: "sound" or "video" */
 
 #endif

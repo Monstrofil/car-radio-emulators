@@ -1,0 +1,154 @@
+/*
+ * The radio's own services and Android Auto know of each other through one program, config.hook.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * "HOOK sound on|off" and "HOOK video on|off" tell the radio, one after the other. "HOOK listen" runs all the time and
+ * writes what the radio has to say, a line each:
+ *   screen free     Android Auto may be seen
+ *   screen taken    the radio needs the screen, e.g. for the reversing camera
+ *   source          the user chose another source of sound
+ *   key N           a button, by Android's key codes, was pressed
+ *   leave           from Android Auto to the radio's own interface, or back
+ * The window of Android Auto would cover the camera. So it is seen only while the listener lives and has said that the
+ * screen is free: without the listener, no picture.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "aa.h"
+
+extern char **environ;
+
+enum { SOUND, VIDEO, THINGS };
+static const char *const names[THINGS] = { "sound", "video" };
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t news;
+    bool wanted[THINGS], told[THINGS];
+} c = { .lock = PTHREAD_MUTEX_INITIALIZER, .news = PTHREAD_COND_INITIALIZER };
+
+/* @out: where its output goes, or -1 */
+static pid_t start(const char *what, const char *how, int out)
+{
+    char *args[] = { (char *)config.hook, (char *)what, (char *)how, NULL };
+    posix_spawn_file_actions_t files;
+    pid_t pid;
+    int e;
+
+    posix_spawn_file_actions_init(&files);
+    if (out >= 0) {
+        posix_spawn_file_actions_adddup2(&files, out, STDOUT_FILENO);
+    }
+    e = posix_spawn(&pid, config.hook, &files, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&files);
+    if (e) {
+        say("%s: %s", config.hook, strerror(e));
+        return -1;
+    }
+    return pid;
+}
+
+static void *tell_radio(void *unused)
+{
+    for (;;) {
+        int i;
+        bool on;
+        pid_t pid;
+
+        pthread_mutex_lock(&c.lock);
+        for (;;) {
+            for (i = 0; i < THINGS && c.wanted[i] == c.told[i]; i++) {
+            }
+            if (i < THINGS) {
+                break;
+            }
+            pthread_cond_wait(&c.news, &c.lock);
+        }
+        on = c.told[i] = c.wanted[i];
+        pthread_mutex_unlock(&c.lock);
+        pid = start(names[i], on ? "on" : "off", -1);
+        while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+    return NULL;
+}
+
+void hook(const char *what, bool on)
+{
+    pthread_mutex_lock(&c.lock);
+    for (int i = 0; i < THINGS; i++) {
+        if (!strcmp(what, names[i])) {
+            c.wanted[i] = on;
+        }
+    }
+    pthread_cond_signal(&c.news);
+    pthread_mutex_unlock(&c.lock);
+}
+
+static void heard(char *line)
+{
+    int key;
+
+    line[strcspn(line, "\r\n")] = 0;
+    if (config.verbose) {
+        say("the radio: %s", line);
+    }
+    if (!strcmp(line, "screen free")) {
+        video_allow(true);
+    } else if (!strcmp(line, "screen taken")) {
+        video_allow(false);
+    } else if (!strcmp(line, "source")) {
+        session_sound_lost();
+    } else if (!strcmp(line, "leave")) {
+        session_leave();
+    } else if (sscanf(line, "key %d", &key) == 1) {
+        session_press(key);
+    } else {
+        say("%s listen: \"%s\" is not known", config.hook, line);
+    }
+}
+
+static void *listen_radio(void *unused)
+{
+    for (;;) {
+        int ends[2];
+        pid_t pid;
+        FILE *f;
+        char line[80];
+
+        if (!pipe(ends)) {
+            fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+            pid = start("listen", NULL, ends[1]);
+            close(ends[1]);
+            f = fdopen(ends[0], "r");
+            while (f && pid > 0 && fgets(line, sizeof(line), f)) {
+                heard(line);
+            }
+            video_allow(false);
+            f ? fclose(f) : close(ends[0]);
+            if (pid > 0) {
+                waitpid(pid, NULL, 0);
+            }
+        }
+        say("%s listen has ended: no picture until it runs again", config.hook);
+        sleep(2);
+    }
+    return NULL;
+}
+
+bool control_init(void)
+{
+    pthread_t thread;
+
+    if (!config.hook) {
+        video_allow(true);
+        return true;
+    }
+    return !pthread_create(&thread, NULL, tell_radio, NULL) && !pthread_create(&thread, NULL, listen_radio, NULL);
+}

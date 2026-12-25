@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +13,6 @@
 #include <unistd.h>
 #include "aa.h"
 
-extern char **environ;
 Config config;
 
 void say(const char *format, ...)
@@ -34,24 +32,12 @@ void say(const char *format, ...)
     va_end(args);
 }
 
-/* Nobody waits for the program: SIGCHLD is ignored, so that it leaves no zombie */
-void hook(const char *what, bool on)
-{
-    char *args[] = { (char *)config.hook, (char *)what, on ? "on" : "off", NULL };
-    pid_t pid;
-    int e;
-
-    if (config.hook && (e = posix_spawnp(&pid, config.hook, NULL, NULL, args, environ))) {
-        say("%s: %s", config.hook, strerror(e));
-    }
-}
-
 static int usage(void)
 {
     fputs("usage: aa-receiver --cert PEM --key PEM [--phone-ca PEM] [--hook PROGRAM] [--verbose] [WHERE]\n"
           "  --cert, --key  certificate (with its chain) and key of this radio. None are built in\n"
           "  --phone-ca     whom to trust with a phone's certificate; without it every phone is taken\n"
-          "  --hook         called with \"sound on\", \"sound off\", \"video on\", \"video off\"\n", stderr);
+          "  --hook         path of the program between this one and the radio: see control.c\n", stderr);
     return 2;
 }
 
@@ -83,6 +69,5 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
-    return video_init() ? link_loop(where) : 1;
+    return video_init() && control_init() ? link_loop(where) : 1;
 }

@@ -29,6 +29,7 @@ enum {
     INPUT_EVENT = 0x8001, BINDING_REQUEST, BINDING_RESPONSE,
     SENSOR_REQUEST = 0x8001, SENSOR_RESPONSE, SENSOR_EVENT,
 };
+enum { KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
 enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
 enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4, PING_SECONDS = 5 };
 enum { NEW, SHAKING, SECURED };
@@ -38,7 +39,7 @@ static struct {
     SSL *ssl;
     BIO *in, *out;
     int state;
-    bool failed;
+    bool failed, has_sound, has_video;
     struct { uint8_t *data; int size, room; bool open; int32_t av_session; } ch[CH_COUNT];
     uint8_t buffer[FRAME_MAX * 2];
     int at, have;
@@ -296,14 +297,42 @@ static void video_focus(bool on, bool unrequested)
     put_number(&o, 1, on ? 1 : 2);
     put_number(&o, 2, unrequested);
     send_out(CH_VIDEO, VIDEO_FOCUS, &o);
+    s.has_video = on;
     video_show(on);
     hook("video", on);
 }
 
-void session_want_video(bool on)
+void session_press(int code)
+{
+    bool track = code == KEY_NEXT || code == KEY_PREVIOUS;
+
+    if (!track || s.has_sound) {                    /* otherwise they are for the radio's own source */
+        session_key(code, true);
+        session_key(code, false);
+    }
+}
+
+void session_leave(void)
 {
     if (s.ch[CH_VIDEO].open) {
-        video_focus(on, true);
+        video_focus(!s.has_video, true);
+    }
+}
+
+static void sound_focus(int state, bool unrequested)
+{
+    Out o = { .size = 0 };
+    put_number(&o, 1, state);
+    put_number(&o, 2, unrequested);
+    send_message(CH_CONTROL, ENCRYPTED, SOUND_FOCUS_RESPONSE, o.data, o.size);
+}
+
+void session_sound_lost(void)
+{
+    if (s.has_sound) {
+        s.has_sound = false;
+        hook("sound", false);
+        sound_focus(3, true);
     }
 }
 
@@ -493,8 +522,9 @@ static bool control_message(int number, In in)
         /* asked: 1 for long, 2 for a while, 3 for an announcement, 4 no longer */
         v = field(in, 1, 1);
         say("sound focus: %d", (int)v);
+        s.has_sound = v != 4;
         hook("sound", v != 4);
-        send_status(CH_CONTROL, 0, SOUND_FOCUS_RESPONSE, v == 4 ? 3 : v == 3 ? 7 : v == 2 ? 2 : 1);
+        sound_focus(v == 4 ? 3 : v == 3 ? 7 : v == 2 ? 2 : 1, false);
         break;
     case SHUTDOWN_REQUEST:
         say("the phone ends the session");

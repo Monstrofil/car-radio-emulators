@@ -14,7 +14,7 @@
 
 /*
  * The interface has order 5. The reversing camera is *below* it, and the interface becomes transparent there: so this
- * window covers the camera, and has to be hidden for it. See control_qnx.c.
+ * window covers the camera, and has to be hidden for it: video_allow().
  */
 enum { ORDER = 6, QUEUE = 16, BUFFERS = 3 };
 
@@ -25,7 +25,7 @@ static struct {
     pthread_cond_t news;
     Part queue[QUEUE];
     int first, count;
-    bool restart, visible;
+    bool restart, wanted, allowed;
     screen_context_t context;
     screen_window_t window;
     AVCodecContext *decoder;
@@ -80,16 +80,19 @@ static void set(int property, int a, int b)
     }
 }
 
-void video_show(bool on)
+static void change(bool *what, bool on)
 {
     pthread_mutex_lock(&v.lock);
-    if (on != v.visible) {
-        v.visible = on;
-        set(SCREEN_PROPERTY_VISIBLE, on && v.shown, 0);     /* the first picture shows it */
+    if (on != *what) {
+        *what = on;
+        set(SCREEN_PROPERTY_VISIBLE, v.wanted && v.allowed && v.shown, 0);  /* the first picture shows it */
         screen_flush_context(v.context, 0);
     }
     pthread_mutex_unlock(&v.lock);
 }
+
+void video_show(bool on) { change(&v.wanted, on); }
+void video_allow(bool on) { change(&v.allowed, on); }
 
 /* Planar YUV 4:2:0 to UYVY, 16 pixels at a time; the width is a multiple of 16 */
 static void convert(uint8_t *to, int stride, const AVFrame *f)
@@ -123,9 +126,9 @@ static void show(const AVFrame *f)
     }
     convert(to, stride, f);
     pthread_mutex_lock(&v.lock);
-    if (v.visible) {
+    if (v.wanted) {                                 /* also when hidden, so that it is new when it comes back */
         if (!v.shown++) {
-            set(SCREEN_PROPERTY_VISIBLE, 1, 0);
+            set(SCREEN_PROPERTY_VISIBLE, v.allowed, 0);
             say("the first picture");
         }
         screen_post_window(v.window, buffer[0], 1, all, 0);
