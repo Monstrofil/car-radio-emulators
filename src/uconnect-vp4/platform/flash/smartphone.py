@@ -2,8 +2,8 @@
 
 SPDX-License-Identifier: GPL-2.0-or-later
 These classes go into MainSupplement.swf, where the radio keeps what all of its screens share.
-The interface says who sees what; aa-receiver and radio.lua do it. A call of "androidAuto" to the interface's D-Bus
-service arrives here as it is, and what tell() sends leaves as the signal "androidAuto" of the same service.
+The interface says who sees what; aa-receiver and radio.lua do it. A call of "smartphone" to the interface's D-Bus
+service arrives here as it is, and what tell() sends leaves as the signal "smartphone" of the same service.
 """
 use("C_Button_Settings")
 use("ancillary.Screens")
@@ -24,16 +24,16 @@ use("flash.events.EventDispatcher")
 use("flash.events.TimerEvent")
 use("flash.utils.Timer")
 use("peripheral.Peripheral")
-package("androidauto")
+package("smartphone")
 
 
-class AndroidAuto(EventDispatcher):
+class Smartphone(EventDispatcher):
     shared = static(None)
     NAME = static("Android Auto")
-    PAGE = static("AndroidAuto.swf")                # beside the radio's screens
+    PAGE = static("Smartphone.swf")                # beside the radio's screens
     SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
-    CHANGE = static("AndroidAuto.change")           # the phone's state or its song
-    TIME = static("AndroidAuto.time")               # how far the song is
+    CHANGE = static("Smartphone.change")           # the phone's state or its song
+    TIME = static("Smartphone.time")               # how far the song is
     EMERGENCY = static("mainbackground/menu/emergencycall")
     bare = static(False)                            # SOURCE plays, and it is not one of the radio's own apps
 
@@ -81,42 +81,42 @@ class AndroidAuto(EventDispatcher):
     @staticmethod
     def start():
         """Before the first use of "shared": the bars come in any order"""
-        if AndroidAuto.shared == None:
-            AndroidAuto.shared = AndroidAuto()
+        if Smartphone.shared == None:
+            Smartphone.shared = Smartphone()
 
     @staticmethod
     def here():
         """A phone is connected and can play"""
-        return AndroidAuto.shared != None and AndroidAuto.shared.state == "running"
+        return Smartphone.shared != None and Smartphone.shared.state == "running"
 
     @staticmethod
     def ours(source):
         """Also for a moment after the phone has gone, until the radio plays something else"""
-        return source == AndroidAuto.SOURCE and AndroidAuto.bare
+        return source == Smartphone.SOURCE and Smartphone.bare
 
     @staticmethod
     def playing():
-        return AndroidAuto.here() and AndroidAuto.ours(Peripheral.audioManager.source)
+        return Smartphone.here() and Smartphone.ours(Peripheral.audioManager.source)
 
     @staticmethod
     def song():
-        return AndroidAuto.shared.title or AndroidAuto.NAME
+        return Smartphone.shared.title or Smartphone.NAME
 
     @staticmethod
     def open():
         Framework.popupManager.exit()
-        AndroidAuto.shared.called = False           # the user wants to stay there
-        AndroidAuto.shared.show()
+        Smartphone.shared.called = False           # the user wants to stay there
+        Smartphone.shared.show()
 
     @staticmethod
     def press(key):
         """A key for the phone, by Android's codes"""
-        AndroidAuto.shared.send('"key":' + String(key))
+        Smartphone.shared.send('"key":' + String(key))
 
     @staticmethod
     def again():
         """Another session with a phone that is still plugged in"""
-        AndroidAuto.shared.send('"start":true')
+        Smartphone.shared.send('"start":true')
 
     @staticmethod
     def clock(seconds):
@@ -143,7 +143,7 @@ class AndroidAuto(EventDispatcher):
 
     # ---- with radio.lua ----
     def send(self, text):
-        Connection.share().span.send('{"Type":"EmitSignal","packet":{"androidAuto":{' + text + '}}}')
+        Connection.share().span.send('{"Type":"EmitSignal","packet":{"smartphone":{' + text + '}}}')
 
     def hello(self, e=None):
         """After a start: radio.lua answers with the state"""
@@ -151,7 +151,7 @@ class AndroidAuto(EventDispatcher):
         self.send('"hello":true')
 
     def onRequest(self, e):
-        what = e.data.androidAuto
+        what = e.data.smartphone
         if what == None:
             return
         if what.state != None:
@@ -163,11 +163,11 @@ class AndroidAuto(EventDispatcher):
             self.artist = what.song.artist or ""
             self.album = what.song.album or ""
             self.length = what.song.length or 0
-            self.dispatchEvent(Event(AndroidAuto.CHANGE))
+            self.dispatchEvent(Event(Smartphone.CHANGE))
         if what.play != None:
             self.plays = what.play.state == "playing"
             self.seconds = what.play.seconds or 0
-            self.dispatchEvent(Event(AndroidAuto.TIME))
+            self.dispatchEvent(Event(Smartphone.TIME))
         if what.call != None:                       # over the radio's own Bluetooth the radio shows it by itself
             self.onCall(what.call.state if what.call.where == "phone" else "none")
         if what.voice != None and what.voice != self.talks:
@@ -177,11 +177,11 @@ class AndroidAuto(EventDispatcher):
             self.leave()
         if what.turn:                               # a button for both ways, and "no" to a call
             if self.calling == "incoming":
-                AndroidAuto.press(6)
+                Smartphone.press(6)
             elif self.onPage():
                 self.leave()
             elif not self.taken():
-                AndroidAuto.open()
+                Smartphone.open()
         if what.ask:                                # radio.lua has just started: it may have missed the first hello
             self.hello()
         self.look()
@@ -207,10 +207,10 @@ class AndroidAuto(EventDispatcher):
             self.calling = "none"
         if state == "unplugged" or state == "none":
             self.leaves.start()
-        if state == "running" and Peripheral.audioManager.source == AndroidAuto.SOURCE:
-            AndroidAuto.bare = True                 # the interface has started anew while the phone played
+        if state == "running" and Peripheral.audioManager.source == Smartphone.SOURCE:
+            Smartphone.bare = True                 # the interface has started anew while the phone played
         # Not as an event of the radio's sources: with one of these it goes to the page of the present source
-        self.dispatchEvent(Event(AndroidAuto.CHANGE))
+        self.dispatchEvent(Event(Smartphone.CHANGE))
 
     def onCall(self, state):
         if state == self.calling:
@@ -248,7 +248,7 @@ class AndroidAuto(EventDispatcher):
         if self.state == "found":
             self.waits.reset()
             self.waits.start()
-        self.dispatchEvent(Event(AndroidAuto.CHANGE))
+        self.dispatchEvent(Event(Smartphone.CHANGE))
 
     # ---- what is seen ----
     def onAccept(self, e):
@@ -256,18 +256,18 @@ class AndroidAuto(EventDispatcher):
         Peripheral.audioSettings.addEventListener(AudioEvent.VOLUME, self.onVolume)
 
     def onPage(self):
-        return Framework.structure.currentBranch == AndroidAuto.PAGE
+        return Framework.structure.currentBranch == Smartphone.PAGE
 
     def taken(self):
         """The screen is off, or there is something that nobody may cover"""
         now = Framework.structure.currentBranch
-        return now == Screens.DISPLAY_OFF or now == Screens.SCREEN_CAMERA or now == AndroidAuto.EMERGENCY
+        return now == Screens.DISPLAY_OFF or now == Screens.SCREEN_CAMERA or now == Smartphone.EMERGENCY
 
     def show(self):
         """The camera or a call can come over the page and go again: "before" stays what it was then"""
         if not self.onPage() and not self.taken():
             self.before = Framework.structure.currentBranch
-        Framework.structure.goto(AndroidAuto.PAGE)
+        Framework.structure.goto(Smartphone.PAGE)
 
     def leave(self):
         """Not with the radio's back(): the screen it shows after its start is not always in its history"""
@@ -309,22 +309,22 @@ class AndroidAuto(EventDispatcher):
             self.send(text)
 
 
-class AppAndroidAuto(App):
+class AppSmartphone(App):
     """The entry on the page of the apps; it can be dragged into the bar below, as the others"""
 
     def __init__(self):
         super().__init__()
-        self.id = "AndroidAuto"
+        self.id = "Smartphone"
 
     @override
     @property
     def cp(self) -> IApp:
-        return AppAndroidAuto()
+        return AppSmartphone()
 
     @override
     @property
     def label(self) -> String:
-        return AndroidAuto.NAME
+        return Smartphone.NAME
 
     @override
     @property
@@ -336,7 +336,7 @@ class AppAndroidAuto(App):
             while icon.numChildren > 0:
                 icon.removeChildAt(0)
             mark = Shape()
-            AndroidAuto.draw(mark, place.x + place.width / 2, place.y + place.height / 2, place.height * 0.95)
+            Smartphone.draw(mark, place.x + place.width / 2, place.y + place.height / 2, place.height * 0.95)
             icon.addChild(mark)
             made.alwaysClick = True           # also when it is grey: the page says why
             self.mButton = made
@@ -361,13 +361,13 @@ class AppAndroidAuto(App):
     @override
     def addListeners(self) -> void:
         Framework.structure.addEventListener(StructureEvent.AFTER_GOTO, self.onNews, False, 0, True)
-        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onNews, False, 0, True)
+        Smartphone.shared.addEventListener(Smartphone.CHANGE, self.onNews, False, 0, True)
         super().addListeners()
 
     @override
     def removeListeners(self) -> void:
         Framework.structure.removeEventListener(StructureEvent.AFTER_GOTO, self.onNews)
-        AndroidAuto.shared.removeEventListener(AndroidAuto.CHANGE, self.onNews)
+        Smartphone.shared.removeEventListener(Smartphone.CHANGE, self.onNews)
         super().removeListeners()
 
     def onNews(self, e):
@@ -375,18 +375,18 @@ class AppAndroidAuto(App):
 
     @override
     def press(self) -> void:
-        AndroidAuto.open()
+        Smartphone.open()
 
     @override
     def refresh(self) -> void:
         self.updateLocale()
-        self.button.setEnabled(AndroidAuto.shared.state != "none" and AndroidAuto.shared.state != "unplugged")
+        self.button.setEnabled(Smartphone.shared.state != "none" and Smartphone.shared.state != "unplugged")
         self.updateHighlight()
 
     @override
     def updateLocale(self) -> void:
-        Text.format(self.button.label, AndroidAuto.NAME)
+        Text.format(self.button.label, Smartphone.NAME)
 
     @override
     def updateHighlight(self) -> void:
-        self.button.setHighlight(AndroidAuto.shared.onPage())
+        self.button.setHighlight(Smartphone.shared.onPage())

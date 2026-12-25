@@ -454,11 +454,11 @@ class Films(unittest.TestCase):
     def test_ours(self):
         """Our own page and classes can be compiled without a file of the radio"""
         (_, abc), = Swf(build.page().write()).code()
-        self.assertEqual(abc.find_class("androidauto.AndroidAutoScreen"), 0)
+        self.assertEqual(abc.find_class("smartphone.SmartphoneScreen"), 0)
         film = Swf.new(640, 480, 24)
-        build.add(film, "android_auto.py")
+        build.add(film, "smartphone.py")
         (_, abc), = film.code()
-        self.assertEqual(abc.find_class("androidauto.AppAndroidAuto"), 1)
+        self.assertEqual(abc.find_class("smartphone.AppSmartphone"), 1)
 
     def test_unknown_version(self):
         """A file that is missing or is of another version: a clear message, and nothing is written"""
@@ -487,19 +487,19 @@ class Behaviour(unittest.TestCase):
         radio.structure.historyIndexOf = lambda p: self.history[::-1].index(p) if p in self.history else -1
         radio.popupManager.active = -1
         film = Swf.new(640, 480, 24)
-        build.add(film, "android_auto.py")
+        build.add(film, "smartphone.py")
         abc = film.code()[0][1]
         self.player = player = Player()
-        player.classes = {"androidauto.AndroidAuto": (abc, 0)}
+        player.classes = {"smartphone.Smartphone": (abc, 0)}
         ours = Thing(player.fields(abc, abc.classes[0]["traits"]))
-        ours.static = "androidauto.AndroidAuto"
+        ours.static = "smartphone.Smartphone"
         connection = mock.MagicMock()
         connection.share().span.send = self.sent.append
         player.statics = collections.defaultdict(mock.MagicMock, {
-            "androidauto.AndroidAuto": ours, "com.nfuzion.framework.global.Framework": radio,
+            "smartphone.Smartphone": ours, "com.nfuzion.framework.global.Framework": radio,
             "com.nfuzion.moduleLink.Connection": connection,
             "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf", SCREEN_CAMERA="Camera.swf")})
-        self.aa = player.new("androidauto.AndroidAuto")
+        self.aa = player.new("smartphone.Smartphone")
         self.aa["dispatchEvent"] = mock.Mock()
         player.run(abc, abc.classes[0]["init"], ours, [])
         ours["shared"] = self.aa
@@ -523,10 +523,10 @@ class Behaviour(unittest.TestCase):
 
     def say(self, **what):
         news = {"state": None, "song": None, "leave": None, "turn": None, "ask": None, "play": None, "call": None, "voice": None, **what}
-        self.call("onRequest", {"data": {"androidAuto": news}})
+        self.call("onRequest", {"data": {"smartphone": news}})
 
     def last(self):
-        return self.sent[-1].split('{"androidAuto":{')[1].rstrip("}")
+        return self.sent[-1].split('{"smartphone":{')[1].rstrip("}")
 
     def test_phone(self):
         """Comes, is shown once, not again when the user has left, and goes"""
@@ -534,7 +534,7 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(self.shown, [])                    # the page with the warning is still open
         self.call("onAccept", None)
         self.call("look")
-        self.assertEqual(self.shown, ["AndroidAuto.swf"])
+        self.assertEqual(self.shown, ["Smartphone.swf"])
         self.assertEqual(self.last(), '"page":true,"free":true,"bar":false')
         self.goto("Radio.swf")
         self.say(state="connecting")
@@ -542,7 +542,7 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(self.page, "Radio.swf")
         self.assertEqual(self.last(), '"page":false,"free":false,"bar":false')
         self.say(turn=True)
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.say(state="unplugged")
         self.call("onLeave", None)
         self.assertEqual(self.page, "Radio.swf")
@@ -555,15 +555,15 @@ class Behaviour(unittest.TestCase):
         self.say(state="running")
         self.goto("Radio.swf")
         call("incoming")
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         call("active")
         call("none")
         self.assertEqual(self.page, "Radio.swf")
         call("incoming")
         self.sent.clear()
         self.say(turn=True)
-        self.assertIn('{"androidAuto":{"key":6}}', self.sent[0])
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertIn('{"smartphone":{"key":6}}', self.sent[0])
+        self.assertEqual(self.page, "Smartphone.swf")
         call("none")
         self.assertEqual(self.page, "Radio.swf")
         call("incoming", "radio")                           # the radio shows it itself
@@ -578,7 +578,7 @@ class Behaviour(unittest.TestCase):
         self.say(turn=True)
         call("incoming")
         call("none")
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.goto("Off.swf")                                # dark stays dark
         call("incoming")
         self.goto("Radio.swf")
@@ -591,10 +591,10 @@ class Behaviour(unittest.TestCase):
         self.say(state="running")
         self.goto("Radio.swf")
         self.say(voice=True)
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.say(call={"state": "incoming", "where": "phone"})
         self.say(voice=False)
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.say(call={"state": "none", "where": "phone"})
         self.assertEqual(self.page, "Radio.swf")
 
@@ -603,7 +603,7 @@ class Behaviour(unittest.TestCase):
         self.say(song={"title": "A", "artist": "B", "album": "C", "length": 154})
         self.say(play={"state": "playing", "seconds": 65})
         self.assertEqual((self.aa["plays"], self.aa["seconds"], self.aa["length"]), (True, 65, 154))
-        statics = self.player.statics["androidauto.AndroidAuto"]
+        statics = self.player.statics["smartphone.Smartphone"]
         self.assertEqual([self.player.call(statics, "clock", s) for s in (0, 65, 154, 600)], ["0:00", "1:05", "2:34", "10:00"])
         self.say(play={"state": "paused", "seconds": 65})
         self.assertFalse(self.aa["plays"])
@@ -613,7 +613,7 @@ class Behaviour(unittest.TestCase):
         self.history[:] = ["Apps.swf"]
         self.call("onAccept", None)
         self.say(state="connecting")
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.say(leave=True)
         self.assertEqual(self.page, "Media.swf")
 
@@ -646,7 +646,7 @@ class Behaviour(unittest.TestCase):
         self.call("onAccept", None)
         self.say(state="found")
         self.call("onSlow", None)
-        self.assertEqual((self.page, self.aa["slow"]), ("AndroidAuto.swf", True))
+        self.assertEqual((self.page, self.aa["slow"]), ("Smartphone.swf", True))
         self.call("onSlow", None)
         self.assertEqual(self.page, "Media.swf")
 
@@ -654,7 +654,7 @@ class Behaviour(unittest.TestCase):
         """An interface that starts late hears of the phone only that it runs"""
         self.call("onAccept", None)
         self.say(state="running")
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
         self.say(leave=True)
         for state in "ended", "connecting", "running":      # another try with the same phone
             self.say(state=state)
@@ -668,7 +668,7 @@ class Behaviour(unittest.TestCase):
             self.goto(page)
             self.call("look")
             self.assertEqual(self.last(), '"page":false,"free":false,"bar":false')
-            self.return_to("AndroidAuto.swf")
+            self.return_to("Smartphone.swf")
             self.call("look")
         self.say(turn=True)
         self.assertEqual(self.page, "Apps.swf")
@@ -685,7 +685,7 @@ class Behaviour(unittest.TestCase):
                 self.assertEqual(self.page, page)
                 self.goto("Radio.swf")
                 self.call("look")
-                self.assertEqual(self.page, "Radio.swf" if page == "Off.swf" else "AndroidAuto.swf")
+                self.assertEqual(self.page, "Radio.swf" if page == "Off.swf" else "Smartphone.swf")
         self.goto("Radio.swf")
         self.radio.popupManager.active = 3                  # the reversing camera is a popup
         self.say(state="unplugged")
@@ -693,7 +693,7 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(self.page, "Radio.swf")
         self.radio.popupManager.active = -1
         self.call("look")
-        self.assertEqual(self.page, "AndroidAuto.swf")
+        self.assertEqual(self.page, "Smartphone.swf")
 
 
 SOURCES = """
@@ -738,7 +738,7 @@ class Sources(unittest.TestCase):
         ours.press = ours.pressed.append
 
         class Statics(dict):
-            __missing__ = {"androidauto.AndroidAuto": ours, "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf")}.get
+            __missing__ = {"smartphone.Smartphone": ours, "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf")}.get
         player.statics = Statics(player.statics)
         player.set = lambda thing, name, value, *a, old=player.set: (
             setattr(thing, name, value) if thing is ours else old(thing, name, value, *a))

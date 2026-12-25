@@ -11,9 +11,9 @@ local function ask(name, method, what)
     return ok and type(r) == "table" and r or {}
 end
 
--- For the interface: a request "androidAuto", if it knows it. The stock one does not, and nobody answers
+-- For the interface: a request "smartphone", if it knows it. The stock one does not, and nobody answers
 local function show(what)
-    pcall(service.asyncInvoke, HMI, "androidAuto", what)
+    pcall(service.asyncInvoke, HMI, "smartphone", what)
 end
 
 local vehicle

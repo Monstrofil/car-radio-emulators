@@ -1,9 +1,9 @@
 """The page of Android Auto: what the user reads while there is no picture. Not for Python: see compiler.py.
 
 SPDX-License-Identifier: GPL-2.0-or-later
-A film of its own, AndroidAuto.swf. The picture of the phone is a window above it, down to the radio's bar with the apps.
+A film of its own, Smartphone.swf. The picture of the phone is a window above it, down to the radio's bar with the apps.
 """
-use("androidauto.AndroidAuto")
+use("smartphone.Smartphone")
 use("com.harman.framework.template.ScreenEnhanced")
 use("com.nfuzion.framework.global.Framework")
 use("flash.display.MovieClip")
@@ -12,10 +12,10 @@ use("flash.events.MouseEvent")
 use("flash.text.TextField")
 use("flash.text.TextFormat")
 use("skin.Skin")
-package("androidauto")
+package("smartphone")
 
 
-class AndroidAutoScreen(ScreenEnhanced):
+class SmartphoneScreen(ScreenEnhanced):
     TEXTS = static({
         "none": ["No phone", "Connect an Android phone with a USB cable."],
         "found": ["Phone found", "Android Auto is starting."],
@@ -36,7 +36,7 @@ class AndroidAutoScreen(ScreenEnhanced):
     def __init__(self):
         self.mView = MovieClip()
         super().__init__()
-        AndroidAuto.draw(self.mView, 320, 125, 90)
+        Smartphone.draw(self.mView, 320, 125, 90)
         self.head = self.text(190, 30)
         self.line = self.text(240, 26)
         self.hint = self.text(280, 19)
@@ -69,14 +69,14 @@ class AndroidAutoScreen(ScreenEnhanced):
     @override
     def addListeners(self) -> void:
         super().addListeners()
-        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onNews, False, 0, True)
+        Smartphone.shared.addEventListener(Smartphone.CHANGE, self.onNews, False, 0, True)
         self.button.addEventListener(MouseEvent.CLICK, self.onAgain, False, 0, True)
 
     @protected
     @override
     def removeListeners(self) -> void:
         super().removeListeners()
-        AndroidAuto.shared.removeEventListener(AndroidAuto.CHANGE, self.onNews)
+        Smartphone.shared.removeEventListener(Smartphone.CHANGE, self.onNews)
         self.button.removeEventListener(MouseEvent.CLICK, self.onAgain)
 
     @protected
@@ -86,19 +86,19 @@ class AndroidAutoScreen(ScreenEnhanced):
         self.onNews()
 
     def onNews(self, e=None):
-        state = AndroidAuto.shared.state
-        texts = AndroidAutoScreen.TEXTS[state + " slow"] if AndroidAuto.shared.slow else None
-        texts = texts or AndroidAutoScreen.TEXTS[state]
-        self.head.text = AndroidAuto.NAME
+        state = Smartphone.shared.state
+        texts = SmartphoneScreen.TEXTS[state + " slow"] if Smartphone.shared.slow else None
+        texts = texts or SmartphoneScreen.TEXTS[state]
+        self.head.text = Smartphone.NAME
         self.line.text = texts[0]
         self.hint.text = texts[1]
         self.button.visible = state == "ended" or state == "refused"
         self.label.text = "Start again" if self.button.visible else " "
 
     def onAgain(self, e):
-        AndroidAuto.again()
+        Smartphone.again()
 
     @protected
     @override
     def back(self, e: Event = None) -> void:
-        AndroidAuto.shared.leave()
+        Smartphone.shared.leave()

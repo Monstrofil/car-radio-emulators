@@ -50,7 +50,7 @@ def add(film, name):
 
 def page():
     film = Swf.new(640, 480, 24)
-    film.name_class("androidauto.AndroidAutoScreen")
+    film.name_class("smartphone.SmartphoneScreen")
     add(film, "page.py")
     return film
 
@@ -67,9 +67,9 @@ def build(films, out):
         film = Swf(data)
         change(film, classes)
         if name == "MainSupplement.swf":
-            add(film, "android_auto.py")
+            add(film, "smartphone.py")
         yield out / name, film
-    yield out / SCREENS / "AndroidAuto.swf", page()
+    yield out / SCREENS / "Smartphone.swf", page()
 
 
 def main():

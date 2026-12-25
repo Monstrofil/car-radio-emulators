@@ -3,8 +3,8 @@
 SPDX-License-Identifier: GPL-2.0-or-later
 """
 use("ancillary.Screens")
-use("androidauto.AndroidAuto")
-use("androidauto.AppAndroidAuto")
+use("smartphone.Smartphone")
+use("smartphone.AppSmartphone")
 use("com.nfuzion.framework.global.Framework")
 use("flash.display.Shape")
 use("peripheral.Peripheral")
@@ -15,19 +15,19 @@ class _(change("peripheral.TaskBarManager")):
     """The apps"""
 
     def init(self):
-        AndroidAuto.start()
-        self.FEATURES["AndroidAuto"] = AppAndroidAuto()
+        Smartphone.start()
+        self.FEATURES["Smartphone"] = AppSmartphone()
         original()
 
     def populateVehicleFeatures(self):
         original()
-        self.mFeatures.push(self.FEATURES["AndroidAuto"])
+        self.mFeatures.push(self.FEATURES["Smartphone"])
 
 
 class _(change("peripheral.AppStateManager")):
     def branchNameFromSource(self, source):
         """The radio goes from the page of one source to that of the next. For its own apps with sound it would start one"""
-        return Screens.MAIN_MEDIA if AndroidAuto.ours(source) else original(source)
+        return Screens.MAIN_MEDIA if Smartphone.ours(source) else original(source)
 
 
 class _(change("com.nfuzion.moduleLink.AudioManager")):
@@ -36,35 +36,35 @@ class _(change("com.nfuzion.moduleLink.AudioManager")):
     @property
     def mediaSources(self):
         sources = original()
-        if AndroidAuto.here():
-            sources.unshift(AndroidAuto.SOURCE)
+        if Smartphone.here():
+            sources.unshift(Smartphone.SOURCE)
         return sources
 
     def onAudioManagerMessage(self, e):
         # The radio's own apps with sound have this source too, but with their name
         news = e.data.audioSource
-        if news != None and news.source == AndroidAuto.SOURCE:
-            app = news[AndroidAuto.SOURCE]          # as seen in the radio for ours: {"available": false}
-            AndroidAuto.bare = app == None or app.name == None
+        if news != None and news.source == Smartphone.SOURCE:
+            app = news[Smartphone.SOURCE]          # as seen in the radio for ours: {"available": false}
+            Smartphone.bare = app == None or app.name == None
         original(e)
 
     def isSOURCE_HTTPSTREAMER(self, source):
-        return original(source) and not AndroidAuto.ours(source or self.source)
+        return original(source) and not Smartphone.ours(source or self.source)
 
     def setSource(self, source):
-        if source == AndroidAuto.SOURCE and AndroidAuto.here():
-            AndroidAuto.press(126)                  # play: with the phone's music the radio changes the source
+        if source == Smartphone.SOURCE and Smartphone.here():
+            Smartphone.press(126)                  # play: with the phone's music the radio changes the source
         else:
             original(source)
 
     def isSourceMedia(self, source):
-        return original(source) or AndroidAuto.ours(source or self.source)
+        return original(source) or Smartphone.ours(source or self.source)
 
     def isSourceAvailable(self, source):
-        return original(source) or AndroidAuto.here() and AndroidAuto.ours(source)
+        return original(source) or Smartphone.here() and Smartphone.ours(source)
 
     def cacheLastSourceDomain(self, source):
-        if not AndroidAuto.ours(source):            # or the radio would look for it when the phone is gone
+        if not Smartphone.ours(source):            # or the radio would look for it when the phone is gone
             original(source)
 
 
@@ -73,26 +73,26 @@ class _(change("screens.NA_EU.RES_640x480.MediaHomeScreen")):
     @protected
     def addListeners(self):
         original()
-        AndroidAuto.start()
-        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onAndroidAuto, False, 0, True)
-        AndroidAuto.shared.addEventListener(AndroidAuto.TIME, self.onAndroidAutoTime, False, 0, True)
+        Smartphone.start()
+        Smartphone.shared.addEventListener(Smartphone.CHANGE, self.onSmartphone, False, 0, True)
+        Smartphone.shared.addEventListener(Smartphone.TIME, self.onSmartphoneTime, False, 0, True)
 
     @protected
     def removeListeners(self):
         original()
-        AndroidAuto.shared.removeEventListener(AndroidAuto.CHANGE, self.onAndroidAuto)
-        AndroidAuto.shared.removeEventListener(AndroidAuto.TIME, self.onAndroidAutoTime)
+        Smartphone.shared.removeEventListener(Smartphone.CHANGE, self.onSmartphone)
+        Smartphone.shared.removeEventListener(Smartphone.TIME, self.onSmartphoneTime)
 
-    def onAndroidAuto(self, e):
+    def onSmartphone(self, e):
         self.onSources(None)
-        if AndroidAuto.playing():
+        if Smartphone.playing():
             self.showCurrentSource()
 
-    def onAndroidAutoTime(self, e):
+    def onSmartphoneTime(self, e):
         """The sign on the button in the middle, the time, and the line that grows with it"""
-        if not AndroidAuto.playing():
+        if not Smartphone.playing():
             return
-        aa = AndroidAuto.shared
+        aa = Smartphone.shared
         time = self.assets.track_group.timeduration
         line = self.assets.track_group.playhead_scroller
         # The signs are named after what the player does: "play" looks like a pause
@@ -100,86 +100,86 @@ class _(change("screens.NA_EU.RES_640x480.MediaHomeScreen")):
         time.visible = aa.length > 0
         line.visible = aa.length > 0
         if aa.length > 0:
-            time.text = AndroidAuto.clock(aa.seconds) + " / " + AndroidAuto.clock(aa.length)
+            time.text = Smartphone.clock(aa.seconds) + " / " + Smartphone.clock(aa.length)
             line.thumb.visible = False                  # the phone cannot be told to go to a place
             if line.getMaximum() != aa.length:
                 line.setMaximum(aa.length)
             line.setProgress(Math.min(aa.seconds, aa.length))
 
     def updateSourceButton(self, button, type):
-        mark = button.getChildByName("androidAuto")
-        if type != AndroidAuto.SOURCE:
+        mark = button.getChildByName("smartphone")
+        if type != Smartphone.SOURCE:
             if mark != None:
                 mark.visible = False
             original(button, type)
             return
         if mark == None:
             mark = Shape()
-            mark.name = "androidAuto"
-            AndroidAuto.draw(mark, 23, 23, 34)
+            mark.name = "smartphone"
+            Smartphone.draw(mark, 23, 23, 34)
             button.addChild(mark)
         mark.visible = button.visible = True
         button.icon.visible = button.label.visible = False
         button.type = type
         button.setEnabled(True)
-        button.setHighlight(AndroidAuto.playing())
+        button.setHighlight(Smartphone.playing())
 
     def setCurrentSourceIndex(self):
-        if AndroidAuto.playing():
+        if Smartphone.playing():
             self.mIndexSource = 0
         else:
             original()
 
     def showCurrentSource(self):
         original()
-        if AndroidAuto.playing():
+        if Smartphone.playing():
             self.showFullScreen(True)
-            self.setMetaData(AndroidAuto.shared.album, AndroidAuto.song(), AndroidAuto.shared.artist)
+            self.setMetaData(Smartphone.shared.album, Smartphone.song(), Smartphone.shared.artist)
             for button in [self.assets.seekbackward_button, self.assets.playpause_button, self.assets.seekforward_button]:
                 button.setEnabled(True)
-            self.onAndroidAutoTime(None)
+            self.onSmartphoneTime(None)
 
     def onSourceClick(self, e):
-        if e.data.type == AndroidAuto.SOURCE:
-            if not AndroidAuto.playing():
-                Peripheral.audioManager.setSource(AndroidAuto.SOURCE)
-            AndroidAuto.open()
+        if e.data.type == Smartphone.SOURCE:
+            if not Smartphone.playing():
+                Peripheral.audioManager.setSource(Smartphone.SOURCE)
+            Smartphone.open()
         else:
             original(e)
 
     def onPlayPauseClick(self, e):
-        if AndroidAuto.playing():
-            AndroidAuto.press(85)
+        if Smartphone.playing():
+            Smartphone.press(85)
         else:
             original(e)
 
     def onSeekForwardClick(self, e):
-        if AndroidAuto.playing():
-            AndroidAuto.press(87)
+        if Smartphone.playing():
+            Smartphone.press(87)
         else:
             original(e)
 
     def onSeekBackwardClick(self, e):
-        if AndroidAuto.playing():
-            AndroidAuto.press(88)
+        if Smartphone.playing():
+            Smartphone.press(88)
         else:
             original(e)
 
     # The radio winds its own player with these
     def onSeekForwardLongPress(self, e):
-        if not AndroidAuto.playing():
+        if not Smartphone.playing():
             original(e)
 
     def onSeekBackwardLongPress(self, e):
-        if not AndroidAuto.playing():
+        if not Smartphone.playing():
             original(e)
 
     def onSeekForwardStop(self, e):
-        if not AndroidAuto.playing():
+        if not Smartphone.playing():
             original(e)
 
     def onSeekBackwardStop(self, e):
-        if not AndroidAuto.playing():
+        if not Smartphone.playing():
             original(e)
 
 
@@ -190,27 +190,27 @@ class _(change("screens.NA_EU.RES_640x480.StatusBar")):
     @protected
     def addListeners(self):
         original()
-        AndroidAuto.start()
-        AndroidAuto.shared.addEventListener(AndroidAuto.CHANGE, self.onAndroidAuto, False, 0, True)
+        Smartphone.start()
+        Smartphone.shared.addEventListener(Smartphone.CHANGE, self.onSmartphone, False, 0, True)
 
-    def onAndroidAuto(self, e):
-        self.setStatusBarState("AndroidAuto")
+    def onSmartphone(self, e):
+        self.setStatusBarState("Smartphone")
 
     @property
     def mediaSourceDisplayText(self):
-        return AndroidAuto.song() if AndroidAuto.playing() else original()
+        return Smartphone.song() if Smartphone.playing() else original()
 
     @property
     def mediaErrorDisplayText(self):
-        return AndroidAuto.song() if AndroidAuto.playing() else original()
+        return Smartphone.song() if Smartphone.playing() else original()
 
     def setSourceDisplayStatus(self):
         original()
-        if AndroidAuto.playing() and not self.shouldDisplayCallTime:
+        if Smartphone.playing() and not self.shouldDisplayCallTime:
             self.mView.displaySourceStatus.gotoAndStop("usb")       # the radio's sign for the cable
 
     def onSongNameClick(self, e):
-        if AndroidAuto.playing() and not self.shouldDisplayCallTime:
-            AndroidAuto.open()
+        if Smartphone.playing() and not self.shouldDisplayCallTime:
+            Smartphone.open()
         else:
             original(e)

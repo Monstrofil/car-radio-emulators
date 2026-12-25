@@ -34,7 +34,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Now playing | title, artist, album, how far the song is and whether it plays are on the radio's media page, the title in the bar at the top. Title, artist and album also go to the instrument cluster's text display: seen in the emulated V850's log; what a car shows is a guess |
 | Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
 | Phone calls | **shown, not heard**: the radio knows of a call and who calls, keeps quiet, and takes or ends it with the phone button. The voices do not come over the cable, see below |
-| The end | by the phone, by the radio's power, by a phone that says nothing for 15 s; then our page has a button to start again. Also by the user, if the interface sends `androidAuto {stop = true}`: no button does so yet. Each side says goodbye if it can; see below |
+| The end | by the phone, by the radio's power, by a phone that says nothing for 15 s; then our page has a button to start again. Also by the user, if the interface sends `smartphone {stop = true}`: no button does so yet. Each side says goodbye if it can; see below |
 | Wireless | missing |
 
 ## Build and run
@@ -55,7 +55,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 
 | Test | |
 |---|---|
-| `tests/test_android_auto.py` | the protocol, on a PC |
+| `tests/test_smartphone.py` | the protocol, on a PC |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
@@ -84,21 +84,21 @@ Seen in the emulator with the stand-in, from a cold start.
 |---|---|
 | `swf.py` | reads and writes Flash files and the code in them. All 610 films of this firmware come out as they went in, byte for byte before packing |
 | `compiler.py` | a small compiler from a language that looks like Python to the code of the Flash player. It can replace a method of a class of the radio and call the old one from the new |
-| `android_auto.py` | the middle of it: decides what is seen. The entry among the apps |
+| `smartphone.py` | the middle of it: decides what is seen. The entry among the apps |
 | `page.py` | the page with the texts, a film of its own |
 | `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources, which page belongs to a source), `MediaHomeScreen.swf` and `StatusBar.swf` |
 
 The interface, `radio.lua` and `car.lua` talk over the D-Bus service of the interface. It passes a call that it does not know on to the
 films, but never answers it. So the calls are asynchronous:
 
-| To the films: the call `androidAuto` | |
+| To the films: the call `smartphone` | |
 |---|---|
 | `{state}` | how far the phone is, one of the words in `show.c` |
 | `{song}`, `{play}`, `{call}`, `{voice}` | what plays, how far it is, a call, the assistant: used as above |
 | `{guide}`, `{step}`, `{distance}`, `{goal}`, `{battery}` | the way and the phone's battery: told, but the films do not show them |
 | `{leave}`, `{turn}`, `{ask}` | the phone's "exit"; the wheel's button held long; "say again what is seen" |
 
-| From the films: the signal `androidAuto` | |
+| From the films: the signal `smartphone` | |
 |---|---|
 | `{page, free, bar}` | our page is open; no popup is above it; the radio shows something in its bar at the top |
 | `{key}` | a key for the phone |
@@ -194,7 +194,7 @@ What there is of that here:
 |---|---|
 | Bluetooth of the radio | the chip (Marvell 88W8688, with Wi-Fi) has no model in the emulator. The radio's Bluetooth service only starts with it, so there is no hands-free: at a press of the phone button the radio only says that it is still loading |
 | The voices of a call | **not possible here, and not faked.** Without hands-free they stay at the phone. On a real radio with a paired phone they should come by the radio's own hands-free as without Android Auto (guess) |
-| State of the call, name, number, time | from the phone over the cable; to the interface (`androidAuto`, `call`), and to lines 5 to 8 of the cluster's text display if the car's configuration has `phoneInfoInClusterPresent`. The emulated car has not; with that check taken out the lines were seen in the log |
+| State of the call, name, number, time | from the phone over the cable; to the interface (`smartphone`, `call`), and to lines 5 to 8 of the cluster's text display if the car's configuration has `phoneInfoInClusterPresent`. The emulated car has not; with that check taken out the lines were seen in the log |
 | The other sound | the radio is asked for its mixer input `phone`, which silences its source. The phone hears "pause" and after the call "yours again". Seen at the speakers: the phone's music stops when the call comes in and is back when it is over |
 | Microphone | closed during a call: Android Auto's is for the assistant |
 | Phone button at the wheel | short: takes the call, or ends it (keys 5 and 6 to the phone). Held: refuses it. Cars with two buttons have signals of their own for them. Whether a genuine phone obeys the keys is not known |
@@ -217,7 +217,7 @@ or artist, title and album from model year 2016 on, the order in which the radio
   lines for its own sources is open, and which cars have such a display too.
 - If it does write, then at each change of the source and after a mute. Our lines are therefore told again a second later.
 - Texts that follow each other within some 30 ms got lost in the service now and then, in the emulator. `car.lua` leaves 60 ms between.
-- The interface gets the same as a D-Bus call `androidAuto` with `song` and `play`. The stock interface ignores it. Its own call for apps
+- The interface gets the same as a D-Bus call `smartphone` with `song` and `play`. The stock interface ignores it. Its own call for apps
   (`setAppStatusBarDisplay`) was tried with our source active: no answer, and nothing on the screen; the reason was not found.
 
 **The phone's navigation in the instrument cluster.** The radio's own navigation writes named fields to `/pps/can/send`; `canservice` packs

@@ -1,6 +1,6 @@
 -- Between aa-receiver and the radio's own services: see control.c.
 -- SPDX-License-Identifier: GPL-2.0-or-later
--- "state STATE", "leave": to the radio's interface, see show.c and flash/android_auto.py.
+-- "state STATE", "leave": to the radio's interface, see show.c and flash/smartphone.py.
 -- "sound on": the radio's source is ours, "sound off": what it was before. "sound beside|alone": ours for a short while.
 -- "listen": writes what the radio has to say. Needs "lua -s", which waits for signals after the script.
 local service = require "service"
@@ -74,7 +74,7 @@ local function sound(how)
     if not done then os.exit(1) end             -- aa-receiver tries again, or tells the phone
 end
 
-local function tell(what) service.asyncInvoke(HMI, "androidAuto", what, function() end) end
+local function tell(what) service.asyncInvoke(HMI, "smartphone", what, function() end) end
 
 local function state(now)
     local f = io.open(STATE, "w")               -- for an interface that starts later
@@ -91,7 +91,7 @@ local function listen()
     local shown = {}                            -- what the interface says: page, free, bar
     local function screen() write(shown.free and not next(layers) and "screen free" or "screen taken") end
 
-    service.subscribe(HMI, "androidAuto", function(_, d)
+    service.subscribe(HMI, "smartphone", function(_, d)
         if d.page ~= nil then
             shown = d
             screen()                            -- first: nothing else is urgent
