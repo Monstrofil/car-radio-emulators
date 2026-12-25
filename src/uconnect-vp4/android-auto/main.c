@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "aa.h"
+#include "../platform/log.h"
 
 Config config;
 Platform platform = { .name = "android-auto", .phone = "android" };
@@ -25,6 +26,7 @@ void say(const char *format, ...)
     clock_gettime(CLOCK_MONOTONIC, &t);
     va_start(args, format);
     pthread_mutex_lock(&lock);
+    bound_log();
     printf("aa %ld.%03ld ", (long)t.tv_sec, t.tv_nsec / 1000000);
     vprintf(format, args);
     putchar('\n');

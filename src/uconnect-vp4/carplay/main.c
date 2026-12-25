@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include "cp.h"
+#include "../platform/log.h"
 
 Platform platform = { .name = "carplay", .phone = "apple" };
 Config config = {
@@ -33,6 +34,7 @@ void say(const char *format, ...)
         }
     }
     pthread_mutex_lock(&lock);
+    bound_log();
     printf("cp %ld.%03d %s\n", (long)(t / 1000), (int)(t % 1000), text);
     fflush(stdout);
     pthread_mutex_unlock(&lock);

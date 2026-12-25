@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Protobuf by hand, as far as the messages of Android Auto need it."""
+import re
 
 
 def varint(v):
@@ -81,3 +82,9 @@ def numbers(fields, number):
                     out.append(value)
                     value = shift = 0
     return out
+
+
+def pictures(stream):
+    """The access units of an H.264 stream with access unit delimiters"""
+    starts = [m.start() for m in re.finditer(rb"\x00\x00\x00\x01\x09", stream)] + [len(stream)]
+    return [stream[a:b] for a, b in zip(starts, starts[1:])]

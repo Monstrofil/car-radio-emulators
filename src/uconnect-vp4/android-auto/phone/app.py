@@ -60,7 +60,7 @@ class Phone(User):
         self.touch_size = 800, 480
         self.canvas = Canvas(self.width, self.height)
         self.dirty, self.focus, self.sink, self.fresh = True, False, None, False
-        self.frames, self.touched, self.waiting = 0, None, []
+        self.frames, self.touched, self.waiting, self.fed = 0, None, [], False     # fed: other pictures are sent, see control.py
         self.coding = {}                                # more options of the encoder
         self.stats = {"frames": 0, "rate": 0.0, "kilobits": 0, "shown_ms": 0, "reaction_ms": 0, "late": 0}
         self.counted = [time.monotonic(), 0, 0]
@@ -219,11 +219,11 @@ class Phone(User):
                     now = time.monotonic()
                     room = flow.room(self.window)
                     left = last + (1 / self.rate if self.dirty else .5) - now
-                    if not self.focus or not room or left > 0:
+                    if not self.focus or self.fed or not room or left > 0:
                         if self.focus and not room and flow.out and now - last > 3 and not stalled:
                             stalled = True
                             self.event("stalled", waiting=flow.out)
-                        self.news.wait(left if self.focus and room else .5)
+                        self.news.wait(left if self.focus and room and not self.fed else .5)
                         continue
                     whole, self.fresh, self.dirty, stalled = self.fresh or not encoder, False, False, False
                     touched, self.touched = self.touched, None

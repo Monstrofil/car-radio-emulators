@@ -29,15 +29,9 @@ import time
 
 from phone import encoder
 from phone.session import BLUETOOTH, INPUT, KINDS, MIC, MIC_REQUEST, NAVIGATION, REFUSALS, SENSOR, SENSORS, Session, User, aa_phone
-from phone.wire import first, numbers, pack, signed, unpack
+from phone.wire import first, numbers, pack, pictures, signed, unpack
 
 VIDEO_FPS = 30
-
-
-def pictures(stream):
-    """The access units of an H.264 stream with access unit delimiters"""
-    starts = [m.start() for m in re.finditer(rb"\x00\x00\x00\x01\x09", stream)] + [len(stream)]
-    return [stream[a:b] for a, b in zip(starts, starts[1:])]
 
 
 class Files(User):

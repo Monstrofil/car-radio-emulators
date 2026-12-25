@@ -14,8 +14,10 @@ done < $rules > /tmp/aa-mtp && ln -sP /tmp/aa-mtp $rules
 if [ -e "$here/insecure" ]; then set -- --insecure; else set -- --phone-ca "$here/phone-ca.pem"; fi
 if [ -e "$here/cropped" ]; then set -- "$@" --cropped; fi
 while :; do
+    # One step before the usual priority, as boot.sh starts the radio's own interface: its last services need all of the processor
+    # for a while after a start, and pictures and touches would wait for them.
     # needs the compositor, the sound and USB, which start at about the same time
     [ -e /dev/screen ] && [ -e /dev/snd/pcmPreferredp ] && [ -e /dev/io-usb/io-usb ] &&
-        "$here/aa-receiver" --cert "$here/radio.pem" --key "$here/radio.key" "$@" --hook "$here/hook.sh" --turns /tmp --bluetooth /dev/mmap/BT_ID > /tmp/aa.log 2>&1
+        nice -n-1 "$here/aa-receiver" --cert "$here/radio.pem" --key "$here/radio.key" "$@" --hook "$here/hook.sh" --turns /tmp --bluetooth /dev/mmap/BT_ID > /tmp/aa.log 2>&1
     sleep 3
 done &
