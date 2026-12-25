@@ -22,6 +22,7 @@ starts its own services. No radio is needed.
 ./vp4r-vm mic hello.wav                 # second terminal: say it into the microphone; also run --mic
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
+./vp4r-vm speed                         # how fast this VM is or was, for a report
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
 ./vp4r-vm phone pair                    # second terminal: drive the virtual phone
 ./vp4r-vm reset                         # forget everything the guest wrote
@@ -222,7 +223,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/dra7_mcasp.c`, `wav_file.c`, `wav_sound.c` | the serial audio ports, the files they write, and the one that the microphone hears: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`); address translations and code lookups kept across process switches, and less work with the counted clock, at device accesses and at writes beside code (`0015` to `0019`, [speed](#what-keeps-cpu-0-busy)) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`); address translations and code lookups kept across process switches, and less work with the counted clock, at device accesses and at writes beside code (`0015` to `0019`, [speed](#what-keeps-cpu-0-busy)); the window drawn without the global lock (`0020`, [speed](#the-start-animation-and-the-window)) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -233,6 +234,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
 | `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
 | `guest/mic.py` | `vp4r-vm mic` |
+| `guest/speed.py` | `vp4r-vm speed` |
 | `guest/drive.py` | `vp4r-vm car`: gear, speed, day or night, the telephone's cable |
 | `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
 | `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |
@@ -546,6 +548,45 @@ The process needs about as much memory as before (2.3 GB resident at guest secon
 In a profile of these 100 s the CPU threads now spend 34 % in guest code, 26 % on finding
 blocks, 11 % on refills, 6 % on turns and the clock, 5 % on translation and 1 % on
 emptying. `--clock host` was tried for errors, but not measured against the state before.
+
+### The start animation and the window
+
+The first moving picture after the start is an H.264 film of about 3 s, 73 pictures at
+23 to 24 a second, drawn through the GPU. The radio decodes and draws it at that rate by
+its own clock. With the counted clock that clock runs at about a quarter of real time
+while everything else starts as well, so one sees 4 to 6 pictures a second.
+
+With `--sdl` it could be far slower, below one picture a second. The window was drawn,
+33 times a second and also when nothing had changed, with QEMU's global lock, which
+the guest's CPUs need at each access to a device. How long a window takes depends on the
+desktop. Now the picture is composed and drawn without the lock (`machine/vp4r_dss.c`,
+`patches/0020`), and only when it has changed.
+
+Measured 2026-12-25, `--sdl` on a virtual X display (Xvfb), on a server with other work (load 4
+to 11), before and after in turn; pictures a second. The delay was added to each drawing
+of the window by a test, to imitate a slow desktop:
+
+| CPUs | delay | before | after |
+|---|---|---|---|
+| 8 threads (4 cores) | none | 4.4 4.8 3.8 | 4.7 6.1 5.2 |
+| | 100 ms | 1.4 1.4 | 5.0 5.0 |
+| | 300 ms | 0.45 | 3.3 |
+| 4 cores | none | 3.8 3.7 4.3 | 6.3 5.2 6.3 |
+| | 30 ms | 2.4 2.6 | 6.6 6.4 |
+| 2 cores | none | 4.1 | 4.7 |
+
+Without a window it was 5 to 6. `--clock host` was no faster (6.1, one run). WSL itself was not
+measured, so how long its window takes is not known here. With a long delay the radio
+leaves out pictures of the film (39 of 73 drawn at 300 ms), because the end of each
+drawing on the GPU still has to wait for the window: both are in QEMU's main thread.
+
+`./vp4r-vm speed`, in a second terminal or after the run, prints what this computer does:
+CPUs, system, Vulkan device, pictures a second, the radio's clock against real time, time
+to draw a picture and to show it. Here the radio's clock went at 19 to 28 % of real time
+during the animation. "last minute" counts drawn pictures: a page that stands still has none.
+
+What is left is the emulation of the CPUs: one host thread, always busy, a quarter of it in
+translated code, and no single function above 6 %.
 
 ## IPU2 and DSP1
 
