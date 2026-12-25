@@ -23,7 +23,7 @@ driver command lines), not from a board inspection.
 | UART3, console | Tested | both directions |
 | UART1, UART2, UART4 | Used | the ports work, nothing is connected to them |
 | GPIO, 6 banks | Used | the V850 lines and the tuner and audio DSP resets are wired; the other resets and LEDs go nowhere |
-| I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer |
+| I2C, 3 buses | Tested | the tuners, the FRAM and the voltage chip answer; the authentication chip if it is asked for, see below |
 | SPI, 4 controllers | Tested | only SPI3 has devices: the V850 and the audio DSP |
 | NAND, 256 MiB | Tested | read, program, erase, prefetch, Hamming and BCH ECC. No bad blocks, no wear |
 | eMMC, 15007 MiB | Tested | the size of the Micron part named in the firmware's `mmc.sh`. The model is QEMU's `emmc`, which shares most of its code with the SD card. It knows no 1.8 V supply, so the host controller adds that bit to the card's answer to CMD1 |
@@ -141,9 +141,30 @@ drops such reports.
 
 The last line is as the Linux driver describes the core. Whether a real phone and the real board do it is not known.
 
+### Authentication chip
+
+Off by default: nothing answers at 0x10 on I2C2, as if it was not fitted. `CMC_CHIP=FOLDER ./cmc-vm run`, or `-M harman-cmc,test-chip=FOLDER`,
+adds a stand-in (`hw/cmc_auth_chip.c`) with the `test.key` and `test.pem` that `carplay/make-test-chip.sh` makes: with an RSA key it speaks
+protocol 2, with a P-256 key protocol 3. **It is not Apple's and cannot be taken for it**: its device version is 0xEE, which no source gives
+for a real one, and it takes only a certificate that "TEST CHIP - NOT APPLE" gave itself. No iPhone accepts it.
+
+The registers are those that Apple's open HomeKitADK lists for a signature and the certificate, with their sizes, access, errors and values
+after a reset. Others give error 1 or 2. While it works, and for a moment after each transfer, it does not answer. **These times are made up**: 400 ms
+and 0.5 ms, `-global cmc-auth-chip.sign-ms=N` and `.access-us=N`. Which chip a real radio has, what the reset line (GPIO 162) does and how long
+a real chip takes is not known.
+
+Seen in the radio:
+
+- The receiver's code (`carplay/chip.c`, `chip_qnx.c`, run by `tests/cp_chip.c`) reads the certificate in 0.3 to 0.8 s and signs with both kinds, 0.6 to
+  0.8 s each. All signatures were good.
+- Two such programs at once: 48 of 48 good, each about twice as slow. The I2C driver's lock keeps those apart that take it, as the
+  stock iPod driver does too. It does not stop others: 400 reads of the FRAM during it were right and took 39 ms at most.
+- The stock iPod driver, started by hand with the chip settings of its rule, refuses it at once ("Not supported"). Without a chip it goes on asking. With a
+  version that it accepts it was not tried, since that would mean to pretend to be a real one.
+
 ### State that can not be saved
 
-Only the OTG controller describes its state for QEMU. `savevm`, `loadvm` and migration are refused.
+Only the OTG controller and the chip for tests describe their state for QEMU. `savevm`, `loadvm` and migration are refused.
 
 ## Not implemented
 
@@ -161,7 +182,7 @@ Only the OTG controller describes its state for QEMU. `savevm`, `loadvm` and mig
 | Cellular modem | Missing | no online services |
 | GPS receiver, gyro | Missing | no position |
 | Rear camera and video input | Missing | something asks I2C2 for 0x21 at the start: probably `isp-screen` looking for its ADV7180 video decoder (the driver is in it and the address fits; not traced) |
-| Apple authentication chip | Missing | iPhone and iPod functions cannot work |
+| Apple authentication chip | Missing | iPhone and iPod functions cannot work. A stand-in for tests of our own programs: see "Authentication chip" |
 | SGX530 graphics, 3D (OpenGL ES) | Missing | reported in `qemu.log`, not drawn: 3D maps would stay blank |
 | Network | Missing | no interface but loopback. USB network adapters were not tried |
 | OMAP watchdog | Stub | a hung system is not reset |

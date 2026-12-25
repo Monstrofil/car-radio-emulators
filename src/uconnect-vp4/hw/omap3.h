@@ -40,6 +40,7 @@ void omap3_mcbsp_push(void *mcbsp, const int32_t (*slot)[8], int frames);
 
 /* I2C chip that only stores registers (8-bit address) */
 #define TYPE_CMC_I2C_REGS "cmc-i2c-regs"
+#define TYPE_CMC_AUTH_CHIP "cmc-auth-chip"
 
 /* Silicon Labs AM/FM tuner */
 #define TYPE_SI476X "si476x"

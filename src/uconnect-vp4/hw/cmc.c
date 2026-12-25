@@ -46,7 +46,7 @@
 
 static DeviceState *intc;
 static bool tuners_eu;
-static char *otg_id;
+static char *otg_id, *test_chip;
 
 static qemu_irq irqn(int n)
 {
@@ -401,6 +401,16 @@ static void cmc_init(MachineState *m)
     i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")),
                                 &error_fatal);
 
+    /* The authentication chip: none, or one for tests with the user's own files */
+    if (test_chip) {
+        g_autofree char *key = g_strconcat(test_chip, "/test.key", NULL), *pem = g_strconcat(test_chip, "/test.pem", NULL);
+
+        d = DEVICE(i2c_slave_new(TYPE_CMC_AUTH_CHIP, 0x10));
+        qdev_prop_set_string(d, "key", key);
+        qdev_prop_set_string(d, "certificate", pem);
+        i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")), &error_fatal);
+    }
+
     /* power management chip: the IPL writes and reads back core voltage settings */
     i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[2], "i2c")), TYPE_CMC_I2C_REGS, 0x48);
 
@@ -506,6 +516,14 @@ static void set_otg_id(Object *obj, const char *v, Error **errp)
     otg_id = g_strdup(v);
 }
 
+static char *get_test_chip(Object *obj, Error **errp) { return g_strdup(test_chip); }
+
+static void set_test_chip(Object *obj, const char *v, Error **errp)
+{
+    g_free(test_chip);
+    test_chip = *v ? g_strdup(v) : NULL;
+}
+
 static void cmc_machine_init(MachineClass *mc)
 {
     static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
@@ -522,6 +540,7 @@ static void cmc_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
     object_class_property_add_str(OBJECT_CLASS(mc), "tuners", get_tuners, set_tuners);
     object_class_property_add_str(OBJECT_CLASS(mc), "otg-id", get_otg_id, set_otg_id);
+    object_class_property_add_str(OBJECT_CLASS(mc), "test-chip", get_test_chip, set_test_chip);
 }
 
 DEFINE_MACHINE("harman-cmc", cmc_machine_init)
