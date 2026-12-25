@@ -81,4 +81,4 @@ The 50 and 75 us de-emphasis at the output is in [TUNER.md](TUNER.md).
 ## Cost
 
 The DSP runs in a thread of its own and takes about 40 % of one core of the PC. On a busy PC the sound can be late; the properties `late`,
-`dropped`, `overruns` and `overflows` of `/machine/dsp` count that.
+`dropped`, `starved` and `overrun` of `/machine/dsp` count that, in frames.

@@ -92,7 +92,7 @@ struct Adau144x {
     bool sending;
     QEMUTimer *timer;
     int64_t t;
-    uint64_t late, dropped, starved, busy_ns;
+    uint64_t late, dropped, starved, overrun, busy_ns;
 
     QEMUSoundCard card;
     SWVoiceOut *voice;
@@ -408,6 +408,7 @@ static void run_batch(Adau144x *s, int32_t (*in)[24], int n)
         memcpy(s->play[s->play_head++ % QUEUE], play[f], sizeof(play[f]));
         if (s->play_head - s->play_tail > QUEUE) {
             s->play_tail++;                     /* host clock slower than the guest's */
+            s->overrun++;
         }
         memcpy(s->send[s->send_head++ % QUEUE], send[f], sizeof(send[f]));
         if (s->send_head - s->send_tail > QUEUE) {
@@ -596,6 +597,7 @@ static void dsp_init(Object *obj)
     object_property_add_uint64_ptr(obj, "late", &s->late, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "dropped", &s->dropped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "starved", &s->starved, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "overrun", &s->overrun, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "busy-ns", &s->busy_ns, OBJ_PROP_FLAG_READ);
 }
 
