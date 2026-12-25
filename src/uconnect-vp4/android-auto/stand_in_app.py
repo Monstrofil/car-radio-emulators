@@ -170,6 +170,8 @@ class App(aa_phone.Session):
             state = first(unpack(data), 1)
             self.log("sound focus: %d" % state)
             self.may_play.clear() if state in (3, 6) else self.may_play.set()
+        elif number == 14:
+            self.log("the %s guides" % ("phone" if first(unpack(data), 1) == 2 else "radio"))
         elif number == 16:
             raise EOFError
         else:
@@ -236,6 +238,8 @@ class App(aa_phone.Session):
                 self.mic.write(data[8:])
             self.loudest = max(self.loudest, *map(abs, samples))
             self.say(channel, 0x8004, pack((1, 0), (2, 1)))
+        elif kind == 8 and number == 0x8001:
+            self.log("navigation starts")
         elif kind == 2 and number == 0x8003:
             for n, v in fields:
                 self.log("sensor: %s %d" % ({10: "night", 13: "driving"}.get(n, n), first(unpack(v), 1)))

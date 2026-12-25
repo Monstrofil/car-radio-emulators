@@ -11,8 +11,16 @@
  *   leave           from Android Auto to the radio's own interface, or back
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
+ *   guidance        the radio's own navigation begins to guide
  *   again           tell the car all once more
  * "HOOK car" runs all the time too. It reads lines, does what they say and answers each with "done":
+ *   focus phone|radio|nobody                            who shows the way. phone: the radio's own navigation has to stop
+ *   guide on|off|rerouting                              does the phone show a way? If not, the next three are empty
+ *   turn KIND SIDE ANGLE EXIT ROAD                      the next turn. KIND: depart, name, keep, slight, turn, sharp, uturn,
+ *                   onramp, offramp, fork, merge, roundabout, straight, ferry, destination, unknown, or empty. SIDE: left,
+ *                   right, of a roundabout cw or ccw, or empty. ANGLE and EXIT of a roundabout; 0: not known
+ *   distance THOUSANDTHS UNIT SECONDS                   to it, as it is to be shown. UNIT: m, km, ft, yd, mi, or empty
+ *   goal THOUSANDTHS UNIT SECONDS ARRIVAL ADDRESS ROAD  the end of the way; ROAD is the one the car is on
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
  *   play playing|paused|stopped SECONDS                 and how far it is
  * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
@@ -173,6 +181,8 @@ static void heard(char *line)
         video_allow(false);
     } else if (!strcmp(line, "source")) {
         session_sound_lost();
+    } else if (!strcmp(line, "guidance")) {
+        session_guidance();
     } else if (!strcmp(line, "again")) {
         tell_again();
     } else if (!strcmp(line, "leave")) {
@@ -221,11 +231,11 @@ void control_tell(int kind, const char *format, ...)
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    if (config.verbose) {
-        say("to the car: %s", line);
-    }
     pthread_mutex_lock(&car.lock);
     if (strcmp(car.line[kind], line)) {
+        if (config.verbose) {
+            say("to the car: %s", line);
+        }
         strcpy(car.line[kind], line);
         car.changed[kind] = true;
         pthread_cond_signal(&car.news);

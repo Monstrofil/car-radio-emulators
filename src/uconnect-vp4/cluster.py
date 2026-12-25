@@ -12,17 +12,20 @@ LINES = {0: "clear", 1: "sound 1", 2: "sound 2", 3: "sound 3", 4: "sound 4",
 UNITS = {0: "-", 1: "mi", 2: "ft", 3: "km", 4: "m", 5: "yd"}
 FIELDS = {0x044: ("NAV_GUIDANCE_MD", {0: "off", 1: "on"}), 0x016: ("T_BY_T_ON", {0: "off", 1: "on"}),
           0x017: ("TURN_COMP", {}), 0x018: ("NAV_ARROW", {}), 0x014: ("DIST_TO_TURN", {}), 0x015: ("UNITS", UNITS),
-          0x120: ("DIST_TO_DEST", {}), 0x121: ("DIST_UNITS", UNITS), 0x036: ("NAV_GrpNum", {}), 0x037: ("NAV_GrpTyp", {}),
+          0x120: ("DIST_TO_DEST", {}), 0x121: ("DIST_UNITS", UNITS),
+          0x124: ("RemTmHours", {}), 0x125: ("RemTmMinutes", {}), 0x036: ("NAV_GrpNum", {}), 0x037: ("NAV_GrpTyp", {}),
           0x038: ("NAV_HiGrpMark", {}), 0x039: ("NAV_TEXT", {})}
 
 
 def can(data):
-    """Channel 6: (name, bytes) of each field. A group is its length, 4 bits of length and 12 of identifier, data"""
-    while data and 3 <= data[0] <= len(data):
-        number = (data[1] & 0xf) << 8 | data[2]
-        if number in FIELDS:
-            yield number, data[3:data[0]]
-        data = data[data[0]:]
+    """Channel 6: (identifier, bytes) of each field. A message is its length, then for each field 4 bits of length, 12 of
+    identifier, data. canservice leaves out what is as before"""
+    if data and data[0] == len(data):
+        data = data[1:]
+        while len(data) >= 2 and 2 + (data[0] >> 4) <= len(data):
+            size = 2 + (data[0] >> 4)
+            yield (data[0] & 0xf) << 8 | data[1], data[2:size]
+            data = data[size:]
 
 
 def told(lines):
@@ -37,19 +40,19 @@ def told(lines):
             if data[0] == 0x49 and len(data) == 3 + 2 * data[1]:
                 yield 'text %s: "%s"' % (LINES.get(data[2], data[2]), data[3:].decode("utf-16-be", "replace"))
             continue
-        for number, value in can(data):
-            name, words = FIELDS[number]
-            if name.startswith("NAV_Grp") or name == "NAV_HiGrpMark":
-                parts[name] = value[0]
-            elif name == "NAV_TEXT":            # the last character first, each with its low byte first
-                if parts.get("NAV_HiGrpMark"):
-                    parts["text"] = ""
-                parts["text"] = parts.get("text", "") + value.decode("utf-16-le", "replace")[::-1]
-                if not parts.get("NAV_GrpNum"):
-                    yield 'nav text %s: "%s"' % (parts.get("NAV_GrpTyp"), parts["text"].rstrip("\0 "))
+        fields = [(FIELDS[number], value) for number, value in can(data) if number in FIELDS]
+        for (name, names), value in fields:
+            if name.startswith("NAV_Grp") or name in ("NAV_HiGrpMark", "NAV_TEXT"):
+                parts[name] = value
             else:
                 value = int.from_bytes(value, "big")
-                yield "nav %s: %s" % (name, words.get(value, value))
+                yield "nav %s: %s" % (name, names.get(value, value))
+        if any(name == "NAV_GrpNum" for (name, _), _ in fields):
+            # the last character first, each with its low byte first
+            text = parts.get("NAV_TEXT", b"").decode("utf-16-le", "replace")[::-1]
+            parts["road"] = ("" if parts.get("NAV_HiGrpMark") == b"\1" else parts.get("road", "")) + text
+            if parts["NAV_GrpNum"] == b"\0":
+                yield 'nav text %d: "%s"' % (parts.get("NAV_GrpTyp", b"\0")[0], parts["road"].rstrip("\0 "))
 
 
 if __name__ == "__main__":

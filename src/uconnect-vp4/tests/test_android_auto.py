@@ -136,13 +136,59 @@ class AndroidAuto(unittest.TestCase):
             ["title", "", "", "", "Test Player", "", "0"]])
         self.assertEqual(told[7:], [["play", "stopped", "0"], ["title", "", "", "", "", "", "0"]])
 
+    def test_navigation(self):
+        """Both forms of the way, what the radio answers, and who guides"""
+        turn = ["turn", "", "", "0", "0", ""]
+        nowhere = [["guide", "off"], turn, ["distance", "0", "", "0"], ["goal", "0", "", "0", "", "", ""]]
+        _, app = self.session("cert", "--hook", "./hook", seconds=4, say=[
+            (.1, 10, "80 04 0a 01 41 10 02 18 04"),                                                 # without a route: nothing
+            (.2, 0, "00 0d 08 02"),
+            (.3, 10, "80 03 08 01"),
+            (.5, 10, "80 04 0a 07 4d 61 69 6e 20 53 74 10 02 18 04"),
+            (.6, 10, "80 05 08 de 02 10 19 18 b0 ae 15 20 01"),
+            (.8, 10, "80 04 0a 07 52 69 6e 67 20 52 64 10 03 18 0d 28 03 30 8e 02"),
+            (.9, 10, "80 05 08 8b 0f 10 5a 18 b0 09 20 05"),
+            (1.1, 10, "80 05 08 8b 0f 10 5a"),                                                      # not how to show it
+            (1.3, 10, "80 06 0a 2d 0a 02 08 08 12 09 0a 07 4d 61 69 6e 20 53 74 1a 06 0a 04 08 01 10 00 1a 06 0a 04 08 05 10"
+                      "01 22 0c 0a 0a 54 75 72 6e 20 72 69 67 68 74 12 0b 0a 09 31 20 54 65 73 74 20 53 71"),
+            (1.5, 10, "80 07 0a 0e 0a 0a 08 de 02 12 03 33 35 30 18 01 10 19 12 17 0a 0b 08 f0 60 12 04 31 32 2e 34 18 03 12 05"
+                      "31 34 3a 33 32 18 ec 09 1a 09 0a 07 4f 61 6b 20 41 76 65"),
+            (1.7, 10, "80 06 0a 08 0a 06 08 21 10 03 18 5a"),
+            (1.9, 10, "80 06 0a 0a 0a 08 08 ff ff ff ff 07 18 ff 7f"),                              # no such turn, no such angle
+            (2.1, 10, "80 03 08 03"),
+            (2.3, 10, "80 03 08 02")])
+        self.assertIn("navigation starts", app)
+        self.assertIn("the phone guides", app)
+        told = [line for line in self.car() if line[0] not in ("title", "play")]
+        empty = nowhere[1:]
+        position = [["distance", "350000", "m", "25"], ["goal", "12400", "km", "1260", "14:32", "1 Test Sq", "Oak Ave"]]
+        self.assertEqual(told, [
+            ["focus", "phone"], ["guide", "on"], *empty,
+            ["turn", "turn", "right", "0", "0", "Main St"], ["distance", "350000", "m", "25"],
+            ["turn", "roundabout", "", "270", "3", "Ring Rd"], ["distance", "1200", "mi", "90"], ["distance", "1900", "km", "90"],
+            ["turn", "turn", "right", "0", "0", "Main St"], empty[1], ["goal", "0", "", "0", "", "1 Test Sq", ""], *position,
+            ["turn", "roundabout", "cw", "90", "3", ""], ["goal", "12400", "km", "1260", "14:32", "", "Oak Ave"],
+            ["turn", "unknown", "", "0", "0", ""],
+            ["guide", "rerouting"], *empty, ["guide", "off"], ["focus", "nobody"]])
+
+    def test_own_navigation(self):
+        """The radio's own navigation begins to guide while the phone does"""
+        with open(self.path("hook-guidance"), "w") as f:
+            f.write(HOOK.replace("sleep 1;", "sleep 1.5; echo guidance; echo guidance;", 1))
+        os.chmod(self.path("hook-guidance"), 0o755)
+        _, app = self.session("cert", "--hook", "./hook-guidance", seconds=3, say=[(.2, 0, "00 0d 08 02")])
+        self.assertEqual([line.split(maxsplit=1)[1] for line in app.splitlines() if "guides" in line],
+                         ["the phone guides", "the radio guides"])
+        self.assertEqual([line[1] for line in self.car() if line[0] == "focus"], ["phone", "radio", "nobody"])
+
     def test_cluster_log(self):
         """cluster.py reads what canservice and the text service were seen to send"""
-        log = ("> 18 4a", "> 18 490203004100fc", "> 18 490001", "> 6 04104401", "> 6 04101802052014015e",
-               "> 6 041036010410370104103801096039" "630062006100", "> 6 041036000410370104103800096039" "000000006400",
-               "> 6 0303ff", "> 6 ff", "rubbish")
-        self.assertEqual(list(cluster.told(log)), ['text sound 3: "A\u00fc"', 'text sound 1: ""', "nav NAV_GUIDANCE_MD: on",
-                                                   "nav NAV_ARROW: 2", "nav DIST_TO_TURN: 350", 'nav text 1: "abcd"'])
+        log = ("> 18 4a", "> 18 490203004100fc", "> 18 490001", "> 6 04104401", "> 6 0a101802101601101700", "> 6 0820140dac101504",
+               "> 6 120f", "> 6 1210360210370110380160396200" "61002000", "> 6 0f1036011038006039200020002000",
+               "> 6 04103600", "> 6 0303ff", "> 6 ff", "> 6 042014ff", "rubbish")
+        self.assertEqual(list(cluster.told(log)), [
+            'text sound 3: "A\u00fc"', 'text sound 1: ""', "nav NAV_GUIDANCE_MD: on", "nav NAV_ARROW: 2", "nav T_BY_T_ON: on",
+            "nav TURN_COMP: 0", "nav DIST_TO_TURN: 3500", "nav UNITS: m", 'nav text 1: " ab"'])
 
     def test_picture_needs_listener(self):
         """Without somebody who tells of the reversing camera nothing may be shown"""

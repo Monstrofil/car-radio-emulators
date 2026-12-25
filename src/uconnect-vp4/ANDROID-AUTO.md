@@ -29,7 +29,8 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
 | Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
 | Now playing | title, artist, album, app, state and time go to the radio's interface, which must know what to do with them (a changed one), and title, artist and album to the instrument cluster's text display. Seen in the emulated V850's log; what a car shows is a guess |
-| Phone calls, navigation in the instrument cluster, wireless | missing |
+| Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
+| Phone calls, wireless | missing |
 
 ## Build and run
 
@@ -88,6 +89,37 @@ or artist, title and album from model year 2016 on, the order in which the radio
 - Texts that follow each other within some 30 ms got lost in the service now and then, in the emulator. `car.lua` leaves 60 ms between.
 - The interface gets the same as a D-Bus call `androidAuto` with `song` and `play`. The stock interface ignores it. Its own call for apps
   (`setAppStatusBarDisplay`) was tried with our source active: no answer, and nothing on the screen; the reason was not found.
+
+**The phone's navigation in the instrument cluster.** The radio's own navigation writes named fields to `/pps/can/send`; `canservice` packs
+them into messages for the V850 on channel 6. `car.lua` writes the same fields in the same order:
+
+| Fields | Content |
+|---|---|
+| `NAV_GUIDANCE_MD` | 1 while a route is active |
+| `NAV_ARROW`, `T_BY_T_ON`, `TURN_COMP` | the number of the turn's picture; a turn is shown; it is done |
+| `DIST_TO_TURN`, `UNITS` | the distance as the phone shows it, times 10; 1 mi, 2 ft, 3 km, 4 m, 5 yd |
+| `NAV_GrpNum`, `NAV_GrpTyp`, `NAV_HiGrpMark`, `NAV_TEXT` | the road: at most 27 characters, three at a time, 30 ms apart |
+| `DIST_TO_DEST`, `DIST_UNITS`, `RemTmHours`, `RemTmMinutes` | the rest of the way and the time for it (only from phones that use the new form of the messages) |
+
+For "turn right into Main St in 350 m", `cluster.py` reads from the log of the running radio:
+
+    nav NAV_GUIDANCE_MD: on
+    nav NAV_ARROW: 2
+    nav T_BY_T_ON: on
+    nav TURN_COMP: 0
+    nav text 1: "Main St"
+    nav DIST_TO_TURN: 3500
+    nav UNITS: m
+
+- Before model year 2015 there are fewer pictures (no slight turns, no circles driven clockwise). The emulated car is of 2013; the numbers
+  for later years come from reading the radio's program and were not seen in use.
+- Guesses: which cars have such a cluster; that an exit without an angle is drawn as "straight on"; that a circle is driven
+  counterclockwise if the phone does not say.
+- Lanes and the phone's pictures of turns are not used.
+
+**Only one navigation speaks.** When the phone begins to guide, `car.lua` asks the interface to end the guidance of the radio's own navigation
+(`stopGuidance`). When that one begins, the phone is told so (navigation focus 1), and our side writes no more to the cluster. The emulated radio
+has no map data, so its own navigation never guides: `stopGuidance` was answered "invalid", and the other way round is tested only on a PC.
 
 **The microphone.** The DSP's program copies two of its serial inputs to the slots of serial output 1, which is McBSP2's receiver;
 `natp.cfg` names those slots MIC1 and MIC2. The emulator feeds serial input 0 of the DSP from a new device (`hw/cmc_mic.c`): a WAV

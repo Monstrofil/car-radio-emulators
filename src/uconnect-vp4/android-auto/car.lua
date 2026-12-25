@@ -36,7 +36,121 @@ local function to_cluster()
     for i, text in ipairs(lines) do cluster(i, text) end
 end
 
+-- ---- the way ----
+-- The radio's own navigation tells the cluster by CAN: canservice packs the fields that are written to /pps/can/send. The
+-- fields, their order and the numbers below are those that it uses. Which cars show them is not known
+local can = io.open("/pps/can/send", "w")
+local function send(fields)
+    if can then can:write(fields); can:flush() end
+end
+
+local AHEAD, REROUTING, DESTINATION = 9, 16, 15
+local arrows = {
+    left = {turn = 1, slight = 3, sharp = 5, keep = 7, fork = 7, merge = 3, uturn = 10, offramp = 11, onramp = 3},
+    right = {turn = 2, slight = 4, sharp = 6, keep = 8, fork = 8, merge = 4, uturn = 28, offramp = 12, onramp = 4}
+}
+-- Circles by the angle between the ways in and out, in steps of 45 degrees up to the way back
+local circles = {ccw = {25, 21, 23, 19, 24, 22, 26, 20}, cw = {43, 39, 41, 36, 40, 38, 42, 37}}
+if year >= 15 and not (year == 15 and tonumber(vehicle.vehicleLine) == 0x52) then
+    AHEAD = 56
+else                                            -- older clusters have fewer pictures
+    arrows.left.slight, arrows.right.slight = 11, 12
+    arrows.left.merge, arrows.right.merge, arrows.left.onramp, arrows.right.onramp = 11, 12, 11, 12
+    circles.cw = {26, 22, 24, 19, 23, 21, 25, 20}
+end
+
+local function arrow(kind, side, angle)
+    if kind == "destination" then return DESTINATION end
+    if kind == "roundabout" then
+        local eighth = angle == 0 and 4 or math.max(1, math.floor(angle / 45 + 0.5))    -- not known: straight on
+        return circles[side == "cw" and "cw" or "ccw"][eighth]
+    end
+    if kind == "straight" then return AHEAD end
+    return (arrows[side] or {})[kind] or 9
+end
+
+-- At most 27 characters in groups of 3 with time between them, as numbers of UTF-16, the last of a group first
+local iconv = require "iconv"
+local utf16 = iconv.new("UTF-16BE", "UTF-8")
+local function road(text)
+    local wide, codes = utf16:iconv(text), {}
+    for i = 1, math.min(#(wide or ""), 54), 2 do codes[#codes + 1] = wide:sub(i, i + 1) end
+    while #codes < 8 do codes[#codes + 1] = "\0 " end
+    local groups = math.ceil(#codes / 3)
+    for g = 1, groups do
+        local hex = ""
+        for i = 3 * g, 3 * g - 2, -1 do
+            local high, low = (codes[i] or "\0\0"):byte(1, 2)
+            hex = hex .. ("%02X%02X"):format(low, high)
+        end
+        send(("NAV_GrpNum::%d\nNAV_GrpTyp::0x01\nNAV_HiGrpMark::%d\nNAV_TEXT::0x%s\n"):format(groups - g, g == 1 and 1 or 0, hex))
+        os.sleep(0.03)
+    end
+end
+
+local NONE = "DIST_TO_TURN::0\nUNITS::0\nNAV_ARROW::0\n"
+local units = {mi = 1, ft = 2, km = 3, m = 4, yd = 5}
+-- What the cluster shows now
+local guiding, shown, far, goal = false, "", "", ""
+
+local function distance(thousandths, unit)
+    if not guiding or shown == "" then return end
+    local now = ("DIST_TO_TURN::%d\nUNITS::%d\n"):format(math.min(thousandths / 100, 65535), units[unit] or 0)
+    if now ~= far then far = now; send(now) end
+end
+
+local function turn(code, text)                 -- nil: none
+    if not guiding then return end
+    local now = code and code .. " " .. text or ""
+    if now == shown then return end
+    if shown ~= "" then send(NONE .. "TURN_COMP::1\nT_BY_T_ON::0\n") end
+    shown, far = now, ""
+    if code then
+        send(("NAV_ARROW::%d\nT_BY_T_ON::1\nTURN_COMP::0\n"):format(code))
+        road(text)
+    end
+end
+
+local function guide(on)
+    if on == guiding then return end
+    guiding, shown, far, goal = on, "", "", ""
+    send(on and "NAV_GUIDANCE_MD::1\n" or
+        NONE .. "TURN_COMP::0\nT_BY_T_ON::0\nNAV_GUIDANCE_MD::0\nDIST_UNITS::0\nDIST_TO_DEST::0\nRemTmHours::0\nRemTmMinutes::0\n")
+end
+
 local does = {}
+
+function does.focus(who)
+    if who == "phone" then ask(HMI, "stopGuidance")
+    elseif who == "radio" then guiding = false end      -- the cluster belongs to it now: not a word more
+end
+
+function does.guide(state)
+    show {guide = state}
+    guide(state ~= "off")
+    if state == "rerouting" then turn(REROUTING, "") end
+end
+
+function does.turn(kind, side, angle, exit, text)
+    show {turn = {kind = kind, side = side, angle = tonumber(angle), exit = tonumber(exit), road = text}}
+    if kind ~= "" then turn(arrow(kind, side, tonumber(angle)), text)
+    elseif not shown:find("^" .. REROUTING .. " ") then turn() end
+end
+
+function does.distance(thousandths, unit, seconds)
+    show {distance = {thousandths = tonumber(thousandths), unit = unit, seconds = tonumber(seconds)}}
+    if unit ~= "" then distance(tonumber(thousandths), unit) end
+end
+
+function does.goal(thousandths, unit, seconds, arrival, address, at)
+    show {goal = {thousandths = tonumber(thousandths), unit = unit, seconds = tonumber(seconds), arrival = arrival,
+        address = address, road = at}}
+    if not guiding or unit == "" then return end
+    local minutes = math.floor(tonumber(seconds) / 60)
+    local now = ("DIST_UNITS::%d\nDIST_TO_DEST::%d\nRemTmHours::%d\nRemTmMinutes::%d\n"):format(units[unit],
+        math.min(math.floor(tonumber(thousandths) / 1000), 65535), math.min(math.floor(minutes / 60), 99), minutes % 60)
+    if now ~= goal then goal = now; send(now) end
+end
 
 function does.title(title, artist, album, app, list, length)
     song = {title = title, artist = artist, album = album, app = app, list = list, length = tonumber(length)}
@@ -56,3 +170,4 @@ for line in io.lines() do
     io.stdout:write("done\n")
     io.stdout:flush()
 end
+guide(false)                                    -- aa-receiver is no more

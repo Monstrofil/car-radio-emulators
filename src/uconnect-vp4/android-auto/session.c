@@ -29,6 +29,7 @@ enum {
     VIDEO_FOCUS_REQUEST, VIDEO_FOCUS,
     INPUT_EVENT = 0x8001, BINDING_REQUEST, BINDING_RESPONSE,
     SENSOR_REQUEST = 0x8001, SENSOR_RESPONSE, SENSOR_EVENT,
+    WAY_START = 0x8001,
 };
 enum { KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
 enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
@@ -36,6 +37,7 @@ enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
 enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
 enum { FRAME_MAX = 0x4000, MESSAGE_MAX = 4 << 20, UNACKED = 4, PING_SECONDS = 5 };
 enum { NEW, SHAKING, SECURED };
+enum { THE_RADIO = 1, THE_PHONE };                  /* who guides */
 
 static struct {
     Link *link;                     /* NULL: no session */
@@ -44,6 +46,7 @@ static struct {
     int state;
     bool failed, has_sound, has_video;
     bool wants_driving, wants_night;        /* the phone asked for these sensors */
+    int guide;                      /* who shows the way, 0: nobody has asked */
     int grant;                      /* answer to the phone's wish for the sound, once the radio is ready; 0: none */
     struct { uint8_t *data; int size, room; bool open; int32_t av_session; } ch[CH_COUNT];
     uint8_t buffer[FRAME_MAX * 2];
@@ -282,7 +285,7 @@ static void send_discovery(void)
     /* the buttons that a phone may ask for: Android's key codes */
     static const int keys[] = { 3, 4, 5, 6, 0x13, 0x14, 0x15, 0x16, 0x17, 0x54, 0x55, 0x57, 0x58, 0x7e, 0x7f };
     Out all = { .size = 0 }, video = { .size = 0 }, mode = { .size = 0 }, input = { .size = 0 },
-        size = { .size = 0 }, sensors = { .size = 0 }, mic = { .size = 0 };
+        size = { .size = 0 }, sensors = { .size = 0 }, mic = { .size = 0 }, way = { .size = 0 };
 
     put_number(&mode, 1, 1);                        /* 800x480 */
     put_number(&mode, 2, 1);                        /* 30 a second */
@@ -322,6 +325,9 @@ static void send_discovery(void)
     put_channel(&all, CH_MIC, 5, &mic);
 
     put_channel(&all, CH_PLAYING, 9, &(Out){ .size = 0 });
+    put_number(&way, 1, 1000);                      /* ms between two messages at least */
+    put_number(&way, 2, 2);                         /* the kind of a turn, no picture of it */
+    put_channel(&all, CH_NAVIGATION, 8, &way);
     put_text(&all, 2, "Uconnect");
     put_text(&all, 3, "Car");
     put_text(&all, 4, "2018");
@@ -399,6 +405,21 @@ static SSL_CTX *make_context(void)
 
 /* ---- receiving ---- */
 
+/* Who shows the way? Only one of the two speaks: car.lua ends the guidance of the radio's own navigation, if there is one */
+static void guides(int who)
+{
+    s.guide = who;
+    control_tell(TELL_FOCUS, "focus\t%s", who == THE_PHONE ? "phone" : "radio");
+    send_status(CH_CONTROL, 0, NAVIGATION_RESPONSE, who);
+}
+
+void session_guidance(void)
+{
+    if (s.guide == THE_PHONE) {
+        guides(THE_RADIO);                          /* the phone should end its route now */
+    }
+}
+
 static bool control_message(int number, In in)
 {
     uint64_t v;
@@ -425,8 +446,10 @@ static bool control_message(int number, In in)
     case DISCOVERY_REQUEST: {
         In part;
         for (int f; (f = get_field(&in, &v, &part)); ) {
-            if (f == 4 && part.at) {
-                say("the phone calls itself \"%.*s\"", (int)(part.end - part.at), part.at);
+            if (f == 4) {
+                char name[80];
+                get_text(part, name, sizeof(name));
+                say("the phone calls itself \"%s\"", name);
             }
         }
         send_discovery();
@@ -441,7 +464,7 @@ static bool control_message(int number, In in)
     case PING_RESPONSE:
         break;
     case NAVIGATION_REQUEST:
-        send_status(CH_CONTROL, 0, NAVIGATION_RESPONSE, 2);     /* the phone navigates */
+        guides(field(in, 1, THE_PHONE) == THE_RADIO ? THE_RADIO : THE_PHONE);   /* whoever began last */
         break;
     case SOUND_FOCUS_REQUEST:
         /* asked: 1 for long, 2 for a while, 3 for an announcement, 4 no longer */
@@ -625,6 +648,9 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         if (number == OPEN_REQUEST) {
             s.ch[ch].open = true;
             send_status(ch, CONTROL, OPEN_RESPONSE, 0);
+            if (ch == CH_NAVIGATION) {
+                send_message(ch, ENCRYPTED, WAY_START, "", 0);
+            }
         } else if (number == CLOSE) {
             say("channel %d is closed", ch);
             close_channel(ch);
@@ -797,6 +823,9 @@ void session_run(Link *link)
     }
     for (int ch = CH_VIDEO; ch < CH_COUNT; ch++) {
         close_channel(ch);
+    }
+    if (s.guide) {
+        control_tell(TELL_FOCUS, "focus\tnobody");
     }
     video_end();
     control_sound(false);

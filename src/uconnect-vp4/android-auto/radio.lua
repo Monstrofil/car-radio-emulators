@@ -55,6 +55,7 @@ local function listen()
     local function soon() again:stop(); again:start(1000, 1) end
     service.subscribe(MANAGER, "audioSource", function(_, d) if d.source ~= OURS then write("source") else soon() end end)
     service.subscribe(MANAGER, "userMuteState", soon)
+    service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
     service.subscribe(HMI, "androidAuto", function(_, d) if d.hello then write("again") end end)    -- it has started
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
