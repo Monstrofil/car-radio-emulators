@@ -60,6 +60,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | `tests/test_android_auto.py` | the protocol, on a PC |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
+| `tests/which_phone.py FOLDER` | an Android telephone and an iPhone at one radio, see CARPLAY.md |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
 
 ## In the radio's interface

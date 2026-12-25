@@ -21,7 +21,7 @@
 
 #define WAITS "/tmp/cp-waits"                       /* for ../platform/later.c: we see each phone that comes */
 enum { KEY_PLAY = 126, KEY_ASSISTANT = 84 };        /* Android's numbers, as all that come from radio.lua */
-enum { SILENCE_MS = 1000, PAGE_MS = 1500, SHOW_MS = 2000, NO_CHIP = 3 };
+enum { SILENCE_MS = 1000, PAGE_MS = 1500, SHOW_MS = 2000, LEAVE_MS = 10000, NO_CHIP = 3 };
 
 static struct {
     const char *state;                              /* what the interface was told */
@@ -31,6 +31,7 @@ static struct {
     bool kept;                                      /* our sound was the radio's source when that began */
     Sound how;
     int64_t plays, beside;                          /* the main and the second sound are heard until then, or 0 */
+    int64_t leaves;                                 /* the page was asked to close, and that counts until then; or 0 */
     int64_t page_due, show_due;                     /* when to look whether page and screen agree, or 0 */
 } r = { .state = "none" };
 
@@ -136,6 +137,7 @@ void radio_screen(bool on, bool by_phone)
         r.page_due = r.page_due ? clock_ms() + PAGE_MS : 0;
     }
     if (!on && by_phone && r.page && session_runs()) {
+        r.leaves = clock_ms() + LEAVE_MS;           /* a radio that is busy takes some seconds */
         show_leave();
     }
     if (!on || (by_phone && !r.page)) {
@@ -160,8 +162,13 @@ void session_page(bool on)
 {
     session_lock(true);
     if (on != r.page) {
+        bool asked = !on && r.leaves > clock_ms();
+
         r.page = on;
-        if (!r.page_due) {                          /* the camera has gone, and its page only goes: see session_camera() */
+        r.leaves = 0;
+        if (asked && r.screen && session_runs()) {  /* the phone has taken the screen again meanwhile: not the user has left */
+            control_tell(TELL_VOICE, "voice\tyes");
+        } else if (!r.page_due) {                          /* the camera has gone, and its page only goes: see session_camera() */
             screen_look();
         }
     }

@@ -1,6 +1,6 @@
 # CarPlay on the Uconnect VP4
 
-The first part of a CarPlay receiver for this radio, its design, and what a real iPhone on a real radio still needs. **No iPhone and no
+A CarPlay receiver for this radio by cable, its design, and what a real iPhone on a real radio still needs. **No iPhone and no
 genuine Apple chip have ever talked to this code.** It is built only from lawful public sources; "Guess" marks what is not backed by one
 or by a measurement. Apple's specifications come only through its MFi Program and were not used.
 
@@ -72,10 +72,10 @@ Done by the stand-in iPhone, which plays the phone's end of the cable, at a prog
 | Network, Bonjour | yes | yes | that an iPhone finds and takes it |
 | Pairing, second proof, control connection | yes | yes | the same |
 | Picture | every byte | every byte, and every pixel of 600 decoded pictures as ffmpeg on the PC has them | speed; what an iPhone sends |
-| Sound of the phone | yes | every byte | sound in the car |
-| Microphone | yes | 50 ms of made-up samples, all right at the phone | the car's microphone |
-| Touch | yes | the report arrives at the phone | the glass |
-| Reversing camera | on the protocol's side | on the protocol's side | the camera's own signal |
+| Sound of the phone | yes | every byte; and at the radio's output: music, a direction over FM, the voices of a call and of the assistant | sound in the car |
+| Microphone | yes | 50 ms of made-up samples, all right at the phone; and 5.5 s from the car's emulated microphone | the car's microphone |
+| Touch | yes | from the emulated glass to the phone, at most 2 dots off | the glass |
+| Reversing camera | on the protocol's side | the window goes and comes back; asked for by D-Bus, the emulator has no camera | the camera's own signal |
 | Pulled out at each stage | 16 stages | 13 stages, each with a whole session after it | bounce of a real plug |
 | Plugged in again and again | yes | 20 times in the usual run, 75 times once (`CP_TIMES=75`); one pairing | the same |
 | Phone refuses, does not answer, stays, vanishes | yes | yes; other programs of the radio keep the phone | |
@@ -95,6 +95,9 @@ nothing waits needlessly. The numbers of instructions are the radio's own.
 | From pulling the plug to the stock driver back at the port | 0.1 s; 10 s if the phone is pulled in the middle of the change |
 | Sealed pictures through USB, NCM, TCP and the seal, not decoded | 4.1 MB a second; a stream at 3 Mbit/s has 0.4 |
 | 600 pictures of 800x480, High Profile, 3 Mbit/s, sent at 30 a second with 48 kHz stereo sound | all decoded at that pace, all bytes and pixels right |
+| The same film as below with sound, decoded and **drawn**, 70 s | 29.6 pictures a second decoded; about 24 of them drawn, since late ones are left out. 63 % of the emulated processor for the pictures, 19 % for the rest of the receiver |
+| The same with Android Auto (its Baseline Profile, 3 Mbit/s) | 30.0 a second, 28 of them drawn; 31 to 41 % and 14 to 19 % |
+| The moving map of the stand-in | 20 pictures a second sent and shown, as with Android Auto; 21 % and 4 % |
 | Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 75 sessions later the same. `io-usb`, a stock program, grows by about half a KB with each change of the driver |
 | Waiting for a phone | 0.1 million instructions a second |
 | From the plug to a session, new phone | 560 million instructions, 96 % in libraries of the radio: that is nearly all the long numbers of the first pairing in OpenSSL (judged by what the program calls, not counted) |
@@ -111,7 +114,7 @@ Instructions for one picture of the film above with its thirtieth of a second of
 | session, NCM blocks, Bonjour and the rest | 0.5 % | |
 | the kernel while the program ran | 1.2 % | |
 
-Not in it: drawing (0.5 million a picture for Android Auto) and the radio's own programs with the kernel (0.5 million). The count needs a slower
+Not in it: drawing (0.5 million a picture, counted for Android Auto) and the radio's own programs with the kernel (0.5 million). The count needs a slower
 emulator, so the film was sent at a quarter of its pace; only the last number was corrected for that. With 1.5 to 2.5 cycles an instruction, a
 **guess**, a processor of 1 GHz would be busy for 55 to 90 % at 30 pictures a second. That is twice Android Auto's number, which is for Baseline:
 CABAC, the packing of High Profile, costs about half, and it grows with the bit rate. **So 30 pictures a second are possible, but not
@@ -125,8 +128,8 @@ the same neutral sign. The numbers are of a busy PC.
 
 | | |
 |---|---|
-| Plugged in | the page opens and says "connecting"; @PLUG@ |
-| Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. @RATE@ |
+| Plugged in | the page opens and says "connecting"; the picture was there after 6 to 8 s for a new phone, 5 s for one that is known. With the phone plugged in before the start too |
+| Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. How fast: see "Measured in the emulated radio" |
 | Touch | at most 2 dots of the picture off, also while the volume is shown. One finger |
 | The main sound for good (music) | the radio's source "Smartphone". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "Smartphone" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
 | The main sound for a while (a call, the assistant) | goes before the radio's source at the volume of the radio's own voice, FM comes back after it. The microphone is open meanwhile |
@@ -151,7 +154,21 @@ the same neutral sign. The numbers are of a busy PC.
 
 `tests/which_phone.py`, with an iPhone's and an Android telephone's stand-in at the two ports:
 
-@WHICH@
+| | Seen |
+|---|---|
+| Both plugged in before the start | whoever asks first gets the screen, seen with either one; the other stays an ordinary device |
+| The one with the screen is pulled out | the other one has a session 3.5 to 5 s later |
+| It says goodbye, but stays plugged in | the other one has a session 5.5 s later. The first one waits for "Start again" or its plug |
+| Pulled out and the other one in at once, nine times | a session after 4.5 to 5.5 s each time |
+| The second one is plugged in or pulled out meanwhile | the session of the first goes on |
+| A stick at the other port during CarPlay | mounted and read |
+| An iPhone while the ignition is off | gets the stock programs; ignition on: it leaves them for CarPlay |
+| No chip | the same two stock programs with the same options as in the stock image, 2 s after the plug (there: 1 s); an Android telephone works beside it |
+
+`io-fs-media` ends by itself when it meets the stand-in for the chip, in the stock image too: it does not know that kind. That an iPod really *plays*
+cannot be tried: nobody has a stand-in for an iPod's messages.
+
+Not tried: an iPhone at the other controller, or behind a hub in the radio with this image (then the page tells the user to take the other socket); two iPhones.
 
 ### Build it into the radio
 
@@ -219,7 +236,8 @@ Ten minutes at the pace of a phone (18000 pictures, 81819 packets of sound, touc
 
     USB or socket --- iap2.c --- accessory.c --- chip.c --- chip_qnx.c (the radio's chip) or chip_test.c
     network --------- session.c --- pair.c, crypto.c, plist.c, info.c
-                          `-------- media.c --- video_data(), sound_data(), mic_open() ... of the platform
+                          `-------- media.c --- video_data(), sound_data(), mic_open() ... of ../platform
+                          `-------- radio_qnx.c: who has screen and sound, buttons, camera, pages. host.c on a PC
 
 - **Bytes in, calls out.** No part owns a thread, and none waits but the chip's: a signature may take a second or more, a dead chip many, and picture
   and touch go on meanwhile. So the network can be sockets on a PC and a small stack inside the program on the radio, and the tests can
