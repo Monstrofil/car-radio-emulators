@@ -91,6 +91,9 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
             memmove(u.wait + k, u.wait + k + 1, (--u.waiting - k) * sizeof(*u.wait));
         }
     }
+    if (same(&u.held, i)) {                 /* the next device at this socket can have the same numbers, and need be no phone */
+        memset(&u.held, 0, sizeof(u.held));
+    }
     if (same(&u.asked, i)) {
         memset(&u.asked, 0, sizeof(u.asked));
         u.missing = 1;
@@ -541,6 +544,8 @@ static bool look_at(usbd_device_instance_t *i)
         } else {
             ask_for_accessory(dev, i);
         }
+    } else if (waited) {
+        turn_leave();
     }
     usbd_detach(dev);
     return ours;

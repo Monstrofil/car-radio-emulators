@@ -15,6 +15,7 @@
  * Everything here has session_lock().
  */
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "cp.h"
@@ -260,6 +261,14 @@ void radio_state(const char *state)
 }
 
 bool radio_turn(void) { return turn_take(); }
+
+void radio_free(int bus, int device)
+{
+    char where[16];
+
+    snprintf(where, sizeof(where), "%02x:%02x", bus, device);
+    control_run("free", where);
+}
 
 void radio_session(bool on)
 {

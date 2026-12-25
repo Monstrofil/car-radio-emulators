@@ -259,5 +259,6 @@ void radio_sound(bool on, bool lent) { say("sound is %s%s", on ? "the phone's" :
 void radio_screen(bool on, bool by_phone) { }
 void radio_heard(int ch, const uint8_t *data, int size) { }
 bool radio_turn(void) { return true; }
+void radio_free(int bus, int device) { }
 void radio_session(bool on) { }
 void radio_state(const char *state) { }
