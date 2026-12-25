@@ -506,9 +506,21 @@ class Device(Otg):
         self.step()
         self.assertEqual((self.r(INTRRX, 2), self.r(0x200), self.csr(1, 8)), (2, 2, 100))
         self.assertEqual(m.load(BUFFER + 0x4000, 104), data[:100] + bytes(4))
+        self.csr(1, 6, 0)
+        # mode 0 needs no DMAENAB, and it takes a packet that is there already
+        p.do(5, 1, data[200:230])
+        self.step()
+        self.assertEqual((self.r(INTRRX, 2), self.csr(1, 6) & 0x2001), (2, 1))
+        self.w(0x218, BUFFER + 0x4000, 4)
+        self.w(0x21C, 30, 4)
+        self.w(0x214, 0x19, 4)
+        self.assertEqual((self.r(0x200), self.r(0x21C, 4)), (2, 0))
+        self.assertEqual(m.load(BUFFER + 0x4000, 30), data[200:230])
+        self.csr(1, 6, 0)
         # where there is no memory
         self.csr(1, 6, 0x2000)
         self.w(0x218, 0x10000000, 4)
+        self.w(0x21C, 100, 4)
         self.w(0x214, 0x19, 4)
         p.do(5, 1, data[:100])
         self.step()
@@ -1045,6 +1057,21 @@ class Nonsense(Otg):
     """Random writes to the registers with something at the cable: QEMU has to live"""
     def nonsense(self, seed, p=None):
         g = random.Random(seed)
+        # half of them begin with a bus that works
+        if seed & 2:
+            self.w(DEVCTL, 1)
+            self.step(3000)
+            self.w(POWER, 0x68)
+            self.w(POWER, 0x60)
+            if p:
+                p.send(1, data=b"\1")
+                p.send(3)
+            for n in range(1, 4):
+                self.fifo(n, g.randrange(8), g.randrange(8), g.random() < .5)
+                self.csr(n, 0, 512)
+                self.csr(n, 4, 512)
+                self.w(0x10A + 16 * n, g.randrange(4) << 4 | g.randrange(3))
+                self.w(0x10C + 16 * n, g.randrange(4) << 4 | g.randrange(3))
         spots = [0, 1, 6, 8, 0xA, 0xB, 0xE, 0xF, 0x60, 0x62, 0x63, 0x64, 0x66, 0x74, 0x75, 0x76, 0x200, 0x404]
         for i in range(2500):
             a = g.choice((g.choice(spots), 0x100 + g.randrange(0x100), 0x100 + g.randrange(4) * 16 + g.randrange(16),

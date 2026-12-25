@@ -339,12 +339,18 @@ static void rx_drop(Omap3Musb *s, int n)
 
 /* ---- DMA engine ---- */
 
+/*
+ * A channel in mode 1 waits for the endpoint's request, which DMAENAB lets out. One in mode 0 moves its one packet
+ * without: the radio's own driver starts it from the endpoint's interrupt and leaves DMAENAB at 0.
+ */
 static MusbDma *dma_channel(Omap3Musb *s, int n, bool tx)
 {
+    bool request = tx ? s->ep[n].txcsr & TX_DMAENAB : s->ep[n].rxcsr & RX_DMAENAB;
+
     for (int i = 0; i < CHANNELS; i++) {
         uint16_t c = s->dma[i].cntl;
 
-        if ((c & DMA_ENABLE) && !(c & DMA_TX) == !tx && ((c >> 4) & 15) == n) {
+        if ((c & DMA_ENABLE) && !(c & DMA_TX) == !tx && ((c >> 4) & 15) == n && (request || !(c & DMA_MODE1))) {
             return &s->dma[i];
         }
     }
@@ -380,7 +386,7 @@ static void dma_tx(Omap3Musb *s, int n)
     uint8_t data[SLOT_MAX];
     MusbDma *c;
 
-    while (n && (e->txcsr & TX_DMAENAB) && f->count < fifo_slots(n, f) && (c = dma_channel(s, n, true))) {
+    while (n && f->count < fifo_slots(n, f) && (c = dma_channel(s, n, true))) {
         unsigned block = block_size(n, f, e->txmaxp);
         unsigned len = MIN(c->count, block - MIN(block, f->pos));
 
@@ -410,11 +416,11 @@ static void dma_rx(Omap3Musb *s, int n)
     uint8_t data[SLOT_MAX];
     MusbDma *c;
 
-    while (n && (e->rxcsr & RX_DMAENAB) && f->count && (c = dma_channel(s, n, false))) {
+    while (n && f->count && (c = dma_channel(s, n, false))) {
         bool full = f->len[f->head] == block_size(n, f, e->rxmaxp);
         unsigned at = f->pos, len;
 
-        if ((e->rxcsr & RX_DMAMODE) && !full) {
+        if ((c->cntl & DMA_MODE1) && (e->rxcsr & RX_DMAMODE) && !full) {
             return;             /* a short packet is for the CPU */
         }
         len = rx_unload(s, n, data, MIN(c->count, SLOT_MAX));
@@ -748,7 +754,9 @@ static void req_answer(Omap3Musb *s, WireReq *r, uint8_t status)
     }
     d = g_malloc(1 + len);
     d[0] = status;
-    memcpy(d + 1, r->data->data + (r->kind == W_SETUP ? 8 : 0), len);
+    if (len) {
+        memcpy(d + 1, r->data->data + (r->kind == W_SETUP ? 8 : 0), len);
+    }
     g_queue_remove(req_queue(s, r->kind, r->ep), r);
     s->requests--;
     wire_send(s, W_ANSWER + r->kind, r->ep, r->tag, d, 1 + len);
