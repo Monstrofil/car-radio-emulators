@@ -9,7 +9,7 @@ or by a measurement. Apple's specifications come only through its MFi Program an
 | Way | Verdict | How sure (a judgement) |
 |---|---|---|
 | A. Cable, roles changed (Apple's way for cars), through the media socket of cars with the Chrysler hub | does not work: the phone becomes the USB host, and an ordinary hub cannot pass that on. Hubs made for it exist [13]; that this one is ordinary is a conclusion from its card reader's number | 85 % |
-| A. Cable, roles changed, straight from the radio's USB plug | works in principle, with a USB driver of our own that makes the radio's OTG port a device. Open: which plug that port has, and whether it can be put into the device role | 60 % |
+| A. Cable, roles changed, straight from the radio's USB plug | works in the emulated radio with a stand-in for the iPhone, with a USB driver of our own that makes the radio's OTG port a device. Open: which plug that port has, and whether the real board can be put into the device role | 60 % |
 | B. Cable, **the radio stays the host** | seems possible, also through the hub, with no new hardware and no change to the stock USB drivers. Not Apple's way for cars, and the lawful sources end earlier: see below | 50 % |
 | C. Cable, with a small Linux board (two USB ports) between phone and radio | works in principle; the radio stays the host, the board does the changed roles | 80 % |
 | Wireless with the radio's own Wi-Fi | not to be planned on. Apple asks for 25 Mbit/s and recommends 5 GHz; at 2.4 GHz Bluetooth must be off during a session [1][2]. The stock hotspot takes only channels 1 to 14, with 802.11g. The chip's maker names 802.11a (5 GHz) too; whether antenna and driver can do it is not known | 80 % |
@@ -26,7 +26,7 @@ with any iOS, and it may need a newer one; the stock iPod function must let go o
 projects that go back to those under "Not used". So nothing of it is written here. It would need no work on the OTG port, and the
 emulator's USB could test it with a stand-in.
 
-So: cable first, and **B should be looked at before anybody writes a driver for A or changes a hub**. Nothing here makes the radio a
+So: cable first, and **B should be looked at before anybody changes a hub**. Nothing here makes the radio a
 certified CarPlay product, and Apple can refuse it at any step.
 
 ## State
@@ -38,7 +38,7 @@ against something independent.
 
 | Part | State | Held against |
 |---|---|---|
-| USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket. **The driver for the radio's OTG controller is missing** | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
+| USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket and in the emulated radio with its own OTG controller | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
 | Network | IPv6, TCP and UDP (lwIP) and Bonjour inside the program; works with the stand-in's own IPv6 and Bonjour, which share no code with it | RFCs; an iPhone's announcement as recorded [7] |
 | iAP2 link | works: numbers, checksums, repetition, lost and spoiled packets | recorded bytes of a real iPhone with a real car [4] |
 | Identification | the plain part (names, version, language, message lists). **The members that say "CarPlay over USB" are missing**, see "Where the sources end" | order: recorded [4] |
@@ -54,15 +54,68 @@ against something independent.
 | Who has screen and sound | the radio takes, borrows and gives back; the phone's list decides. For the reversing camera the radio has the screen at once, and the phone cannot get it back before the radio gives it, whatever its list says | numbers seen on a real car [7] |
 | Clock | the radio asks the phone's clock. The result is not used yet: sound and picture play as they come | |
 | Lowering the main sound, night, limited interface, Siri button, the car's position | missing | |
-| Drawing, sound output, touch, wheel keys in the radio | missing; the functions have the shape of those in `android-auto/aa.h`, see "To share" | |
+| Drawing, sound output, touch, wheel keys in the radio | missing: in the emulated radio the picture is decoded and the sound arrives, but both are only summed up and compared; the functions have the shape of those in `android-auto/aa.h`, see "To share" | |
 | FairPlay | not here and not planned. No source reports that CarPlay asks for it; a phone that does gets "404" | |
 
-Run in the emulated radio (2026-12-25): the program built with the radio's compiler went from the first byte to "genuine" with both
-kinds of test chip, over the radio's own USB stack and the virtual phone of the Android Auto tests. The RFC numbers, the recorded
-bytes and 300 rounds of nonsense passed there too. It needs a real folder for `--state`: the radio's `/tmp` has neither folders nor
-`rename()`. Of the cable's parts, blocks, requests, roles, lwIP and Bonjour stood 2000 rounds of nonsense there, and the whole receiver with
-the PC's driver starts and waits for its phone, with 220 KB of code and 1 MB of data. **No session by cable has run in the radio yet**: that
-needs the driver, and a USB port in the emulator that can be a device.
+### What was tested where
+
+Done by the stand-in iPhone, which plays the phone's end of the cable, at a program on a PC and at the receiver in the emulated radio
+(`tests/cp_bench.py`: the stock kernel and USB program, our driver at the emulated controller, the chip driver at the emulated chip).
+
+| Stage | On the PC | In the emulated radio | Only with real hardware |
+|---|---|---|---|
+| Plugged in, found, asked for CarPlay | yes | yes, through the radio's own USB program | that an iPhone answers so |
+| Change of roles | yes, played over the socket | yes: ID low by the role change of USB OTG, ID open by the PHY's pull-up | the ID signal and PHY of the board; how long an iPhone waits |
+| Radio as a device: descriptors, requests | yes | yes, high and full speed | that an iPhone likes our numbers and descriptors |
+| iAP2 link, identification | yes | yes | the missing members ("Where the sources end") |
+| Signature of the chip | yes, a chip in the program | yes, by I2C, both protocols | the genuine chip, its times, and whether its certificate counts for CarPlay |
+| Network, Bonjour | yes | yes | that an iPhone finds and takes it |
+| Pairing, second proof, control connection | yes | yes | the same |
+| Picture | every byte | every byte, and every pixel of 600 decoded pictures as ffmpeg on the PC has them | speed; what an iPhone sends |
+| Sound of the phone | yes | every byte | sound in the car |
+| Microphone | yes | 50 ms of made-up samples, all right at the phone | the car's microphone |
+| Touch | yes | the report arrives at the phone | the glass |
+| Reversing camera | on the protocol's side | on the protocol's side | the camera's own signal |
+| Pulled out at each stage | 16 stages | 13 stages, each with a whole session after it | bounce of a real plug |
+| Plugged in again and again | yes | 20 times; one pairing | the same |
+| Phone refuses, does not answer, stays, vanishes | yes | yes; other programs of the radio keep the phone | |
+| No chip; a chip that never signs | chips that are broken in other ways | yes: without one the program ends before it touches the port | a chip that is broken otherwise |
+| Hub in between | no | yes: the phone is not asked and stays an ordinary device; a stick at the hub works | the hub of a car |
+| Nonsense at the cable | fuzzed, with sanitizers | 1500 requests, transfers and resets, then a session | |
+| The port given back: sticks | | yes | a real stick |
+
+### Measured in the emulated radio
+
+**The emulator does not model how long an instruction takes.** Seconds and bytes a second are those of a PC with other work, and only show that
+nothing waits needlessly. The numbers of instructions are the radio's own.
+
+| | |
+|---|---|
+| From the plug to the first picture | 5.0 s for a new phone, 3.3 to 4.9 s in 20 sessions with one that is known. Of the first: 0.6 s until the stock program has found the phone, 0.3 s for the change of roles, 1.3 s for the certificate and the signature (0.4 s of it, the chip's own time, is made up), 1.3 s for the network with the check for a second owner of the address, 0.5 s pairing, 0.8 s the second signature |
+| From pulling the plug to the stock driver back at the port | 0.1 s; 10 s if the phone is pulled in the middle of the change |
+| Sealed pictures through USB, NCM, TCP and the seal, not decoded | 4.1 MB a second; a stream at 3 Mbit/s has 0.4 |
+| 600 pictures of 800x480, High Profile, 3 Mbit/s, sent at 30 a second with 48 kHz stereo sound | all decoded at that pace, all bytes and pixels right |
+| Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 20 sessions later 5.4 MB. `io-usb` grew from 432 to 440 KB by 20 changes of the driver |
+| Waiting for a phone | 0.1 million instructions a second |
+| From the plug to a session, new phone | 560 million instructions, 96 % in libraries of the radio: that is nearly all the long numbers of the first pairing in OpenSSL (judged by what the program calls, not counted) |
+
+Instructions for one picture of the film above with its thirtieth of a second of sound: **12.0 million**, 360 million a second at 30 pictures.
+
+| | | |
+|---|---|---|
+| H.264 decoder | 81 % | of all: `get_cabac` 29, `decode_cabac_residual_nondc_internal` 12, `ff_h264_decode_mb_cabac` 6, `loop_filter` 4 |
+| the seal (Monocypher: ChaCha20 and Poly1305) | 8 % | 52 instructions a byte with much data at once, more with small pictures |
+| libraries of the radio (copying, sums of the test) | 7 % | |
+| our USB driver, copying to and from the controller | 0.8 % | |
+| lwIP | 0.6 % | |
+| session, NCM blocks, Bonjour and the rest | 0.5 % | |
+| the kernel while the program ran | 1.2 % | |
+
+Not in it: drawing (0.5 million a picture for Android Auto) and the radio's own programs with the kernel (0.5 million). The count needs a slower
+emulator, so the film was sent at a quarter of its pace; only the last number was corrected for that. With 1.5 to 2.5 cycles an instruction, a
+**guess**, a processor of 1 GHz would be busy for 55 to 90 % at 30 pictures a second. That is twice Android Auto's number, which is for Baseline:
+CABAC, the packing of High Profile, costs about half, and it grows with the bit rate. **So 30 pictures a second are possible, but not
+certain**, and a low bit rate matters. The decoder has its ARM and NEON assembler already.
 
 ## Build and test on a PC
 
@@ -88,8 +141,20 @@ By hand, in a folder of its own:
 `iphone_usb.py --no-change` is a phone that is the host at once, for a radio with `--only-device` and for one whose port has a device role only.
 The messages on the socket are in `usb_wire.c`.
 
-For the radio: the same files with `chip_qnx.c` instead of `chip_test.c`, without `CP_TEST_CHIP`, a platform instead of `host.c` and a driver
-instead of `usb_wire.c`. Neither exists yet. `tests/cp_usb.c` is a small platform for tests: only iAP2, over Android's accessory mode.
+### In the emulated radio
+
+    CMC_VM=FOLDER QEMU_SRC=FOLDER QNX_SDK=FOLDER tests/cp_bench.sh DIR          # 15 minutes; one test: ... DIR Cable.test_a_session
+
+`FOLDER` of `CMC_VM` has images of a radio with a root shell on its console ("Root shell" in the README); they are not changed. The script builds
+the receiver (`carplay/build.sh`, with the decoder of `android-auto/build.sh`), starts radios with the right options, plugs the stand-in in,
+compares, and prints the numbers above. The receiver there is `tests/cp_radio.c` with the parts of `carplay/`, `chip_qnx.c` for the chip, and
+`port_qnx.c` and `musb.c` for the cable. By hand, with `CMC_CHIP=CHIP ./cmc-vm run`, the program in the radio, and `CARPLAY/iphone_usb.py $(./cmc-vm otg)
+--trust CHIP/test.pem` on the PC.
+
+`--state` needs a real folder there: the radio's `/tmp` has neither folders nor `rename()`.
+
+What is still missing for a radio is a platform with window, sound and touch; see "To share with Android Auto".
+`tests/cp_usb.c` is a small platform for tests: only iAP2, over Android's accessory mode.
 
 The tests: whole sessions with both chips, byte for byte; a wrong chip, a wrong signature and a phone that says no; lost, repeated and
 spoiled packets; strangers, wrong numbers and stolen names at the pairing; broken requests; a phone that does not read; and random nonsense, also from
@@ -126,12 +191,25 @@ Ten minutes at the pace of a phone (18000 pictures, 81819 packets of sound, touc
 
 ### By cable
 
-    usb_wire.c (a socket) or a driver to be written --- role.c     who is USB host
+    usb_wire.c (a socket) or port_qnx.c, musb.c --- role.c         who is USB host
                                                     `-- gadget.c   the radio as a device; ncm.c: Ethernet frames in blocks
                                                           `-- net_usb.c   lwIP, Bonjour (mdns.c), and connections for the parts above
 
 - **A driver** fills in the ten `port_` functions of `usb.h` and reports with `role_found()`, `role_answer()`, `role_left()`, `role_bus()`,
   `gadget_setup()` and `gadget_done()`. Everything else is the same on the radio and on a PC.
+- **The radio's driver**, `musb.c`, serves the OTG controller in both roles, from TI's public manuals of this core. All data goes through the
+  processor, without DMA. `port_qnx.c` takes the port from the stock USB program and gives it back:
+  - Without a phone nothing is touched. The phone is found and asked through the stock program (`libusbdi`), like by any other of the
+    radio's programs. A phone behind a hub or at the other controller is left alone.
+  - When it says yes, `umount` ends the stock driver of this one controller. The other controller, with whatever hangs there, goes on.
+  - Our driver finds the phone again as the host, asks for the change, and suspends the bus right behind the phone's yes. When the phone
+    leaves, the core turns into the device by itself, though its ID signal is low. With an ID signal that is not connected it switches the PHY's
+    pull-up for it on instead.
+  - After the session, or when the program is ended, `mount` to `io-usb`'s own name loads the stock driver again. If the program was
+    killed, its next start does that. **One thing is not as before**: the stock driver gets the option `nodma`. It leaves its handler for the
+    DMA interrupt behind when it goes; loaded again with its old options, without any program of ours, it read one stick well, and at the second
+    round the radio's kernel stopped and the radio started anew. Without DMA a stick was as fast as before in the emulator; it costs more processor
+    time, until the radio starts again.
 - **The change**: a device of Apple's with a number 12xx is asked C0 53 ("can you?"), 40 40 (it may charge) and 40 51 with 1 ("change"). It
   leaves the bus, the radio becomes a device, and the phone comes back as the host. Requests and answers are measured [4][7].
 - **Its limits are ours**, no source gives an iPhone's: 3 s to leave the bus after its "yes", 10 s to come and choose the configuration, 3 s of
@@ -178,8 +256,8 @@ Here the work stopped on purpose. The rest is in Apple's confidential papers, or
 In the order in which a phone meets them; 1 and 2 only for way A:
 
 1. **USB with changed roles** (certain for way A). The phone is asked by a vendor request, leaves the bus and comes back as the host; the radio
-   must then be a device with an iAP2 interface and an NCM network card [1][4]. All that is written but the driver for the device role of the
-   OMAP3730's OTG controller; the firmware has only one for the host role. Whether the board lets it (its ID signal) only a real radio tells.
+   must then be a device with an iAP2 interface and an NCM network card [1][4]. All that is written and works in the emulator. Whether the
+   board lets it (its ID signal, its PHY) only a real radio tells.
 2. **The hub** in many cars (85 %): replaced or bypassed. In way B neither is needed, but its own steps are, and message 4301.
 3. **Network**: written (see "By cable"); whether an iPhone likes it is open.
 4. **The missing members of the identification** (certain that they are missing; that an iPhone insists on them: 90 %).
@@ -188,8 +266,8 @@ In the order in which a phone meets them; 1 and 2 only for way A:
 6. **`/info`**: an iPhone gives no reason when it leaves. The likeliest place for a long search (70 %).
 7. **640x480**: not among Apple's public sizes (800x480, 960x540, 1280x720, 1920x720 [1]). `--size 800x480` asks for a listed one; the
    radio must then shrink the picture to 640x384. Which one an iPhone takes: open.
-8. **Speed**: Apple asks for H.264 High Profile with at least 30 pictures a second [1]. Measured for Android Auto in Baseline only; it should fit
-   (guess), 60 will not. Opening the sealed pictures costs little: 25 MB a second in the emulator, and a stream has well under 1.
+8. **Speed**: Apple asks for H.264 High Profile with at least 30 pictures a second [1]. Counted in the emulator, 12 million instructions a
+   picture at 3 Mbit/s: it may just fit (guess), 60 will not. See "Measured in the emulated radio".
 9. **Microphone**: Apple's slide asks for at least 24 kHz [1], the Android Auto receiver opens the VP4's at 16 kHz.
 10. **Rights**: Apple licenses CarPlay, and has patents on it. A decision for whoever wants to use this in a car.
 
@@ -209,7 +287,7 @@ All faithful hardware, off or empty by default; `HARDWARE.md` has the options an
 - **A stand-in for Apple's chip** at 0x10 on I2C2 with a self-made key. The stock iPod function sees it too and refuses its version: right so.
 
 What was learned with it about point 1 above: the stock driver can be ended for this controller alone (`umount`), and then the port is free. With
-the ID signal high, a driver of our own gets the device role at once. With it low, a session makes the radio the host, and only the role change of
+the ID signal high, our driver gets the device role at once. With it low, a session makes the radio the host, and only the role change of
 USB OTG (the radio suspends the bus, the phone lets go) makes it a device. The model follows public descriptions of the core; a board can differ.
 
 ## Sources

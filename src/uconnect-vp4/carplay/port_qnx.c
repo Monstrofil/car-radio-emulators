@@ -7,7 +7,7 @@
  *   - "umount" of its driver ends that one alone; the other controller and its devices go on. For the radio's programs the
  *     phone is unplugged then. VBUS goes for a moment, and the phone is found again, now by us.
  *   - Afterwards io-usb loads the driver again ("mount" to its own name, with the options from the radio's start), with one more
- *     option: "nodma". Without that the radio's kernel stops at the next transfer, see musb.c. So a stick is slower
+ *     option: "nodma". Without that the radio's kernel stopped, see musb.c. So a stick costs more processor time
  *     from then on until the radio starts again.
  * A thread of its own does all of this, since it takes up to some seconds; the rest hears of it from port_poll().
  */
