@@ -1,7 +1,8 @@
 /*
  * OMAP3730 McBSP serial ports: registers, FIFOs, DMA requests and interrupt as the QNX drivers
  * deva-ctrl-omap35xx-dsp/-bt use them. Words leave the transmit FIFO at the programmed frame
- * rate; McBSP2 is asked for its frames by the audio DSP. The receiver delivers silence.
+ * rate; McBSP2 is asked for its frames by the audio DSP, and gets those that the DSP sends. The receivers of the
+ * others deliver silence.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -39,8 +40,8 @@ static const uint32_t modelled[REGS_END / 4] = {
     [DXR / 4] = ~0u,
     [SPCR2 / 4] = 0x0081,               /* frame sync generator, transmitter on */
     [SPCR1 / 4] = 0x0001,
-    [RCR2 / 4] = 0xff00, [RCR1 / 4] = 0x7f00,   /* phases, words per frame */
-    [XCR2 / 4] = 0xff00, [XCR1 / 4] = 0x7fe0,   /* and the word length of the transmitter */
+    [RCR2 / 4] = 0xff00, [RCR1 / 4] = 0x7fe0,   /* phases, words per frame, word length */
+    [XCR2 / 4] = 0xff00, [XCR1 / 4] = 0x7fe0,   /* the same */
     [SRGR2 / 4] = 0x0fff, [SRGR1 / 4] = 0x00ff, /* frame period, clock divider */
     [MCR2 / 4] = 0x0003, [MCR1 / 4] = 0x0001,
     [RCERA / 4] = 0xffff, [RCERB / 4] = 0xffff, [XCERA / 4] = 0xffff, [XCERB / 4] = 0xffff,
@@ -66,13 +67,15 @@ struct Omap3Mcbsp {
     uint32_t reported[REGS_END / 4];            /* unmodelled bits already in the log */
     DECLARE_BITMAP(read_reported, REGS_END / 4);
 
-    uint32_t tx[MCBSP_MAX_FIFO], tx_rd, tx_n, rx_n;
+    uint32_t tx[MCBSP_MAX_FIFO], tx_rd, tx_n;
+    uint32_t rx[MCBSP_MAX_FIFO], rx_rd, rx_n;
     bool tx_drq, rx_drq, tx_on, rx_on, busy;
     QEMUTimer *timer;
     int64_t tx_t, rx_t;                         /* time up to which frames were moved */
     uint64_t frames, underruns, late;
 
     bool pulled;                                /* omap3_mcbsp_pull() is the clock of the transmitter */
+    bool pushed;                                /* and omap3_mcbsp_push() that of the receiver */
     bool layout_reported;
 };
 
@@ -101,13 +104,14 @@ static uint32_t mcbsp_tx_words(const Omap3Mcbsp *s)
     return mcbsp_words(R(s, MCR2) & 3, R(s, XCERA), R(s, XCERB), R(s, XCR1), R(s, XCR2));
 }
 
+static const uint8_t bits_of[8] = { 8, 12, 16, 20, 24, 32, 16, 16 };        /* by the word length field */
+
 /*
  * One frame as the DSP sees it on the wire: eight slots of 32 bits, 24 of them used. The n-th word of the DMA
  * belongs to the n-th enabled channel, and a channel is as wide as the word.
  */
 static void mcbsp_slots(Omap3Mcbsp *s, const uint32_t *w, uint32_t words, int32_t slot[8])
 {
-    static const uint8_t bits_of[8] = { 8, 12, 16, 20, 24, 32, 16, 16 };
     int bits = bits_of[extract32(R(s, XCR1), 5, 3)];
     uint32_t enabled = R(s, MCR2) & 3 ? (R(s, XCERA) & 0xffff) | R(s, XCERB) << 16 : ~0u;
 
@@ -207,6 +211,49 @@ void omap3_mcbsp_pull(void *opaque, int32_t (*in)[24], int first, int frames)
     mcbsp_irq(s);
 }
 
+/* One frame for the receiver, with the words where mcbsp_slots() has them. No @slot: silence */
+static void mcbsp_rx_frame(Omap3Mcbsp *s, const int32_t slot[8])
+{
+    uint32_t words = mcbsp_words(R(s, MCR1) & 1, R(s, RCERA), R(s, RCERB), R(s, RCR1), R(s, RCR2));
+    int bits = bits_of[extract32(R(s, RCR1), 5, 3)];
+    uint32_t enabled = R(s, MCR1) & 1 ? (R(s, RCERA) & 0xffff) | R(s, RCERB) << 16 : ~0u;
+
+    if (s->rx_n + words > s->fifo_words) {
+        R(s, IRQSTATUS) |= IRQ_ROVFL;
+        return;
+    }
+    for (uint32_t i = 0; i < words; i++) {
+        int32_t v = 0;
+        if (slot && enabled) {
+            int bit = ctz32(enabled) * bits;
+            enabled &= enabled - 1;
+            if (bit % 32 == 0 && bit / 32 < 8) {
+                v = slot[bit / 32];
+                v = bits > 24 ? v * (1 << (bits - 24)) : v >> (24 - bits);
+            }
+        }
+        s->rx[(s->rx_rd + s->rx_n++) % MCBSP_MAX_FIFO] = extract32(v, 0, bits);
+    }
+    mcbsp_drq(s);
+}
+
+void omap3_mcbsp_push(void *opaque, const int32_t (*slot)[8], int frames)
+{
+    Omap3Mcbsp *s = opaque;
+
+    s->pushed = true;
+    if (!s->rx_on || mcbsp_rate(s) != 48000) {
+        return;
+    }
+    s->busy = true;
+    for (int f = 0; f < frames; f++) {
+        mcbsp_rx_frame(s, slot[f]);
+    }
+    s->busy = false;
+    s->rx_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    mcbsp_irq(s);
+}
+
 static void mcbsp_run(Omap3Mcbsp *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -217,16 +264,9 @@ static void mcbsp_run(Omap3Mcbsp *s)
             mcbsp_tx_frame(s, unused);
         }
     }
-    if (s->rx_on) {
-        uint32_t words = mcbsp_words(R(s, MCR1) & 1, R(s, RCERA), R(s, RCERB),
-                                     R(s, RCR1), R(s, RCR2));
+    if (s->rx_on && !(s->pushed && mcbsp_rate(s) == 48000)) {
         for (uint32_t n = mcbsp_due(s, &s->rx_t, now); n; n--) {
-            if (s->rx_n + words <= s->fifo_words) {
-                s->rx_n += words;
-                mcbsp_drq(s);
-            } else {
-                R(s, IRQSTATUS) |= IRQ_ROVFL;
-            }
+            mcbsp_rx_frame(s, NULL);
         }
     }
     mcbsp_irq(s);
@@ -255,7 +295,7 @@ static void mcbsp_update(Omap3Mcbsp *s)
         s->tx_rd = s->tx_n = 0;
     }
     if (!(R(s, SPCR1) & 1)) {
-        s->rx_n = 0;
+        s->rx_rd = s->rx_n = 0;
     }
     if (tx != s->tx_on) {
         s->tx_on = tx;
@@ -305,11 +345,14 @@ static uint64_t mcbsp_read(void *opaque, hwaddr a, unsigned size)
     }
     switch (a) {
     case DRR:
+        v = 0;
         if (s->rx_n) {
+            v = s->rx[s->rx_rd];
+            s->rx_rd = (s->rx_rd + 1) % MCBSP_MAX_FIFO;
             s->rx_n--;
             mcbsp_drq(s);
         }
-        return 0;
+        return v;
     case IRQSTATUS:
         /* Frame syncs keep coming while clocked: the drivers clear the bit and wait for it */
         v = R(s, IRQSTATUS);

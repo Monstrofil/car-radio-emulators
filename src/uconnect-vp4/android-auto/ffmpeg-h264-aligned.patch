@@ -1,0 +1,145 @@
+Subject: H.264 for ARM without accesses to odd addresses
+
+The QNX 6.5 of the radio keeps the alignment check of the processor on and emulates such an access in the kernel: slowly,
+and wrongly for NEON. For ffmpeg 4.4.6; the licence is that of the files, LGPL-2.1-or-later.
+
+--- a/libavcodec/arm/h264dsp_neon.S
++++ b/libavcodec/arm/h264dsp_neon.S
+@@ -23,6 +23,13 @@
+ 
+         /* H.264 loop filter */
+ 
++@ A 32-bit lane of a NEON register at an address that is only a multiple of 2. The single instruction for it would
++@ fault under an operating system that keeps the alignment check on, as QNX 6.5 does; r12 is the stride less 2.
++.macro  lane32   op, d0, d1, base
++        \op\().16      {\d0}, [\base]!
++        \op\().16      {\d1}, [\base], r12
++.endm
++
+ .macro  h264_loop_filter_start
+         ldr             r12, [sp]
+         tst             r2,  r2
+@@ -163,22 +170,23 @@
+ 
+         sub             r0,  r0,  r1, lsl #4
+         add             r0,  r0,  #2
+-        vst1.32         {d8[0]},  [r0], r1
+-        vst1.32         {d16[0]}, [r0], r1
+-        vst1.32         {d0[0]},  [r0], r1
+-        vst1.32         {d10[0]}, [r0], r1
+-        vst1.32         {d8[1]},  [r0], r1
+-        vst1.32         {d16[1]}, [r0], r1
+-        vst1.32         {d0[1]},  [r0], r1
+-        vst1.32         {d10[1]}, [r0], r1
+-        vst1.32         {d9[0]},  [r0], r1
+-        vst1.32         {d17[0]}, [r0], r1
+-        vst1.32         {d1[0]},  [r0], r1
+-        vst1.32         {d11[0]}, [r0], r1
+-        vst1.32         {d9[1]},  [r0], r1
+-        vst1.32         {d17[1]}, [r0], r1
+-        vst1.32         {d1[1]},  [r0], r1
+-        vst1.32         {d11[1]}, [r0], r1
++        sub             r12, r1,  #2
++        lane32          vst1, d8[0], d8[1], r0
++        lane32          vst1, d16[0], d16[1], r0
++        lane32          vst1, d0[0], d0[1], r0
++        lane32          vst1, d10[0], d10[1], r0
++        lane32          vst1, d8[2], d8[3], r0
++        lane32          vst1, d16[2], d16[3], r0
++        lane32          vst1, d0[2], d0[3], r0
++        lane32          vst1, d10[2], d10[3], r0
++        lane32          vst1, d9[0], d9[1], r0
++        lane32          vst1, d17[0], d17[1], r0
++        lane32          vst1, d1[0], d1[1], r0
++        lane32          vst1, d11[0], d11[1], r0
++        lane32          vst1, d9[2], d9[3], r0
++        lane32          vst1, d17[2], d17[3], r0
++        lane32          vst1, d1[2], d1[3], r0
++        lane32          vst1, d11[2], d11[3], r0
+ 
+         vpop            {d8-d15}
+         bx              lr
+@@ -238,14 +246,15 @@
+ 
+         sub             r0,  r0,  #2
+ h_loop_filter_chroma420:
+-        vld1.32         {d18[0]}, [r0], r1
+-        vld1.32         {d16[0]}, [r0], r1
+-        vld1.32         {d0[0]},  [r0], r1
+-        vld1.32         {d2[0]},  [r0], r1
+-        vld1.32         {d18[1]}, [r0], r1
+-        vld1.32         {d16[1]}, [r0], r1
+-        vld1.32         {d0[1]},  [r0], r1
+-        vld1.32         {d2[1]},  [r0], r1
++        sub             r12, r1,  #2
++        lane32          vld1, d18[0], d18[1], r0
++        lane32          vld1, d16[0], d16[1], r0
++        lane32          vld1, d0[0], d0[1], r0
++        lane32          vld1, d2[0], d2[1], r0
++        lane32          vld1, d18[2], d18[3], r0
++        lane32          vld1, d16[2], d16[3], r0
++        lane32          vld1, d0[2], d0[3], r0
++        lane32          vld1, d2[2], d2[3], r0
+ 
+         vtrn.16         d18, d0
+         vtrn.16         d16, d2
+@@ -260,14 +269,14 @@
+         vtrn.8          d0,  d2
+ 
+         sub             r0,  r0,  r1, lsl #3
+-        vst1.32         {d18[0]}, [r0], r1
+-        vst1.32         {d16[0]}, [r0], r1
+-        vst1.32         {d0[0]},  [r0], r1
+-        vst1.32         {d2[0]},  [r0], r1
+-        vst1.32         {d18[1]}, [r0], r1
+-        vst1.32         {d16[1]}, [r0], r1
+-        vst1.32         {d0[1]},  [r0], r1
+-        vst1.32         {d2[1]},  [r0], r1
++        lane32          vst1, d18[0], d18[1], r0
++        lane32          vst1, d16[0], d16[1], r0
++        lane32          vst1, d0[0], d0[1], r0
++        lane32          vst1, d2[0], d2[1], r0
++        lane32          vst1, d18[2], d18[3], r0
++        lane32          vst1, d16[2], d16[3], r0
++        lane32          vst1, d0[2], d0[3], r0
++        lane32          vst1, d2[2], d2[3], r0
+ 
+         bx              lr
+ endfunc
+--- a/libavcodec/arm/h264pred_neon.S
++++ b/libavcodec/arm/h264pred_neon.S
+@@ -195,7 +195,7 @@
+         sub             r3,  r0,  r1
+         add             r2,  r3,  #4
+         sub             r3,  r3,  #1
+-        vld1.32         {d0[0]},  [r3]
++        vld1.8          {d0},     [r3]                  @ any alignment; ldcol fills the upper half
+         vld1.32         {d2[0]},  [r2,:32], r1
+         ldcol.8         d0,  r3,  r1,  4,  hi=1
+         add             r3,  r3,  r1
+--- a/libavcodec/arm/h264chroma_init_arm.c
++++ b/libavcodec/arm/h264chroma_init_arm.c
+@@ -22,6 +22,7 @@
+ #include <stdint.h>
+ 
+ #include "libavutil/attributes.h"
++#include "config.h"
+ #include "libavutil/cpu.h"
+ #include "libavutil/arm/cpu.h"
+ #include "libavcodec/h264chroma.h"
+@@ -47,11 +48,15 @@
+ 
+     if (have_neon(cpu_flags) && !high_bit_depth) {
+         c->put_h264_chroma_pixels_tab[0] = ff_put_h264_chroma_mc8_neon;
++#if HAVE_FAST_UNALIGNED /* these load 32 and 16 bits from any address */
+         c->put_h264_chroma_pixels_tab[1] = ff_put_h264_chroma_mc4_neon;
+         c->put_h264_chroma_pixels_tab[2] = ff_put_h264_chroma_mc2_neon;
++#endif
+ 
+         c->avg_h264_chroma_pixels_tab[0] = ff_avg_h264_chroma_mc8_neon;
++#if HAVE_FAST_UNALIGNED /* these load 32 and 16 bits from any address */
+         c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_neon;
+         c->avg_h264_chroma_pixels_tab[2] = ff_avg_h264_chroma_mc2_neon;
++#endif
+     }
+ }

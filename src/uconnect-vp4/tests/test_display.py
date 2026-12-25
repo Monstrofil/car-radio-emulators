@@ -101,6 +101,26 @@ class Display(Test):
         self.assertEqual(sorted(set(frame)), list(range(H)))
         self.assertGreater(frame.count(H - 1), 10)              # it stands still in the blanking
 
+    def test_line_interrupt(self):
+        """PROGRAMMEDLINENUMBER comes once a frame, at the start of its line; the firmware's display driver waits for it"""
+        for register, value in ((CM + 0xD44, 384 << 8), (CM + 0xE40, 16), (PRM + 0x1270, 0x180)):
+            self.m.write(register, value)
+        self.set(0x70, 1 << 16 | 48)                            # as in test_frame_rate
+        self.set(0x64, 9 << 20 | 9 << 8 | 15)
+        self.set(0x68, 2 << 20 | 2 << 8 | 3)
+        for line, expected in ((H - 1, 5), (3, 5), (H, 0)):
+            self.set(CONTROL, 0)
+            self.set(0x60, line)
+            self.set(CONTROL, 1)
+            self.set(0x18, 0x20)
+            seen = []
+            for _ in range(400):
+                self.m.step(50000)
+                if self.m.read(DISPC + 0x18) & 0x20:
+                    self.set(0x18, 0x20)
+                    seen.append(self.m.read(DISPC + 0x5C))
+            self.assertEqual(seen, [line] * expected)
+
 
 if __name__ == "__main__":
     unittest.main()

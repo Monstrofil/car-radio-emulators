@@ -1,0 +1,422 @@
+"""A phone's picture and sound as a part of the radio's interface. Not for Python: compiler.py makes code for the Flash player of it.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+These classes go into MainSupplement.swf, where the radio keeps what all of its screens share.
+The interface says who sees what; a receiver and its radio.lua do it. There may be two, for phones of two kinds: "android" and
+"apple". Each says so with all that it tells, and does only what is said to its kind. A call of "smartphone" to the
+interface's D-Bus service arrives here as it is, and what send() sends leaves as the signal "smartphone" of the same service.
+"""
+use("C_Button_Settings")
+use("ancillary.Screens")
+use("apps.App")
+use("apps.IApp")
+use("com.nfuzion.framework.global.Framework")
+use("com.nfuzion.moduleLink.Connection")
+use("com.nfuzion.moduleLink.ConnectionEvent")
+use("com.nfuzion.moduleLinkAPI.AudioEvent")
+use("core.events.PopupManagerEvent")
+use("core.events.StructureEvent")
+use("core.utils.Text")
+use("events.StartupEvent")
+use("flash.display.MovieClip")
+use("flash.display.Shape")
+use("flash.events.Event")
+use("flash.events.EventDispatcher")
+use("flash.events.TimerEvent")
+use("flash.utils.Timer")
+use("peripheral.Peripheral")
+package("smartphone")
+
+
+class Smartphone(EventDispatcher):
+    shared = static(None)
+    NAME = static("Smartphone")
+    ENTRY = static("Smart Phone")             # of the apps: in two lines, one is too narrow for it
+    PAGE = static("Smartphone.swf")                # beside the radio's screens
+    SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
+    CHANGE = static("Smartphone.change")           # the phone's state or its song
+    TIME = static("Smartphone.time")               # how far the song is
+    EMERGENCY = static("mainbackground/menu/emergencycall")
+    bare = static(False)                            # SOURCE plays, and it is not one of the radio's own apps
+
+    RANK = static({"none": 0, "nochip": 0, "unplugged": 1, "socket": 2, "refused": 3, "ended": 3, "found": 4, "connecting": 4, "running": 5})
+
+    phones = None                                   # the state of each kind, once its receiver has told it
+    phone = "android"                               # the kind that is shown
+    state = "none"                                  # of that one: see show.c
+    slow = False                                    # nothing new for a while
+    title = ""                                      # of the music, if known
+    artist = ""
+    album = ""
+    length = 0                                      # seconds; 0: not known
+    seconds = 0
+    plays = False
+    calling = "none"                                # a call that the phone has by itself: none, incoming, active, hold
+    talks = False                                   # the phone's assistant listens or speaks
+    called = False                                  # the page was opened for one of these
+    accepted = False                                # the user has closed the page with the warning at the start
+    due = False                                     # a phone has come: show the page once
+    before = None                                   # the screen from which the page was opened
+    told = ""
+    bar = False
+    looks = None                                    # timers
+    waits = None
+    leaves = None
+    bars = None
+
+    def __init__(self):
+        super().__init__()
+        self.phones = {}
+        self.looks = Timer(300)
+        self.waits = Timer(15000, 1)
+        self.leaves = Timer(5000, 1)
+        self.bars = Timer(2500, 1)
+        self.looks.addEventListener(TimerEvent.TIMER, self.look)
+        self.waits.addEventListener(TimerEvent.TIMER, self.onSlow)
+        self.leaves.addEventListener(TimerEvent.TIMER, self.onLeave)
+        self.bars.addEventListener(TimerEvent.TIMER, self.onBar)
+        Framework.messenger.addEventListener(StartupEvent.ACCEPT, self.onAccept)
+        for name in [StructureEvent.GOTO, StructureEvent.AFTER_GOTO]:
+            Framework.structure.addEventListener(name, self.look)
+        for name in [PopupManagerEvent.SHOW, PopupManagerEvent.ACTIVE, PopupManagerEvent.CLOSE, PopupManagerEvent.EMPTY]:
+            Framework.popupManager.addEventListener(name, self.look)
+        Connection.share().addEventListener(ConnectionEvent.HMI_REQUEST, self.onRequest)
+        Connection.share().span.addEventListener(Event.CONNECT, self.hello)
+        self.hello()
+        self.looks.start()
+
+    @staticmethod
+    def start():
+        """Before the first use of "shared": the bars come in any order"""
+        if Smartphone.shared == None:
+            Smartphone.shared = Smartphone()
+
+    @staticmethod
+    def here():
+        """A phone is connected and can play"""
+        return Smartphone.shared != None and Smartphone.shared.state == "running"
+
+    @staticmethod
+    def ours(source):
+        """Also for a moment after the phone has gone, until the radio plays something else"""
+        return source == Smartphone.SOURCE and Smartphone.bare
+
+    @staticmethod
+    def playing():
+        return Smartphone.here() and Smartphone.ours(Peripheral.audioManager.source)
+
+    @staticmethod
+    def song():
+        return Smartphone.shared.title or Smartphone.NAME
+
+    @staticmethod
+    def open():
+        Framework.popupManager.exit()
+        Smartphone.shared.called = False           # the user wants to stay there
+        Smartphone.shared.show()
+
+    @staticmethod
+    def press(key):
+        """A key for the phone, by Android's codes"""
+        Smartphone.shared.order('"key":' + String(key))
+
+    @staticmethod
+    def again():
+        """Another session with a phone that is still plugged in"""
+        Smartphone.shared.order('"start":true')
+
+    @staticmethod
+    def clock(seconds):
+        rest = int(seconds % 60)
+        return String(int(seconds / 60)) + (":0" if rest < 10 else ":") + String(rest)
+
+    @staticmethod
+    def draw(into, x, y, size):
+        """A telephone with a steering wheel in it, around @x, @y"""
+        g = into.graphics
+        g.lineStyle(size * 0.07, 0xd8dce0)
+        g.beginFill(0x20262c)
+        g.drawRoundRect(x - size * 0.3, y - size * 0.5, size * 0.6, size, size * 0.18, size * 0.18)
+        g.endFill()
+        g.lineStyle(size * 0.05, 0x58a8e8)
+        g.drawCircle(x, y - size * 0.05, size * 0.18)
+        g.moveTo(x - size * 0.18, y - size * 0.05)
+        g.lineTo(x + size * 0.18, y - size * 0.05)
+        g.moveTo(x, y - size * 0.05)
+        g.lineTo(x, y + size * 0.13)
+        g.lineStyle(size * 0.05, 0xd8dce0)
+        g.moveTo(x - size * 0.08, y + size * 0.36)
+        g.lineTo(x + size * 0.08, y + size * 0.36)
+
+    # ---- with radio.lua ----
+    def send(self, text):
+        Connection.share().span.send('{"Type":"EmitSignal","packet":{"smartphone":{' + text + '}}}')
+
+    def order(self, text):
+        """To the receiver of the phone that is shown"""
+        self.send(text + ',"phone":"' + self.phone + '"')
+
+    def hello(self, e=None):
+        """After a start: radio.lua answers with the state"""
+        self.told = ""
+        self.send('"hello":true')
+
+    def onRequest(self, e):
+        what = e.data.smartphone
+        if what == None:
+            return
+        kind = what.phone or "android"
+        if what.state != None:
+            self.onState(kind, what.state)
+        if what.ask:                                # radio.lua has just started: it may have missed the first hello
+            self.hello()
+        if kind != self.phone:                      # the rest is about a session, and there is one at a time
+            self.look()
+            return
+        if what.song != None:
+            if what.song.title != self.title:
+                self.seconds = 0                    # how far it is comes a little later
+            self.title = what.song.title or ""
+            self.artist = what.song.artist or ""
+            self.album = what.song.album or ""
+            self.length = what.song.length or 0
+            self.dispatchEvent(Event(Smartphone.CHANGE))
+        if what.play != None:
+            self.plays = what.play.state == "playing"
+            self.seconds = what.play.seconds or 0
+            self.dispatchEvent(Event(Smartphone.TIME))
+        if what.call != None:                       # over the radio's own Bluetooth the radio shows it by itself
+            self.onCall(what.call.state if what.call.where == "phone" else "none")
+        if what.voice != None and what.voice != self.talks:
+            self.talks = what.voice
+            self.lend() if self.talks else self.giveBack()
+        if what.leave:
+            self.leave()
+        if what.turn:                               # a button for both ways, and "no" to a call
+            if self.calling == "incoming":
+                Smartphone.press(6)
+            elif self.onPage():
+                self.leave()
+            elif not self.taken():
+                Smartphone.open()
+        self.look()
+
+    def onState(self, kind, state):
+        """Of two phones the one is shown that has more to show"""
+        if Smartphone.RANK[state] == None:          # of a receiver that is newer than this
+            return
+        self.phones[kind] = state
+        other = "apple" if self.phone == "android" else "android"
+        now = self.phones[self.phone] or "none"
+        then = self.phones[other] or "none"
+        if Smartphone.RANK[then] > Smartphone.RANK[now]:
+            self.phone = other
+            self.change(then, True)
+        else:
+            self.change(now, False)
+
+    def change(self, state, another):
+        if state == self.state and not another:
+            return
+        came = another or Smartphone.RANK[self.state] < 3           # not another try with the phone that is there
+        was = self.busy()
+        self.state = state
+        self.slow = False
+        self.waits.reset()
+        self.leaves.reset()
+        if self.busy():
+            if came:                                # with any state: those that are over at once are not told
+                self.due = True
+            if state != "running":
+                self.waits.start()
+        else:
+            self.due = False
+            self.title = self.artist = self.album = ""
+            self.length = 0
+            self.plays = self.called = self.talks = False
+            self.calling = "none"
+        if state == "unplugged" or state == "none" or was and Smartphone.RANK[state] < 3:
+            self.leaves.start()
+        if state == "running" and Peripheral.audioManager.source == Smartphone.SOURCE:
+            Smartphone.bare = True                 # the interface has started anew while the phone played
+        # Not as an event of the radio's sources: with one of these it goes to the page of the present source
+        self.dispatchEvent(Event(Smartphone.CHANGE))
+
+    def onCall(self, state):
+        if state == self.calling:
+            return
+        self.calling = state
+        if state == "incoming":
+            self.lend()
+        elif state == "none":
+            self.giveBack()
+
+    def lend(self):
+        """The phone shows a call that comes in, with buttons, or its assistant. The page opens for that ..."""
+        if self.state == "running" and not self.onPage():
+            self.due = True
+            self.called = True
+
+    def giveBack(self):
+        """... and goes when it is over"""
+        if not self.called or self.talks or self.calling != "none":
+            return
+        self.called = False
+        if self.due:
+            self.due = False                        # there was no room for it
+        else:
+            self.leave()
+
+    def busy(self):
+        return self.state == "found" or self.state == "connecting" or self.state == "running"
+
+    def onSlow(self, e):
+        if self.slow:                               # the phone never came back after its change
+            self.leave()
+            return
+        self.slow = True
+        if self.state == "found":
+            self.waits.reset()
+            self.waits.start()
+        self.dispatchEvent(Event(Smartphone.CHANGE))
+
+    # ---- what is seen ----
+    def onAccept(self, e):
+        self.accepted = True
+        Peripheral.audioSettings.addEventListener(AudioEvent.VOLUME, self.onVolume)
+
+    def onPage(self):
+        return Framework.structure.currentBranch == Smartphone.PAGE
+
+    def taken(self):
+        """The screen is off, or there is something that nobody may cover"""
+        now = Framework.structure.currentBranch
+        return now == Screens.DISPLAY_OFF or now == Screens.SCREEN_CAMERA or now == Smartphone.EMERGENCY
+
+    def show(self):
+        """The camera or a call can come over the page and go again: "before" stays what it was then"""
+        if not self.onPage() and not self.taken():
+            self.before = Framework.structure.currentBranch
+        Framework.structure.goto(Smartphone.PAGE)
+
+    def leave(self):
+        """Not with the radio's back(): the screen it shows after its start is not always in its history"""
+        if not self.onPage():
+            return
+        to = self.before or Screens.MAIN_MEDIA
+        if Framework.structure.historyIndexOf(to) >= 0:
+            Framework.structure.returnTo(to)
+        else:
+            Framework.structure.goto(to)
+
+    def onLeave(self, e):
+        self.leave()
+
+    def onVolume(self, e):
+        """The radio shows the volume in the bar at the top, which the picture covers"""
+        self.bar = True
+        self.bars.reset()
+        self.bars.start()
+        self.look()
+
+    def onBar(self, e):
+        self.bar = False
+        self.look()
+
+    def look(self, e=None):
+        """Says who has the screen when that is new. Also every 300 ms: not every way to a popup has an event"""
+        if self.due and self.accepted and Peripheral.taskBarManager.ready:
+            if Framework.structure.currentBranch == Screens.DISPLAY_OFF:    # the user wants it dark
+                self.due = self.called = False
+            elif Framework.popupManager.active == -1 and not self.taken():  # else after the camera or the popup
+                self.due = False
+                self.show()
+        page = self.onPage()
+        text = '"page":' + String(page) + ',"free":' + String(page and Framework.popupManager.active == -1)
+        text += ',"bar":' + String(self.bar)
+        if text + self.phone != self.told:
+            self.told = text + self.phone
+            self.order(text)
+
+
+class AppSmartphone(App):
+    """The entry on the page of the apps; it can be dragged into the bar below, as the others"""
+
+    def __init__(self):
+        super().__init__()
+        self.id = "Smartphone"
+
+    @override
+    @property
+    def cp(self) -> IApp:
+        return AppSmartphone()
+
+    @override
+    @property
+    def label(self) -> String:
+        return Smartphone.ENTRY
+
+    @override
+    @property
+    def button(self) -> MovieClip:
+        if self.mButton == None:
+            made = C_Button_Settings()
+            icon = made.icon
+            place = icon.getBounds(icon)
+            while icon.numChildren > 0:
+                icon.removeChildAt(0)
+            mark = Shape()
+            Smartphone.draw(mark, place.x + place.width / 2, place.y + place.height / 2, place.height * 0.95)
+            icon.addChild(mark)
+            made.alwaysClick = True           # also when it is grey: the page says why
+            self.mButton = made
+        return self.mButton
+
+    @override
+    @button.setter
+    def button(self, button: MovieClip) -> void:
+        self.mButton = button
+
+    @override
+    @wave.setter
+    def wave(self, on: Boolean) -> void:
+        self.mButton.wave.visible = on and self.favorite
+
+    @override
+    @favorite.setter
+    def favorite(self, on: Boolean) -> void:
+        super().favorite = on
+        super().adjustLabel(self.button.label)
+
+    @override
+    def addListeners(self) -> void:
+        Framework.structure.addEventListener(StructureEvent.AFTER_GOTO, self.onNews, False, 0, True)
+        Smartphone.shared.addEventListener(Smartphone.CHANGE, self.onNews, False, 0, True)
+        super().addListeners()
+
+    @override
+    def removeListeners(self) -> void:
+        Framework.structure.removeEventListener(StructureEvent.AFTER_GOTO, self.onNews)
+        Smartphone.shared.removeEventListener(Smartphone.CHANGE, self.onNews)
+        super().removeListeners()
+
+    def onNews(self, e):
+        self.refresh()
+
+    @override
+    def press(self) -> void:
+        Smartphone.open()
+
+    @override
+    def refresh(self) -> void:
+        self.updateLocale()
+        self.button.setEnabled(Smartphone.RANK[Smartphone.shared.state] > 1)
+        self.updateHighlight()
+
+    @override
+    def updateLocale(self) -> void:
+        Text.format(self.button.label, Smartphone.ENTRY)
+
+    @override
+    def updateHighlight(self) -> void:
+        self.button.setHighlight(Smartphone.shared.onPage())
