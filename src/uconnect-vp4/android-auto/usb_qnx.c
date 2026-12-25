@@ -39,6 +39,9 @@ static struct {
     volatile bool stop;                 /* the session has to end */
     bool left, again;                   /* a phone without a session is still there; it is to have one */
     bool later;                         /* it is to have one, but the last has not ended yet */
+    int tries;                          /* sessions that went wrong, one after the other */
+    bool trying;                        /* there is a pause before the next */
+    time_t gone_at;                     /* when the phone went */
     int left_path;
     bool said_goodbye;
     time_t left_at;
@@ -80,11 +83,14 @@ static void removed(struct usbd_connection *c, usbd_device_instance_t *i)
         pthread_cond_signal(&u.news);
     }
     if (!u.gone && same(&u.phone, i)) {
+        u.gone_at = time(NULL);
         u.gone = true;                  /* perhaps a little after a transfer has failed, and the session is over */
         u.left = u.again = false;
         if (u.running) {
             usbd_abort_pipe(u.in);
             usbd_abort_pipe(u.out);
+        } else if (u.trying || (u.tries && time(NULL) - u.left_at < SAME_PHONE_SECONDS)) {
+            u.missing = 1;              /* by itself, after a session that went wrong: see went() */
         } else if (!u.missing) {        /* otherwise accessory_session() says it when all is closed */
             show_state("unplugged");
         }
@@ -284,9 +290,11 @@ static void leave(const usbd_device_instance_t *i, const char *state, bool again
 {
     pthread_mutex_lock(&u.lock);
     if (!same(&u.phone, i)) {
-        u.phone = *i;
         u.gone = false;
     }
+    u.phone = *i;                                   /* also if the numbers are the same, the rest may be another */
+    memset(&u.asked, 0, sizeof(u.asked));
+    u.missing = 0;
     u.left = !u.gone;
     u.again = u.left && (again || u.later);
     u.later = false;
@@ -303,15 +311,43 @@ static void leave(const usbd_device_instance_t *i, const char *state, bool again
 /* What went wrong may go well the next time, but not for ever */
 static void after_session(const usbd_device_instance_t *i, End end, bool ran, bool was_long)
 {
-    static int broken;
+    bool again, gone;
 
-    broken = was_long || end == END_GOODBYE ? 0 : broken;
-    if (end == END_BROKEN && ++broken <= BROKEN_MOST) {
-        say("another try, %d of %d", broken, BROKEN_MOST);
+    pthread_mutex_lock(&u.lock);
+    u.tries = was_long || end == END_GOODBYE ? 0 : u.tries;
+    again = u.trying = end == END_BROKEN && ++u.tries <= BROKEN_MOST;
+    pthread_mutex_unlock(&u.lock);
+    if (again) {
+        say("another try, %d of %d", u.tries, BROKEN_MOST);
         sleep(2);
     }
+    pthread_mutex_lock(&u.lock);
+    u.trying = false;
+    gone = u.gone && u.tries;
+    if (gone) {                                     /* it comes back by itself, or link_loop() says that it does not */
+        u.missing = 1;
+        show_state(again ? "found" : ran ? "ended" : "refused");
+    }
+    pthread_mutex_unlock(&u.lock);
+    if (gone) {
+        return;
+    }
     u.said_goodbye = end == END_GOODBYE;
-    leave(i, end == END_GOODBYE || ran ? "ended" : "refused", end == END_BROKEN && broken <= BROKEN_MOST);
+    leave(i, end == END_GOODBYE || ran ? "ended" : "refused", again);
+}
+
+/* With u.lock held: the phone went during a session. Before that had really begun it need not be the user who pulled the cable:
+   a phone that does not like this radio may go by itself, come back as a telephone, and so on for ever */
+static void went(void)
+{
+    if (show_runs()) {
+        u.tries = 0;
+        show_state("unplugged");
+    } else {
+        say("the phone went before the session had begun, %d of %d", ++u.tries, BROKEN_MOST + 1);
+        u.missing = 1;
+        show_state("found");
+    }
 }
 
 void link_again(void)
@@ -319,6 +355,7 @@ void link_again(void)
     pthread_mutex_lock(&u.lock);
     u.again = u.left;
     u.later = !u.left;
+    u.tries = 0;
     pthread_cond_signal(&u.news);
     pthread_mutex_unlock(&u.lock);
 }
@@ -371,7 +408,7 @@ static void accessory_session(struct usbd_device *dev, const usbd_device_instanc
         u.running = false;
         gone = u.gone;
         if (gone) {
-            show_state("unplugged");
+            went();
         }
         pthread_mutex_unlock(&u.lock);
     } else {
@@ -399,6 +436,24 @@ static bool just_left(const usbd_device_instance_t *i)
     return u.said_goodbye && i->path == u.left_path && time(NULL) - u.left_at < SAME_PHONE_SECONDS;
 }
 
+/* Has this telephone been tried often enough? One that the user has plugged in begins anew: it was not awaited, and was away longer
+   than one takes that only leaves the accessory mode */
+static bool enough(const usbd_device_instance_t *i)
+{
+    bool so;
+
+    pthread_mutex_lock(&u.lock);
+    if (!u.missing && !same(&u.asked, i) && !(i->path == u.phone.path && time(NULL) - u.gone_at < SAME_PHONE_SECONDS)) {
+        u.tries = 0;
+    }
+    so = u.tries > BROKEN_MOST;
+    pthread_mutex_unlock(&u.lock);
+    if (so) {
+        say("USB device %04x:%04x: no more tries until the user wants it", i->ident.vendor, i->ident.device);
+    }
+    return so;
+}
+
 static void look_at(usbd_device_instance_t *i)
 {
     struct usbd_device *dev;
@@ -410,7 +465,7 @@ static void look_at(usbd_device_instance_t *i)
     }
     if (e) {
         say("USB device %04x:%04x: %s", i->ident.vendor, i->ident.device, strerror(e));
-        if (is_accessory(i)) {
+        if (is_accessory(i) || same(&u.asked, i)) {     /* or the user wants it, but a driver of the radio has it */
             leave(i, "refused", false);
         }
         return;
@@ -422,7 +477,11 @@ static void look_at(usbd_device_instance_t *i)
         leave(i, "ended", false);
     } else if (may_be_phone(dev, i)) {
         say("USB device %04x:%04x: is it a phone?", i->ident.vendor, i->ident.device);
-        ask_for_accessory(dev, i);
+        if (enough(i)) {
+            leave(i, "refused", false);
+        } else {
+            ask_for_accessory(dev, i);
+        }
     }
     usbd_detach(dev);
 }
@@ -499,9 +558,11 @@ int link_loop(const char *where)
             continue;
         }
         i = u.wait[0];
-        if (is_accessory(&i)) {                     /* noted before it is looked at: it may go meanwhile */
+        if (is_accessory(&i) || same(&u.phone, &i)) {   /* noted before it is looked at: it may go meanwhile. Numbers are used again */
             u.phone = i;
             u.gone = false;
+        }
+        if (is_accessory(&i)) {
             u.missing = 0;
         }
         memmove(u.wait, u.wait + 1, --u.waiting * sizeof(*u.wait));

@@ -23,7 +23,7 @@ class AndroidAutoScreen(ScreenEnhanced):
         "connecting": ["Connecting to the phone", "Please wait."],
         "connecting slow": ["The phone does not answer", "Look at its screen: it may ask for your permission."],
         "running": ["Connected", "Waiting for the picture of the phone."],
-        "refused": ["Connection refused", "The phone and the radio could not agree. Look at the phone, then try again."],
+        "refused": ["Connection refused", "Look at the phone, or unplug it and connect it again."],
         "ended": ["Android Auto has ended", "The phone is still connected."],
         "unplugged": ["Phone unplugged", "Connect it again to go on with Android Auto."],
     })
