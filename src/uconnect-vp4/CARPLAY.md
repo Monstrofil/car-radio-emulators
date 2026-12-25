@@ -36,6 +36,10 @@ stand-in come from the same reading of the same sources. **That they agree does 
 order, repetition, keys, signatures and clean endings, not a right understanding. Only the rows with "recorded" or "RFC" were held
 against something independent.
 
+**Known fault, 25 December 2026:** when the stand-in sent pictures of other sizes and damaged ones, `cp-receiver` ended and was
+started anew in place of going on. The cause is not known yet, and the test
+for it is not in the repository yet.
+
 | Part | State | Held against |
 |---|---|---|
 | USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket and in the emulated radio with its own OTG controller | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
