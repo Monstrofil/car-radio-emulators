@@ -59,7 +59,7 @@ Seen in the emulator with the stand-in, from a cold start.
 | Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. Five seconds after the phone was unplugged the radio goes back to the screen from before. In English only |
 | Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s |
 | Reversing camera | goes before everything |
-| Source | on the media page Android Auto is the first source, with its sign, the name and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. Title and artist are shown if somebody tells them (`song`, below); nobody does yet |
+| Source | on the media page Android Auto is the first source, with its sign, the name and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. Title, artist and album are shown when somebody tells them (`song`, below): tried with a made-up song, the receiver does not do it yet |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
 ### How the films are changed
