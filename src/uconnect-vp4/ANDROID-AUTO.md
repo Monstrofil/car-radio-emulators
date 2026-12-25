@@ -26,11 +26,12 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
 | Microphone | works: the phone opens it, and what is said into the car's microphone (`cmc-vm mic FILE.wav`, or `CMC_MIC=live`) arrives at the phone. A 5 s voice-like test came back with a correlation of 0.99 and the right level |
 | Driving state | the radio tells the phone that the car drives, from the car's own gear and speed over CAN (`cmc-vm car gear`, `speed`). When it drives, the phone forbids video, the keyboard, settings and long messages; in P at rest it allows them. Without the listener it counts as driving |
 | Day and night | from the car's light switch (`cmc-vm car light night`), over the same path. The phone's own pages look the same either way |
-| Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone held long changes between Android Auto and the radio's own screen |
+| Steering wheel | next and previous go to the phone while it plays; voice held long calls its assistant; phone takes and ends a call; held long it refuses a call, or changes between Android Auto and the radio's own screen |
 | Reversing camera | goes before Android Auto. The window was gone 0.12 to 0.35 s after the radio was asked for the camera (5 times). Asked over D-Bus, since the emulator has neither gear nor camera |
 | Now playing | title, artist, album, app, state and time go to the radio's interface, which must know what to do with them (a changed one), and title, artist and album to the instrument cluster's text display. Seen in the emulated V850's log; what a car shows is a guess |
 | Navigation | the phone's next turn, road, distance, remaining way and time leave the radio as CAN fields, the ones that the radio's own navigation uses. Seen in the emulated V850's log. Which cars show them is a guess |
-| Phone calls, wireless | missing |
+| Phone calls | **shown, not heard**: the radio knows of a call and who calls, keeps quiet, and takes or ends it with the phone button. The voices do not come over the cable, see below |
+| Wireless | missing |
 
 ## Build and run
 
@@ -91,6 +92,22 @@ speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
 - Choosing FM tells the phone "lost", choosing `audioApp1` again "yours again", both unasked, and the music goes on.
 - A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause, and to go on after it. The signal was seen in the
   radio, made by hand; the rest is tested on a PC.
+
+**Calls.** Android Auto tells the car about calls, but carries the voices over Bluetooth hands-free, also with the phone on the cable.
+What there is of that here:
+
+| Part | State |
+|---|---|
+| Bluetooth of the radio | the chip (Marvell 88W8688, with Wi-Fi) has no model in the emulator. The radio's Bluetooth service only starts with it, so there is no hands-free: a press of the phone button brings the radio's own line "Hands-Free System Loading... Please wait..." |
+| The voices of a call | **not possible here, and not faked.** Without hands-free they stay at the phone. On a real radio with a paired phone they should come by the radio's own hands-free as without Android Auto (guess) |
+| State of the call, name, number, time | from the phone over the cable; to the interface (`androidAuto`, `call`), and to lines 5 to 8 of the cluster's text display if the car's configuration has `phoneInfoInClusterPresent`. The emulated car has not; with that check taken out the lines were seen in the log |
+| The other sound | the radio is asked for its mixer input `phone`, which silences its source. The phone hears "pause" and after the call "yours again". Seen at the speakers: the phone's music stops when the call comes in and is back when it is over |
+| Microphone | closed during a call: Android Auto's is for the assistant |
+| Phone button at the wheel | short: takes the call, or ends it (keys 5 and 6 to the phone). Held: refuses it. Cars with two buttons have signals of their own for them. Whether a genuine phone obeys the keys is not known |
+| Pairing | the receiver announces the radio's Bluetooth address (`--bluetooth`) only while the radio's Bluetooth runs, and answers a phone that wants to pair: yes if its hands-free is linked, else "not now". It shows no number to compare; pair in the radio's own menu |
+
+If the radio's hands-free is linked, it has the call itself, and all of this but the news for the interface is left to it. That part is written from
+reading (`serviceConnected` for `HFPGW`) and was only tested on a PC. It does not look whether the linked phone is the one on the cable.
 
 **What plays.** The radio has a D-Bus service for the text display of the instrument cluster (`ClusterRepetition`): four lines for
 sound, four for the telephone, up to 48 characters each. It hands them to the V850 on channel 18 and waits for its answer; without one it sends

@@ -6,6 +6,7 @@ local service = require "service"
 local timer = require "timer"
 local MANAGER, LAYERS = "com.harman.service.AudioManager", "com.harman.service.LayerManager"
 local MIXER = "com.harman.service.AudioMixerManager"
+local BLUETOOTH = "com.harman.service.BluetoothService"
 local HMI = "com.harman.service.HMIGateWay"
 local WHEEL, CAR, BEFORE = "com.harman.service.SWC", "com.harman.service.VehicleStatus", "/tmp/aa-source"
 -- The radio's own source for the sound of a phone's apps: the input of the media player, where aa-receiver plays
@@ -88,7 +89,16 @@ local function listen()
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
     service.subscribe(WHEEL, "seekMinus", function(_, d) if d.press == "short" then write("key 88") end end)
     service.subscribe(WHEEL, "PTT_Press", function(_, d) if d.press == "long" then write("key 84") end end)
-    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") end end)
+    service.subscribe(WHEEL, "Phone_Press", function(_, d) if d.press == "long" then write("leave") else write("phone") end end)
+    service.subscribe(WHEEL, "phonePickUp", function() write("phone accept") end)
+    service.subscribe(WHEEL, "phoneHangUp", function() write("phone end") end)
+
+    -- The radio's own hands-free. Written from what its interface expects; in the emulator there is no Bluetooth, and this was never seen
+    local function bluetooth(here) write(here and "handsfree here" or "handsfree none") end
+    service.subscribeOwnerChanged(BLUETOOTH, function(_, _, new) bluetooth(new and new ~= "") end)
+    service.subscribe(BLUETOOTH, "serviceConnected", function(_, d) if d.service == "HFPGW" then write("handsfree linked") end end)
+    service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
+    bluetooth(service.nameHasOwner(BLUETOOTH))
 
     -- What the radio itself goes by. In P and at rest, all else is driving, also what is not known
     local car = {}

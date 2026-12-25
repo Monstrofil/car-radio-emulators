@@ -183,6 +183,57 @@ class AndroidAuto(unittest.TestCase):
         finally:
             os.unlink(self.path("slow"))
 
+    INCOMING = ("80 01 0a 24 08 04 10 00 1a 09 2b 31 35 35 35 30 31 30 30 22 0b 54 65 73 74 20 43 61 6c 6c 65 72"
+                "2a 06 4d 6f 62 69 6c 65 10 03")
+
+    def test_call(self):
+        """A call comes in, is taken with the button at the wheel and ended with it; the music waits"""
+        call = self.INCOMING, self.INCOMING.replace("08 04 10 00", "08 01 10 41"), "80 01 10 03"
+        say = [(at, 11, m) for at, m in ((.2, call[2]), (.8, call[0]), (2.6, call[1]), (4, call[2]))]
+        rx, app = self.session("cert", *self.hook("sleep .5; echo phone; sleep 1.5; echo phone; sleep 1.3; echo phone"), seconds=5,
+                               say=say)
+        who = ["Test Caller", "+15550100", "Mobile"]
+        self.assertEqual([line for line in self.car() if line[0] == "call"], [
+            ["call", "none", "", "", "", "0", "phone"], ["call", "incoming", *who, "0", "phone"], ["call", "active", *who, "65", "phone"],
+            ["call", "none", "", "", "", "0", "phone"]])
+        self.assertEqual([line.split()[2] for line in app.splitlines() if " key " in line and "down" in line], ["3", "5", "6"])
+        self.assertEqual([line.split("focus: ")[1] for line in app.splitlines() if "sound focus" in line],
+                         ["1", "5 unasked", "1 unasked"])
+        self.assertNotIn("Caller", rx)
+
+    def test_calls(self):
+        """Several at once, a button held to refuse, two buttons, and calls over the radio's own Bluetooth"""
+        def calls(*states):
+            return "8001" + pack(*((1, pack((1, s), (2, 7), (4, "Caller %d" % i))) for i, s in enumerate(states))).hex()
+
+        def session(listen, *states):
+            _, app = self.session("cert", *self.hook("sleep 1.5; " + listen), seconds=3, say=[(.2, 11, calls(*states))])
+            return ([line[1:3] for line in self.car() if line[0] == "call"][0],
+                    [int(line.split()[2]) for line in app.splitlines() if " key " in line and "down" in line][1:])
+        self.assertEqual(session("echo phone", 1, 4), (["incoming", "Caller 1"], [5]))
+        self.assertEqual(session("echo leave", 2, 4), (["incoming", "Caller 1"], [6]))
+        self.assertEqual(session("echo phone accept; echo phone end", 1, 2), (["active", "Caller 0"], [6]))
+        self.assertEqual(session("echo phone", 2), (["hold", "Caller 0"], []))
+        self.assertEqual(session("echo phone", 0, 3, 9, 1 << 40), (["none", ""], []))
+        self.assertEqual(session("echo handsfree linked; echo phone", 4), (["incoming", "Caller 0"], []))
+
+    def test_bluetooth(self):
+        """The address is announced if there is one, and what a phone hears that wants to pair"""
+        want = [(1, 8, "80 01 0a 11 30 30 3a 30 30 3a 35 45 3a 30 30 3a 35 33 3a 30 32 10 02")]
+        _, app = self.session("cert", seconds=2, say=want)
+        self.assertNotIn("channel 8", app)
+        with open(self.path("address"), "w") as f:
+            f.write("00005E005301")
+        for address, listen, status in (("00:00:5E:00:53:01", ":", "-11, paired 0"), (self.path("address"), ":", None),
+                                        (self.path("address"), "echo handsfree here", "-10, paired 0"),
+                                        (self.path("address"), "echo handsfree linked", "0, paired 1")):
+            _, app = self.session("cert", "--bluetooth", address, *self.hook(listen), seconds=2, say=want)
+            if status:
+                self.assertIn("channel 8 is offered: kind 6, [(1, b'00:00:5E:00:53:01'), (2, b'\\x02\\x04')]", app)
+                self.assertIn("pairing: status " + status, app)
+            else:
+                self.assertNotIn("channel 8", app)
+
     def test_navigation(self):
         """Both forms of the way, what the radio answers, and who guides"""
         turn = ["turn", "", "", "0", "0", ""]

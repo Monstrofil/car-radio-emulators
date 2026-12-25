@@ -11,7 +11,9 @@
  *   ours            the source of sound is ours now
  *   busy yes|no     a call or the speech of the radio's own goes before all other sound
  *   key N           a button, by Android's key codes, was pressed
- *   leave           from Android Auto to the radio's own interface, or back
+ *   leave           from Android Auto to the radio's own interface, or back; no to a call that comes in
+ *   phone, phone accept, phone end      the buttons for calls: some cars have one, some two
+ *   handsfree none|here|linked          the radio's Bluetooth runs; a phone's calls go over it
  *   driving yes|no  no: the car stands in P. Without the listener it counts as driving
  *   night yes|no
  *   guidance        the radio's own navigation begins to guide
@@ -24,6 +26,8 @@
  *                   right, of a roundabout cw or ccw, or empty. ANGLE and EXIT of a roundabout; 0: not known
  *   distance THOUSANDTHS UNIT SECONDS                   to it, as it is to be shown. UNIT: m, km, ft, yd, mi, or empty
  *   goal THOUSANDTHS UNIT SECONDS ARRIVAL ADDRESS ROAD  the end of the way; ROAD is the one the car is on
+ *   call none|incoming|active|hold NAME NUMBER TYPE SECONDS WHERE   WHERE radio: over the radio's Bluetooth, which shows and
+ *                   plays it by itself; phone: the call is heard at the phone only
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
  *   play playing|paused|stopped SECONDS                 and how far it is
  * Words are parted by tabs, the texts are as status.c leaves them. If lines come faster than the hook takes them, only
@@ -221,6 +225,18 @@ static void heard(char *line)
         tell_again();
     } else if (!strcmp(line, "leave")) {
         session_leave();
+    } else if (!strcmp(line, "phone")) {
+        session_phone(PHONE_BUTTON);
+    } else if (!strcmp(line, "phone accept")) {
+        session_phone(PHONE_ACCEPT);
+    } else if (!strcmp(line, "phone end")) {
+        session_phone(PHONE_END);
+    } else if (!strcmp(line, "handsfree none")) {
+        status_handsfree(HANDSFREE_NONE);
+    } else if (!strcmp(line, "handsfree here")) {
+        status_handsfree(HANDSFREE_HERE);
+    } else if (!strcmp(line, "handsfree linked")) {
+        status_handsfree(HANDSFREE_LINKED);
     } else if (!strcmp(line, "driving yes") || !strcmp(line, "driving no")) {
         session_driving(line[8] == 'y');
     } else if (!strcmp(line, "night yes") || !strcmp(line, "night no")) {

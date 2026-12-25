@@ -242,6 +242,8 @@ class App(aa_phone.Session):
                 self.mic.write(data[8:])
             self.loudest = max(self.loudest, *map(abs, samples))
             self.say(channel, 0x8004, pack((1, 0), (2, 1)))
+        elif kind == 6 and number == 0x8002:
+            self.log("pairing: status %d, paired %d" % ((first(fields, 1) + (1 << 63)) % (1 << 64) - (1 << 63), first(fields, 2)))
         elif kind == 8 and number == 0x8001:
             self.log("navigation starts")
         elif kind == 2 and number == 0x8003:

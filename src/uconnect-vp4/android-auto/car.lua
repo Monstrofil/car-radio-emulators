@@ -16,7 +16,7 @@ local function show(what)
     pcall(service.asyncInvoke, HMI, "androidAuto", what)
 end
 
-local vehicle = ask(CONFIG, "getProperties", {props = {"modelYear", "vehicleLine"}})
+local vehicle = ask(CONFIG, "getProperties", {props = {"modelYear", "vehicleLine", "phoneInfoInClusterPresent"}})
 local year = tonumber(vehicle.modelYear) or 0
 
 -- The radio tells the cluster what plays, as four lines: the source first, and since model year 2016 the artist and the
@@ -118,7 +118,35 @@ local function guide(on)
         NONE .. "TURN_COMP::0\nT_BY_T_ON::0\nNAV_GUIDANCE_MD::0\nDIST_UNITS::0\nDIST_TO_DEST::0\nRemTmHours::0\nRemTmMinutes::0\n")
 end
 
+-- ---- calls ----
+-- While the radio has the call over Bluetooth it does all this itself. Otherwise the call is heard at the phone, and the radio only keeps quiet
+local MIXER, quiet = "com.harman.service.AudioMixerManager", nil
+local function keep_quiet(on)
+    if on == quiet then return end
+    quiet = on
+    ask(MIXER, (on and "request" or "release") .. "InformationSource", {source = "phone"})
+end
+
+-- Lines 5 to 8 of the cluster's text display, if the car has them. The radio's own words are in the language of the driver
+local with_phone, called = tostring(vehicle.phoneInfoInClusterPresent) == "true", {"", "", "", ""}
+local function call_to_cluster(lines)
+    for i = 1, 4 do
+        if with_phone and lines[i] ~= called[i] then cluster(4 + i, lines[i]) end
+    end
+    called = lines
+end
+
 local does = {}
+
+function does.call(state, name, number, kind, seconds, where)
+    show {call = {state = state, name = name, number = number, type = kind, seconds = tonumber(seconds), where = where}}
+    local who, busy = name ~= "" and name or number, where == "phone" and state ~= "none" and state ~= "hold"
+    keep_quiet(busy)
+    if not busy then call_to_cluster {"", "", "", ""}
+    elseif year >= 16 then call_to_cluster {state == "incoming" and "Incoming call" or "Call active", who, "", ""}
+    elseif state == "incoming" then call_to_cluster {"Phone", "", "Incoming call", who}
+    else call_to_cluster {"Phone", ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60), "Call active with", who} end
+end
 
 function does.focus(who)
     if who == "phone" then ask(HMI, "stopGuidance")
@@ -171,3 +199,4 @@ for line in io.lines() do
     io.stdout:flush()
 end
 guide(false)                                    -- aa-receiver is no more
+keep_quiet(false)

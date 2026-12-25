@@ -29,9 +29,9 @@ enum {
     VIDEO_FOCUS_REQUEST, VIDEO_FOCUS,
     INPUT_EVENT = 0x8001, BINDING_REQUEST, BINDING_RESPONSE,
     SENSOR_REQUEST = 0x8001, SENSOR_RESPONSE, SENSOR_EVENT,
-    WAY_START = 0x8001,
+    WAY_START = 0x8001, PAIRING_REQUEST = 0x8001, PAIRING_RESPONSE,
 };
-enum { KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
+enum { KEY_CALL = 5, KEY_END_CALL, KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
 enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13 };
 /* What a driver may not have. Voice stays: 4 would forbid it */
 enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
@@ -233,9 +233,26 @@ void session_press(int code)
     }
 }
 
+/* One button takes a call and ends it. If the radio has the call itself, over Bluetooth, it does so without us */
+void session_phone(PhoneButton button)
+{
+    Call call = status_call();
+
+    if (status_handsfree_now() == HANDSFREE_LINKED || call < ACTIVE_CALL) {
+        return;
+    }
+    if (call == INCOMING_CALL && button != PHONE_END) {
+        session_press(KEY_CALL);
+    } else if (button != PHONE_ACCEPT) {
+        session_press(KEY_END_CALL);
+    }
+}
+
 void session_leave(void)
 {
-    if (s.ch[CH_VIDEO].open) {
+    if (status_call() == INCOMING_CALL) {           /* the same button, held: no, thank you */
+        session_phone(PHONE_END);
+    } else if (s.ch[CH_VIDEO].open) {
         video_focus(!s.has_video, true);
     }
 }
@@ -350,6 +367,56 @@ void session_sound_pause(int why, bool on)
     control_sound(then);
 }
 
+/* ---- Bluetooth: only so far that the phone knows whom to pair with ---- */
+
+/* The radio's address as AA:BB:CC:DD:EE:FF. A file has the digits without colons, and there is always one: then the radio's
+   Bluetooth has to run too */
+static bool bluetooth_address(char to[18])
+{
+    char digits[13] = "", *at = to;
+    FILE *f;
+
+    if (!config.bluetooth) {
+        return false;
+    }
+    if (config.bluetooth[0] != '/') {
+        snprintf(to, 18, "%s", config.bluetooth);
+        return true;
+    }
+    if (status_handsfree_now() == HANDSFREE_NONE || !(f = fopen(config.bluetooth, "r"))) {
+        return false;
+    }
+    if (!fgets(digits, sizeof(digits), f)) {
+        digits[0] = 0;
+    }
+    fclose(f);
+    if (strspn(digits, "0123456789abcdefABCDEF") != 12) {
+        return false;
+    }
+    for (int i = 0; i < 12; i++) {
+        *at++ = digits[i];
+        *at++ = ':';
+        at -= !(i & 1);
+    }
+    to[17] = 0;
+    return true;
+}
+
+static void pairing_message(int number)
+{
+    enum { NOT_NOW = -10, NONE_HERE = -11 };
+    Handsfree how = status_handsfree_now();
+    Out o = { .size = 0 };
+
+    if (number != PAIRING_REQUEST) {
+        return;                                     /* we send no numbers to compare: the phone has nothing to say to them */
+    }
+    say("the phone wants to pair over Bluetooth: %s", how == HANDSFREE_LINKED ? "it is" : how ? "not now" : "there is none");
+    put_number(&o, 1, how == HANDSFREE_LINKED ? 0 : (uint64_t)(int64_t)(how ? NOT_NOW : NONE_HERE));
+    put_number(&o, 2, how == HANDSFREE_LINKED);
+    send_out(CH_BLUETOOTH, PAIRING_RESPONSE, &o);
+}
+
 /* ---- what the radio offers ---- */
 
 static void put_channel(Out *all, int ch, int kind, const Out *what)
@@ -375,6 +442,7 @@ static void send_discovery(void)
     static const int keys[] = { 3, 4, 5, 6, 0x13, 0x14, 0x15, 0x16, 0x17, 0x54, 0x55, 0x57, 0x58, 0x7e, 0x7f };
     Out all = { .size = 0 }, video = { .size = 0 }, mode = { .size = 0 }, input = { .size = 0 },
         size = { .size = 0 }, sensors = { .size = 0 }, mic = { .size = 0 }, way = { .size = 0 };
+    char address[18];
 
     put_number(&mode, 1, 1);                        /* 800x480 */
     put_number(&mode, 2, 1);                        /* 30 a second */
@@ -413,10 +481,17 @@ static void send_discovery(void)
     put_sound(&mic, 2, CH_MIC);
     put_channel(&all, CH_MIC, 5, &mic);
 
+    if (bluetooth_address(address)) {
+        Out bluetooth = { .size = 0 };
+        put_text(&bluetooth, 1, address);
+        put_bytes(&bluetooth, 2, "\2\4", 2);        /* to pair by comparing a number, or by a PIN */
+        put_channel(&all, CH_BLUETOOTH, 6, &bluetooth);
+    }
     put_channel(&all, CH_PLAYING, 9, &(Out){ .size = 0 });
     put_number(&way, 1, 1000);                      /* ms between two messages at least */
     put_number(&way, 2, 2);                         /* the kind of a turn, no picture of it */
     put_channel(&all, CH_NAVIGATION, 8, &way);
+    put_channel(&all, CH_PHONE, 10, &(Out){ .size = 0 });
     put_text(&all, 2, "Uconnect");
     put_text(&all, 3, "Car");
     put_text(&all, 4, "2018");
@@ -640,7 +715,7 @@ static void mic_message(int number, In in)
         put_number(&o, 1, 0);
         put_number(&o, 2, 0);
         send_out(CH_MIC, MIC_RESPONSE, &o);
-        mic_open(on);
+        mic_open(on && status_call() < ACTIVE_CALL);
     }                                               /* AV_ACK: nobody waits for it */
 }
 
@@ -757,6 +832,8 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         mic_message(number, in);
     } else if (ch == CH_SENSOR) {
         sensor_message(number, in);
+    } else if (ch == CH_BLUETOOTH) {
+        pairing_message(number);
     } else if (ch == CH_INPUT && number == BINDING_REQUEST) {
         send_status(ch, 0, BINDING_RESPONSE, 0);
     } else if (!status_message(ch, number, in.at, in.end - in.at)) {

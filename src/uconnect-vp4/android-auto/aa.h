@@ -23,6 +23,7 @@ typedef struct Config {
     const char *cert, *key;     /* PEM files of this radio */
     const char *phone_ca;       /* PEM file: whom to trust with a phone's certificate */
     bool insecure;              /* for tests: every phone is taken. main() wants this or phone_ca */
+    const char *bluetooth;      /* the radio's address, or a file with it; may be NULL */
     const char *hook;           /* the program between this one and the radio, see control.c; may be NULL */
     bool verbose;
 } Config;
@@ -47,6 +48,8 @@ void session_touch(int action, int x, int y);       /* 0 down, 1 up, 2 moved; in
 void session_key(int code, bool down);
 void session_mic(const int16_t *samples, int count);
 void session_press(int code);                       /* a button of the car, pressed and released */
+typedef enum { PHONE_BUTTON, PHONE_ACCEPT, PHONE_END } PhoneButton;
+void session_phone(PhoneButton button);             /* for a call */
 void session_leave(void);                           /* the user leaves Android Auto's picture, or comes back to it */
 void session_sound_ready(void);                     /* the radio plays our sound now */
 void session_sound_lost(void);                      /* the user chose another source of sound */
@@ -60,6 +63,12 @@ void session_night(bool on);
 /* ---- status.c ---- */
 bool status_message(int ch, int number, const uint8_t *data, int size);     /* false: not known */
 void status_close(int ch);                          /* the phone tells no more on this channel */
+/* A call of the phone, the more urgent the higher; and can one be spoken over the radio's own Bluetooth, hands-free? */
+typedef enum { NO_CALL, HELD_CALL, ACTIVE_CALL, INCOMING_CALL } Call;
+typedef enum { HANDSFREE_NONE, HANDSFREE_HERE, HANDSFREE_LINKED } Handsfree;
+Call status_call(void);
+void status_handsfree(Handsfree how);
+Handsfree status_handsfree_now(void);
 
 /* ---- what the platform does with it: none of these may wait for long ---- */
 bool video_init(void);
@@ -80,7 +89,7 @@ void control_end(void);
 typedef enum { SOUND_OFF, SOUND_SOURCE, SOUND_ALONE, SOUND_BESIDE } Sound;
 void control_sound(Sound how);
 /* One line for the car's displays. Of each kind only the latest counts, and they are told in this order */
-enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_TITLE, TELL_PLAY, TELL_COUNT };
+enum { TELL_FOCUS, TELL_GUIDE, TELL_TURN, TELL_DISTANCE, TELL_GOAL, TELL_CALL, TELL_TITLE, TELL_PLAY, TELL_COUNT };
 void control_tell(int kind, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 #endif

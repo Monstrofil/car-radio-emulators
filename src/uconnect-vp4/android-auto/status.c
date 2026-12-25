@@ -1,5 +1,5 @@
 /*
- * What the phone tells about itself for the car's displays: the title that plays, and the way.
+ * What the phone tells about itself for the car's displays: the title that plays, the way, and calls.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Each message becomes a line for the hook, see control.c. Only what changed is told, and a text only after get_text().
@@ -10,6 +10,7 @@
 #include "proto.h"
 
 enum { PLAY_STATUS = 0x8001, PLAY_TITLE = 0x8003 };
+enum { PHONE_STATUS = 0x8001 };
 enum { STOPPED = 1, PLAYING, PAUSED };
 enum { START = 0x8001, STOP, WAY_STATUS, OLD_TURN, OLD_DISTANCE, NEW_TURN, NEW_POSITION };
 enum { NO_WAY, GUIDING, NO_WAY_EITHER, REROUTING };
@@ -328,6 +329,53 @@ static bool way_message(int message, In in)
     return true;
 }
 
+/* ---- calls ---- */
+
+static struct { Call state; bool told; } call;
+static volatile Handsfree handsfree;
+
+void status_handsfree(Handsfree how) { handsfree = how; }
+Handsfree status_handsfree_now(void) { return handsfree; }
+Call status_call(void) { return call.state; }
+
+/* All calls that there are, each time. Of several the one that somebody has to answer counts, then the one that is spoken */
+static void phone_status(In in)
+{
+    static const Call meaning[] = { NO_CALL, ACTIVE_CALL, HELD_CALL, NO_CALL, INCOMING_CALL, ACTIVE_CALL, ACTIVE_CALL };
+    static const char *const words[] = { "none", "hold", "active", "incoming" };
+    char name[TEXT] = "", caller[TEXT] = "", type[TEXT] = "";
+    int seconds = 0;
+    Call state = NO_CALL;
+    uint64_t v;
+    In part;
+
+    for (int f; (f = get_field(&in, &v, &part)); ) {
+        uint64_t kind = f == 1 ? field(part, 1, 0) : 0;
+
+        if (kind < sizeof(meaning) / sizeof(meaning[0]) && meaning[kind] > state) {
+            state = meaning[kind];
+            seconds = number(field(part, 2, 0));
+            text_in(part, 3, caller);
+            text_in(part, 4, name);
+            text_in(part, 5, type);
+        }
+    }
+    if (!state && !call.state && call.told) {
+        return;
+    }
+    if (state != call.state) {
+        say("call: %s", words[state]);              /* the caller is nobody's business */
+    }
+    call.state = state;
+    call.told = true;
+    control_tell(TELL_CALL, "call\t%s\t%s\t%s\t%s\t%d\t%s", words[state], name, caller, type, seconds,
+                 handsfree == HANDSFREE_LINKED ? "radio" : "phone");
+    session_sound_pause(PAUSE_CALL, state >= ACTIVE_CALL);
+    if (state >= ACTIVE_CALL) {
+        mic_open(false);                            /* it is for the assistant, not for calls */
+    }
+}
+
 bool status_message(int ch, int number, const uint8_t *data, int size)
 {
     In in = { data, data + size };
@@ -336,6 +384,8 @@ bool status_message(int ch, int number, const uint8_t *data, int size)
         play_status(in);
     } else if (ch == CH_PLAYING && number == PLAY_TITLE) {
         play_title(in);
+    } else if (ch == CH_PHONE && number == PHONE_STATUS) {
+        phone_status(in);
     } else {
         return ch == CH_NAVIGATION && way_message(number, in);
     }
@@ -348,6 +398,10 @@ void status_close(int ch)
         memset(&play, 0, sizeof(play));
         tell_title();
         control_tell(TELL_PLAY, "play\tstopped\t0");
+    }
+    if (ch == CH_PHONE && call.state) {
+        phone_status((In) { 0 });
+        call.told = false;
     }
     if (ch == CH_NAVIGATION && way.state) {
         forget_way(NO_WAY, false);
