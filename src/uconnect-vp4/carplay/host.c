@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "cp.h"
@@ -29,6 +30,11 @@ static int wake[2] = { -1, -1 };
 
 static Conn *add(int fd)
 {
+    struct timeval second = { 1, 0 };
+    int room = 65536;
+
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &second, sizeof(second));   /* a phone that does not read stops nobody */
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
     for (int i = 0; fd >= 0 && i < MOST; i++) {
         if (!hosts[i]) {
             hosts[i] = calloc(1, sizeof(Host));

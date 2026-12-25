@@ -6,6 +6,8 @@
  *   [air]   ordinary AirPlay receivers: UxPlay (its values are an Apple TV's), openairplay/airplay2-receiver
  *   [car]   seen on the wire from a real car or a real iPhone, as published by others
  *   [apple] Apple's WWDC sessions 722 and 723 of 2016
+ * Other receivers send more, among it the driver's side and numbers for the input devices. Those names were found only in projects
+ * that do not say where they have them from: left out.
  */
 #include <string.h>
 #include "cp.h"
@@ -115,10 +117,6 @@ static void device(Plist *to, const char *uuid, const char *name, const uint8_t 
 
     plist_text(d, "uuid", uuid);
     plist_text(d, "name", name);
-    plist_text(d, "displayUUID", DISPLAY);
-    plist_int(d, "hidCountryCode", 0);
-    plist_int(d, "hidProductID", 0);
-    plist_int(d, "hidVendorID", 0);
     plist_data(d, "hidDescriptor", descriptor, size);
 }
 
@@ -153,7 +151,6 @@ Plist *info_make(void)
     plist_int(p, "features", BIT(SCREEN) | BIT(SOUND) | BIT(SOUND_PCM) | BIT(CHIP) | BIT(ONE_SERVICE) | BIT(CARPLAY) |
               BIT(SEALED_CONTROL));
     plist_int(p, "statusFlags", 4);                 /* [car] */
-    plist_bool(p, "rightHandDrive", config.right_hand);     /* [car] */
 
     list = plist_add(p, "displays", plist_array()); /* [air], [car] */
     d = plist_add(list, NULL, plist_dict());

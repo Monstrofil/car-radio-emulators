@@ -74,6 +74,13 @@ static bool read_components(const char *path)
     return true;
 }
 
+static void tell(const Message *m)
+{
+    if (!iap2_send(&l, m)) {
+        say("message %02x%02x does not go out", m->data[4], m->data[5]);
+    }
+}
+
 static void identify(void)
 {
     Message m;
@@ -93,10 +100,10 @@ static void identify(void)
         n = components[at] << 8 | components[at + 1];
         message_add(&m, components[at + 2] << 8 | components[at + 3], components + at + 4, n - 4);
     }
-    iap2_send(&l, &m);
+    tell(&m);
 }
 
-static void answer(Iap2 *l, const uint8_t *data, int size)
+static void answer(const uint8_t *data, int size)
 {
     uint8_t signature[128];
     const uint8_t *at = data;
@@ -104,9 +111,10 @@ static void answer(Iap2 *l, const uint8_t *data, int size)
     Message m;
     int n = 0;
 
-    while (!n && message_next(&at, data + size, &p)) {
+    while (message_next(&at, data + size, &p)) {
         if (p.number == 0) {
             n = chip_sign(&chip, p.data, p.size, signature);
+            break;                                  /* one challenge a message: each may take seconds */
         }
     }
     if (!n) {
@@ -115,7 +123,7 @@ static void answer(Iap2 *l, const uint8_t *data, int size)
     }
     message_start(&m, RESPONSE);
     message_add(&m, 0, signature, n);
-    iap2_send(l, &m);
+    tell(&m);
 }
 
 static void took(Iap2 *l, int number, const uint8_t *data, int size)
@@ -139,10 +147,10 @@ static void took(Iap2 *l, int number, const uint8_t *data, int size)
     case GET_CERTIFICATE:
         message_start(&m, CERTIFICATE);
         message_add(&m, 0, chip.certificate, chip.size);
-        iap2_send(l, &m);
+        tell(&m);
         break;
     case CHALLENGE:
-        answer(l, data, size);
+        answer(data, size);
         break;
     case GENUINE:
         say("the phone takes the radio for genuine");

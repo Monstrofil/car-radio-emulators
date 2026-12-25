@@ -17,7 +17,9 @@ enum { FAKES = 64 };
 typedef struct Fake { Conn c; void (*accepted)(Conn *, void *); void *user; bool dead; } Fake;
 static Fake *fakes[FAKES];
 static uint8_t sent[70000], shown[70000];
-static int sent_size, shown_size, shown_w, shown_h, heard;
+static int sent_size, shown_size, shown_w, shown_h;
+static unsigned heard;
+static unsigned refuse_sends;                       /* one of so many fails; 0: none */
 
 Config config = { .name = "n", .model = "m", .maker = "k", .serial = "0", .firmware = "0", .hardware = "0", .language = "en",
                   .state = "probe-state", .width = SCREEN_W, .height = SCREEN_H };
@@ -56,11 +58,12 @@ static Conn *fake(void)
     abort();
 }
 
-static bool alive(Conn *c)
+/* Is @c open and @user's? Not by its address alone: another one may have come to the same place */
+static bool alive(Conn *c, void *user)
 {
     for (int i = 0; i < FAKES; i++) {
         if (fakes[i] && &fakes[i]->c == c) {
-            return !fakes[i]->dead;
+            return !fakes[i]->dead && c->user == user;
         }
     }
     return false;
@@ -76,8 +79,12 @@ static void sweep(void)
     }
 }
 
+static unsigned rnd(unsigned below);
 bool conn_send(Conn *c, const void *data, int size)
 {
+    if (refuse_sends && !rnd(refuse_sends)) {
+        return false;
+    }
     sent_size = size < (int)sizeof(sent) ? size : 0;
     memcpy(sent, data, sent_size);
     return true;
@@ -95,7 +102,23 @@ Conn *net_listen(int *port, void (*accepted)(Conn *, void *), void *user)
 Conn *net_udp(int *port) { *port = 1; return fake(); }
 void net_wake(void) { }
 void net_announce(int port) { }
-Bus *bus_open(void) { return NULL; }
+
+/* A bus with anything on it */
+static bool odd_write(Bus *b, const uint8_t *data, int size) { heard += data[size - 1]; return rnd(40); }
+static bool odd_read(Bus *b, uint8_t *data, int size)
+{
+    for (int i = 0; i < size; i++) {
+        data[i] = rnd(3) ? (const uint8_t[]){ 0, 2, 3, 0x10, 64, 128 }[rnd(6)] : rnd(256);
+    }
+    return rnd(40);
+}
+static void odd_lock(Bus *b, bool on) { }
+static void odd_wait(Bus *b, int milliseconds) { }
+Bus *bus_open(void)
+{
+    static Bus b = { odd_write, odd_read, odd_lock, odd_wait };
+    return &b;
+}
 void video_size(int w, int h) { shown_w = w; shown_h = h; }
 void video_data(const uint8_t *data, int size)
 {
@@ -129,6 +152,13 @@ static int hex(uint8_t *out, const char *text)       /* spaces anywhere */
         }
     }
     return digits / 2;
+}
+
+static void feed_conn(Conn *c, const char *text)
+{
+    uint8_t b[100];
+    int n = hex(b, text);
+    c->data(c, b, n);
 }
 
 static int bad;
@@ -543,6 +573,147 @@ static void fuzz_pair(void)
     }
 }
 
+static int item(uint8_t *out, int kind, const void *data, int size)
+{
+    out[0] = kind;
+    out[1] = size;
+    memcpy(out + 2, data, size);
+    return 2 + size;
+}
+
+static bool within(const uint8_t *in, int n, const uint8_t *what, int size)
+{
+    for (; n >= size; in++, n--) {
+        if (!memcmp(in, what, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A phone with the right keys: what is under its seal has mistakes, or none */
+static void fuzz_pair_inside(void)
+{
+    static uint8_t secret[64], public[32];
+    static bool have;
+    Pair p = { 0 };
+    uint8_t name[60], x[32], key[32], nonce[12], text[200], sign[64], in[400], b[600], out[2048], own[32];
+    int size = 1 + rnd(sizeof(name)), n = 0, clean, before;
+    bool again = rnd(3);
+
+    noise(name, sizeof(name));
+    if (!have || rnd(50) == 0) {
+        noise(own, 32);
+        crypto_ed25519_key_pair(secret, public, own);
+        have = false;
+    }
+    if (!have) {                                    /* the first pairing, as if the number was right */
+        memset(name, 7, size = 36);
+        p.srp = calloc(1, sizeof(*p.srp));
+        noise(p.srp->key, 64);
+        hkdf(x, p.srp->key, 64, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info");
+        hkdf(key, p.srp->key, 64, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info");
+        nonce_text(nonce, "PS-Msg05");
+        memcpy(text + 32 + size, public, 32);
+        p.step = 2;
+    } else {
+        noise(own, 32);
+        b[0] = 6, b[1] = 1, b[2] = 1, b[3] = 3, b[4] = 32;
+        crypto_x25519_public_key(b + 5, own);
+        memcpy(x, b + 5, 32);
+        if (pair_verify(&p, b, 37, out, sizeof(out)) < 100) {
+            abort();
+        }
+        if (again) {
+            memset(name, 7, size = 36);
+        }
+        hkdf(key, p.shared, 32, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info");
+        nonce_text(nonce, "PV-Msg03");
+        memcpy(text + 32 + size, p.ours, 32);
+    }
+    memcpy(text, x, 32);
+    memcpy(text + 32, name, size);
+    crypto_ed25519_sign(sign, secret, text, 64 + size);
+    n += item(in + n, 1, name, size);
+    if (!have) {
+        n += item(in + n, 3, public, 32);
+    }
+    n += item(in + n, 10, sign, 64);
+    memcpy(b + 300, in, before = n);
+    n = have ? spoil(in, n, 220) : n;
+    clean = n == before && !memcmp(in, b + 300, n);
+    b[0] = 6, b[1] = 1, b[2] = have ? 3 : 5, b[3] = 5, b[4] = n + 16;
+    seal(b + 5, key, nonce, NULL, 0, in, n);
+    if (have) {
+        pair_verify(&p, b, n + 21, out, sizeof(out));
+        /* A mistake may also sit where nobody looks: then the name and the signature are still whole */
+        if (clean ? p.verified != again : p.verified && (!again || !within(in, n, sign, 64) || !within(in, n, name, size))) {
+            fputs("the wrong phone is let in, or the right one is not\n", stderr);
+            exit(1);
+        }
+    } else {
+        have = pair_setup(&p, b, n + 21, out, sizeof(out)) > 100;
+        if (!have) {
+            fputs("the first pairing fails\n", stderr);
+            exit(1);
+        }
+    }
+    pair_free(&p);
+}
+
+/* The phone's messages up to the chip, through the link */
+static void fuzz_accessory(void)
+{
+    static const int KINDS[] = { 0x1d00, 0x1d02, 0x1d03, 0xaa00, 0xaa02, 0xaa02, 0xaa04, 0xaa05, 0x4300, 0x5000 };
+    static uint8_t number;
+    uint8_t b[600], challenge[40];
+    Message m;
+    Conn *c = fake();
+    int n;
+
+    if (!accessory_init()) {                        /* mostly a chip that is none; then one that is sensible enough */
+        chip.size = rnd(2) ? 0 : 900;
+        chip.protocol = 2 + rnd(2);
+    }
+    accessory_run(c);
+    for (int i = rnd(12); i >= 0 && c->data; i--) {
+        uint8_t ack = sent[5];                      /* what the radio sent last */
+        if (sent_size == 6) {
+            feed_conn(c, "ff550200ee10");
+            ack = sent[5];
+            hex(b + 9, "017fffff03e800321e14010002");
+            n = 13;
+            b[4] = 0xc0;
+            b[7] = 0;
+        } else {
+            noise(challenge, sizeof(challenge));
+            message_start(&m, KINDS[rnd(10)]);
+            for (int k = rnd(4); k > 0; k--) {
+                message_add(&m, rnd(3), challenge, (int[]){ 20, 32, 0, 19, 40 }[rnd(5)]);
+            }
+            n = rnd(4) ? m.size : spoil(m.data, m.size, 300);
+            memcpy(b + 9, m.data, n);
+            b[4] = 0x40;
+            b[7] = 1;
+        }
+        number++;
+        b[0] = 0xff, b[1] = 0x5a, b[2] = (n + 10) >> 8, b[3] = n + 10, b[5] = number, b[6] = ack, b[8] = b[9 + n] = 0;
+        for (int k = 0; k < 8; k++) {
+            b[8] -= b[k];
+        }
+        for (int k = 0; k < n; k++) {
+            b[9 + n] -= b[9 + k];
+        }
+        c->data(c, b, n + 10);
+        skipped += rnd(200);
+        accessory_poll();
+    }
+    c->closed(c);
+    conn_close(c);
+    session_close();
+    sweep();
+}
+
 static Fake *listener(void (*accepted)(Conn *, void *))
 {
     for (int i = 0; i < FAKES; i++) {
@@ -582,6 +753,7 @@ static void fuzz_session(void)
     if (rnd(10)) {
         k->t.sealed.on = true;                      /* control_plain() is asked below, behind the seal */
         s.active = k;
+        k->commanded = k->commanded && rnd(3);      /* else there would be few streams */
     }
     line = rnd(sizeof(LINES) / sizeof(*LINES));
     size = rnd(8) ? plist_with_mistakes(body, sizeof(body), strstr(LINES[line], "command") ? TYPES[rnd(4)] : NULL) : 0;
@@ -648,7 +820,7 @@ static void fuzz_screen(void)
     uint8_t b[128 + 700], nonce[12];
     int size = rnd(600), port, n;
 
-    if (!screen || rnd(20) == 0 || !alive(c)) {
+    if (!screen || rnd(20) == 0 || !alive(c, screen)) {
         if (screen) {
             screen_close(screen);
             sweep();
@@ -692,7 +864,7 @@ static void fuzz_screen(void)
         }
     }
     n = rnd(100) ? 128 + size : spoil(b, 128 + size, sizeof(b));
-    for (int at = 0, k; at < n && alive(c); at += k) {
+    for (int at = 0, k; at < n && alive(c, screen); at += k) {
         k = 1 + rnd(n - at);
         c->data(c, b + at, k);
     }
@@ -742,6 +914,7 @@ int main(int argc, char **argv)
         speed();
     } else if (!strcmp(what, "fuzz") && argc == 4) {
         loud = false;
+        refuse_sends = 300;
         seed = strtoull(argv[3], NULL, 10) * 0x9e3779b97f4a7c15ULL + 1;
         if (!freopen("/dev/null", "w", stdout) || !pair_init()) {
             fputs("no state folder\n", stderr);
@@ -751,6 +924,10 @@ int main(int argc, char **argv)
             fuzz_link();
             fuzz_plist();
             fuzz_pair();
+            fuzz_pair_inside();
+            if (rnd(10) == 0) {                     /* it ends the session of the others */
+                fuzz_accessory();
+            }
             fuzz_session();
             fuzz_screen();
             fuzz_sound();

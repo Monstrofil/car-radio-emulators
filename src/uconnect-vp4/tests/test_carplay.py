@@ -314,6 +314,15 @@ class CarPlay(unittest.TestCase):
         heard = [speech.hear() for _ in range(3)]
         self.assertEqual([n for n, _ in heard], [0, 1, 2])
         self.assertEqual(sum((d for _, d in heard), ()), tuple(i * 37 for i in range(800)))
+        # the same number for a stream again means the same key: then no nonce may come twice
+        last = speech.nonce
+        got = s.stream(100, n=got["id"], audioType="speechRecognition", audioFormat=1 << 4, input=True, dataPort=back.getsockname()[1])
+        self.until(lambda: r.log().count("microphone on") == 2)
+        r.tell("say")
+        for _ in range(3):
+            speech.hear()
+            self.assertGreater(struct.unpack("<Q", speech.nonce), struct.unpack("<Q", last))
+            last = speech.nonce
         s.request("TEARDOWN", "/setup", {"streams": [{"type": 100}]})
         r.wait("microphone off")
 
@@ -341,7 +350,9 @@ class CarPlay(unittest.TestCase):
         self.assertEqual((got["type"], got["params"]["reasonStr"]), ("changeModes", "camera"))
         self.assertEqual(got["params"]["resources"], [{"resourceID": 1, "transferType": 3, "transferPriority": 500,
                                                        "unborrowConstraint": 500}])
+        s.modes()                                       # a list from before, still on its way: the camera stays
         self.assertEqual(r.log().count("video shown"), 1)
+        s.modes(2, 1)
         r.tell("transfer screen 4 camera")
         self.assertEqual(s.next_command(answer={"status": 0, "params": s.modes_now(1, 1)})["params"]["resources"],
                          [{"resourceID": 1, "transferType": 4}])
@@ -354,6 +365,65 @@ class CarPlay(unittest.TestCase):
         self.until(lambda: r.log().count("the session is over") == 1)
         self.paired(r, chip, s.identity).setup()
         self.assertEqual(r.log().count("paired with a new phone"), 1)
+
+    def test_the_camera_before_the_phone(self):
+        r = self.radio()
+        r.tell("transfer screen 3 camera")
+        self.genuine(r)
+        s = self.paired(r)
+        s.setup()
+        self.assertEqual(s.next_command()["params"]["resources"][0]["transferType"], 3)     # it is told as soon as it can be
+        s.modes()
+        r.wait("sound is the phone's")
+        self.assertNotIn("video shown", r.log())
+        r.tell("transfer screen 4 camera")
+        r.wait("video shown")
+        # a finger that is on the screen when the radio takes it goes up for the phone
+        s.next_command()
+        for line in ("touch 0 5 5", "transfer screen 1 radio", "touch 2 6 6", "touch 1 6 6", "touch 0 7 7", "show"):
+            r.tell(line)
+        got = [s.next_command() for _ in range(4)]
+        self.assertEqual([c["type"] for c in got], ["hidSendReport", "changeModes", "hidSendReport", "requestUI"])
+        self.assertEqual([d[0] for _, d in s.reports], [1, 0])
+
+    def test_keys_for_commands_are_used_once(self):
+        r = self.radio()
+        self.genuine(r)
+        s = self.paired(r)
+        events = s.setup()["eventPort"]
+        r.tell("show")
+        s.next_command()
+        s.event.sock.close()
+        with socket.create_connection(("127.0.0.1", events), 5) as c:       # the same keys would begin at nonce 0 again
+            self.assertEqual(c.recv(1), b"")
+        s.request("TEARDOWN", "/setup")
+        with self.assertRaises((EOFError, ConnectionError)):
+            s.setup()
+        self.paired(r, identity=s.identity).setup()
+
+    def test_idle_connections_do_not_keep_the_phone_out(self):
+        r = self.radio()
+        self.genuine(r)
+        s = self.paired(r)
+        s.setup()
+        for _ in range(9):
+            c = socket.create_connection(("127.0.0.1", r.port()), 5)
+            self.addCleanup(c.close)
+        s.request("POST", "/feedback")                  # the session goes on
+        self.paired(r).setup()
+
+    def test_a_phone_that_does_not_read(self):
+        r = self.radio()
+        self.genuine(r)
+        s = self.paired(r)
+        s.setup()
+        for _ in range(300):                            # until every buffer on the way is full
+            r.tell("\n".join(["transfer sound 2 " + 50 * "x"] * 13))
+            time.sleep(0.005)
+            if "does not take commands" in r.log():
+                break
+        r.wait("does not take commands any more")
+        s.request("POST", "/feedback")
 
     def until(self, ready, timeout=5):
         end = time.monotonic() + timeout

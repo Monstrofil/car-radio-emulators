@@ -518,9 +518,9 @@ class Session:
     def stream_key(self, stream, direction="Output"):
         return hkdf(self.shared, "DataStream-Salt%d" % stream, "DataStream-%s-Encryption-Key" % direction)
 
-    def stream(self, kind, status=200, **more):
+    def stream(self, kind, status=200, n=None, **more):
         """Opens a stream; its answer with "id" added"""
-        n = random.getrandbits(64)
+        n = random.getrandbits(64) if n is None else n
         got = self.request("SETUP", "/setup", {"streams": [dict(type=kind, streamConnectionID=n, **more)]}, status=status)
         if status != 200:
             return None
@@ -603,6 +603,7 @@ class Sound:
         p = self.sock.recv(4096)
         need(p[:2] == b"\x80\x64", "a packet of the microphone: %s" % p[:2].hex())
         data = self.mic.decrypt(bytes(4) + p[-8:], p[12:-8], p[4:12])
+        self.nonce = p[-8:]
         return struct.unpack(">H", p[2:4])[0], struct.unpack(">%dh" % (len(data) // 2), data)
 
 

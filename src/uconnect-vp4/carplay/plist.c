@@ -267,12 +267,13 @@ static Plist *read_object(In *in, uint64_t index, int depth)
 Plist *plist_read(const uint8_t *data, int size)
 {
     In in = { data, size, 0, 0, 0, 0, 0, 0 };
-    const uint8_t *tail = data + size - TAIL;
+    const uint8_t *tail;
     uint64_t objects, top, table;
 
     if (size < 8 + TAIL || memcmp(data, "bplist0", 7)) {
         return NULL;
     }
+    tail = data + size - TAIL;
     in.place = tail[6];
     in.ref = tail[7];
     objects = number(tail + 8, 8);

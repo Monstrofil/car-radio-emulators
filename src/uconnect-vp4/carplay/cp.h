@@ -24,7 +24,6 @@ typedef struct Config {
     const char *i2c;            /* bus of the Apple chip */
     const char *test_chip;      /* folder with test.key and test.pem: only in a program built with CP_TEST_CHIP */
     int width, height;
-    bool right_hand;            /* the driver sits on the right */
     bool verbose;
 } Config;
 extern Config config;
@@ -40,7 +39,7 @@ struct Conn {
     void *user;
     bool paused;                                    /* do not read for now */
 };
-bool conn_send(Conn *c, const void *data, int size);            /* all of it, or false if the other end is gone */
+bool conn_send(Conn *c, const void *data, int size);            /* all of it within a second, or false: c is worth nothing then */
 bool conn_send_to(Conn *c, int port, const void *data, int size);   /* UDP, to the phone */
 void conn_close(Conn *c);                           /* closed() is not called. Also allowed inside data() */
 Conn *net_listen(int *port, void (*accepted)(Conn *new, void *user), void *user);   /* port 0: any, and then which */
@@ -170,7 +169,8 @@ void session_key(int code, bool down);
 void session_mic(const int16_t *samples, int count);    /* one voice, with sound_rate(CH_MIC) */
 /*
  * Who has the screen and the main sound is written down by the phone; the radio asks. Take: until given back. Borrow: for a
- * while, then it goes back to where it was (reversing camera). What the radio takes or borrows it has at once.
+ * while, then it goes back to where it was (reversing camera). What the radio takes or borrows it has at once, and what it
+ * borrowed the phone cannot get before BRING_BACK. A loan is also remembered while there is no session.
  */
 enum { TAKE = 1, GIVE_BACK, BORROW, BRING_BACK };
 void session_transfer(bool screen, int how, const char *why);

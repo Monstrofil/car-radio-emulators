@@ -8,7 +8,8 @@
  * Sound: RTP packets with samples, high byte first; behind them 16 bytes of seal and 8 of the nonce, as in AirPlay 2
  * (openairplay/airplay2-receiver).
  * Keys: from the common secret, with the stream's number in the salt. That is known from pyatv for another stream of
- * AirPlay 2; that CarPlay's picture uses it too, others report from a real iPhone. For the microphone it is a guess.
+ * AirPlay 2. That CarPlay's picture uses it too, with its header sealed along, is a guess: receivers that say so have it from
+ * projects that we do not use (../CARPLAY.md). For the microphone it is a guess of ours.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -233,8 +234,8 @@ struct Sound {
     bool began;
     uint16_t next, went;
     uint32_t time;
-    uint64_t count;
 };
+static uint64_t mic_count;                          /* never begins again: the phone may name two streams, and so the key, alike */
 
 static void sound_packet(Conn *c, const uint8_t *data, int size)
 {
@@ -318,7 +319,7 @@ void sound_mic(Sound *s, const int16_t *samples, int count)
             b[RTP + 2 * i] = samples[i] >> 8;
             b[RTP + 2 * i + 1] = samples[i];
         }
-        nonce_number(nonce, s->count++);
+        nonce_number(nonce, mic_count++);
         seal(b + RTP, s->out, nonce, b + 4, 8, b + RTP, 2 * n);
         memcpy(b + RTP + 2 * n + TAG, nonce + 4, 8);
         conn_send_to(s->c, s->phone_port, b, RTP + 2 * n + SEAL_AND_NONCE);

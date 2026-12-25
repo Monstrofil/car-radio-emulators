@@ -61,6 +61,10 @@ static bool load(const char *folder)
         say("test chip: no test.pem and test.key in %s", folder);
         return false;
     }
+    if (EVP_PKEY_size(t.key) != 128 && EVP_PKEY_size(t.key) != 72) {
+        say("test chip: the key is neither RSA with 1024 bits nor P-256");
+        return false;
+    }
     if (!named(X509_get_subject_name(x)) || !named(X509_get_issuer_name(x)) || X509_verify(x, t.key) != 1) {
         say("test chip: this is not a certificate made for tests. Refused");
         return false;

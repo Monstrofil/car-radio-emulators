@@ -31,22 +31,26 @@ typedef struct Text {
     char head[HEAD_MAX + 1];
 } Text;
 
-typedef struct Control { Text t; Pair pair; } Control;
+typedef struct Control { Text t; Pair pair; int number; bool commanded; } Control;
 
 static struct {
     Conn *listener;
     Control *control[CONTROLS];
     Control *active;                                /* the one that is paired */
     Conn *event_listener, *timing;
-    Text *event;
+    Text *event; bool event_broken;
+    int controls;                                   /* so many came so far */
     int event_port, timing_port, phone_timing, cseq;
     int64_t timing_due; int asked, answered;
     uint64_t asked_at;
     Screen *screen;
     Sound *sound[2];                                /* CH_MAIN and CH_ALTERNATE */
     int rate[2], voices[2], mic;                    /* which of them also takes the microphone; -1: none */
-    bool has_screen, has_sound;
+    /* Screen and main sound: what the phone's list says, what the radio borrowed, and what follows from both */
+    struct { bool phone, borrowed, on; } has[2];
+    bool finger;                                    /* the phone knows of a finger on the screen */
 } s = { .mic = -1 };
+enum { THE_SCREEN, THE_SOUND };
 int64_t clock_offset;
 
 static pthread_mutex_t lock;
@@ -207,6 +211,7 @@ static bool event_plain(void *user, const uint8_t *data, int size)
 
 static void event_end(void)
 {
+    s.event_broken = s.finger = false;
     if (s.event) {
         text_free(s.event);
         free(s.event);
@@ -228,12 +233,16 @@ static void event_closed(Conn *c)
     event_end();
 }
 
+static void ask(int thing, int how, const char *why);
+
 static void event_accepted(Conn *c, void *user)
 {
-    if (s.event || !s.active || !(s.event = calloc(1, sizeof(*s.event)))) {
+    /* One only for each pairing: a second one would use the same keys and nonces for other commands */
+    if (s.event || !s.active || s.active->commanded || !(s.event = calloc(1, sizeof(*s.event)))) {
         conn_close(c);
         return;
     }
+    s.active->commanded = true;
     s.event->c = c;
     c->data = event_data;
     c->closed = event_closed;
@@ -241,6 +250,11 @@ static void event_accepted(Conn *c, void *user)
     hkdf(s.event->sealed.out, s.active->pair.shared, 32, "Events-Salt", "Events-Write-Encryption-Key");
     hkdf(s.event->sealed.in, s.active->pair.shared, 32, "Events-Salt", "Events-Read-Encryption-Key");
     s.event->sealed.on = true;
+    for (int i = 0; i < 2; i++) {
+        if (s.has[i].borrowed) {                    /* before this phone came, or before it could be told */
+            ask(i, BORROW, "busy");
+        }
+    }
 }
 
 static bool command(Plist *p)
@@ -250,9 +264,13 @@ static bool command(Plist *p)
     bool ok = false;
 
     plist_free(p);
-    if (size && s.event) {
+    if (size && s.event && !s.event_broken) {
         ok = text_send(s.event, body, size, "POST /command RTSP/1.0\r\nCSeq: %d\r\nContent-Type: " PLIST
                        "\r\nContent-Length: %d\r\n\r\n", ++s.cseq, size);
+        if (!ok) {                                  /* half a block may be out. session_poll() ends it: event_plain() may be at work */
+            s.event_broken = true;
+            net_wake();
+        }
     }
     if (size) {
         free(body);
@@ -280,7 +298,8 @@ void session_touch(int action, int x, int y)
     uint8_t report[5];
 
     session_lock(true);
-    if (s.event && s.has_screen) {
+    if (s.event && (s.has[THE_SCREEN].on || (s.finger && action == 1))) {     /* a finger does not stay on a lost screen */
+        s.finger = action != 1;
         hid(HID_TOUCH, report, hid_touch(report, action != 1, x, y));
     }
     session_lock(false);
@@ -319,49 +338,52 @@ void session_key_frame(void)
 
 /* ---- who has what ---- */
 
-static void set_screen(bool on)
+/* What the radio borrowed stays with it, whatever the phone's list says: that may be older than the phone's knowledge of it */
+static void settle(int thing)
 {
-    if (on != s.has_screen) {
-        s.has_screen = on;
-        video_show(on);
+    bool on = s.has[thing].phone && !s.has[thing].borrowed;
+
+    if (on != s.has[thing].on) {
+        s.has[thing].on = on;
+        if (thing == THE_SCREEN) {
+            video_show(on);
+        } else {
+            control_sound(on);
+        }
     }
 }
 
-static void set_sound(bool on)
-{
-    if (on != s.has_sound) {
-        s.has_sound = on;
-        control_sound(on);
-    }
-}
-
-void session_transfer(bool screen, int how, const char *why)
+static void ask(int thing, int how, const char *why)
 {
     Plist *p = named("changeModes"), *params = plist_add(p, "params", plist_dict()), *r;
 
     /* Names and numbers as a real car sent them: 500 for "the user wants it", 100 for "at any time" */
     plist_text(params, "reasonStr", why);
     r = plist_add(plist_add(params, "resources", plist_array()), NULL, plist_dict());
-    plist_int(r, "resourceID", screen ? 1 : 2);
+    plist_int(r, "resourceID", thing == THE_SCREEN ? 1 : 2);
     plist_int(r, "transferType", how);
     if (how == TAKE || how == BORROW) {
         plist_int(r, "transferPriority", 500);
         plist_int(r, how == TAKE ? "takeConstraint" : "unborrowConstraint", 500);
     }
+    if (!command(p)) {
+        say("no connection for commands: the phone was not asked");
+    }
+}
+
+void session_transfer(bool screen, int how, const char *why)
+{
+    int thing = screen ? THE_SCREEN : THE_SOUND;
+
     session_lock(true);
-    if (!s.active) {
-        plist_free(p);
-    } else {
-        if (how == TAKE || how == BORROW) {         /* the reversing camera does not wait for a phone */
-            if (screen) {
-                set_screen(false);
-            } else {
-                set_sound(false);
-            }
-        }
-        if (!command(p)) {
-            say("no connection for commands: the phone was not asked");
-        }
+    if (how == TAKE) {                              /* the reversing camera does not wait for a phone */
+        s.has[thing].phone = false;
+    } else if (how == BORROW || how == BRING_BACK) {
+        s.has[thing].borrowed = how == BORROW;      /* also without a phone */
+    }
+    settle(thing);
+    if (s.active) {
+        ask(thing, how, why);
     }
     session_lock(false);
 }
@@ -373,10 +395,9 @@ static void take_modes(const Plist *modes)
 
     for (const Plist *r = list && list->kind == P_ARRAY ? list->first : NULL; r; r = r->next) {
         int id = plist_get_int(r, "resourceID", 0), who = plist_get_int(r, "entity", -1);
-        if (who >= 0 && id == 1) {
-            set_screen(who == 1);
-        } else if (who >= 0 && id == 2) {
-            set_sound(who == 1);
+        if (who >= 0 && (id == 1 || id == 2)) {
+            s.has[id - 1].phone = who == 1;
+            settle(id - 1);
         }
     }
 }
@@ -550,8 +571,10 @@ static void end_session(void)
         s.timing = NULL;
     }
     s.active = NULL;
-    set_screen(false);
-    set_sound(false);
+    for (int i = 0; i < 2; i++) {
+        s.has[i].phone = false;
+        settle(i);
+    }
 }
 
 static void control_end(Control *k)
@@ -605,6 +628,10 @@ static bool setup(Control *k, const Plist *p)
     if (!p || p->kind != P_DICT) {
         return answer(k, 400, NULL, NULL, 0);
     }
+    if (!streams && k->commanded) {                 /* its keys for commands are used up: it shall come again and get new ones */
+        say("a second session on the same connection: closed");
+        return false;
+    }
     out = plist_dict();
     if (!streams) {                                 /* the session itself */
         end_session();
@@ -648,7 +675,7 @@ static bool teardown(Control *k, const Plist *p)
 
     if (!streams) {
         end_session();
-        s.active = k;                               /* still paired: it may set up another one */
+        s.active = k;                               /* still paired */
     }
     for (const Plist *m = streams && streams->kind == P_ARRAY ? streams->first : NULL; m; m = m->next) {
         int type = plist_get_int(m, "type", -1);
@@ -790,11 +817,23 @@ static void control_closed(Conn *c)
 
 static void control_accepted(Conn *c, void *user)
 {
-    Control *k;
+    Control *k, *old = NULL;
+    int count = 0;
 
+    for (int i = 0; i < CONTROLS; i++) {
+        if ((k = s.control[i])) {
+            count++;
+            old = k != s.active && (!old || k->number < old->number) ? k : old;
+        }
+    }
+    if (count == CONTROLS) {                        /* idle ones do not keep the phone out */
+        say("too many control connections: the oldest without a session goes");
+        control_end(old);
+    }
     for (int i = 0; i < CONTROLS; i++) {
         if (!s.control[i] && (k = calloc(1, sizeof(*k)))) {
             s.control[i] = k;
+            k->number = ++s.controls;
             k->t.c = c;
             c->user = k;
             c->data = control_data;
@@ -802,7 +841,6 @@ static void control_accepted(Conn *c, void *user)
             return;
         }
     }
-    say("too many control connections");
     conn_close(c);
 }
 
@@ -840,6 +878,10 @@ int session_poll(void)
 {
     int64_t left;
 
+    if (s.event_broken) {
+        say("the phone does not take commands any more");
+        event_end();
+    }
     if (!s.timing || s.phone_timing < 1 || s.phone_timing > 65535) {
         return -1;
     }

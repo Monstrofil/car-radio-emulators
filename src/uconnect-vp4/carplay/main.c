@@ -47,7 +47,7 @@ int64_t clock_ms(void)
 static int usage(void)
 {
     fputs("usage: cp-receiver [--name TEXT] [--model TEXT] [--maker TEXT] [--serial TEXT] [--firmware TEXT] [--hardware TEXT]\n"
-          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--right-hand] [--verbose]\n"
+          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--verbose]\n"
 #ifdef CP_TEST_CHIP
           "    --test-chip FOLDER [WHERE]\n"
           "  --test-chip   key and certificate of make-test-chip.sh. No iPhone accepts them, only stand_in_iphone.py\n"
@@ -87,8 +87,6 @@ int main(int argc, char **argv)
                 config.width > 4096 || config.height > 4096) {
                 return usage();
             }
-        } else if (!strcmp(argv[i], "--right-hand")) {
-            config.right_hand = true;
         } else if (!strcmp(argv[i], "--verbose")) {
             config.verbose = true;
         } else if (argv[i][0] != '-' && !where) {
