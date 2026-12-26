@@ -136,7 +136,7 @@ the same neutral sign. The numbers are of a busy PC.
 | Plugged in | the page opens and says "connecting"; the picture was there after 6 to 8 s for a new phone, 5 s for one that is known. With the phone plugged in before the start too |
 | Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. How fast: see "Measured in the emulated radio" |
 | Touch | at most 2 dots of the picture off, also while the volume is shown. One finger |
-| The main sound for good (music) | the radio's source "CarPlay". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "CarPlay" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
+| The main sound for good (music) | the radio's source "CarPlay". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "CarPlay" on the media page gives it to the phone and presses "play", once, when the radio has changed over: before that a stick would be heard with the phone. What the phone still sends after it has lost the sound is not played. When the phone itself begins, it is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
 | The main sound for a while (a call, the assistant) | goes before the radio's source at the volume of the radio's own voice, FM comes back after it. The microphone is open meanwhile |
 | The second sound (directions) | beside FM on the left side, as the radio's own navigation. Only while it is not silent: the phone may keep it open |
 | Media page | play, next and previous go to the phone, and it shows whether something is heard. **No title**: it comes by iAP2, in messages without a lawful source |
@@ -144,7 +144,7 @@ the same neutral sign. The numbers are of a busy PC.
 | Phone button at the wheel | takes a call that rings and ends one that runs. "Runs" is judged by the kind of the sound. If the radio's own hands-free is linked, it has the button |
 | Voice button at the wheel | nothing: how a phone is told is not known. The assistant starts from the phone's screen |
 | Reversing camera | the radio borrows the screen; the window goes without waiting for that |
-| Ignition off | the session ends, the port goes back to the radio; on again: the phone is asked anew |
+| Ignition off | the session ends, the port goes back to the radio; on again: the phone is asked anew, and "play" is pressed if its music was the radio's source and the user had not paused it |
 | Texts | those of Android Auto, and: "no chip" (the radio's chip does not answer: an iPhone only plays music here), and that the phone hangs at the wrong USB port or behind a hub |
 | Night, driving | the phone is not told, no lawful source. **So it does not limit itself while the car drives because of us** |
 

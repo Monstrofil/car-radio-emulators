@@ -58,11 +58,12 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | Test | |
 |---|---|
 | `tests/test_android_auto.py` | the protocol, on a PC |
+| `tests/test_radio.py` | `platform/radio.lua` against a pretend radio; needs Lua 5.1, `CMC_LUA` names it |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
 | `tests/which_phone.py FOLDER` | an Android telephone and an iPhone at one radio, see CARPLAY.md |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
-| `tests/other_pages.py FOLDER` | does the music go on at the radio's other pages, and come back after FM, mute and ignition? By the recorded sound, about 6 minutes |
+| `tests/other_pages.py FOLDER` | does the music go on at the radio's other pages, and come back after FM, mute, ignition and a call? By the recorded sound, about 10 minutes. `--carplay`: with the stand-in iPhone |
 | `tests/bench_android_auto.py FOLDER --parts camera,refused,...` | the long and hard ones: `freeze`, `camera`, `refused`, `odd`, `hostile`, `replug`, `long`; each from a cold start. `--minutes` and `--plugs` say how long. The image needs `--overlay` and `--watch`, `--help` says how |
 
 ## In the radio's interface
@@ -78,7 +79,7 @@ Seen in the emulator with the stand-in, from a cold start.
 | Texts | no phone, phone found, connecting, connected (until the first picture), connection refused, ended, unplugged. After 15 s without an answer: look at the phone's screen. The radio goes back to the screen from before after 30 s if a phone was found and never came back in the accessory mode, and five seconds after it was unplugged. In English only |
 | Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 3 to 5 s later. A new session shows nothing of the one before it |
 | Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages. At mute the radio's own window with the sign for it is seen for a moment, then the picture again. A line of text that the radio shows right above its bar with the apps, like the one that hands-free is still loading, is covered but for its lowest dots |
-| Source | on the media page "Android Auto" ("CarPlay" with an iPhone) is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
+| Source | on the media page "Android Auto" ("CarPlay" with an iPhone) is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app. Tried with a pretended one: it plays on without a phone, and beside the phone's music that goes on. How such an app itself behaves then is not known |
 | Other pages | the music goes on. Radio opens the radio's page and the phone plays on; Radio once more, a preset, a search, the browse and tune buttons, AM, FM or SXM there take the sound. See "The phone and the radio's other sources" |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
 
@@ -92,18 +93,23 @@ The radio's own treatment of music from a USB stick was the measure. Heard in th
 | touches Radio | FM at once, as over a USB stick | the phone goes on and the page of FM is seen; a second touch, or using a station there, is for FM. If the phone is paused: FM at once |
 | goes back to Media after FM | silence, until play is pressed on the phone's page | the phone, after 0.8 s |
 | uses the radio's page while the phone plays | no frequency, the tuner moved unheard | the frequency is there, and using it takes the sound |
-| turns the knob for stations (`cmc-vm tune`) at the media or the radio's page | nothing; at the radio's page the tuner (read in the film) | the phone's next or previous song |
+| turns the knob for stations (`cmc-vm tune`) at the media or the radio's page | nothing; at the radio's page the tuner (read in the film) | the phone's next or previous song. In Settings the knob moves the list, as before |
 | presses the wheel's button for the source | never comes to the phone | the phone is in the round |
 | mutes, and back | the phone | the same; `radio.lua` has to open the input again |
-| turns the ignition off and on | silent until play is pressed; FM played with the ignition off in 2 of 20 tries | the phone plays after 6 to 7 s; off is silent |
-| the same, and pulls the phone meanwhile | silent | FM |
-| starts the car after a complete stop of the radio | FM | the phone, 32 and 58 s after the start (a stick in the stock radio: 34 and 38 s) |
+| turns the ignition off and on | silent until play is pressed; FM played with the ignition off in 2 of 20 tries | the phone plays after 6 to 7 s; off is silent. If the user had paused it, it stays silent |
+| the same during a call of the phone | silent | the phone, when the call is over |
+| the same, and pulls the phone meanwhile | silent | what the radio played before, or its last station |
+| pulls the cable | what the radio played before; silent if that is gone, as Aux without a cable | the same, but the last station if that is gone. A radio that is mute stays so, and is at its last station then |
+| starts the car after a complete stop of the radio | FM | the phone, 32 and 58 s after the start (a stick in the stock radio: 34 and 38 s); the station if the phone was paused |
 | touches Phone, without a telephone at the radio's Bluetooth | the radio's page for pairing | the phone's page. Pairing is in the settings |
 
 - `radio.lua` reports the phone to the radio as an app with sound that runs (signal `operStatus`, as the radio's own apps do). That puts it in the
-  list of sources. About 5 s after the phone is gone it leaves the list.
-- `radio.lua` keeps in `/fs/etfs/usr/var/phone-source` that the phone was heard when the radio went off. A phone that comes within some 90 s
-  after a complete start is chosen again, unless the user has chosen something else before.
+  list of sources. About 5 s after the phone is gone it leaves the list. The radio's own apps with sound have the same source `audioApp1`; the
+  name of the app in the radio's news says whose it is, and `radio.lua` leaves them alone.
+- `radio.lua` keeps in `/fs/etfs/usr/var/phone-source` that the phone's music was on when the radio went off. A phone that comes within some 90 s
+  after a complete start is chosen again, unless the user has chosen something else before, on the screen or with the wheel's button.
+- A pause is the user's if the phone has the radio's sound then, and no call, assistant or urgent sound of the radio is the reason
+  (`Smartphone.rest()`). Only such a pause lasts over the ignition.
 - A radio's page draws itself by the source it is for. While it does so, `AudioManager` tells it the radio's, not the phone's.
 - Only seen for the pages of this radio (North America, 640x480); in other markets Radio is as it was.
 - Not changed: repeat and shuffle stay grey, as the phone does not say how they stand. With the setting for automatic playing on, a stick that comes takes
@@ -128,14 +134,17 @@ films, but never answers it. So the calls are asynchronous:
 | To the films: the call `smartphone` | |
 |---|---|
 | `{state}` | how far the phone is, one of the words in `show.c` |
-| `{song}`, `{play}`, `{call}`, `{voice}` | what plays, how far it is, a call, the assistant: used as above |
+| `{song}`, `{play}`, `{call}`, `{voice}` | what plays, how far it is, a call, the assistant: used as above. An iPhone's call and assistant are the state "lent" of `{play}` |
 | `{guide}`, `{step}`, `{distance}`, `{goal}`, `{battery}` | the way and the phone's battery: told, but the films do not show them |
+| `{busy}` | something of the radio goes before all other sound |
+| `{source}` | "ask the radio which source plays": its news was one of those that the interface leaves out |
 | `{leave}`, `{turn}`, `{ask}` | the phone's "exit"; the wheel's button held long; "say again what is seen" |
 | `{phone}` | in each call: "android" or "apple", whose receiver speaks. The films show the phone whose session is furthest; only what belongs to that one counts |
 
 | From the films: the signal `smartphone` | |
 |---|---|
 | `{page, free, bar}` | our page is open; no popup is above it; the radio shows something in its bar at the top |
+| `{wanted}` | false: the user has paused the phone's music |
 | `{key}` | a key for the phone |
 | `{hello}`, `{start}` | the interface has started; "start again" was pressed. `{stop}` would end the session: nothing sends it |
 | `{phone}` | in each signal: for whose receiver it is |
@@ -218,8 +227,8 @@ speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
 - `audioApp1` is the media player's input of the mixer. The media player mutes it when USB is chosen and has nothing to play, and does not
   open it for others: after USB as the source Android Auto was silent, also with FM in between, until the radio's next start. So `radio.lua` opens it, with
   the media player's number among those who may mute (`getDebugInfo`, `setEntertainmentSrcMute`). Not seen: a stick that plays.
-- If the radio does not take back the source from before at the end, it gets FM: else it would stay with ours, silent. If it does take it
-  back, but nothing plays there, it is silent as it was before; seen with Bluetooth as that source and no Bluetooth phone.
+- At the end the radio gets back the source from before, if its list says that it is there. Otherwise our app "stops" in the radio's list, and
+  the radio goes to its last station by itself, as after a stick. That way it also stays mute if it was.
 - A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause its music, and to go on after it; seen in
   the radio, with the call to the mixer made by hand. A short sound or an announcement is "lost" then, not to be said later.
 
