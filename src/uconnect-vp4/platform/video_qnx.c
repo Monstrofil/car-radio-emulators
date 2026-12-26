@@ -118,12 +118,14 @@ void video_bar(bool on)
     pthread_mutex_unlock(&v.lock);
 }
 
+static bool visible(void) { return v.wanted && v.allowed && v.shown; }     /* the first picture shows it */
+
 static void change(bool *what, bool on)
 {
     pthread_mutex_lock(&v.lock);
     if (on != *what) {
         *what = on;
-        set(SCREEN_PROPERTY_VISIBLE, v.wanted && v.allowed && v.shown, 0);  /* the first picture shows it */
+        set(SCREEN_PROPERTY_VISIBLE, visible(), 0);
         screen_flush_context(v.context, 0);
     }
     pthread_mutex_unlock(&v.lock);
@@ -131,6 +133,21 @@ static void change(bool *what, bool on)
 
 void video_show(bool on) { change(&v.wanted, on); }
 void video_allow(bool on) { change(&v.allowed, on); }
+
+/* Something in the radio, probably its layer manager, hides a window that was made while the reversing camera was there, when the camera
+   goes: that of a receiver that was started again. It does so once, before or after "screen free" */
+static void hidden_by_others(void)
+{
+    int is = 1;
+
+    pthread_mutex_lock(&v.lock);
+    if (visible() && !screen_get_window_property_iv(v.window, SCREEN_PROPERTY_VISIBLE, &is) && !is) {
+        say("the radio hid the picture: shown again");
+        set(SCREEN_PROPERTY_VISIBLE, 1, 0);
+        screen_flush_context(v.context, 0);
+    }
+    pthread_mutex_unlock(&v.lock);
+}
 
 /* 0..255 to 16..235, or with 225 around 128 to 16..240: the compositor takes the smaller range only */
 static inline uint8x8_t shrink(uint8x8_t v, uint8x8_t by, uint16x8_t plus)
@@ -295,7 +312,9 @@ static void *touch(void *unused)
         static const int action[3] = { 0, 2, 1 };   /* touched, moved, released */
         int type, at[2], id = 0;
         screen_get_event_property_iv(event, SCREEN_PROPERTY_TYPE, &type);
-        if (type >= SCREEN_EVENT_MTOUCH_TOUCH && type <= SCREEN_EVENT_MTOUCH_RELEASE) {
+        if (type == SCREEN_EVENT_PROPERTY) {
+            hidden_by_others();
+        } else if (type >= SCREEN_EVENT_MTOUCH_TOUCH && type <= SCREEN_EVENT_MTOUCH_RELEASE) {
             screen_get_event_property_iv(event, SCREEN_PROPERTY_SOURCE_POSITION, at);
             screen_get_event_property_iv(event, SCREEN_PROPERTY_TOUCH_ID, &id);
             if (id == 0) {                          /* the panel knows one finger */

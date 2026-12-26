@@ -780,7 +780,7 @@ def camera(args):
     r = Radio(args, "camera")
     steps = [r.ready]
     for what in ("its session begins", "it rings", "its assistant comes", "it rang before", "an Android telephone takes its place", "its receiver hangs",
-                 "its receiver dies"):
+                 "its receiver dies", "its receiver dies", "its receiver dies"):        # the last one goes wrong by chance, see video_qnx.c
         def act(what=what):
             return r.camera_while(what)
         act.__doc__, act.__name__ = "The reversing camera, while " + what, what.replace(" ", "-")
