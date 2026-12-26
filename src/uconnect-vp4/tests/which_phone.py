@@ -138,6 +138,13 @@ class Radio(journey.Car):
             time.sleep(1)
         time.sleep(8)
 
+    def number_of(self, name):
+        """The number of its process. Something else may be said on the console in between: the whole answer is no good to compare"""
+        found = re.findall(r"^\d+$", self.sh("pidin -p %s -F %%a" % name), re.M)
+        if len(found) != 1:
+            raise Wrong("%d programs %s" % (len(found), name))
+        return found[0]
+
     def programs(self):
         """Those that an iPod gets, by their command lines"""
         text = self.sh("pidin ar")
@@ -355,7 +362,7 @@ class Radio(journey.Car):
         self.apple.start()
         self.wait(self.apple.runs, 60, "a session")
         self.apple.seen()
-        number = self.sh("pidin -p cp-receiver -F %a")
+        number = self.number_of("cp-receiver")
         good = picture_file(self, "good", "800x480", 5, ("-profile:v", "high", "-preset", "medium", "-bf", "0"))
         films = [picture_file(self, size, size, 1 if size == "3840x2160" else 3) for size in ("1280x720", "3840x2160", "640x480", "320x240", "802x482")]
         for i, film in enumerate(films + [good] * self.args.rounds):
@@ -364,7 +371,7 @@ class Radio(journey.Car):
                 self.apple.seen(seconds=20)
             except Wrong as error:
                 raise Wrong("%s, %d: %s" % (os.path.basename(film), i, error))
-        if self.sh("pidin -p cp-receiver -F %a") != number:
+        if self.number_of("cp-receiver") != number:
             raise Wrong("cp-receiver has started anew")
         return "%d sizes and %d damaged streams" % (len(films), self.args.rounds)
 
@@ -620,8 +627,7 @@ class Radio(journey.Car):
         return "free in %d pictures of %d s" % (looks, seconds)
 
     def receiver(self, signal, name="cp-receiver"):
-        number = re.findall(r"\d+", self.sh("pidin -p %s -F %%a" % name))[-1]
-        self.sh("kill -%s %s" % (signal, number))
+        self.sh("kill -%s %s" % (signal, self.number_of(name)))
 
     def camera_while(self, what):
         """The reversing camera with an iPhone"""
@@ -656,10 +662,7 @@ class Radio(journey.Car):
             self.wait(phone.runs, 40, "a session")
         else:
             text = self.into_r(lambda: self.receiver("KILL"), seconds=12)
-            phone.pull()
-            time.sleep(3)
-            phone.start()
-            self.wait(phone.runs, 40, "a session")
+            self.wait(phone.runs, 40, "a session, with the phone still plugged in")
         phone.seen(seconds=20)
         return text + "; the picture is back"
 
