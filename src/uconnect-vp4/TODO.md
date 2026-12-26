@@ -1,7 +1,8 @@
 # Open work on the emulated radio
 
-State of 2026-12-24. `HARDWARE.md` lists what works. This file lists what is missing, and where unfinished
-work was left when it was stopped.
+State of 2026-12-26. `HARDWARE.md` lists what works. This file lists what is missing, and where unfinished
+work was left when it was stopped. Android Auto and CarPlay have their own lists: "Open" in `ANDROID-AUTO.md`, and "Where the sources end"
+and "What a real iPhone on a real radio still needs" in `CARPLAY.md`.
 
 ## Started, not merged
 

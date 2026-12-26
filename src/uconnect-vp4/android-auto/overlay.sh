@@ -3,7 +3,7 @@
 # overlay.sh UPDATE_DIR AA_RECEIVER CERT KEY PHONE_CA|--insecure [--cropped] [--carplay CP_RECEIVER [--components FILE]] OUT:
 # a folder for "cmc-vm create UPDATE_DIR --overlay OUT", which makes an eMMC image with Android Auto. OUT holds files of the
 # maker's and your key: do not pass it on.
-# --cropped: the phone's picture dot by dot, only its middle; otherwise all of it, scaled.
+# --cropped: the picture of Android Auto dot by dot, only its middle; otherwise all of it, scaled, as an iPhone's always is.
 # --carplay: CarPlay too, with the program that ../carplay/build.sh makes. --components: see ../CARPLAY.md. Without it an iPhone is
 # an iPod for this radio, as ever.
 usage() { sed -n '3,8s/^# //p' "$0" >&2; exit 2; }
@@ -56,5 +56,5 @@ if [ -n "$carplay" ]; then
     [ -z "$components" ] || install -m 644 "$components" "$to/carplay/components"
 fi
 rm -f "$to/android-auto/cropped"
-[ -z "$cropped" ] || for d in android-auto ${carplay:+carplay}; do : > "$to/$d/cropped"; done
+[ -z "$cropped" ] || : > "$to/android-auto/cropped"
 chmod 755 "$to/bin/enum_devices.lua"

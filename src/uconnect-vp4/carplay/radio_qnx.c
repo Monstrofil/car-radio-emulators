@@ -15,11 +15,14 @@
  * Everything here has session_lock().
  */
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "cp.h"
 
+#ifndef WAITS                                       /* tests on a PC have another */
 #define WAITS "/tmp/cp-waits"                       /* for ../platform/later.c: we see each phone that comes */
+#endif
 enum { KEY_PLAY = 126, KEY_ASSISTANT = 84 };        /* Android's numbers, as all that come from radio.lua */
 enum { SILENCE_MS = 1000, PAGE_MS = 1500, SHOW_MS = 2000, LEAVE_MS = 10000, NO_CHIP = 3 };
 
@@ -313,6 +316,14 @@ void radio_state(const char *state)
 }
 
 bool radio_turn(void) { return turn_take(); }
+
+void radio_free(int bus, int device)
+{
+    char where[16];
+
+    snprintf(where, sizeof(where), "%02x:%02x", bus, device);
+    control_run("free", where);
+}
 
 void radio_session(bool on)
 {

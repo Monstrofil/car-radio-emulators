@@ -12,7 +12,6 @@ while IFS= read -r line; do
     print -r -- "$line"
 done < $rules > /tmp/cp-ipod && ln -sP /tmp/cp-ipod $rules
 [ ! -f "$here/components" ] || set -- --components "$here/components"
-[ ! -e "$here/cropped" ] || set -- "$@" --cropped
 n=0
 while [ $n -lt 3 ]; do
     # needs the compositor, the sound, USB and the bus of the chip, which start at about the same time
@@ -22,6 +21,7 @@ while [ $n -lt 3 ]; do
         # processor for a while after a start, and pictures, sound and touches would wait for them
         nice -n-1 "$here/cp-receiver" --state $state "$@" --hook "$here/../android-auto/hook.sh" --turns /tmp > /tmp/cp.log 2>&1
         if [ $? = 3 ]; then n=$((n + 1)); else n=0; fi      # 3: no chip
+        "$here/../android-auto/hook.sh" after apple
     fi
     sleep 3
 done && : > /tmp/cp-none &                      # an iPhone is an iPod from now on, as without all this

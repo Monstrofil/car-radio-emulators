@@ -132,7 +132,8 @@ drops such reports.
   other software can have the registers and the interrupt. `mount(2)` of the driver to the name `/dev/io-usb/io-usb`, with the flag `_MFLAG_OCB`,
   brings it back; the radio's `mount` command said "Invalid argument". But it leaves its handler for the DMA interrupt (93) behind when
   it goes: when it was ended and loaded twice with its old options and used in between, the radio's kernel stopped and the radio started anew.
-  With the option `nodma` it can come and go: 20 times in [CARPLAY.md](CARPLAY.md)'s test.
+  With the option `nodma` it can come and go. No program may be at a device then: `io-usb` never frees what it keeps for it, and in the end
+  lists no device here any more ([CARPLAY.md](CARPLAY.md), "Which phone").
 - A device pulled out in the middle of a transfer: the core reports the error of three tries without an answer (bulk and control), then the
   disconnect. Without the first the stock driver waits for ever and finds no device any more.
 

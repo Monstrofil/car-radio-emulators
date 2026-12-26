@@ -28,6 +28,12 @@ from journey import AGAIN, APPS, BAR, ENTRY, HERE, MEDIA, RADIO, VP4, Car, Wrong
 from journey import prepare as add_camera
 
 
+def uses(text, name):
+    """What aa_watch counted: (seconds, kB of its own memory, threads, open files and connections) each time"""
+    found = (re.search(r"^USE (\S+).* %s=(\d+)/(\d+)/(\d+)" % re.escape(name), line) for line in re.findall(r"^USE .*$", text, re.M))
+    return [(float(m[1]), *map(int, m.groups()[1:])) for m in found if m]
+
+
 class Bench(Car):
     """The radio with a root shell and aa_watch on its console"""
 
@@ -102,7 +108,7 @@ class Bench(Car):
                 raise Wrong("the radio's shell does not answer: " + command)
             time.sleep(.1)
         lines = self.console(at).split("\n" + mark)[0].splitlines()[1:]
-        return "\n".join(x for x in lines if not re.match(r"aa \d|WATCH|USE|test camera|Service ", x))
+        return "\n".join(x for x in lines if not re.match(r"(aa|cp) \d|WATCH|USE|test camera|Service ", x))
 
     def pids(self, pattern):
         """Of the radio's programs whose command line has it"""
@@ -196,14 +202,7 @@ class Bench(Car):
             self.say("%s: the picture is there" % what)
 
     def uses(self, name="aa-receiver"):
-        """What aa_watch counted: (seconds, kB of its own memory, threads, open files and connections), and the last line"""
-        out, last = [], ""
-        for line in re.findall(r"^USE .*$", self.console(), re.M):
-            found = re.search(r" %s=(\d+)/(\d+)/(\d+)" % name, line)
-            if found:
-                out.append((float(line.split()[1]), *map(int, found.groups())))
-                last = line
-        return out, last
+        return uses(self.console(), name)
 
     # ---- numbers ----
 
@@ -370,7 +369,7 @@ def hostile(car):
     car.plug()
     car.picture_comes()
     time.sleep(car.args.settle)
-    before = car.uses()[0]
+    before = car.uses()
     for size in "1280x720", "1920x1080", "3840x2160", "640x480", "320x240", "802x482":
         car.tell("feed %s" % picture_file(car, size, size, 1 if size[0] == "3" and len(size) > 7 else 3))
         car.alive("pictures of " + size)
@@ -394,7 +393,7 @@ def hostile(car):
         car.alive("a message that ends the session, " + kind)
     car.forgive = True                                              # the telephone was asked to send nonsense
     time.sleep(61)
-    after = car.uses()[0]
+    after = car.uses()
     car.say("aa-receiver: kB, threads, open files before %s and after %s" % (before[-1:], after[-1:]))
 
 
@@ -628,7 +627,7 @@ def replug(car):
     if took:
         car.say("%d of %d times a session: half after %.1f s, the slowest %.1f s" % (len(took), car.args.plugs, sorted(took)[len(took) // 2],
                                                                                     max(took)))
-    memory = car.uses()[0]
+    memory = car.uses()
     car.say("aa-receiver: seconds, kB, threads, open files at first %s, at last %s" % (memory[:1], memory[-1:]))
 
 
@@ -751,7 +750,7 @@ def long(car):
             car.ipc("car gear P")
             car.seen()
         if minute % 10 == 0:
-            car.say("round %d: aa-receiver: seconds, kB, threads, open files %s" % (minute, car.uses()[0][-1:]))
+            car.say("round %d: aa-receiver: seconds, kB, threads, open files %s" % (minute, car.uses()[-1:]))
     last = lag()
     end = time.monotonic()
     car.say("after a stop the sound goes on for %.0f ms, the picture for %.0f ms" % last, abs(last[0] - 1e3 * LEAD - last[1]) > 150)
@@ -771,7 +770,7 @@ def long(car):
     car.say("%d times a piece of the tone was missing; %d of them while the emulator neither stood still nor lost sound: %s" % (
         len(jumps), len(ours), ours[:9]), len(ours) > 0)
     for name in "aa-receiver", "lua", "io-audio", "io-usb", "screen", "dbus-daemon", "adl":
-        use = car.uses(name)[0]
+        use = car.uses(name)
         if use:
             fifth = use[max(0, len(use) // 5)]
             car.say("%s: kB/threads/files %s at first, %s after a fifth of the time, %s at last" % (name, use[0][1:], fifth[1:], use[-1][1:]),
@@ -795,7 +794,7 @@ def prepare(overlay, watch):
     os.chmod(to + "aa_watch", 0o755)
     with open(to + "start.sh") as f:
         text = f.read()
-    line = "$here/aa_watch 60 /tmp/aa.log > /dev/ser3 2>&1 &\n"
+    line = "$here/aa_watch 60 /tmp/aa.log /tmp/cp.log > /dev/ser3 2>&1 &\n"
     if line not in text:
         with open(to + "start.sh", "w") as f:
             f.write(text.replace("here=${0%/*}\n", "here=${0%/*}\n" + line))

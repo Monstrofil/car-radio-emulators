@@ -36,10 +36,6 @@ stand-in come from the same reading of the same sources. **That they agree does 
 order, repetition, keys, signatures and clean endings, not a right understanding. Only the rows with "recorded" or "RFC" were held
 against something independent.
 
-**Known fault, 25 December 2026:** when the stand-in sent pictures of other sizes and damaged ones, `cp-receiver` ended and was
-started anew in place of going on. The cause is not known yet, and the test
-for it is not in the repository yet.
-
 | Part | State | Held against |
 |---|---|---|
 | USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket and in the emulated radio with its own OTG controller | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
@@ -95,13 +91,13 @@ nothing waits needlessly. The numbers of instructions are the radio's own.
 
 | | |
 |---|---|
-| From the plug to the first picture | 5.0 s for a new phone, 3.3 to 4.9 s in 20 sessions with one that is known. Of the first: 0.6 s until the stock program has found the phone, 0.3 s for the change of roles, 1.3 s for the certificate and the signature (0.4 s of it, the chip's own time, is made up), 1.3 s for the network with the check for a second owner of the address, 0.5 s pairing, 0.8 s the second signature |
+| From the plug to the first picture | 5.9 s for a new phone, 4.4 to 5.9 s in 20 sessions with one that is known. Of the first: 1.0 s until the stock program has found the phone, 1.2 s until it is asked to change (1 s of it for the radio's own programs, see "What the many swaps found"), 0.1 s for the change of roles, 0.8 s for the certificate and the signature (0.4 s of it, the chip's own time, is made up), 1.3 s for the network with the check for a second owner of the address, 0.6 s pairing, 0.8 s the second signature, 0.1 s until the picture |
 | From pulling the plug to the stock driver back at the port | 0.1 s; 10 s if the phone is pulled in the middle of the change |
 | Sealed pictures through USB, NCM, TCP and the seal, not decoded | 4.1 MB a second; a stream at 3 Mbit/s has 0.4 |
 | 600 pictures of 800x480, High Profile, 3 Mbit/s, sent at 30 a second with 48 kHz stereo sound | all decoded at that pace, all bytes and pixels right |
 | The same film as below with sound, decoded and **drawn**, 70 s | 29.6 pictures a second decoded; about 24 of them drawn, since late ones are left out. 63 % of the emulated processor for the pictures, 19 % for the rest of the receiver |
 | The same with Android Auto (its Baseline Profile, 3 Mbit/s) | 30.0 a second, 28 of them drawn; 31 to 41 % and 14 to 19 % |
-| A call in the busiest seconds, 90 to 105 s after a cold start, when the radio's last services start and the processor is full | its voice is heard after 0.7 to 2.8 s (four starts). Before the receiver ran one priority step higher and asked the mixer again: up to 4 s, and once not within 10 s, with FM instead. Why it was so long that once is a guess: an answer that did not come in time. A short press of the wheel's phone button may count as a long one then; the radio decides that |
+| A call in the busiest seconds, 90 to 105 s after a cold start, when the radio's last services start and the processor is full | its voice is heard after 0.7 to 2.8 s (four starts). Before the receiver ran one priority step higher and asked the mixer again: up to 4 s, and once not within 10 s, with FM instead. Why it was so long that once is a guess: an answer that did not come in time. A short press of the wheel's phone button may count as a long one then; the radio decides that. In one of five starts it took 18 s until the button had ended the call |
 | The moving map of the stand-in | 20 pictures a second sent and shown, as with Android Auto; 21 % and 4 % |
 | Memory of the receiver | 2.6 MB of code, 5.6 MB of data in a session, 1 MB before it; 75 sessions later the same. `io-usb`, a stock program, grows by about half a KB with each change of the driver |
 | Waiting for a phone | 0.1 million instructions a second |
@@ -154,7 +150,7 @@ the same neutral sign. The numbers are of a busy PC.
 |---|---|
 | Told apart by | the maker's number: 05AC only by this receiver, all others only by Android Auto's. Neither opens the other's |
 | One at a time | the receivers have a file `/tmp/phone-turn-...` each with their process number. Whoever has a phone to ask takes the turn first; the other waits, asks nothing, and looks each second. A turn of a program that has died does not count. Two at the same moment: this receiver steps back |
-| The stock iPod programs | `io-fs-media` and `io-audio` would keep an iPhone for themselves. `start.sh` changes the radio's rule for them in memory, so that `platform/later.c` runs first and becomes them 3 s after the receiver is there to ask. An iPhone that waits for its turn, that knows no CarPlay, or after the ignition is off is an iPod so. When its turn comes the receiver takes the port, and for those programs it is unplugged |
+| The stock iPod programs | `io-fs-media` and `io-audio` would keep an iPhone for themselves. `start.sh` changes the radio's rule for them in memory, so that `platform/later.c` runs first and becomes them 3 s after the receiver is there to ask. An iPhone that waits for its turn, that knows no CarPlay, or after the ignition is off is an iPod so. When its turn comes the receiver ends those two for this phone, waits until they are gone, and takes the port |
 | No chip | the receiver ends after three tries with exit status 3, the page says so, and an iPhone gets the stock programs at once |
 
 `tests/which_phone.py`, with an iPhone's and an Android telephone's stand-in at the two ports:
@@ -164,9 +160,16 @@ the same neutral sign. The numbers are of a busy PC.
 | Both plugged in before the start | whoever asks first gets the screen, seen with either one; the other stays an ordinary device |
 | The one with the screen is pulled out | the other one has a session 3.5 to 5 s later. Its files, if it is an Android phone and the radio had begun to read them, go |
 | It says goodbye, but stays plugged in | the other one has a session 3.5 to 5.5 s later. The first one waits for "Start again" or its plug |
-| Pulled out and the other one in at once, nine times | a session after 4 to 5.5 s each time |
+| Pulled out and the other one in at once, nine times | a session after 2.5 to 6 s each time |
 | The second one is plugged in or pulled out meanwhile | the session of the first goes on |
 | A stick at the other port during CarPlay | mounted and read |
+| An iPhone behind a hub | it is only asked whether it could; the page says "Not at this socket". An Android telephone and a stick at the same hub work |
+| Strange pictures from an iPhone, five other sizes and 20 damaged streams, in four runs with two seeds | other sizes are not shown, which the log says once. The same receiver goes on, and its picture comes back each time |
+| In turn, 26 times, each pulled out in the middle of something (music, a route, a call, another page, goodbye), and a stick read in between at one port or the other | a session each time: 5.5 to 6 s after the plug with the iPhone, 2.5 to 3 s with the other. The stick was read after 3.5 to 4.4 s. The receivers were the same programs at the end |
+| In turn for 30 minutes, 30 sessions, each with a tone, touches on the moving map, a direction, a call, FM and back | 22 pictures a second with either one. 967 touches, one of them or of the button's presses had to be repeated. A session 6.5 s after the plug at most. From the sixth to the last minute 162 to 166 MB of memory are free, and neither receiver grows |
+| The tone in those 30 minutes, 750 s of it | 50 gaps, the longest 158 ms, and 109 pieces lost. In 61 seconds the log says that the sound came too late, in 49 of those the whole emulator had stood still for 0.1 s or more: the PC had other work. For the other 12 no cause was found |
+| A receiver is killed while its phone plays music, gives a direction, has a call or its assistant, with either phone | FM is heard again 2 to 3 s later, and the phone gets a new session when it is plugged in again. Before `start.sh` called `hook.sh after`, the radio stayed silent after music, and once after a call, until the user chose something else |
+| The car goes into R while the iPhone's session begins, it rings, its assistant comes, an Android phone takes its place, or `cp-receiver` hangs or is killed | from 1 s after the radio was asked for the camera on nothing of ours covers it: 886 pictures of the screen, all free. The phone's picture comes back after R; after its receiver was killed also without a new plug |
 | An iPhone while the ignition is off | gets the stock programs; ignition on: it leaves them for CarPlay |
 | No chip | the same two stock programs with the same options as in the stock image, 2 s after the plug (there: 1 s); an Android telephone works beside it |
 
@@ -176,7 +179,16 @@ cannot be tried: nobody has a stand-in for an iPod's messages.
 After a refusal the receiver waits up to 10 s for the phone to come back to the port as an ordinary device. Another iPhone that is
 plugged in right then, within half a second of the first one's going, is taken for it and not asked until its next plug.
 
-Not tried: an iPhone at the other controller, or behind a hub in the radio with this image (then the page tells the user to take the other socket); two iPhones.
+**What the many swaps found**, both mended:
+
+- An Android telephone that had waited for its turn and was gone left its numbers behind in its receiver. The next device at that socket got
+  the same numbers. A stick there passed for the telephone and took the turn, which nobody gave back: no iPhone had a session until the radio's next start.
+- The port was taken from `io-usb` while the radio's own programs were still at the phone. `io-usb`, a stock program, never frees what it
+  keeps for them then (ten pieces of memory each time), and after 17 to 19 plugs it listed no device at this port any more, though its
+  driver had read it. That the one comes from the other is a conclusion: both went together. Now `enum-usb` has a second to look at a new phone, and the drivers for an iPod are ended first. So a session comes up to a second later. 36 plugs
+  one after the other, and 36 with a stick in between: a session each time, and nothing is kept.
+
+Not tried: an iPhone at the other controller, which the emulator does not have; two iPhones.
 
 ### Build it into the radio
 
@@ -192,6 +204,7 @@ Not tried: an iPhone at the other controller, or behind a hub in the radio with 
 
     python3 tests/test_carplay.py                # 40 s; needs gcc, OpenSSL's headers, Python's cryptography
     python3 tests/test_carplay_usb.py            # the same sessions and more by the USB cable, 35 s
+    python3 tests/test_carplay_side.py           # screen, sound, buttons and page as the radio's script tells of them, 40 s
 
 By hand, in a folder of its own:
 
@@ -216,7 +229,7 @@ The messages on the socket are in `usb_wire.c`.
 
     CMC_VM=FOLDER QEMU_SRC=FOLDER QNX_SDK=FOLDER tests/cp_bench.sh DIR          # 15 minutes; one test: ... DIR Cable.test_a_session
 
-`FOLDER` of `CMC_VM` has images of a radio with a root shell on its console ("Root shell" in the README); they are not changed. The script builds
+`FOLDER` of `CMC_VM` has images of a radio with a root shell on its console ("Root shell" in the README) and without our receivers; they are not changed. The script builds
 the receiver (`carplay/build.sh`, with the decoder of `android-auto/build.sh`), starts radios with the right options, plugs the stand-in in,
 compares, and prints the numbers above. The receiver there (`cp-bench`) is `tests/cp_radio.c` with the parts of `carplay/`, `chip_qnx.c` for the chip, and
 `port_qnx.c` and `musb.c` for the cable. By hand, with `CMC_CHIP=CHIP ./cmc-vm run`, the program in the radio, and `CARPLAY/iphone_usb.py $(./cmc-vm otg)

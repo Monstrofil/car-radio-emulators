@@ -90,6 +90,7 @@ class Session(iphone.Session):
         super().__init__(port, chip, identity, log, net)
         self.user, self.cable = user, cable
         self.over, self.picture, self.main, self.second, self.voice = False, None, None, None, None
+        self.leaving = False                                        # the radio may close its end before its answer is read here
         self.who = {SCREEN: [RADIO, RADIO], SOUND: [RADIO, RADIO]}  # now, and for good
         self.borrowed, self.lent, self.down, self.devices = set(), set(), False, {}
         mode = pack((1, 1), (3, 0), (4, 0), (5, 175))               # 800x480, all of it seen
@@ -143,7 +144,7 @@ class Session(iphone.Session):
                     continue
                 self.command(first_line, headers, plistlib.loads(body, fmt=plistlib.FMT_BINARY))
         except (OSError, EOFError):
-            if not self.over:
+            if not self.over and not self.leaving:
                 raise                                               # else it is our own end
         finally:
             self.over = True
@@ -154,6 +155,7 @@ class Session(iphone.Session):
 
     def end(self, reason=1):
         """The phone leaves CarPlay, but is still plugged in"""
+        self.leaving = True
         try:
             self.request("TEARDOWN", "/setup")
         except (OSError, EOFError, iphone.Wrong):
@@ -200,6 +202,8 @@ class Session(iphone.Session):
             if not refused:
                 then = [lambda: self.change(SCREEN, PHONE, PHONE), lambda: self.user.video_focus(self, 1, False)]
         elif kind == "changeModes":
+            for r in p["params"]["resources"]:                      # before "line" is held: who has the telephone's lock may wait for it
+                self.user.event("transfer", what={SCREEN: "screen", SOUND: "sound"}.get(r["resourceID"], r["resourceID"]), how=r["transferType"])
             with self.line:
                 for r in p["params"]["resources"]:
                     then += self.transfer(r["resourceID"], r["transferType"])
@@ -220,7 +224,6 @@ class Session(iphone.Session):
     def transfer(self, thing, how):
         """The radio takes or borrows. What is to be done about it, when it has its answer"""
         now, good = self.who[thing]
-        self.user.event("transfer", what={SCREEN: "screen", SOUND: "sound"}.get(thing, thing), how=how)
         if how == TAKE:
             self.who[thing] = [RADIO, RADIO]
         elif how == BORROW:

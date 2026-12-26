@@ -122,6 +122,7 @@ class Phone(User):
                 self.focus, self.wish, self.music, self.speech = False, False, None, None
                 if self.voice:
                     self.voice = None
+                    self.holds.discard("assistant")                 # or it would never play again
             self.touch_up()
         self.event("session", state="ended")
 

@@ -422,10 +422,10 @@ class AndroidAuto(unittest.TestCase):
         with open(self.path("camera"), "w") as f:
             f.write("""#!/bin/sh
 [ "$1" = listen ] || exit
-echo page yes; echo screen free; sleep 1; touch stall; echo page no; echo screen taken; sleep 1.5; rm stall; sleep 20
+echo page yes; echo screen free; until grep -q "video shown" rx.log; do sleep .05; done; sleep .3; touch stall; echo page no; echo screen taken; sleep 1.5; rm stall; sleep 20
 """)
         os.chmod(self.path("camera"), 0o755)
-        rx, _ = self.session("cert", "--verbose", "--hook", "./camera")
+        rx, _ = self.session("cert", "--verbose", "--hook", "./camera", seconds=7)
         lines = [line.split(" ", 2) for line in rx.splitlines() if line.startswith("aa ")]
         when = {text: float(at) for _, at, text in reversed(lines)}         # the first of each: the end hides it once more
         self.assertLess(when["the screen is taken"] - when["the radio: page no"], 0.5, rx)

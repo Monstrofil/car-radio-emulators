@@ -9,6 +9,9 @@
  *   - Afterwards io-usb loads the driver again ("mount" to its own name, with the options from the radio's start), with one more
  *     option: "nodma". Without that the radio's kernel stopped, see musb.c. So a stick costs more processor time
  *     from then on until the radio starts again.
+ * Both only when no other program is at the phone. What io-usb keeps for such a program it never frees after "umount", and when that has
+ * happened some 16 times it takes no more devices at this port, until the radio starts again. So the radio's enum-usb gets its time to
+ * look at a new phone, and the drivers for an iPod are ended first.
  * A thread of its own does all of this, since it takes up to some seconds; the rest hears of it from port_poll().
  */
 #include <errno.h>
@@ -29,7 +32,7 @@
 
 enum { REGISTERS = 0x480ab000, SIZE = 0x1000, INTERRUPT_NUMBER = 92 };
 enum { IO_RIGHTS = 1 };                             /* _NTO_TCTL_IO of QNX 6.5; the headers of 6.6 have another number for that name */
-enum { PRIORITY = 21, LOOK_MS = 100, STOCK_MS = 700, APPLE = 0x05ac, CHANGE_ROLES = 0x51 };
+enum { PRIORITY = 21, LOOK_MS = 100, STOCK_MS = 700, SETTLE_MS = 1000, FREE_MS = 200, FREE_STEPS = 15, APPLE = 0x05ac, CHANGE_ROLES = 0x51 };
 static const char SERVER[] = "/dev/io-usb/io-usb", DRIVER[] = "/dev/io-usb/devu-omap3530-mg.so", LIBRARY[] = "devu-omap3530-mg.so",
                   OPTIONS[] = "ioport=0x480ab000,irq=92,ctrl_noping,nodma", CONTROLLER[] = "OMAP3530";
 
@@ -112,7 +115,8 @@ void port_ask(const uint8_t setup[8])
 
 static struct usbd_connection *usb;
 static bool taken;                                  /* the port is ours, or about to be: what io-usb says of it is no news */
-static struct { bool there; int count; usbd_device_instance_t at; } phone;      /* @count: so many came; the next may come unseen */
+/* @count: so many came; the next may come unseen. @since: when the last one came */
+static struct { bool there; int count; int64_t since; usbd_device_instance_t at; } phone;
 
 /* These two come from a thread of libusbdi, which must not wait */
 static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
@@ -123,6 +127,7 @@ static void inserted(struct usbd_connection *c, usbd_device_instance_t *i)
     pthread_mutex_lock(&lock);
     phone.there = true;
     phone.count++;
+    phone.since = clock_ms();
     phone.at = *i;
     pthread_cond_signal(&change);
     pthread_mutex_unlock(&lock);
@@ -304,6 +309,40 @@ static void give_back(void)
 
 /* ---- the thread ---- */
 
+/* Nobody else is at the phone any more. False: it has gone meanwhile */
+static bool settled(usbd_device_instance_t *at)
+{
+    bool there, old;
+    int64_t since;
+
+    pthread_mutex_lock(&lock);
+    since = phone.since;
+    pthread_mutex_unlock(&lock);
+    old = clock_ms() >= since + SETTLE_MS;          /* it has waited for its turn, or for "start again" */
+    while (clock_ms() < since + SETTLE_MS) {
+        usleep(20000);
+    }
+    if (old) {
+        radio_free(at->path, at->devno);
+        for (int i = 0; i < FREE_STEPS; i++) {      /* they take their time */
+            struct usbd_device *dev;
+            int e;
+
+            usleep(FREE_MS * 1000);
+            if (!(e = usbd_attach(usb, at, 0, &dev))) {
+                usbd_detach(dev);
+            }
+            if (e != EBUSY) {
+                break;
+            }
+        }
+    }
+    pthread_mutex_lock(&lock);
+    there = phone.there && phone.since == since;
+    pthread_mutex_unlock(&lock);
+    return there;
+}
+
 static void answer(const uint8_t setup[8], usbd_device_instance_t *at, bool there)
 {
     News n = { .kind = ANSWER, .size = -1 };
@@ -316,7 +355,7 @@ static void answer(const uint8_t setup[8], usbd_device_instance_t *at, bool ther
             return;
         }                                           /* it has waited for its turn. Without the driver nobody has it, and we ask */
     }
-    if (!registers && there && take()) {
+    if (!registers && there && settled(at) && take()) {
         found = musb_host(&vendor, &product);
         if (!found) {
             say("USB: the phone is not found again");

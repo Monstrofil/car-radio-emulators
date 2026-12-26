@@ -4,14 +4,15 @@
 # radios one after the other, plugs the stand-in iPhone into them, compares and measures. Nothing of it needs or makes an iPhone's or a
 # maker's file but the radio's own images.
 #
-# CMC_VM        images of a radio with a root shell on its console (../README.md, "Root shell"); they are not changed
+# CMC_VM        images of a radio with a root shell on its console (../README.md, "Root shell"); they are not changed.
+#               They must not have our receivers in them: those would take the port and the phone
 # QNX_SDK or QNX_RUN, QNX_LIBS: as for ../android-auto/build.sh
 # CMC_QEMU      as for cmc-vm
 # QEMU_SRC      QEMU's source, to count instructions by function (cp_profile.c); without it that part is left out
 # FFMPEG, CP_KEEP: see cp_bench.py
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 1 ] && [ -n "$CMC_VM" ] || { sed -n '3,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] && [ -n "$CMC_VM" ] || { sed -n '3,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 mkdir -p "$1"; dir=$(cd "$1" && pwd); shift
 "$here/../carplay/build.sh" "$dir"
 if [ -n "$QEMU_SRC" ]; then

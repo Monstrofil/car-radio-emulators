@@ -101,13 +101,14 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 | USB host | works: stick mounted and indexed by the media engine |
 | Serial console | works both ways |
 | CAN / vehicle data | none: temperatures show `--`, climate is off. `mkfram.py --ports` sets the USB, SD and AUX sockets; the rest of the vehicle configuration has the firmware's defaults |
-| Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). No microphone. The audio DSP works too, so **the volume starts at 0**: turn it up with `./cmc-vm volume 20`. Bass, middle and treble need `mkfram.py --cabin`: [AUDIO.md](AUDIO.md) |
+| Audio output | works: the stock player plays a USB stick chosen on the screen. Compared as a WAV file; live playback was not tried. The first second after a boot can stumble (`TODO.md`). The microphone works too: `cmc-vm mic FILE.wav`. The audio DSP works too, so **the volume starts at 0**: turn it up with `./cmc-vm volume 20`. Bass, middle and treble need `mkfram.py --cabin`: [AUDIO.md](AUDIO.md) |
 | Tuner | AM and FM with RDS from made-up stations in a text file (`CMC_AIR`), as a US or a European radio, with sound: [TUNER.md](TUNER.md). To store a preset hold it for 3 s: `cmc-vm touch 320 68 3` |
 | SiriusXM, HD Radio | no reception |
 | Bluetooth, Wi-Fi, modem, GPS, camera, network | not present. The phone page says for ever that hands-free is still loading |
 
-**Android Auto** can be added to a copy of the firmware: [ANDROID-AUTO.md](ANDROID-AUTO.md).
-**CarPlay** by cable can be added with it. It runs in the emulated radio with a stand-in for the iPhone and one for Apple's chip, and was never tried with a real one: [CARPLAY.md](CARPLAY.md).
+**Android Auto and CarPlay** by cable can be added to a copy of the firmware, both in one image. They run in the emulated radio with stand-ins for the
+telephones and for Apple's chip; no genuine phone has had a session. [ANDROID-AUTO.md](ANDROID-AUTO.md) has what both share (building an image, the radio's interface,
+the picture, the sound), [CARPLAY.md](CARPLAY.md) what is different with an iPhone, and what happens with both kinds of phone at one radio.
 
 Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
 
