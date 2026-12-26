@@ -58,7 +58,7 @@ class Car:
         self.app = self.link = self.radio = None
         self.count, self.lost, self.problems = 0, 0, []
         self.options = []                                   # more for the stand-in app
-        self.program = "android-auto/stand_in_app.py"
+        self.program = "carplay/stand_in_app.py" if carplay else "android-auto/stand_in_app.py"
         os.makedirs(self.out, exist_ok=True)
 
     # ---- the radio ----
@@ -115,7 +115,7 @@ class Car:
         path = (self.vm("otg") if self.carplay else self.vm("phone", "plug", *port)).rpartition(": ")[2].strip()
         if self.app:
             return
-        app = ["carplay/stand_in_app.py", path, "--trust", self.file("chip/test.pem")] if self.carplay else [self.program, path]
+        app = [self.program, path] + (["--trust", self.file("chip/test.pem")] if self.carplay else [])
         self.app = subprocess.Popen(
             [os.path.join(VP4, app[0]), *app[1:], "--control", self.file("app"), "--events", self.file("events"),
              "--log", self.file("app.log"), *self.options], stdin=subprocess.DEVNULL)

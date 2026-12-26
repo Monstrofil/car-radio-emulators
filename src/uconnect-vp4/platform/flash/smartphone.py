@@ -396,10 +396,14 @@ class Smartphone(EventDispatcher):
         Framework.structure.goto(Smartphone.PAGE)
 
     def leave(self):
-        """Not with the radio's back(): the screen it shows after its start is not always in its history"""
+        """Not with the radio's back(): the screen it shows after its start is not always in its history. Nor to the media page while a
+        station plays, as after the phone has gone: that page would choose one of its own sources, and mostly there is none"""
         if not self.onPage():
             return
         to = self.before or Screens.MAIN_MEDIA
+        source = Peripheral.audioManager.source
+        if to == Screens.MAIN_MEDIA and Peripheral.audioManager.isSourceRadio(source):
+            to = Peripheral.appStateManager.branchNameFromSource(source)
         if Framework.structure.historyIndexOf(to) >= 0:
             Framework.structure.returnTo(to)
         else:

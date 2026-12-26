@@ -507,6 +507,8 @@ class Behaviour(unittest.TestCase):
     def setUp(self):
         self.sent, self.shown, self.history = [], [], ["Media.swf"]
         self.radio = radio = mock.MagicMock()
+        self.peripheral = mock.MagicMock(audioManager=mock.MagicMock(source="usb1", isSourceRadio=lambda source: source == "fm"))
+        self.peripheral.appStateManager.branchNameFromSource = lambda source: source + ".swf"
         radio.structure.currentBranch = "Media.swf"
         radio.structure.goto = self.goto
         radio.structure.returnTo = self.return_to
@@ -524,7 +526,8 @@ class Behaviour(unittest.TestCase):
         player.statics = collections.defaultdict(mock.MagicMock, {
             "smartphone.Smartphone": ours, "com.nfuzion.framework.global.Framework": radio,
             "com.nfuzion.moduleLink.Connection": connection, "flash.utils.Timer": Clock,
-            "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf", SCREEN_CAMERA="Camera.swf")})
+            "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf", SCREEN_CAMERA="Camera.swf"),
+            "peripheral.Peripheral": self.peripheral})
         self.aa = player.new("smartphone.Smartphone")
         self.aa["dispatchEvent"] = mock.Mock()
         player.run(abc, abc.classes[0]["init"], ours, [])
@@ -555,6 +558,15 @@ class Behaviour(unittest.TestCase):
         text, phone = self.sent[-1].split('{"smartphone":{')[1].rstrip("}").rsplit(",", 1)
         self.assertEqual(phone, '"phone":"%s"' % self.aa["phone"])
         return text.removesuffix(',"wanted":true')
+
+    def test_leaves_to_what_plays(self):
+        """The media page, from which ours was opened, would take the sound from a station"""
+        for source, page in ("usb1", "Media.swf"), ("fm", "fm.swf"):
+            self.goto("Media.swf")
+            self.call("show")
+            self.peripheral.audioManager.source = source
+            self.call("leave")
+            self.assertEqual(self.page, page)
 
     def test_phone(self):
         """Comes, is shown once, not again when the user has left, and goes"""

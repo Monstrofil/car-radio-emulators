@@ -99,7 +99,7 @@ The radio's own treatment of music from a USB stick was the measure. Heard in th
 | turns the ignition off and on | silent until play is pressed; FM played with the ignition off in 2 of 20 tries | the phone plays after 6 to 7 s; off is silent. If the user had paused it, it stays silent |
 | the same during a call of the phone | silent | the phone, when the call is over |
 | the same, and pulls the phone meanwhile | silent | what the radio played before, or its last station |
-| pulls the cable | what the radio played before; silent if that is gone, as Aux without a cable | the same, but the last station if that is gone. A radio that is mute stays so, and is at its last station then |
+| pulls the cable | what the radio played before; silent if that is gone, as Aux without a cable | the same, but the last station if that is gone. A radio that is mute stays so, and is at its last station then. The phone's page closes and shows the page of what plays |
 | starts the car after a complete stop of the radio | FM | the phone, 32 and 58 s after the start (a stick in the stock radio: 34 and 38 s); the station if the phone was paused |
 | touches Phone, without a telephone at the radio's Bluetooth | the radio's page for pairing | the phone's page. Pairing is in the settings |
 

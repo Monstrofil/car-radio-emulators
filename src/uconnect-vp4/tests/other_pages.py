@@ -82,12 +82,6 @@ class Drive(Car):
                        "other" if numpy.abs(part).max() > 30 else "silence")
         return out
 
-    def plug(self, *port):
-        """With this program as the telephone, of either kind"""
-        if self.carplay and not self.app:
-            self.options = ["--phone", "--trust", self.file("chip/test.pem")]
-        super().plug(*port)
-
     def opened(self, page):
         """Is it this one? Otherwise a touch that got lost would count as music that goes on"""
         if page == "phone":
@@ -178,7 +172,9 @@ class Drive(Car):
             self.touch(place)
             time.sleep(3)
         self.again()
-        self.do("the phone's cable is pulled", self.unplug, "radio", 10)
+        # From the media page to the phone's: that one closes by itself, and the page before would look for another source of its own
+        self.do("the phone's page from the media", lambda: (self.touch(MEDIA), time.sleep(3), self.touch(OURS)), "goes on", page="phone")
+        self.do("the phone's cable is pulled", self.unplug, "radio", 12)
         self.plug()
         self.expect("session state=begun", 30)
         time.sleep(3)
