@@ -213,6 +213,7 @@ class Car:
         """For whoever looks at the drive later"""
         self.count += 1
         self.screen("%02d-%s" % (self.count, name))
+        self.last = self.file("%02d-%s.png" % (self.count, name))
 
     def hears(self, least, what):
         """A radio that is busy changes over late: it has 10 s, and the drive's report says so"""
@@ -636,13 +637,29 @@ class Car:
         return "nothing" + ("; %d touches and presses got lost" % self.lost if self.lost else "")
 
 
+    def listener(self):
+        """The receiver heard the radio's news all the time"""
+        with open(self.file("console.log"), errors="replace") as f:
+            told = [line.strip() for line in f if "test listener:" in line]
+        if not told:
+            return "not known: the image was made without --overlay"
+        if len(told) > 1:
+            raise Wrong("%d breaks: %s" % (len(told) - 1, told[-1]))
+
+
+# Writes to the console what the receivers' logs say of radio.lua, whenever that is new
+WATCH = """(echo "test listener: is watched"; while sleep 5; do now=`grep "listen has ended" /tmp/aa.log /tmp/cp.log 2>/dev/null`
+    [ "$now" = "$then" ] || print -r -- "test listener:" $now; then=$now; done > /dev/ser3 2>&1) > /dev/ser3 &
+"""
+
+
 def prepare(overlay):
-    """Adds the reversing camera's stand-in to a folder that overlay.sh has made"""
+    """Adds the reversing camera's stand-in, and a look at the receivers' logs, to a folder that overlay.sh has made"""
     to = os.path.join(overlay, "mmc0/app/android-auto")
     shutil.copy(os.path.join(HERE, "journey_camera.lua"), to)
     with open(to + "/start.sh") as f:
         text = f.read()
-    line = "(while :; do /usr/bin/lua -d /usr/bin -s $here/journey_camera.lua; sleep 3; done > /dev/ser3 2>&1) &\n"
+    line = "(while :; do /usr/bin/lua -d /usr/bin -s $here/journey_camera.lua; sleep 3; done > /dev/ser3 2>&1) &\n" + WATCH
     if line not in text:
         first = "here=${0%/*}\n"
         if first not in text:
@@ -682,7 +699,7 @@ def main():
         steps = [s for s in steps if s != car.camera]
     try:
         car.start()
-        for act in [car.wait_until_ready, *steps, car.mistakes]:
+        for act in [car.wait_until_ready, *steps, car.mistakes, car.listener]:
             car.step(act)
     finally:
         car.stop()

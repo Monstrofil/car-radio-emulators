@@ -2,15 +2,18 @@
 """Does the phone's music go on when the user looks at other pages of the emulated radio, and does it come back? By the recorded sound.
 
 SPDX-License-Identifier: GPL-2.0-or-later
-Starts the image that CMC_VM names (made with ../android-auto/overlay.sh --insecure) without keeping its changes, as journey.py does.
+Starts the image that CMC_VM names (made with ../android-auto/overlay.sh --insecure) without keeping its changes, as journey.py does. After
+"journey.py --overlay" for that image it also says whether the receiver heard the radio's news all the time. --carplay: as there.
 The stand-in telephone plays one even tone, so each quarter of a second of the recording says whether it is heard. A step is a touch or
 a button, and what must be heard afterwards:
     goes on      the tone, without a gap
     comes back   the tone, at the end of the step
     radio        something else
     nothing      silence
-The pictures show the maker's interface: do not publish them. It takes about 6 minutes. Needs what journey.py needs.
+    no music     not the tone; a call may be heard
+The pictures show the maker's interface: do not publish them. It takes about 10 minutes. Needs what journey.py needs.
 """
+import argparse
 import os
 import sys
 import time
@@ -20,7 +23,7 @@ import numpy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from journey import APPS, ENTRY, MEDIA, RADIO, Car, Wrong  # noqa: E402
+from journey import APPS, ENTRY, MEDIA, RADIO, Car, Wrong, pixels  # noqa: E402
 
 TONE, RATE, PART = 1000, 48000, .25                     # hertz; frames a second in the recording; seconds
 STATIONS = 88.5, 94.7, 98.5, 107.9
@@ -28,9 +31,14 @@ SETTINGS, CLIMATE, OFF, PHONE = (230, 435), (410, 435), (501, 435), (591, 435)
 PRESET, SEEK, FM, OURS = (54, 70), (444, 354), (43, 210), (44, 125)    # on the radio's page; on that of the media
 
 
-def phone():
+BUTTONS = slice(330, 392)                               # rows of the radio's page that are the same whoever plays, and only there
+
+
+def phone(carplay):
     """The stand-in with that tone, for an hour"""
     sys.path.insert(0, os.path.join(HERE, "../android-auto"))
+    if carplay:
+        sys.path.insert(0, os.path.join(HERE, "../carplay"))
     import stand_in_app
     from phone import sound
     sound.library = lambda: [sound.Steady("Steady Tone", "Workshop", "%d hertz" % TONE, 3600, TONE)]
@@ -38,8 +46,8 @@ def phone():
 
 
 class Drive(Car):
-    def __init__(self, out):
-        super().__init__(out, False)
+    def __init__(self, out, carplay):
+        super().__init__(out, False, carplay=carplay)
         self.program = os.path.abspath(__file__)
         self.options = ["--phone"]
         self.wrong = 0
@@ -74,7 +82,20 @@ class Drive(Car):
                        "other" if numpy.abs(part).max() > 30 else "silence")
         return out
 
-    def do(self, name, act, wanted, seconds=5):
+    def plug(self, *port):
+        """With this program as the telephone, of either kind"""
+        if self.carplay and not self.app:
+            self.options = ["--phone", "--trust", self.file("chip/test.pem")]
+        super().plug(*port)
+
+    def opened(self, page):
+        """Is it this one? Otherwise a touch that got lost would count as music that goes on"""
+        if page == "phone":
+            self.seen()
+        elif page and numpy.abs(pixels(self.last)[BUTTONS] - self.radio_page).mean() > 1:
+            raise Wrong("not the page of the radio")
+
+    def do(self, name, act, wanted, seconds=5, page=None):
         since = self.size()
         try:
             act() if callable(act) else self.touch(act)
@@ -83,9 +104,10 @@ class Drive(Car):
             end = heard[-6:]
             gap = PART * (len(heard) - heard.count("tone"))
             ok = {"goes on": gap <= PART, "comes back": set(end) == {"tone"}, "radio": "tone" not in end and "other" in end,
-                  "nothing": set(end) == {"silence"}}[wanted]
+                  "nothing": set(end) == {"silence"}, "no music": "tone" not in end}[wanted]
             facts = "at the end: %s; %.2f s without the tone" % (end[-1], gap)
             self.picture("".join(c for c in name.partition(":")[0].replace(" ", "-") if c.isalnum() or c == "-"))
+            self.opened(page)
         except Wrong as error:
             ok, facts = False, str(error)
         self.wrong += not ok
@@ -106,20 +128,21 @@ class Drive(Car):
         self.touch(RADIO)
         time.sleep(2)
         self.do("FM", PRESET, "radio", 4)
+        self.radio_page = pixels(self.last)[BUTTONS]
         self.plug()
         self.expect("session state=begun", 30)
         self.seen()
         time.sleep(2)
         self.do("the phone plays", lambda: self.press("play_bar"), "comes back")
         for name, place in ("media", MEDIA), ("settings", SETTINGS), ("climate", CLIMATE), ("phone", PHONE), ("apps", APPS):
-            self.do(name, place, "goes on")
-        self.do("the radio's page", RADIO, "goes on")
+            self.do(name, place, "goes on", page="phone" if place == PHONE else None)
+        self.do("the radio's page", RADIO, "goes on", page="radio")
         self.do("back to the media", MEDIA, "goes on")
         self.do("the knob for stations", lambda: (self.vm("tune", 1), self.expect("key code=87")), "goes on")
         self.do("screen off", OFF, "goes on")
         self.do("screen on", (320, 200), "goes on")
-        self.do("the phone's page", lambda: (self.touch(APPS), time.sleep(2), self.touch(ENTRY)), "goes on")
-        self.do("the radio's page again", RADIO, "goes on")
+        self.do("the phone's page", lambda: (self.touch(APPS), time.sleep(2), self.touch(ENTRY)), "goes on", page="phone")
+        self.do("the radio's page again", RADIO, "goes on", page="radio")
         self.do("the same button a second time", RADIO, "radio")
         self.do("back to the media, the last one was the phone", MEDIA, "comes back", 7)
         self.touch(RADIO)
@@ -141,26 +164,48 @@ class Drive(Car):
             if came == 2:
                 break
         self.do("the wheel's button for the source: %d presses, came %d times" % (i + 1, came), lambda: None, "comes back")
+        self.again()
+        self.do("ten times to the radio and back", self.changes, "comes back", 7)
         self.do("mute", lambda: self.vm("button", "mute"), "nothing", 3)
         self.do("mute off", lambda: self.vm("button", "mute"), "comes back", 3)
         self.do("ignition off", lambda: self.vm("key-off"), "nothing", 15)
         self.do("ignition on", lambda: self.vm("key-on"), "comes back", 25)
+        self.do("the knob for stations after that", lambda: (self.vm("tune", 1), self.expect("key code=87")), "goes on")
+        self.do("a call", lambda: (self.tell("call"), time.sleep(2), self.tell("answer")), "no music", 6)
+        self.do("ignition off and on in the call", lambda: (self.vm("key-off"), time.sleep(8), self.vm("key-on")), "no music", 18)
+        self.do("the end of the call", lambda: self.tell("hangup"), "comes back", 10)
         for place in RADIO, FM:                             # the source before the phone's: after the round that is another one
             self.touch(place)
             time.sleep(3)
         self.again()
         self.do("the phone's cable is pulled", self.unplug, "radio", 10)
+        self.plug()
+        self.expect("session state=begun", 30)
+        time.sleep(3)
+        self.again()
+        self.do("mute with the phone", lambda: self.vm("button", "mute"), "nothing", 3)
+        self.do("the cable is pulled, still mute", self.unplug, "nothing", 10)
+        self.do("mute off, without the phone", lambda: self.vm("button", "mute"), "radio", 4)
+
+    def changes(self):
+        for _ in range(10):
+            for place in RADIO, FM, MEDIA:
+                self.touch(place)
+                time.sleep(3)
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
-        sys.exit("usage: other_pages.py FOLDER\n\n" + __doc__)
-    car = Drive(sys.argv[1])
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("out", help="folder for the pictures and logs")
+    p.add_argument("--carplay", action="store_true", help="an iPhone's stand-in; the image was made with overlay.sh --carplay")
+    args = p.parse_args()
+    car = Drive(args.out, args.carplay)
     try:
         car.start()
         car.step(car.wait_until_ready)
         car.drive()
         car.step(car.mistakes)
+        car.step(car.listener)
     finally:
         car.stop()
     wrong = car.wrong + len(car.problems)
@@ -171,5 +216,5 @@ def main():
 if __name__ == "__main__":
     if "--phone" in sys.argv:
         sys.argv.remove("--phone")
-        sys.exit(phone())
+        sys.exit(phone("--trust" in sys.argv))
     sys.exit(main())
