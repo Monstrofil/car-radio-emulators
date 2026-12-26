@@ -283,17 +283,20 @@ class Smartphone(EventDispatcher):
             self.onRest(None)
         self.rests.reset()
         self.resumes.reset()
+        if another or not self.busy():              # nothing of the other phone, whose receiver may have died in a call
+            self.title = self.artist = self.album = ""
+            self.length = 0
+            self.plays = self.called = self.talks = self.lent = False
+            self.calling = "none"
         if self.busy():
             if came:                                # with any state: those that are over at once are not told
                 self.due = True
             if state != "running":
                 self.waits.start()
+            elif another:
+                self.hello()                        # what it has said until now was not for the phone that was shown
         else:
             self.due = False
-            self.title = self.artist = self.album = ""
-            self.length = 0
-            self.plays = self.called = self.talks = self.lent = False
-            self.calling = "none"
         if state == "unplugged" or state == "none" or was and Smartphone.RANK[state] < 3:
             self.leaves.start()
         self.broken = False

@@ -615,6 +615,24 @@ class Behaviour(unittest.TestCase):
         self.say(phone="android", state="news from later")
         self.assertEqual(self.aa["state"], "found")
 
+    def test_receiver_dies(self):
+        """The other phone's session begins while this one's call still stands there: its receiver was killed, and says so only when it runs again"""
+        self.call("onAccept", None)
+        self.say(phone="android", state="running")
+        self.say(phone="android", song={"title": "One", "artist": "", "album": "", "length": 9})
+        self.say(phone="android", play={"state": "playing", "seconds": 1})
+        self.say(phone="android", call={"state": "active", "where": "phone"})
+        self.say(phone="android", voice=True)
+        for state in "found", "connecting", "running":
+            self.say(phone="apple", state=state)
+        self.say(phone="apple", play={"state": "paused", "seconds": 0})
+        self.sent.clear()
+        self.say(phone="android", state="none")
+        self.assertEqual((self.aa["phone"], self.aa["state"]), ("apple", "running"))
+        self.assertEqual((self.aa["title"], self.aa["plays"], self.aa["calling"], self.aa["talks"]), ("", False, "none", False))
+        self.assertFalse(self.call("interrupted"))
+        self.assertTrue(any('"hello":true' in t for t in self.sent))        # so the iPhone's receiver says all of it again
+
     def test_socket(self):
         """An iPhone where it cannot change over opens nothing; the page says why"""
         self.call("onAccept", None)
