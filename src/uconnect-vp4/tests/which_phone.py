@@ -500,7 +500,9 @@ class Radio(journey.Car):
         time.sleep(1)
         self.touch(journey.MEDIA)
         time.sleep(3)
-        self.touch(journey.RADIO)
+        for _ in range(2):                                  # the first touch only opens the page while the telephone plays
+            self.touch(journey.RADIO)
+            time.sleep(3)
         phone.expect("sound_focus state=3", 12)
         phone.hears(30, "FM")
         phone.to_page()
