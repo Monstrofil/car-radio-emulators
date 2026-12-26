@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VP4 = os.path.join(HERE, "..")
 BAR = 396                                               # rows above the radio's bar with the buttons to its pages
 RADIO, MEDIA, APPS = (51, 435), (140, 435), (319, 435)
-ENTRY = 382, 208                                        # the telephone's on the page of the apps
+ENTRY = 116, 115                                        # the telephone's on the page of the apps, by the alphabet
 MIDDLE, RIGHT = (320, 352), (445, 352)                  # below a song: pause or play, next
 AGAIN = 320, 350                                        # the button on the telephone's page after its end
 
@@ -58,6 +58,7 @@ class Car:
         self.app = self.link = self.radio = None
         self.count, self.lost, self.problems = 0, 0, []
         self.options = []                                   # more for the stand-in app
+        self.program = "android-auto/stand_in_app.py"
         os.makedirs(self.out, exist_ok=True)
 
     # ---- the radio ----
@@ -114,7 +115,7 @@ class Car:
         path = (self.vm("otg") if self.carplay else self.vm("phone", "plug", *port)).rpartition(": ")[2].strip()
         if self.app:
             return
-        app = ["carplay/stand_in_app.py", path, "--trust", self.file("chip/test.pem")] if self.carplay else ["android-auto/stand_in_app.py", path]
+        app = ["carplay/stand_in_app.py", path, "--trust", self.file("chip/test.pem")] if self.carplay else [self.program, path]
         self.app = subprocess.Popen(
             [os.path.join(VP4, app[0]), *app[1:], "--control", self.file("app"), "--events", self.file("events"),
              "--log", self.file("app.log"), *self.options], stdin=subprocess.DEVNULL)
@@ -159,7 +160,7 @@ class Car:
     def finger(self, place, what):
         """Touches until the telephone notices: while the radio is busy it loses a short touch now and then"""
         for i in range(3):
-            self.touch(place)
+            self.touch(place() if callable(place) else place)
             try:
                 return self.expect(what, 4)
             except Wrong:
@@ -179,7 +180,7 @@ class Car:
                 self.lost += 1
 
     def press(self, name):
-        self.finger(self.place(name), "press target=" + name)
+        self.finger(lambda: self.place(name), "press target=" + name)     # each time anew: a list gets shorter when the car drives
 
     def difference(self, rows=0):
         """Between what the app draws and what the radio shows below its first @rows rows: the mean over all dots, of 255"""
@@ -328,9 +329,18 @@ class Car:
         self.picture("next-song")
         return self.hears(500, "music")
 
+    def radio_plays(self):
+        """The first touch only opens the radio's page while the telephone plays"""
+        self.touch(RADIO)
+        time.sleep(3)
+        if not self.state()["music"]["sounding"]:
+            raise Wrong("the telephone's music has stopped at the radio's page")
+        self.picture("radio-page")
+        self.touch(RADIO)
+
     def fm(self):
         """FM, and back to the telephone: it stays silent until the user wants music again"""
-        self.touch(RADIO)
+        self.radio_plays()
         self.expect("sound_focus state=3", 8)
         time.sleep(2)
         self.picture("fm")
@@ -419,7 +429,7 @@ class Car:
             self.expect("guidance focus=2")
         time.sleep(3)
         self.picture("route")
-        self.touch(RADIO)
+        self.radio_plays()
         self.expect("sound_focus state=3", 8)
         for i in range(3):
             self.tell("turn")
