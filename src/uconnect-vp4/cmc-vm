@@ -9,6 +9,7 @@
 #   cmc-vm touch X Y [SECONDS]                  touch the 640x480 screen for a moment, or hold the finger there
 #   cmc-vm key-off | key-on                     ignition
 #   cmc-vm volume N                             turn the volume knob N steps, negative for down (38 is full, it starts at 0)
+#   cmc-vm tune N                               the same with the knob for stations
 #   cmc-vm button BUTTON                       a button beside the screen: back, enter, screen (off), mute
 #   cmc-vm wheel BUTTON [long]                 a steering wheel button: next, previous, mode, phone, voice
 #   cmc-vm car gear P|R|N|D                     what the car says on its bus: at first it stands in P, by day
@@ -304,10 +305,11 @@ try:
 except TimeoutError: sys.exit("the radio did not get ready in 90 s; it still runs")
 P
     monitor quit ;;
-volume)         # CAN message 0x273 of the faceplate: steps << 2 | direction, 1 up, 2 down
+volume|tune)    # CAN message 0x273 of the faceplate, a byte for each knob: steps << 2 | direction, 1 up, 2 down
     n=$1; d=1; [ "$n" -ge 0 ] || { n=$((-n)); d=2; }
     [ "$n" -le 63 ] || { echo "at most 63 steps" >&2; exit 1; }
-    talk "$sock.ioc" "6 0273$(printf %02x $((n << 2 | d)))" ;;
+    turn=$(printf %02x $((n << 2 | d))); [ "$cmd" = volume ] || turn=00$turn
+    talk "$sock.ioc" "6 0273$turn" ;;
 button)         # CAN message 0x2D3 of the faceplate; the bits were found by trying them
     case $1 in
     back) m=0000000200000000 ;; enter) m=0000020000000000 ;; screen) m=0000200000000000 ;; mute) m=0000010000000000 ;;

@@ -21,6 +21,7 @@ tuner with its last station for example, save their state only then. `run -n` th
 ./cmc-vm shot radio.png       ./cmc-vm touch 230 435
 ./cmc-vm key-off              ./cmc-vm key-on              ./cmc-vm shutdown
 ./cmc-vm volume 20            # the volume knob; it starts at 0, 38 is full
+./cmc-vm tune 1               # the knob for stations and songs
 ./cmc-vm monitor 'drive_add 0 if=none,id=stick,format=raw,file=/path/usb.img'
 ./cmc-vm monitor 'device_add usb-storage,id=u1,drive=stick'      # USB stick: /fs/usb0
 ./cmc-vm monitor 'device_add usb-storage,id=u1,drive=stick,bus=otg.0,port=otg'     # the same at the other USB controller

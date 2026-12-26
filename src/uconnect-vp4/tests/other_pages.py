@@ -115,6 +115,7 @@ class Drive(Car):
             self.do(name, place, "goes on")
         self.do("the radio's page", RADIO, "goes on")
         self.do("back to the media", MEDIA, "goes on")
+        self.do("the knob for stations", lambda: (self.vm("tune", 1), self.expect("key code=87")), "goes on")
         self.do("screen off", OFF, "goes on")
         self.do("screen on", (320, 200), "goes on")
         self.do("the phone's page", lambda: (self.touch(APPS), time.sleep(2), self.touch(ENTRY)), "goes on")

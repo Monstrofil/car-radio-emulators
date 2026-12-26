@@ -53,7 +53,7 @@ only for these:
 | 4 | reset, which software the V850 runs, power off | Tested; its boot loader, which an update uses, has no model |
 | 9 | the clock, which the V850 keeps while the radio is off | Tested. It starts with the PC's local time; what is set on the radio is lost when QEMU ends |
 | 18 | texts for the instrument cluster: which source, title, caller | Tested. Each text is taken and logged, `cluster.py` makes it readable, and the navigation's fields on channel 6 too. What a car shows is not modelled |
-| 5 GPS and dead reckoning, 6 CAN (the volume knob, buttons beside the screen and the steering wheel buttons can be sent, `cmc-vm volume`, `button` and `wheel`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
+| 5 GPS and dead reckoning, 6 CAN (the two knobs, buttons beside the screen and the steering wheel buttons can be sent, `cmc-vm volume`, `tune`, `button` and `wheel`), 10 hardware control, 11 diagnostics, 12 emergency call, 13 display, 15 modem | | Missing: the radio's messages are logged and not answered |
 
 Any message can be sent by hand with `./cmc-vm ipc 'CHANNEL HEX...'`.
 
