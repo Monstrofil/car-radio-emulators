@@ -21,6 +21,8 @@ STATE = STATE .. PHONE
 local APP = "smartphone"
 -- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
 local OFF = {standby = true, idle = true, partial_mode = true}
+-- Whose sound it was when the radio was switched off; stays over a complete stop
+local KEPT = "/fs/etfs/usr/var/phone-source"
 
 local function get(name, property)
     local r = service.invoke(name, "getProperties", {props = {property}}, 3000)
@@ -153,18 +155,29 @@ local function listen()
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen(); camera() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen(); camera() end)
-    -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
-    local plays = source()
+    -- After a complete stop the radio begins with its last source, if that is there: a stick is, but a phone comes later. So choose
+    -- it when it has come, unless the user was faster
+    local plays, kept = source(), line(KEPT) == PHONE and 90 or 0
+    local function keep(yes)
+        if yes == (line(KEPT) == PHONE) then return end
+        local f = yes and io.open(KEPT, "w")
+        if f then f:write(PHONE); f:close() elseif not yes then os.remove(KEPT) end
+    end
+    local function chosen()
+        if kept > 0 then kept = 0; keep(false) end
+    end
     local function opened()
         if plays ~= OURS then return end
         service.asyncInvoke(MIXER, "getDebugInfo", {}, function(all)
             open_input(all, function(whom, what, how) service.asyncInvoke(whom, what, how, function() end) end)
         end)
     end
+    -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
     local again = timer.new(function() write("again"); opened() end)
     local function soon() again:stop(); again:start(1000, 1) end
     service.subscribe(MANAGER, "audioSource", function(_, d)
         plays = d.source
+        if d.service == "hmi" then chosen() end
         if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
     end)
     -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
@@ -196,8 +209,13 @@ local function listen()
     service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
     bluetooth(service.nameHasOwner(BLUETOOTH))
 
-    local on, alone, known = true, 0, true
-    local function power(state) on = not OFF[state]; alone = 0; write(on and "power yes" or "power no") end
+    local on, alone, known, runs = true, 0, true, false
+    local function power(state)
+        local was = on
+        on = not OFF[state]; alone = 0
+        if on ~= was then keep(was and plays == OURS and runs) end
+        write(on and "power yes" or "power no")
+    end
     service.subscribe(POWER, "powerModeState", function(_, d) power(d.value) end)
     power(get(POWER, "powerModeState"))
 
@@ -228,6 +246,12 @@ local function listen()
     local COMES = {found = true, connecting = true, running = true}
     local function lonely()
         local mine, other = line(STATE), line(OTHER)
+        runs = mine == "running"
+        if kept > 0 and on then
+            kept = kept - 1
+            if runs and plays ~= OURS then app("running") end
+            if runs or kept == 0 then chosen() end
+        end
         if not on or COMES[mine] or COMES[other] then alone, known = 0, true; return end
         alone = alone + 1
         if plays ~= OURS then

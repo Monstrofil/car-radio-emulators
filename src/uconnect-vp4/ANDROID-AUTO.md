@@ -92,19 +92,23 @@ The radio's own treatment of music from a USB stick was the measure. Heard in th
 | touches Radio | FM at once, as over a USB stick | the phone goes on and the page of FM is seen; a second touch, or using a station there, is for FM. If the phone is paused: FM at once |
 | goes back to Media after FM | silence, until play is pressed on the phone's page | the phone, after 0.8 s |
 | uses the radio's page while the phone plays | no frequency, the tuner moved unheard | the frequency is there, and using it takes the sound |
+| turns the knob for stations (`cmc-vm tune`) at the media or the radio's page | nothing; at the radio's page the tuner (read in the film) | the phone's next or previous song |
 | presses the wheel's button for the source | never comes to the phone | the phone is in the round |
 | mutes, and back | the phone | the same; `radio.lua` has to open the input again |
 | turns the ignition off and on | silent until play is pressed; FM played with the ignition off in 2 of 20 tries | the phone plays after 6 to 7 s; off is silent |
 | the same, and pulls the phone meanwhile | silent | FM |
+| starts the car after a complete stop of the radio | FM | the phone, 32 and 58 s after the start (a stick in the stock radio: 34 and 38 s) |
 | touches Phone, without a telephone at the radio's Bluetooth | the radio's page for pairing | the phone's page. Pairing is in the settings |
 
 - `radio.lua` reports the phone to the radio as an app with sound that runs (signal `operStatus`, as the radio's own apps do). That puts it in the
   list of sources. About 5 s after the phone is gone it leaves the list.
+- `radio.lua` keeps in `/fs/etfs/usr/var/phone-source` that the phone was heard when the radio went off. A phone that comes within some 90 s
+  after a complete start is chosen again, unless the user has chosen something else before.
 - A radio's page draws itself by the source it is for. While it does so, `AudioManager` tells it the radio's, not the phone's.
 - Only seen for the pages of this radio (North America, 640x480); in other markets Radio is as it was.
 - Not changed: repeat and shuffle stay grey, as the phone does not say how they stand. With the setting for automatic playing on, a stick that comes takes
   the sound, as in the stock radio.
-  How a genuine phone takes the key "play" after the ignition is not known. The tune knob was only tested on a PC.
+  How a genuine phone takes the key "play" after the ignition is not known.
 
 ### How the films are changed
 
