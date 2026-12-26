@@ -254,6 +254,8 @@ class Player:
                 elif op == 0x23:
                     what, where = pops(2)
                     stack.append(what[where - 1] if isinstance(what, list) else list(what.values())[where - 1])
+                elif op == 0x03:
+                    raise stack.pop()
                 else:
                     raise AssertionError(f"instruction {op:#x}")
             except (KeyError, TypeError, ZeroDivisionError) as e:       # what a program can catch
@@ -400,6 +402,13 @@ class T:
             return "" + what.x.y
         except Error:
             return "none"
+    def passes(self, what):
+        try:
+            return "" + what.x
+        except Error as wrong:
+            self.a = 9
+            raise wrong
+        return "never"
     def logic(self, x, y):
         return [x or y, x and y, x is None, x != y, -1 if x else 70000]
 """)))
@@ -412,13 +421,16 @@ class T:
         self.assertEqual(player.call(thing, "count", 9), "123")
         self.assertEqual(player.call(thing, "safe", {"x": {"y": "fine"}}), "fine")
         self.assertEqual(player.call(thing, "safe", {"x": {"y": None}}), "none")
+        with self.assertRaises(TypeError):
+            player.call(thing, "passes", {"x": None})
+        self.assertEqual(thing["a"], 9)
         self.assertEqual(player.call(thing, "logic", None, 5), [5, None, True, True, 70000])
         self.assertEqual(player.call(thing, "logic", 4, 5), [4, 5, False, True, -1])
 
     def test_mistakes(self):
         for source in ("class A(B):\n    pass", "x = 1", "class A:\n    def f(self):\n        import os",
                        "class A:\n    def f(self):\n        return unknown", "class A:\n    def f(self):\n        return original()",
-                       "class A:\n    def f(self, x):\n        a = b = x"):
+                       "class A:\n    def f(self, x):\n        a = b = x", "class A:\n    def f(self):\n        raise"):
             with self.subTest(source), self.assertRaisesRegex(Bad, "test:"):
                 compiled(source)
         abc = compiled(RADIO)
@@ -1020,7 +1032,8 @@ class Sources(unittest.TestCase):
         call(page, "initScreen")
         self.assertEqual((page["drawn"], self.source(), self.ours["asRadio"]), ("fm", "audioApp1", False))
         page["assets"].group_sources.button_fm.setHighlight.assert_called_with(False)
-        call(page, "onStationInfo", {"nothing": None})             # an error in there: the rest of the interface sees the phone
+        with self.assertRaises(TypeError):
+            call(page, "onStationInfo", {"nothing": None})         # an error in there: the rest of the interface sees the phone
         self.assertEqual((self.source(), self.ours["asRadio"]), ("audioApp1", False))
         for name in "onPresetButtonClick", "onTune", "onBrowse", "onTunerSeekUpButtonPress", "onTunerSeekDownButtonPress":
             self.phone()

@@ -9,7 +9,7 @@ the player and of the radio's own classes. What there is:
     class _(change("some.Class")):          new members for a class of the radio. A method that it has already is replaced;
                                             original(...) in there calls the old one
     def f(self, a: String, b=None) -> void  no type means any. An override needs the types that the radio's class has
-    if while for-in try-except return break continue, = += -= *= /=, and expressions; f(x) with a class makes a new object
+    if while for-in try-except raise return break continue, = += -= *= /=, and expressions; f(x) with a class makes a new object
 """
 import ast
 
@@ -325,6 +325,12 @@ class Function:
         else:
             self.value(node.value)
             self.op(0x48, -1)
+
+    def do_Raise(self, node):
+        if node.exc is None or node.cause:
+            self.m.wrong(node, "raise needs the error, and only that")
+        self.value(node.exc)
+        self.op(0x03, -1)
 
     def do_Assign(self, node):
         if len(node.targets) > 1 and not isinstance(node.value, ast.Constant):

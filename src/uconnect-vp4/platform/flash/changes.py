@@ -299,48 +299,54 @@ class _(change("screens.NA_EU.RES_640x480.FMHomeScreen")):
         was = Smartphone.looks()
         try:
             original()
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def onStationInfo(self, e):
         was = Smartphone.looks()
         try:
             original(e)
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def onStationStereo(self, e):
         was = Smartphone.looks()
         try:
             original(e)
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def updateHDIconStatus(self):
         was = Smartphone.looks()
         try:
             original()
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def updateSPS(self, channel):
         was = Smartphone.looks()
         try:
             original(channel)
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def onPresetButtonLongPress(self, e):
         was = Smartphone.looks()
         try:
             original(e)
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def highlightModeButton(self, mode):
@@ -401,8 +407,9 @@ class _(change("screens.NA_EU.RES_640x480.SatHomeScreen")):
         was = Smartphone.looks()
         try:
             original()
-        except Error:
-            pass
+        except Error as wrong:
+            Smartphone.asRadio = was
+            raise wrong
         Smartphone.asRadio = was
 
     def onSourceCLICK(self, e):
