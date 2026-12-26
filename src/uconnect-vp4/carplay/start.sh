@@ -12,7 +12,6 @@ while IFS= read -r line; do
     print -r -- "$line"
 done < $rules > /tmp/cp-ipod && ln -sP /tmp/cp-ipod $rules
 [ ! -f "$here/components" ] || set -- --components "$here/components"
-[ ! -e "$here/cropped" ] || set -- "$@" --cropped
 n=0
 while [ $n -lt 3 ]; do
     # needs the compositor, the sound, USB and the bus of the chip, which start at about the same time

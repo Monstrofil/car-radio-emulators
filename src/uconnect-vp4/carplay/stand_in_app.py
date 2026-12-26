@@ -90,6 +90,7 @@ class Session(iphone.Session):
         super().__init__(port, chip, identity, log, net)
         self.user, self.cable = user, cable
         self.over, self.picture, self.main, self.second, self.voice = False, None, None, None, None
+        self.leaving = False                                        # the radio may close its end before its answer is read here
         self.who = {SCREEN: [RADIO, RADIO], SOUND: [RADIO, RADIO]}  # now, and for good
         self.borrowed, self.lent, self.down, self.devices = set(), set(), False, {}
         mode = pack((1, 1), (3, 0), (4, 0), (5, 175))               # 800x480, all of it seen
@@ -143,7 +144,7 @@ class Session(iphone.Session):
                     continue
                 self.command(first_line, headers, plistlib.loads(body, fmt=plistlib.FMT_BINARY))
         except (OSError, EOFError):
-            if not self.over:
+            if not self.over and not self.leaving:
                 raise                                               # else it is our own end
         finally:
             self.over = True
@@ -154,6 +155,7 @@ class Session(iphone.Session):
 
     def end(self, reason=1):
         """The phone leaves CarPlay, but is still plugged in"""
+        self.leaving = True
         try:
             self.request("TEARDOWN", "/setup")
         except (OSError, EOFError, iphone.Wrong):

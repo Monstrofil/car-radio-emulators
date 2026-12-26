@@ -178,6 +178,14 @@ class Car:
                     raise
                 self.lost += 1
 
+    def away(self, seconds=12):
+        """Waits until the telephone knows that it is not seen. It may have been told already"""
+        end = time.time() + seconds
+        while [e for e in self.tell("events 2000") if e["event"] == "video_focus"][-1]["focus"] != 2:
+            if time.time() > end:
+                raise Wrong("the telephone still has the screen")
+            time.sleep(.2)
+
     def phone_button(self, state, again=None):
         """The wheel's phone button, pressed for a moment, for a call. While the radio is busy it may count that as a long press, which
         refuses the call, or closes the page: then once more, for another call"""
@@ -461,8 +469,10 @@ class Car:
         silent = self.sound()
         if self.carplay:                                    # it brings the voice too
             silent = "that of the call, %s" % self.hears(220, "a voice")
+        start = time.time()
         self.phone_button("ended")
-        self.expect("video_focus focus=2")
+        late = time.time() - start
+        self.away()
         time.sleep(1.5)
         self.picture("after-the-call")
         self.tell("call Ben")
@@ -473,7 +483,8 @@ class Car:
             self.vm("wheel", "phone", "long")
         self.expect("call state=refused")
         self.expect("video_focus focus=2")
-        return "during the call FM's level was %s; %s; a second call was refused" % (silent, self.hears(30, "FM"))
+        return "during the call FM's level was %s; %s; a second call was refused%s" % (
+            silent, self.hears(30, "FM"), "; the wheel's button took %.0f s to end the call" % late if late > 2 else "")
 
     def assistant(self):
         """The assistant: the steering wheel's button, the car's microphone, and the answer"""
@@ -586,6 +597,10 @@ class Car:
         self.tell("show home")
         time.sleep(2)
         self.picture("ended")
+        time.sleep(4)
+        last = [e for e in self.tell("events 500") if e["event"] in ("session", "usb")][-1]
+        if last.get("state") != "ended":                        # only the button may do that
+            raise Wrong("it goes on by itself after the goodbye: %s" % last)
         start = time.time()
         self.touch(AGAIN)
         while self.difference() > 6 and time.time() < start + 25:
@@ -656,7 +671,7 @@ def prepare(overlay):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", help="folder for the pictures and logs")
-    p.add_argument("--cropped", action="store_true", help="the image was made with overlay.sh --cropped")
+    p.add_argument("--cropped", action="store_true", help="the image was made with overlay.sh --cropped. An iPhone's picture is whole there too")
     p.add_argument("--carplay", action="store_true", help="an iPhone's stand-in; the image was made with overlay.sh --carplay")
     p.add_argument("--camera", action="store_true", help="the image has the stand-in for the camera's trigger")
     p.add_argument("--early", action="store_true", help="the telephone is plugged in from the start on, and nobody waits for the "
@@ -668,7 +683,7 @@ def main():
         return prepare(args.overlay)
     if not args.out:
         p.error("a folder for the pictures is needed")
-    car = Car(args.out, args.cropped, args.early, args.carplay)
+    car = Car(args.out, args.cropped and not args.carplay, args.early, args.carplay)
     steps = [car.no_phone, car.plug_in, car.corners, car.music, car.now_playing, car.fm, car.volume, car.guidance, car.incoming_call,
              car.assistant, car.night_and_driving, car.camera, car.out_and_in, car.replug, car.goodbye, car.key, car.speed]
     if args.steps:

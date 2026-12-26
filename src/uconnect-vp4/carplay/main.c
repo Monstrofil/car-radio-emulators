@@ -51,7 +51,7 @@ static int usage(void)
 {
     fputs("usage: cp-receiver [--name TEXT] [--model TEXT] [--maker TEXT] [--serial TEXT] [--firmware TEXT] [--hardware TEXT]\n"
           "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--port NUMBER] [--only-device]\n"
-          "    [--hook PROGRAM] [--turns FOLDER] [--cropped] [--verbose]\n"
+          "    [--hook PROGRAM] [--turns FOLDER] [--verbose]\n"
 #ifdef CP_TEST_CHIP
           "    --test-chip FOLDER [WHERE]\n"
           "  --test-chip   key and certificate of make-test-chip.sh. No iPhone accepts them, only stand_in_iphone.py\n"
@@ -63,8 +63,7 @@ static int usage(void)
           "  --size        the picture that the phone is asked for\n"
           "  --port        where the phone connects to; else 7000 by cable\n"
           "  --hook        the program between this one and the radio: ../platform/hook.sh. Without it only the picture is shown\n"
-          "  --turns       where this one and the receiver for Android phones see whose turn it is\n"
-          "  --cropped     the middle of the picture dot by dot, not all of it scaled. These three only in the radio\n"
+          "  --turns       where this one and the receiver for Android phones see whose turn it is. These two only in the radio\n"
           "  --only-device the USB port is never the host: the phone needs no change of roles\n", stderr);
     return 2;
 }
@@ -102,8 +101,6 @@ int main(int argc, char **argv)
             if (config.port < 1 || config.port > 65535) {
                 return usage();
             }
-        } else if (!strcmp(argv[i], "--cropped")) {
-            platform.cropped = true;
         } else if (!strcmp(argv[i], "--only-device")) {
             config.only_device = true;
         } else if (!strcmp(argv[i], "--verbose")) {
