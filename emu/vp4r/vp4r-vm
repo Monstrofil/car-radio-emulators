@@ -53,6 +53,8 @@ usage: vp4r-vm build [NINJA ARGS]     build QEMU with the current machine/ and p
        vp4r-vm phone [COMMAND]        drive the virtual Bluetooth phone of a running VM
        vp4r-vm exec COMMAND...        run a command in the sandbox of the VM: same
                                       /tmp (sockets), /work (logs) and /src (QEMU)
+       vp4r-vm speed                  how fast this VM is or was, and what matters for it
+                                      in this computer; nothing private is in it
        vp4r-vm reset [--dump NAME]    forget what the guest wrote
        vp4r-vm fresh-secrets [--dump NAME]
                                       the same, and also forget the VM's keys and
@@ -332,6 +334,9 @@ case "$command" in
         [ "$1" = off ] || sound "$1"
         enter python3 /vm/guest/mic.py "$@" ;;
     phone) enter /opt/bt/bin/python3 /vm/guest/bt_vm.py phone "$@" ;;
+    speed)
+        [ $# -eq 0 ] || usage
+        python3 "$here/guest/speed.py" "$logs/devices.log" "$source/build" ;;
     fresh-secrets)
         [ $# -eq 0 ] || usage
         enter python3 /vm/guest/boot.py --fresh-secrets ;;

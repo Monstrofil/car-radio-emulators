@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "exec/address-spaces.h"
@@ -115,9 +116,11 @@ struct Vp4rDispcState {
     uint32_t regs[DISPC_SIZE / 4];
     uint32_t logged[8];                 /* last logged pipeline setup */
     int64_t next_draw;                  /* host time, after a slow picture */
+    bool show_all;                      /* also what has not changed */
 };
 
 #define REG(s, off) ((s)->regs[(off) / 4])
+#define COPY(regs, off) ((regs)[(off) / 4])
 
 static void dispc_update_irq(Vp4rDispcState *s)
 {
@@ -229,7 +232,7 @@ typedef struct Conversion {
  * The registers, as the OMAP display drivers name their fields: RCR RY, GY RCB,
  * GCB GCR, BCR BY, BCB, each with 11 bits, two to a register.
  */
-static void get_conversion(Vp4rDispcState *s, int n, Conversion *c)
+static void get_conversion(const uint32_t *regs, int n, Conversion *c)
 {
     static const uint8_t place[9][2] = {    /* red, green, blue; Y, Cb, Cr */
         { 0, 0 }, { 1, 0 }, { 0, 16 }, { 1, 16 }, { 2, 16 }, { 2, 0 },
@@ -238,9 +241,10 @@ static void get_conversion(Vp4rDispcState *s, int n, Conversion *c)
 
     for (int i = 0; i < 9; i++) {
         c->factor[i / 3][i % 3] = !n ? 0 :
-            sextract32(REG(s, conversions[n] + place[i][0] * 4), place[i][1], 11);
+            sextract32(COPY(regs, conversions[n] + place[i][0] * 4), place[i][1],
+                      11);
     }
-    c->black = REG(s, pipes[n].attributes) & ATTR_FULL_RANGE ? 0 : 16;
+    c->black = COPY(regs, pipes[n].attributes) & ATTR_FULL_RANGE ? 0 : 16;
 }
 
 static uint32_t yuv(const Conversion *c, int y, int u, int v)
@@ -255,8 +259,8 @@ static uint32_t yuv(const Conversion *c, int y, int u, int v)
     return argb(255, out[0], out[1], out[2]);
 }
 
-/* One source pixel as ARGB8888. */
-static uint32_t decode(enum pixel_format f, const Conversion *c,
+/* One source pixel as ARGB8888. Inline: with a known format its loop is short */
+static inline QEMU_ALWAYS_INLINE uint32_t decode(enum pixel_format f, const Conversion *c,
                        const uint8_t *line, const uint8_t *chroma, unsigned x)
 {
     const uint8_t *p = line + x * format_bytes(f);
@@ -306,13 +310,17 @@ static uint32_t decode(enum pixel_format f, const Conversion *c,
     }
 }
 
-static void blend(uint32_t *dst, uint32_t src, unsigned global, bool premult)
+static inline void blend(uint32_t *dst, uint32_t src, unsigned global, bool premult)
 {
     unsigned a = (src >> 24) * global / 255;
     uint32_t out = 0xff000000;
 
     if (a == 255) {
         *dst = src | 0xff000000;
+        return;
+    }
+    if (!src) {                         /* nothing to add, all of the old stays */
+        *dst |= 0xff000000;
         return;
     }
     for (int shift = 0; shift < 24; shift += 8) {
@@ -367,9 +375,25 @@ static void read_line(Source *src, unsigned y, uint32_t *pixels)
                            src->chroma_base + (int64_t)(y / 2) * src->line_step,
                            ram_only, src->chroma, (src->width + 1) & ~1u);
     }
-    for (unsigned x = 0; x < src->width; x++) {
-        pixels[x] = decode(src->format, &src->conversion, src->line, src->chroma,
-                           x);
+    switch (src->format) {
+#define DECODE_LINE(f)                                                        \
+    case f:                                                                   \
+        for (unsigned x = 0; x < src->width; x++) {                           \
+            pixels[x] = decode(f, &src->conversion, src->line, src->chroma, x); \
+        }                                                                     \
+        break
+    DECODE_LINE(FMT_NV12);
+    DECODE_LINE(FMT_RGB565);
+    DECODE_LINE(FMT_XRGB8888);
+    DECODE_LINE(FMT_ARGB8888);
+    DECODE_LINE(FMT_RGBA8888);
+    DECODE_LINE(FMT_RGBX8888);
+#undef DECODE_LINE
+    default:
+        for (unsigned x = 0; x < src->width; x++) {
+            pixels[x] = decode(src->format, &src->conversion, src->line,
+                               src->chroma, x);
+        }
     }
 }
 
@@ -401,80 +425,146 @@ static unsigned scaled(unsigned at, unsigned in, unsigned out)
     return CLAMP(place, 0, (int64_t)(in - 1) * 256);
 }
 
-/*
- * A pipeline that scales takes the mean of the two nearest pixels and lines, by
- * distance. The chip has a filter of up to 5 lines and 8 pixels instead, whose
- * coefficients the driver loads; they are not looked at.
- */
-static void dispc_draw_pipe(Vp4rDispcState *s, int n, int m, uint32_t *frame,
-                            unsigned width, unsigned height)
-{
-    uint32_t attr = REG(s, pipes[n].attributes);
-    uint32_t pos, out, in;
-    unsigned x0, y0, w, h, src_h, global;
-    bool smooth;
+/* A pipeline that takes part in the picture */
+typedef struct Pipe {
     Source src;
-    g_autofree uint8_t *line = NULL, *chroma = NULL;
-    g_autofree uint32_t *pixels = NULL;
+    unsigned x0, y0, w, h, src_h, global;
+    bool smooth, premult;
+} Pipe;
+
+/* False: it shows nothing. "p" is all zero before. */
+static bool pipe_open(const uint32_t *regs, int n, int m, Pipe *p)
+{
+    uint32_t attr = COPY(regs, pipes[n].attributes);
+    uint32_t pos, out, in;
+    Source *src = &p->src;
 
     if (!(attr & ATTR_ENABLE) ||
         ((attr >> (n ? 16 : 8)) & 1) != managers[m].chout ||
         attr >> 30 != managers[m].chout2) {
+        return false;
+    }
+    src->format = (n ? video_formats : gfx_formats)[(attr >> 1) & 15];
+    if (src->format == FMT_NONE) {
+        return false;
+    }
+    pos = COPY(regs, pipes[n].position);
+    out = COPY(regs, pipes[n].size);
+    in = n ? COPY(regs, pipes[n].picture) : out;
+    p->x0 = pos & 0x7ff;
+    p->y0 = (pos >> 16) & 0x7ff;
+    p->w = (out & 0x7ff) + 1;
+    p->h = ((out >> 16) & 0x7ff) + 1;
+    src->width = (in & 0x7ff) + 1;
+    p->src_h = ((in >> 16) & 0x7ff) + 1;
+    p->global = (COPY(regs, DISPC_GLOBAL_ALPHA) >> (n * 8)) & 0xff;
+    p->premult = attr & ATTR_PREMULT;
+    p->smooth = n && (attr & ATTR_SCALE) &&
+                (src->width != p->w || p->src_h != p->h);
+    get_conversion(regs, n, &src->conversion);
+    src->base = COPY(regs, pipes[n].ba0);
+    src->chroma_base = COPY(regs, ba0_uv[n]);
+    src->bpp = format_bytes(src->format);
+    src->pixel_step = src->bpp + (int32_t)COPY(regs, pipes[n].pixel_inc) - 1;
+    src->line_step = src->width * src->pixel_step +
+                     (int32_t)COPY(regs, pipes[n].row_inc) - 1;
+    src->line = g_malloc0(MAX_WIDTH * MAX_PIXEL_STEP);
+    src->chroma = g_malloc0(MAX_WIDTH * 2);
+    src->pixels[0] = g_new(uint32_t, 2 * MAX_WIDTH);
+    src->pixels[1] = src->pixels[0] + MAX_WIDTH;
+    src->number[0] = src->number[1] = -1;
+    return true;
+}
+
+static void pipe_close(Pipe *p)
+{
+    g_free(p->src.line);
+    g_free(p->src.chroma);
+    g_free(p->src.pixels[0]);
+}
+
+/*
+ * A pipeline's part of line y of the picture. One that scales takes the mean of
+ * the two nearest pixels and lines, by distance. The chip has a filter of up to 5
+ * lines and 8 pixels instead, whose coefficients the driver loads; they are not
+ * looked at.
+ */
+static void pipe_line(Pipe *p, unsigned y, uint32_t *row, unsigned width)
+{
+    Source *src = &p->src;
+    uint32_t *to = row + p->x0;
+    const uint32_t *a, *b;
+    unsigned w, at;
+
+    if (y < p->y0 || y - p->y0 >= p->h || p->x0 >= width) {
         return;
     }
-    src.format = (n ? video_formats : gfx_formats)[(attr >> 1) & 15];
-    pos = REG(s, pipes[n].position);
-    out = REG(s, pipes[n].size);
-    in = n ? REG(s, pipes[n].picture) : out;
-    x0 = pos & 0x7ff;
-    y0 = (pos >> 16) & 0x7ff;
-    w = (out & 0x7ff) + 1;
-    h = ((out >> 16) & 0x7ff) + 1;
-    src.width = (in & 0x7ff) + 1;
-    src_h = ((in >> 16) & 0x7ff) + 1;
-    global = (REG(s, DISPC_GLOBAL_ALPHA) >> (n * 8)) & 0xff;
-    if (src.format == FMT_NONE) {
+    y -= p->y0;
+    w = MIN(p->w, width - p->x0);
+    if (!p->smooth) {
+        a = get_line(src, y * p->src_h / p->h);
+        if (src->width == p->w) {
+            for (unsigned x = 0; x < w; x++) {
+                blend(&to[x], a[x], p->global, p->premult);
+            }
+            return;
+        }
+        for (unsigned x = 0; x < w; x++) {
+            blend(&to[x], a[x * src->width / p->w], p->global, p->premult);
+        }
         return;
     }
-    smooth = n && (attr & ATTR_SCALE) && (src.width != w || src_h != h);
-    get_conversion(s, n, &src.conversion);
-    src.base = REG(s, pipes[n].ba0);
-    src.chroma_base = REG(s, ba0_uv[n]);
-    src.bpp = format_bytes(src.format);
-    src.pixel_step = src.bpp + (int32_t)REG(s, pipes[n].pixel_inc) - 1;
-    src.line_step = src.width * src.pixel_step +
-                    (int32_t)REG(s, pipes[n].row_inc) - 1;
-    src.line = line = g_malloc0(MAX_WIDTH * MAX_PIXEL_STEP);
-    src.chroma = chroma = g_malloc0(MAX_WIDTH * 2);
-    pixels = g_new(uint32_t, 2 * MAX_WIDTH);
-    src.pixels[0] = pixels;
-    src.pixels[1] = pixels + MAX_WIDTH;
-    src.number[0] = src.number[1] = -1;
+    at = scaled(y, p->src_h, p->h);
+    a = get_line(src, at >> 8);
+    b = at & 255 ? get_line(src, (at >> 8) + 1) : a;
+    for (unsigned x = 0; x < w; x++) {
+        unsigned ax = scaled(x, src->width, p->w), i = ax >> 8;
+        uint32_t pixel = mix(a[i], b[i], at & 255);
 
-    for (unsigned y = 0; y < h && y0 + y < height; y++) {
-        uint32_t *to = &frame[(y0 + y) * width + x0];
-        const uint32_t *a, *b;
-        unsigned at;
-
-        if (!smooth) {
-            a = get_line(&src, y * src_h / h);
-            for (unsigned x = 0; x < w && x0 + x < width; x++) {
-                blend(&to[x], a[x * src.width / w], global, attr & ATTR_PREMULT);
-            }
-            continue;
+        if (ax & 255) {
+            pixel = mix(pixel, mix(a[i + 1], b[i + 1], at & 255), ax & 255);
         }
-        at = scaled(y, src_h, h);
-        a = get_line(&src, at >> 8);
-        b = at & 255 ? get_line(&src, (at >> 8) + 1) : a;
-        for (unsigned x = 0; x < w && x0 + x < width; x++) {
-            unsigned ax = scaled(x, src.width, w), i = ax >> 8;
-            uint32_t p = mix(a[i], b[i], at & 255);
+        blend(&to[x], pixel, p->global, p->premult);
+    }
+}
 
-            if (ax & 255) {
-                p = mix(p, mix(a[i + 1], b[i + 1], at & 255), ax & 255);
+/*
+ * Compose the picture of manager m and put into "frame" the lines that are not
+ * there yet; "first" and "end" say which these are, if there are any.
+ */
+static void dispc_compose(const uint32_t *regs, int m, uint32_t *frame,
+                          unsigned width, unsigned height, unsigned *first,
+                          unsigned *end)
+{
+    g_autofree uint32_t *row = g_new(uint32_t, width);
+    Pipe pipe[ARRAY_SIZE(pipes)] = { 0 };
+    int count = 0;
+
+    /* ascending z order (ATTRIBUTES[27:26]), lower pipeline first on a tie */
+    for (int z = 0; z < 4; z++) {
+        for (int n = 0; n < ARRAY_SIZE(pipes); n++) {
+            if (((COPY(regs, pipes[n].attributes) >> 26) & 3) == z &&
+                pipe_open(regs, n, m, &pipe[count])) {
+                count++;
             }
-            blend(&to[x], p, global, attr & ATTR_PREMULT);
         }
+    }
+    *first = *end = 0;
+    for (unsigned y = 0; y < height; y++, frame += width) {
+        for (unsigned x = 0; x < width; x++) {
+            row[x] = 0xff000000;
+        }
+        for (int i = 0; i < count; i++) {
+            pipe_line(&pipe[i], y, row, width);
+        }
+        if (memcmp(frame, row, width * 4)) {
+            memcpy(frame, row, width * 4);
+            *first = *end ? *first : y;
+            *end = y + 1;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        pipe_close(&pipe[i]);
     }
 }
 
@@ -496,13 +586,36 @@ static void dispc_log_pipes(Vp4rDispcState *s, int m)
     }
 }
 
+void vp4r_show(QemuConsole *console, int y, int lines)
+{
+    static int64_t since, spent;
+    static unsigned pictures;
+    int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME), now;
+
+    dpy_gfx_update(console, 0, y, surface_width(qemu_console_surface(console)),
+                   lines);
+    if (!qemu_console_is_visible(console)) {
+        return;                         /* only another device reads it */
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    since = pictures ? since : start;
+    spent += now - start;
+    if (++pictures == 50) {
+        qemu_log_mask(LOG_UNIMP, "display: %u pictures in %.1f s, %.1f ms to "
+                      "show one\n", pictures, (now - since) / 1e9,
+                      spent / 1e6 / pictures);
+        pictures = 0;
+        spent = 0;
+    }
+}
+
 static void dispc_update_display(void *opaque)
 {
     Vp4rDispcState *s = opaque;
     DisplaySurface *surface = qemu_console_surface(s->console);
     int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    unsigned width, height;
-    uint32_t *frame;
+    unsigned width, height, first, end;
+    g_autofree uint32_t *regs = NULL;
     int m;
 
     if (start < s->next_draw) {
@@ -524,27 +637,36 @@ static void dispc_update_display(void *opaque)
         surface = qemu_console_surface(s->console);
     }
     dispc_log_pipes(s, m);
-    frame = surface_data(surface);
     g_assert(surface_stride(surface) == width * 4);
-    for (unsigned i = 0; i < width * height; i++) {
-        frame[i] = 0xff000000;
-    }
-    /* ascending z order (ATTRIBUTES[27:26]), lower pipeline first on a tie */
-    for (int z = 0; z < 4; z++) {
-        for (int n = 0; n < ARRAY_SIZE(pipes); n++) {
-            if (((REG(s, pipes[n].attributes) >> 26) & 3) == z) {
-                dispc_draw_pipe(s, n, m, frame, width, height);
-            }
-        }
-    }
-    dpy_gfx_update_full(s->console);
-    /* A picture that takes long must not keep the emulator from everything else */
+    /*
+     * The guest's processors need the lock at each access to a device, and must
+     * not wait for a picture. Only this thread changes the console's surface.
+     */
+    regs = g_memdup2(s->regs, sizeof(s->regs));
+    bql_unlock();
+    dispc_compose(regs, m, surface_data(surface), width, height, &first, &end);
     start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start;
+    bql_lock();
+    if (s->show_all) {
+        s->show_all = false;
+        first = 0;
+        end = height;
+    }
+    if (first < end) {          /* else the same picture is there already */
+        vp4r_show(s->console, first, end - first);
+    }
+    /* A picture that takes long must not keep the emulator from everything else */
     s->next_draw = start < SLOW_DRAW_NS ? 0 :
                    qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 4 * start;
 }
 
+static void dispc_invalidate(void *opaque)
+{
+    VP4R_DISPC(opaque)->show_all = true;
+}
+
 static const GraphicHwOps dispc_gfx_ops = {
+    .invalidate = dispc_invalidate,
     .gfx_update = dispc_update_display,
 };
 

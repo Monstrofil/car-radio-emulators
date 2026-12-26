@@ -2856,6 +2856,43 @@ def test_slow_picture():
             assert taken < 4, "%.1f s for ten pictures" % taken
 
 
+def test_picture_changes():
+    """Only what has changed is given to the window: nothing may be missed."""
+    dispc, width, height = 0x58001000, 64, 48
+    frame = bytearray(random.Random(1).randbytes(width * height * 4))
+
+    def shown(device):
+        path = m.directory.name + "/screen"
+        assert "return" in m.qmp("screendump", filename=path, device=device)
+        with open(path, "rb") as f:
+            _, size, _, pixels = f.read().split(b"\n", 3)
+        across = int(size.split()[0])
+        left = (across - width) // 2
+        return b"".join(pixels[(y * across + left) * 3:][:width * 3]
+                        for y in range(height))
+
+    def expected():
+        return b"".join(frame[i:i + 3][::-1] for i in range(0, len(frame), 4))
+
+    with Machine("vp4r") as m:
+        for register, value in ((0x834, height - 1 << 16 | width - 1),
+                                (0x080, RAM + 0x100000),
+                                (0x08c, height - 1 << 16 | width - 1),
+                                (0x0ac, 1), (0x0b0, 1),
+                                (0x0a0, 2 << 30 | 8 << 1 | 1), (0x848, 1)):
+            m.write(dispc + register, value)
+        m.store(RAM + 0x100000, bytes(frame))
+        # all, nothing, a pixel of the first and last line, two far apart, a row
+        for lines in range(height), (), (0,), (height - 1,), (3, 40), (20,):
+            for y in lines:
+                at = (y * width + y % width) * 4
+                frame[at] ^= 0xff
+                m.store(RAM + 0x100000 + at, bytes(frame[at:at + 4]))
+            for device in "panel", "screen":
+                equal("the picture of %s" % device, shown(device) == expected(),
+                      True)
+
+
 # ------------------------------------------------------- video accelerator
 
 IVA_RESET, SL2, SL2_SIZE = 0x4ae06f10, 0x5b000000, 0x40000

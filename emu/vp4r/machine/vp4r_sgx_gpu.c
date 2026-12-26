@@ -86,6 +86,7 @@ static void gpu_log(void *opaque, SgxLogLevel level, const char *text)
     switch (level) {
     case SGX_INFO:
         info_report("sgx: %s", text);
+        qemu_log_mask(LOG_UNIMP, "sgx: %s\n", text);
         break;
     case SGX_HOST:
         warn_report("sgx: %s", text);
