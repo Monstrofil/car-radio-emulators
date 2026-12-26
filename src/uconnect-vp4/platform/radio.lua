@@ -62,12 +62,11 @@ local function change(to)
 end
 
 -- Our source shares its input of the mixer with the media player, which mutes it when it stops, and only opens it when it plays
--- again itself. After USB as the source we would be silent for good. So open it in the player's name
-local function open_input()
-    local all = service.invoke(MIXER, "getDebugInfo", {}, 3000)
+-- again itself. After USB as the source, or the radio's mute, we would be silent for good. So open it in the player's name
+local function open_input(all, call)
     for _, who in pairs(type(all) == "table" and all.muteClientTable or {}) do
         if who.serviceName == "MediaService" and who.muxMuteMask ~= 0 then
-            service.invoke(MIXER, "setEntertainmentSrcMute", {id = who.id, input = "MME", mute = false}, 3000)
+            call(MIXER, "setEntertainmentSrcMute", {id = who.id, input = "MME", mute = false}, 3000)
         end
     end
 end
@@ -94,7 +93,7 @@ local function sound(how)
     if how == "on" then
         if now ~= OURS then remember(now) end
         done = now == OURS or change(OURS)
-        if done then open_input() end
+        if done then open_input(service.invoke(MIXER, "getDebugInfo", {}, 3000), service.invoke) end
     -- Otherwise the user chose another source. When the radio is switched off it is ours that comes back, as with a stick; and a
     -- change now could end in a radio that plays without ignition
     elseif how == "off" and now == OURS and not OFF[get(POWER, "powerModeState")] then
@@ -155,9 +154,15 @@ local function listen()
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen(); camera() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen(); camera() end)
     -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
-    local again = timer.new(function() write("again") end)
-    local function soon() again:stop(); again:start(1000, 1) end
     local plays = source()
+    local function opened()
+        if plays ~= OURS then return end
+        service.asyncInvoke(MIXER, "getDebugInfo", {}, function(all)
+            open_input(all, function(whom, what, how) service.asyncInvoke(whom, what, how, function() end) end)
+        end)
+    end
+    local again = timer.new(function() write("again"); opened() end)
+    local function soon() again:stop(); again:start(1000, 1) end
     service.subscribe(MANAGER, "audioSource", function(_, d)
         plays = d.source
         if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
@@ -168,9 +173,13 @@ local function listen()
         if urgent[d.source] then
             sounds[d.source] = d.action == "added" or nil
             write(next(sounds) and "busy yes" or "busy no")
+            if not next(sounds) then opened() end
         end
     end)
-    service.subscribe(MANAGER, "userMuteState", soon)
+    service.subscribe(MANAGER, "userMuteState", function(_, d)
+        if d.state == false then opened() end
+        soon()
+    end)
     service.subscribe(HMI, "routeGuidanceStatus", function(_, d) if d.status == "active" then write("guidance") end end)
     -- Long presses, where the radio has a use of its own for a short one
     service.subscribe(WHEEL, "seekPlus", function(_, d) if d.press == "short" then write("key 87") end end)
