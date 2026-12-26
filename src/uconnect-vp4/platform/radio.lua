@@ -47,20 +47,21 @@ local function app(is)
                '","state":"' .. is .. '","type":"audio","daemon":true,"hasGUI":false}' .. "'")
 end
 
-local function listed()
-    local all = service.invoke(MANAGER, "getAvailableAudioSources", {}, 3000)
-    local ours = type(all) == "table" and all[OURS]
-    return type(ours) == "table" and ours.appId == APP
-end
+-- Whose app is behind our source, by the radio's list of all sources or its news of the present one; nil: none. The radio's own apps
+-- with sound have the same source, and that is not ours then
+local function whose(all) return type(all) == "table" and type(all[OURS]) == "table" and all[OURS].appId or nil end
+local ANOTHER = "another app"
+local function named(name, all) return name == OURS and (whose(all) or APP) ~= APP and ANOTHER or name end
+
+local function sources() return service.invoke(MANAGER, "getAvailableAudioSources", {}, 3000) end
 
 -- The radio changes its source step by step. A call to its mixer meanwhile, and it stays in the middle for good
-local function change(to)
-    if to == OURS and not listed() then app("running") else service.invoke(MANAGER, "setAudioSource", {source = to}, 3000) end
-    for _ = 1, 20 do
-        if source() == to then return true end
+local function changed(so, times)
+    for _ = 1, times or 20 do
+        if so() then return true end
         os.execute("sleep 0.2")
     end
-    io.stderr:write("the radio does not change its source to ", to, "\n")
+    if not times then io.stderr:write("the radio does not change its source\n") end
 end
 
 -- Our source shares its input of the mixer with the media player, which mutes it when it stops, and only opens it when it plays
@@ -80,28 +81,61 @@ end
 local SHORT = {beside = "nav", alone = "app_high_tts"}
 
 local function remember(what)
-    if what == "poweroff" then return end       -- the radio's word while it is off; nobody can go back to that
+    if what == "poweroff" or what == ANOTHER then return end    -- the first is the radio's word while it is off. Nobody can go back to them
     local f = io.open(BEFORE, "w")
     if f then f:write(what or "fm"); f:close() end
 end
 
+-- Away from our source, to what the radio played before, if that is still there. Otherwise our app stops, and the radio goes to its last
+-- station by itself, as after a stick. So too if the user has muted it: a source that we choose would end that.
+-- @ask is service.invoke or asyncInvoke, with the function for the answer
+local function back(ask)
+    ask(MANAGER, "getAvailableAudioSources", {}, function(all)
+        ask(MANAGER, "getUserMuteStatus", {}, function(mute)
+            local before = line(BEFORE)
+            local there = before and type(all) == "table" and type(all[before]) == "table" and all[before].available
+            if there and not (type(mute) == "table" and mute.state == true) then
+                ask(MANAGER, "setAudioSource", {source = before}, function() end)
+            else
+                app("stopped")
+            end
+        end)
+    end)
+end
+
 local function sound(how)
-    local now, done = source(), true
+    local all = sources()
+    local now, done = named(source(), all), true
     -- A radio that is busy may not answer in time; what it answers may be a no
     if SHORT[how] then done = service.invoke(MIXER, "requestInformationSource", {source = SHORT[how]}, 3000) end
     for name, input in pairs(SHORT) do
         if name ~= how then done = service.invoke(MIXER, "releaseInformationSource", {source = input}, 3000) and done end
     end
     if how == "on" then
-        if now ~= OURS then remember(now) end
-        done = now == OURS or change(OURS)
+        if now ~= OURS then
+            remember(now)
+            local function is() return source() == OURS and whose(sources()) == APP end
+            local function choose() service.invoke(MANAGER, "setAudioSource", {source = OURS}, 3000) end
+            if whose(all) == APP then
+                choose()
+                done = changed(is)
+            else
+                app("running")                  -- the radio chooses a new app by itself, but not after one has stopped under mute
+                done = changed(is, 10)
+                if not done then choose(); done = changed(is) end
+            end
+        end
         if done then open_input(service.invoke(MIXER, "getDebugInfo", {}, 3000), service.invoke) end
     -- Otherwise the user chose another source. When the radio is switched off it is ours that comes back, as with a stick; and a
     -- change now could end in a radio that plays without ignition
     elseif how == "off" and now == OURS and not OFF[get(POWER, "powerModeState")] then
-        local before = line(BEFORE) or "fm"
-        -- What it played before may be gone, like a Bluetooth phone: then it would stay with ours, silent
-        done = change(before) or before ~= "fm" and change("fm")
+        local function other() return named(source(), sources()) ~= OURS end
+        back(function(whom, what, how, answer) answer(service.invoke(whom, what, how, 3000)) end)
+        done = changed(other)
+        if not done then                        -- silent for good otherwise
+            service.invoke(MANAGER, "setAudioSource", {source = "fm"}, 3000)
+            done = changed(other)
+        end
     end
     if not done then os.exit(1) end             -- the receiver tries again, or tells the phone
 end
@@ -122,6 +156,9 @@ local function write(line)
 end
 
 local function listen()
+    -- A call from in here may not wait for its answer: meanwhile nobody hears what the radio needs
+    local function later(whom, what, how, answer) service.asyncInvoke(whom, what, how, answer or function() end) end
+    local on                                    -- the radio; nil: not known yet
     local layers = {}                           -- of the reversing camera and other video of the car
     local shown = {}                            -- what the interface says: page, free, bar
     local function screen() write(shown.free and not next(layers) and "screen free" or "screen taken") end
@@ -130,6 +167,19 @@ local function listen()
     local function camera()
         local on = next(layers) and "camera yes" or "camera no"
         if on ~= seen then seen = on; write(on) end
+    end
+
+    -- After a complete stop the radio begins with its last source, if that is there: a stick is, but a phone comes later. So choose
+    -- it when it has come, unless the user was faster. Not if he had stopped its music: then the radio's station is what he wants to hear
+    local plays, last                           -- the source, and what it was before the radio went off
+    local wanted, kept = true, line(KEPT) == PHONE and 90 or 0
+    local function keep(yes)
+        if yes == (line(KEPT) == PHONE) then return end
+        local f = yes and io.open(KEPT, "w")
+        if f then f:write(PHONE); f:close() elseif not yes then os.remove(KEPT) end
+    end
+    local function chosen()
+        if kept > 0 then kept = 0; keep(false) end
     end
 
     service.subscribe(HMI, "smartphone", function(_, d)
@@ -148,6 +198,10 @@ local function listen()
             write("again")
         end
         if not ours then return end
+        if d.wanted ~= nil then
+            wanted = d.wanted
+            if on == false and not wanted then keep(false) end      -- stopped just before the radio went off
+        end
         if d.key then write("key " .. d.key) end
         if d.stop then write("end") end         -- the user wants so
         if d.start then write("start") end
@@ -155,36 +209,43 @@ local function listen()
 
     service.subscribe(LAYERS, "activatedLayer", function(_, d) layers[d.activatedLayer] = true; screen(); camera() end)
     service.subscribe(LAYERS, "deactivatedLayer", function(_, d) layers[d.deactivatedLayer] = nil; screen(); camera() end)
-    -- After a complete stop the radio begins with its last source, if that is there: a stick is, but a phone comes later. So choose
-    -- it when it has come, unless the user was faster
-    local plays, kept = source(), line(KEPT) == PHONE and 90 or 0
-    local function keep(yes)
-        if yes == (line(KEPT) == PHONE) then return end
-        local f = yes and io.open(KEPT, "w")
-        if f then f:write(PHONE); f:close() elseif not yes then os.remove(KEPT) end
-    end
-    local function chosen()
-        if kept > 0 then kept = 0; keep(false) end
-    end
     local function opened()
         if plays ~= OURS then return end
-        service.asyncInvoke(MIXER, "getDebugInfo", {}, function(all)
-            open_input(all, function(whom, what, how) service.asyncInvoke(whom, what, how, function() end) end)
+        later(MIXER, "getDebugInfo", {}, function(all)
+            open_input(all, function(whom, what, how) later(whom, what, how) end)       -- not with invoke's time
         end)
     end
     -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
     local again = timer.new(function() write("again"); opened() end)
     local function soon() again:stop(); again:start(1000, 1) end
+    local function now(name)
+        plays = name
+        if name ~= "poweroff" then last = name end
+        if name == OURS then write("ours") else remember(name); write("source") end
+    end
     service.subscribe(MANAGER, "audioSource", function(_, d)
-        plays = d.source
-        if d.service == "hmi" then chosen() end
-        if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
+        if d.service == "hmi" then
+            chosen()
+            -- Or our app has stopped, and that is the station that the user had chosen last. The interface takes no notice of news with its
+            -- own name, and would go on with the phone
+            if plays == OURS then
+                later(MANAGER, "getAvailableAudioSources", {}, function(all)
+                    if whose(all) ~= APP then tell {source = true} end
+                end)
+            end
+        end
+        now(named(d.source, d))
+        if plays == OURS then soon() end
     end)
+    service.subscribe(WHEEL, "modeAdvance", chosen)     -- also a choice, but the news of the source does not say so
+    local first = source()
+    if first then now(named(first, sources())) end      -- a change that nobody has heard would be lost for good
     -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
     local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true, emergency_tts = true, traffic = true, tbm_mute = true}, {}
     service.subscribe(MIXER, "interruptSrc", function(_, d)
         if urgent[d.source] then
             sounds[d.source] = d.action == "added" or nil
+            tell {busy = next(sounds) ~= nil}   -- first: a pause of the phone is not the user's then
             write(next(sounds) and "busy yes" or "busy no")
             if not next(sounds) then opened() end
         end
@@ -209,11 +270,13 @@ local function listen()
     service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
     bluetooth(service.nameHasOwner(BLUETOOTH))
 
-    local on, alone, known, runs = true, 0, true, false
+    local alone, known, runs = 0, true, false
     local function power(state)
         local was = on
         on = not OFF[state]; alone = 0
-        if on ~= was then keep(was and plays == OURS and runs) end
+        -- The first look is no change: whoever listened before has seen that
+        if was and not on then keep(kept > 0 or last == OURS and runs and wanted)
+        elseif was == false and on and kept == 0 then keep(false) end
         write(on and "power yes" or "power no")
     end
     service.subscribe(POWER, "powerModeState", function(_, d) power(d.value) end)
@@ -240,7 +303,7 @@ local function listen()
     for _, layer in pairs(now) do layers[layer] = true end
     screen()
     camera()
-    tell {ask = true}                           -- the interface says again what is shown
+    tell {ask = true, busy = false}             -- the interface says again what is shown
     -- The radio starts with its last source. If that was the phone and it does not come, somebody has to give the sound back; and
     -- without a phone the source does not stay in the radio's list. Both receivers may do this, the second time it changes nothing
     local COMES = {found = true, connecting = true, running = true}
@@ -257,24 +320,28 @@ local function listen()
         if plays ~= OURS then
             if known and alone > 4 then
                 known = false
-                if listed() then app("stopped") end
+                later(MANAGER, "getAvailableAudioSources", {}, function(all)
+                    if whose(all) == APP then app("stopped") end
+                end)
             end
         elseif alone % 12 == (mine == "unplugged" and 3 or 0) then
-            service.asyncInvoke(MANAGER, "setAudioSource", {source = alone < 13 and line(BEFORE) or "fm"}, function() end)
+            if alone < 13 then back(later) else later(MANAGER, "setAudioSource", {source = "fm"}) end
         end
     end
     -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
-    timer.new(function()
+    -- A global: nobody else holds this one, and Lua collects a timer that nobody holds. Then "alive" ends some time later
+    seconds = timer.new(function()
         write("alive")
         lonely()
         for _, name in ipairs(KNOWN) do
             if car[name] == nil then
-                service.asyncInvoke(CAR, "getProperties", {props = {name}}, function(r)
+                later(CAR, "getProperties", {props = {name}}, function(r)
                     if type(r) == "table" and r[name] ~= nil and car[name] == nil then heard(name, r[name]) end
                 end)
             end
         end
-    end):start(1000)
+    end)
+    seconds:start(1000)
 end
 
 if arg[1] == "sound" then sound(arg[2]) elseif arg[1] == "listen" then listen()

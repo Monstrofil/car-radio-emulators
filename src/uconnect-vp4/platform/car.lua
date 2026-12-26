@@ -35,7 +35,7 @@ end
 local NAME = os.getenv("PHONE") == "apple" and "CarPlay" or "Android Auto"
 local song
 local function to_cluster()
-    if not song or ask(MANAGER, "getAudioSource").source ~= OURS or ask(MANAGER, "getUserMuteStatus").state == "on" then
+    if not song or ask(MANAGER, "getAudioSource").source ~= OURS or ask(MANAGER, "getUserMuteStatus").state == true then
         return                                  -- the lines belong to another source, or say that the sound is off
     end
     local lines = {NAME, song.album, song.title, song.artist}
