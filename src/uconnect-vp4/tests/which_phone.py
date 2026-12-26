@@ -11,7 +11,8 @@ The journey (journey.py) uses one telephone, this one the time between them. Eac
   hostile   pictures of the iPhone that are damaged, or have another size; 6 minutes
   swaps     the telephones in turn, --swaps times, with a stick at either port in between
   drive     --minutes with both in turn: map, music, directions, calls, touches; what the receivers need of the radio
-  killed    each receiver is killed while its telephone plays, speaks or has a call: FM comes back by itself, and then a session; 10 minutes
+  killed    each receiver is killed while its telephone plays, speaks or has a call: FM comes back by itself, and then a session;
+            or while the other telephone waits, which gets screen and sound then; 12 minutes
   camera    into R while the iPhone's session begins, during its call, its assistant, a swap, and while its receiver hangs or dies; 5 minutes
   stock     only what the radio does with the iPhone as an iPod, for an image without our programs, to compare with (built with examples/debug-shell)
 swaps, drive, killed and camera need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
@@ -605,6 +606,47 @@ class Radio(journey.Car):
         time.sleep(3)
         return "%s; then %s, and a session" % (text, level)
 
+    def takes_over(self, old, new):
+        """A receiver is killed in a call after music, while the other telephone waits: that one gets the screen and the sound, and keeps both"""
+        name = {"apple": "cp-receiver", "android": "aa-receiver"}[old.kind]
+        self.touch(journey.RADIO)
+        time.sleep(3)
+        old.start()
+        self.wait(old.runs, 40, "a session")
+        new.start()
+        time.sleep(3)
+        old.to_page()
+        old.tell("play")
+        time.sleep(3)
+        old.tell("call Ann")
+        old.phone_button("answered", again="call Ann")
+        time.sleep(2)
+        self.receiver("KILL", name)
+        start = time.time()
+        self.wait(new.runs, 40, "a session with the other one")
+        text = "%s, %.1f s later" % (new.kind, time.time() - start)
+        new.to_page()
+        new.tell("play")
+        time.sleep(12)                                      # the killed one runs again, and has said so
+        self.only(new, old)
+        if not new.state()["music"]["sounding"]:
+            raise Wrong("its music has lost the sound")
+        text += "; " + self.hears(500, "its music")
+        self.touch(journey.MEDIA)
+        time.sleep(3)
+        self.picture("%s-after-%s" % (new.kind, old.kind))  # its name and song, not the other one's
+        if not new.state()["music"]["sounding"]:
+            raise Wrong("its music stops at the media page")
+        for phone in new, old:
+            phone.pull()
+            for act in "pause", "hangup":
+                try:
+                    phone.tell(act)
+                except Wrong:
+                    pass
+        time.sleep(8)
+        return text + "; then " + self.hears(30, "FM")
+
     # ---- the reversing camera ----
 
     def into_r(self, act=None, before=None, seconds=6):
@@ -726,6 +768,11 @@ def killed(args):
                 return r.killed(phone, what)
             act.__doc__, act.__name__ = "%s: its receiver is killed during %s" % (phone.kind, what), "%s-%s" % (phone.kind, what.split()[-1])
             steps.append(act)
+    for old, new in (r.android, r.apple), (r.apple, r.android):
+        def act(old=old, new=new):
+            return r.takes_over(old, new)
+        act.__doc__, act.__name__ = "%s: its receiver is killed, and the other telephone waits" % old.kind, old.kind + "-takes-over"
+        steps.append(act)
     return r.drive(steps)
 
 
