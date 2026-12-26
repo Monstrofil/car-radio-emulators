@@ -1082,7 +1082,8 @@ class Sources(unittest.TestCase):
             self.says(state="ended")
             self.says(state="running")
             self.keys()
-            self.player.call(self.aa, "onResume", None)
+            for self.aa["resumes"].currentCount in 1, 2:
+                self.player.call(self.aa, "onResume", None)
             return self.keys()
 
         self.phone()

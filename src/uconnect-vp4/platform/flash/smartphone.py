@@ -78,7 +78,7 @@ class Smartphone(EventDispatcher):
         self.leaves = Timer(5000, 1)
         self.bars = Timer(2500, 1)
         self.rests = Timer(3000, 1)
-        self.resumes = Timer(1500, 8)
+        self.resumes = Timer(1500, 6)
         self.looks.addEventListener(TimerEvent.TIMER, self.look)
         self.waits.addEventListener(TimerEvent.TIMER, self.onSlow)
         self.leaves.addEventListener(TimerEvent.TIMER, self.onLeave)
@@ -313,10 +313,11 @@ class Smartphone(EventDispatcher):
 
     def onResume(self, e):
         """The radio was off, or started anew, and its source is still the phone: it plays on, as a stick does. A phone that has just
-        come takes no keys yet, so more than once"""
+        come may take no keys yet, so more than once. But not soon again: an iPhone has one key for play and pause"""
+        n = self.resumes.currentCount
         if self.plays or not Smartphone.playing():
             self.resumes.reset()
-        else:
+        elif n == 1 or n == 3 or n == 6:
             Smartphone.press(126)
 
     def busy(self):
