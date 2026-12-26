@@ -86,6 +86,34 @@ class Radio(unittest.TestCase):
                         assert(radio.source == "%s" and radio.mute == %s, radio.source .. " " .. tostring(radio.mute))
                         """ % (before, str(there).lower(), mute, str(gone).lower(), after, mute))
 
+    def test_receiver_killed(self):
+        """hook.sh after: "sound off", though the state still says that there is a session. The phone comes again, or the other one"""
+        for before, there, mute, after in (("usb1", "true", "false", "usb1"), ("usb1", "false", "false", "am"), ("usb1", "true", "true", "am")):
+            for between in 3, 20:                   # seconds: with the longer one the app has left the radio's list
+                with self.subTest(before=before, there=there, mute=mute, between=between):
+                    self.steps("""
+                        change("am", "hmi"); change "%s"
+                        files[STATE] = "running"
+                        run "listen"
+                        run("sound", "on")
+                        pass(5)
+                        die()
+                        radio.there.usb1, radio.mute = %s, %s
+                        run("sound", "off")
+                        assert(radio.source == "%s" and radio.mute == %s, radio.source)
+                        files[STATE] = "none"
+                        forget()
+                        run "listen"
+                        assert(number "source" == 1 and number "ours" == 0)
+                        pass(%d)
+                        assert(radio.source == "%s" and not files[KEPT])
+                        files[STATE] = "running"
+                        radio.mute = false
+                        run("sound", "on")
+                        assert(radio.source == "audioApp1" and radio.app == "smartphone")
+                        pass(30)
+                        assert(radio.source == "audioApp1" and radio.app == "smartphone")""" % (before, there, mute, after, mute, between, after))
+
     def test_leaves_the_list(self):
         """Without a phone it is no longer among the radio's sources"""
         self.steps("""
