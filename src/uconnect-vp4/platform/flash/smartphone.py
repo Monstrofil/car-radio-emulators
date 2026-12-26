@@ -54,7 +54,10 @@ class Smartphone(EventDispatcher):
     length = 0                                      # seconds; 0: not known
     seconds = 0
     plays = False
-    wanted = True                                   # it played when it was last heard of; not known after a start: then yes
+    wanted = True                                   # its music, by the user: no longer when he pauses it. Not known after a start: then yes
+    lent = False                                    # an iPhone has the sound for a while, for a call or the assistant
+    broken = False                                  # the music by another reason than the user
+    urgent = False                                  # something of the radio goes before all other sound
     calling = "none"                                # a call that the phone has by itself: none, incoming, active, hold
     talks = False                                   # the phone's assistant listens or speaks
     called = False                                  # the page was opened for one of these
@@ -199,6 +202,11 @@ class Smartphone(EventDispatcher):
         if what == None:
             return
         kind = what.phone or "android"
+        if what.busy != None and what.busy != self.urgent:      # of the radio, so for both kinds
+            self.urgent = what.busy
+            self.interrupt()
+        if what.source:                             # it is another one than the radio's interface believes
+            Peripheral.audioManager.getSource()
         if what.state != None:
             self.onState(kind, what.state)
         if what.ask:                                # radio.lua has just started: it may have missed the first hello
@@ -215,18 +223,27 @@ class Smartphone(EventDispatcher):
             self.length = what.song.length or 0
             self.dispatchEvent(Event(Smartphone.CHANGE))
         if what.play != None:
+            played = self.plays
             self.plays = what.play.state == "playing"
+            if self.lent != (what.play.state == "lent"):
+                self.lent = not self.lent
+                self.interrupt()
             if self.plays:
                 self.wanted = True
-            self.rests.reset()
-            if what.play.state == "paused":
-                self.rests.start()
+                self.rests.reset()
+                self.resumes.reset()
+            elif played and what.play.state == "paused":
+                self.rest()
             self.seconds = what.play.seconds or 0
             self.dispatchEvent(Event(Smartphone.TIME))
         if what.call != None:                       # over the radio's own Bluetooth the radio shows it by itself
             self.onCall(what.call.state if what.call.where == "phone" else "none")
         if what.voice != None and what.voice != self.talks:
             self.talks = what.voice
+            if self.phone == "android":             # an iPhone only means the page by it
+                self.rests.reset()
+                if not self.talks and not self.plays:   # it may have been told to stop the music
+                    self.rest()
             self.lend() if self.talks else self.giveBack()
         if what.leave:
             self.leave()
@@ -262,6 +279,8 @@ class Smartphone(EventDispatcher):
         self.slow = False
         self.waits.reset()
         self.leaves.reset()
+        if self.rests.running:                      # the user has paused it just before
+            self.onRest(None)
         self.rests.reset()
         self.resumes.reset()
         if self.busy():
@@ -273,12 +292,15 @@ class Smartphone(EventDispatcher):
             self.due = False
             self.title = self.artist = self.album = ""
             self.length = 0
-            self.plays = self.called = self.talks = False
+            self.plays = self.called = self.talks = self.lent = False
             self.calling = "none"
         if state == "unplugged" or state == "none" or was and Smartphone.RANK[state] < 3:
             self.leaves.start()
+        self.broken = False
         if state == "running" and self.wanted:
             self.resumes.start()
+        if Peripheral.hardControls != None:
+            Peripheral.hardControls.onSmartphone()
         # Not as an event of the radio's sources: with one of these it goes to the page of the present source
         self.dispatchEvent(Event(Smartphone.CHANGE))
 
@@ -286,6 +308,7 @@ class Smartphone(EventDispatcher):
         if state == self.calling:
             return
         self.calling = state
+        self.interrupt()
         if state == "incoming":
             self.lend()
         elif state == "none":
@@ -307,17 +330,37 @@ class Smartphone(EventDispatcher):
         else:
             self.leave()
 
+    def interrupted(self):
+        """There is another reason than the user for a pause"""
+        return self.urgent or self.lent or self.talks and self.phone == "android" or self.calling != "none"
+
+    def interrupt(self):
+        """That begins or ends. What it was that paused is known only a moment after the pause. At the end the phone may play by itself, or
+        not: when its session was not there at the beginning"""
+        self.rests.reset()
+        self.resumes.reset()
+        self.broken = True
+        if not self.interrupted() and self.state == "running" and self.wanted and not self.plays:
+            self.resumes.start()
+
+    def rest(self):
+        """It pauses, and has the radio's sound"""
+        self.rests.reset()
+        if Smartphone.playing() and not self.interrupted():
+            self.rests.start()
+
     def onRest(self, e):
-        """It pauses, and not because its session ends"""
         self.wanted = False
+        self.look()
 
     def onResume(self, e):
         """The radio was off, or started anew, and its source is still the phone: it plays on, as a stick does. A phone that has just
-        come may take no keys yet, so more than once. But not soon again: an iPhone has one key for play and pause"""
+        come may take no keys yet, so more than once. But not soon again: an iPhone has one key for play and pause. After a call it
+        gets time to go on by itself"""
         n = self.resumes.currentCount
-        if self.plays or not Smartphone.playing():
+        if self.plays or self.interrupted() or not Smartphone.playing():
             self.resumes.reset()
-        elif n == 1 or n == 3 or n == 6:
+        elif n == 1 and not (self.broken and self.phone == "apple") or n == 3 or n == 6:
             Smartphone.press(126)
 
     def busy(self):
@@ -386,7 +429,7 @@ class Smartphone(EventDispatcher):
                 self.show()
         page = self.onPage()
         text = '"page":' + String(page) + ',"free":' + String(page and Framework.popupManager.active == -1)
-        text += ',"bar":' + String(self.bar)
+        text += ',"bar":' + String(self.bar) + ',"wanted":' + String(self.wanted)
         if text + self.phone != self.told:
             self.told = text + self.phone
             self.order(text)

@@ -277,6 +277,20 @@ class Player:
                 return value
 
 
+class Clock:
+    """A Timer that never comes by itself"""
+    currentCount, running = 0, False
+
+    def __init__(self, delay, count=0):
+        self.start = mock.Mock(side_effect=lambda: setattr(self, "running", True))
+
+    def reset(self):
+        self.currentCount, self.running = 0, False
+
+    def addEventListener(self, name, listener):
+        self.listener = listener
+
+
 def compiled(source, abc=None):
     module = Module(source, "test", abc)
     module.run()
@@ -509,7 +523,7 @@ class Behaviour(unittest.TestCase):
         connection.share().span.send = self.sent.append
         player.statics = collections.defaultdict(mock.MagicMock, {
             "smartphone.Smartphone": ours, "com.nfuzion.framework.global.Framework": radio,
-            "com.nfuzion.moduleLink.Connection": connection,
+            "com.nfuzion.moduleLink.Connection": connection, "flash.utils.Timer": Clock,
             "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf", DISPLAY_OFF="Off.swf", SCREEN_CAMERA="Camera.swf")})
         self.aa = player.new("smartphone.Smartphone")
         self.aa["dispatchEvent"] = mock.Mock()
@@ -534,13 +548,13 @@ class Behaviour(unittest.TestCase):
         return self.player.call(self.aa, name, *args)
 
     def say(self, **what):
-        news = {"state": None, "song": None, "leave": None, "turn": None, "ask": None, "play": None, "call": None, "voice": None, "phone": None, **what}
+        news = {"state": None, "song": None, "leave": None, "turn": None, "ask": None, "play": None, "call": None, "voice": None, "phone": None, "busy": None, **what}
         self.call("onRequest", {"data": {"smartphone": news}})
 
     def last(self):
         text, phone = self.sent[-1].split('{"smartphone":{')[1].rstrip("}").rsplit(",", 1)
         self.assertEqual(phone, '"phone":"%s"' % self.aa["phone"])
-        return text
+        return text.removesuffix(',"wanted":true')
 
     def test_phone(self):
         """Comes, is shown once, not again when the user has left, and goes"""
@@ -759,6 +773,7 @@ class AudioManager:
     mMedia = "btsa"
     heard = None
     there = None
+    asked = 0
     @property
     def source(self):
         return self.mSource
@@ -773,6 +788,8 @@ class AudioManager:
             self.heard = self.isSOURCE_HTTPSTREAMER(e.data.audioSource.source)
             self.cacheLastSourceDomain(e.data.audioSource.source)
             self.mSource = e.data.audioSource.source
+    def getSource(self):
+        self.asked += 1
     def isSOURCE_HTTPSTREAMER(self, source=""):
         return (source or self.mSource) == "audioApp1"
     def isSourceRadio(self, source=""):
@@ -810,6 +827,8 @@ class HardControls:
         was = self.mediaICSEnabled
         self.mediaICSEnabled = False
         return was
+    def onSource(self, e):
+        self.enableICSMedia()
     def onTuneKnob(self, e):
         self.tuned += e.data
     def addEventListener(self, name, listener, capture, priority):
@@ -838,6 +857,8 @@ class FMHomeScreen:
         self.drawn = Peripheral.audioManager.source
         if e != None:
             self.drawn = "" + e.nothing
+    def screenOut(self):
+        self.drawn = "closed"
     def onStationStereo(self, e):
         pass
     def updateHDIconStatus(self):
@@ -875,6 +896,18 @@ class SatHomeScreen:
         pass
     def onBrowse(self, e):
         pass
+    def onReplay(self, e=None):
+        pass
+    def onPlayPause(self, e):
+        pass
+    def onLive(self, e):
+        pass
+    def onReplaySeekBackward(self, e):
+        pass
+    def onReplaySeekForward(self, e):
+        pass
+    def onTraffic(self, e):
+        pass
 """
 USES = 'use("com.nfuzion.framework.global.Framework")\nuse("peripheral.Peripheral")\n'
 
@@ -902,7 +935,7 @@ class Sources(unittest.TestCase):
         screens = mock.Mock(MAIN_MEDIA="Media.swf", MAIN_FM="FM.swf", MAIN_SAT="Sat.swf", DOMAIN_TUNER="tuner", DISPLAY_OFF="Off.swf")
         player.statics = collections.defaultdict(mock.MagicMock, {
             **player.statics, "com.nfuzion.framework.global.Framework": self.radio, "peripheral.Peripheral": self.peripheral,
-            "com.nfuzion.moduleLink.Connection": connection, "ancillary.Screens": screens, "Global": mock.Mock(market="us"),
+            "com.nfuzion.moduleLink.Connection": connection, "flash.utils.Timer": Clock, "ancillary.Screens": screens, "Global": mock.Mock(market="us"),
             "com.nfuzion.moduleLinkAPI.TunerRegion": mock.Mock(NORTH_AMERICA="us")})
         self.ours = player.statics["smartphone.Smartphone"]
         self.aa = self.ours["shared"] = player.new("smartphone.Smartphone")
@@ -914,7 +947,7 @@ class Sources(unittest.TestCase):
         self.radio.structure.currentBranch = page
 
     def says(self, **what):
-        news = {k: None for k in ("state", "song", "leave", "turn", "ask", "play", "call", "voice", "phone")}
+        news = {k: None for k in ("state", "song", "leave", "turn", "ask", "play", "call", "voice", "phone", "busy", "source")}
         self.player.call(self.aa, "onRequest", {"data": {"smartphone": {**news, **what}}})
 
     def comes(self, source, **app):
@@ -962,6 +995,11 @@ class Sources(unittest.TestCase):
         self.assertEqual(state("audioApp1"), (False, True, False, "Media.swf"))
         self.comes("fm")
         self.assertEqual(state("fm"), (False, False, False, "page of fm"))
+        # One of the radio's own stops: the list without it comes while it is still the source
+        self.comes("audioApp1", audioApp1={"name": "Tunes", "appId": "tunes"})
+        call(audio, "onAudioManagerMessage", {"data": {"audioSource": None, "getAvailableAudioSources": None, "availableAudioSources": {
+            "audioApp1": {"available": False, "name": None, "appId": None}}}})
+        self.assertEqual(call(pages, "branchNameFromSource", "audioApp1"), "page of audioApp1")
         for name, bare in ("tunes", False), ("smartphone", True):       # also from the list of all sources
             call(audio, "onAudioManagerMessage", {"data": {"audioSource": None, "getAvailableAudioSources": None, "availableAudioSources": {
                 "audioApp1": {"name": "x", "appId": name}}}})
@@ -1050,8 +1088,16 @@ class Sources(unittest.TestCase):
         self.assertEqual((self.source(), page["marked"]), ("sat", "goes on"))
         call(page, "onTunerSeekUpButtonPress", None)        # the radio plays: as ever
         self.assertEqual(page["seeks"], "preset tune browse up ")
+        page["later"].start()
+        call(page, "screenOut")                             # and nothing is searched for a page that is closed
+        self.assertEqual((page["later"].running, page["drawn"]), (False, "closed"))
+        call(self.page("FMHomeScreen"), "screenOut")
+        self.peripheral.tuner.setSeekPress.reset_mock()
+        call(page, "seekUp", None)                          # nor when SXM plays
+        self.peripheral.tuner.setSeekPress.assert_not_called()
         page = self.page("SatHomeScreen")
-        for name in "onPresetButtonClick", "onSatSeekUpButtonPress", "onSatSeekDownButtonPress", "onTune", "onBrowse":
+        for name in ("onPresetButtonClick", "onSatSeekUpButtonPress", "onSatSeekDownButtonPress", "onTune", "onBrowse", "onReplay", "onPlayPause",
+                     "onLive", "onReplaySeekBackward", "onReplaySeekForward", "onTraffic"):
             self.phone()
             call(page, name, None)
             self.assertEqual(self.source(), "sat", name)
@@ -1069,6 +1115,29 @@ class Sources(unittest.TestCase):
         self.player.call(knob, "enableICSMedia")
         self.player.call(knob, "onTuneKnob", {"data": 2})
         self.assertEqual((self.keys(), knob["tuned"]), ([], 2))
+
+    def test_knob_after_the_ignition(self):
+        """The source comes back before the phone's session does, and nothing tells the radio of the source after that"""
+        knob = self.peripheral.hardControls = self.player.new("peripheral.HardControls")
+        self.phone()
+        self.player.call(knob, "onSource", None)
+        self.says(state="ended")
+        self.comes("poweroff")
+        self.player.call(knob, "onSource", None)
+        self.comes("audioApp1", audioApp1={"name": "Android Auto", "appId": "smartphone"})
+        self.player.call(knob, "onSource", None)
+        self.assertFalse(knob["mediaICSEnabled"])
+        self.says(state="running")
+        self.assertTrue(knob["mediaICSEnabled"])
+        self.says(state="ended")
+        self.assertFalse(knob["mediaICSEnabled"])
+
+    def test_other_source_than_it_seems(self):
+        """radio.lua has seen a change that the interface takes no notice of"""
+        self.phone()
+        self.assertEqual(self.audio["asked"], 0)
+        self.says(source=True, phone="android")
+        self.assertEqual(self.audio["asked"], 1)
 
     def test_phone_button(self):
         """Opens the page of the phone at the cable, unless the radio has one of its own"""
@@ -1088,32 +1157,104 @@ class Sources(unittest.TestCase):
         self.player.call(apps, "appMgrMessageHandler", {"data": {"operStatus": None}})
         self.assertEqual(apps["seen"], 2)
 
+    def ignition(self):
+        """The keys that the phone gets after it"""
+        self.says(state="ended")
+        self.comes("poweroff")
+        self.says(play={"state": "paused", "seconds": 0})   # with an iPhone this comes only now
+        self.comes("audioApp1", audioApp1={"name": "Android Auto", "appId": "smartphone"})
+        self.says(state="running")
+        self.keys()
+        return self.resume()
+
+    def resume(self, *times):
+        """What a second and a half of the timer brings, and another one"""
+        clock = self.aa["resumes"]
+        for clock.currentCount in times or (1, 2):
+            if clock.running:
+                clock.listener(None)
+        return self.keys()
+
     def test_plays_on(self):
         """After the ignition was off the phone plays again if it did before, and nothing else was chosen"""
-        def again():
-            self.says(play={"state": "stopped", "seconds": 0})
-            self.says(state="ended")
-            self.says(state="running")
-            self.keys()
-            for self.aa["resumes"].currentCount in 1, 2:
-                self.player.call(self.aa, "onResume", None)
-            return self.keys()
-
         self.phone()
-        starts = self.aa["resumes"].start
-        starts.reset_mock()
-        self.assertEqual(again(), [126])
-        starts.assert_called_once()
+        self.assertEqual(self.ignition(), [126])
         self.says(play={"state": "playing", "seconds": 1})
-        self.player.call(self.aa, "onResume", None)
-        self.assertEqual(self.keys(), [])                   # it does
+        self.assertEqual(self.resume(), [])                 # it does
+        self.assertEqual(self.ignition(), [126])
+        self.says(play={"state": "playing", "seconds": 1})
         self.comes("fm")
-        self.assertEqual(again(), [])
-        self.phone("paused")
-        self.player.call(self.aa, "onRest", None)
-        starts.reset_mock()
-        again()
-        starts.assert_not_called()                          # the user had paused it
+        self.says(play={"state": "paused", "seconds": 1})
+        self.assertFalse(self.aa["rests"].running)          # not the user: the radio has another source
+        self.says(state="ended")
+        self.says(state="running")
+        self.assertEqual(self.resume(), [])
+        self.assertTrue(self.aa["wanted"])
+
+    def test_paused(self):
+        """Not if the user had paused it, long ago or just before"""
+        for long in True, False:
+            self.phone()
+            self.says(play={"state": "paused", "seconds": 1})
+            self.assertTrue(self.aa["rests"].running)
+            if long:
+                self.aa["rests"].listener(None)
+                self.assertIn('"wanted":false', self.sent[-1])      # radio.lua goes by it at a complete stop
+            self.assertEqual((self.ignition(), self.aa["wanted"]), ([], False))
+            self.says(play={"state": "playing", "seconds": 1})
+            self.assertTrue(self.aa["wanted"])
+
+    def test_interrupted(self):
+        """A call or a warning of the radio pauses the phone too. That is not the user's wish, whatever the ignition does meanwhile"""
+        for on, off in (({"busy": True}, {"busy": False}), ({"call": {"state": "active", "where": "phone"}}, {"call": {"state": "none", "where": "phone"}})):
+            for first in True, False:                       # which of the two is told first?
+                self.phone()
+                if first:
+                    self.says(**on)
+                self.says(play={"state": "paused", "seconds": 1})
+                self.assertEqual(self.aa["rests"].running, not first)
+                self.says(**on)
+                self.assertFalse(self.aa["rests"].running)
+                self.says(state="ended")
+                self.comes("audioApp1", audioApp1={"name": "Android Auto", "appId": "smartphone"})
+                self.says(state="running")
+                self.says(**on)
+                self.keys()
+                self.assertEqual(self.resume(), [])         # no key into the call
+                self.says(**off)
+                self.assertEqual(self.resume(), [126])
+
+    def test_iphone_interrupted(self):
+        """There a call and the assistant are "lent", and "voice" is only a wish for the page"""
+        self.says(phone="apple", state="running")
+        self.comes("audioApp1", audioApp1={"name": "CarPlay", "appId": "smartphone"})
+        says = lambda state: self.says(phone="apple", play={"state": state, "seconds": 0})
+        says("playing")
+        says("lent")
+        self.assertFalse(self.aa["rests"].running)
+        self.says(phone="apple", state="ended")
+        self.says(phone="apple", state="running")
+        self.says(phone="apple", voice=True)
+        self.assertFalse(self.player.call(self.aa, "interrupted"))
+        says("lent")
+        self.keys()
+        self.assertEqual(self.resume(), [])
+        says("paused")
+        self.assertEqual(self.resume(), [])                 # it has time to go on by itself: "play" twice would be a pause
+        self.assertEqual(self.resume(3), [126])
+        says("playing")
+        says("stopped")                                     # with the session
+        self.assertFalse(self.aa["rests"].running)
+        self.assertTrue(self.aa["wanted"])
+
+    def test_assistant_stops_it(self):
+        self.phone()
+        self.says(voice=True)
+        self.says(play={"state": "paused", "seconds": 1})
+        self.assertFalse(self.aa["rests"].running)
+        self.says(voice=False)                              # it plays on by itself, or was told not to
+        self.assertTrue(self.aa["rests"].running)
+        self.assertEqual(self.resume(), [])
 
 
 if __name__ == "__main__":

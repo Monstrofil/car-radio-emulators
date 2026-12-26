@@ -69,6 +69,10 @@ class _(change("apps.AppPhone")):
 class _(change("peripheral.HardControls")):
     """The knob for stations: the phone's songs, as those of a stick"""
 
+    def onSmartphone(self):
+        """The radio looks at it when the source changes. After the ignition that is before the phone's session begins"""
+        self.onSource(None)
+
     def enableICSMedia(self):
         if not Smartphone.playing():
             return original()
@@ -119,14 +123,16 @@ class _(change("com.nfuzion.moduleLink.AudioManager")):
         return sources
 
     def onAudioManagerMessage(self, e):
-        # The radio's own apps with sound have this source too, but with their name
+        # The radio's own apps with sound have this source too, but with their name. Without any it is {"available": false}: when such an
+        # app stops, that comes before the change of the source, which is still that app's then
         news = e.data.audioSource
         all = e.data.availableAudioSources or e.data.getAvailableAudioSources
         if all == None and news != None and news.source == Smartphone.SOURCE:
             all = news
         if all != None:
-            app = all[Smartphone.SOURCE]           # without any app: {"available": false}
-            Smartphone.bare = app == None or app.name == None or app.appId == Smartphone.APP
+            app = all[Smartphone.SOURCE]
+            if app != None and app.name != None:
+                Smartphone.bare = app.appId == Smartphone.APP
         original(e)
 
     def isSOURCE_HTTPSTREAMER(self, source):
@@ -370,6 +376,11 @@ class _(change("screens.NA_EU.RES_640x480.FMHomeScreen")):
     def onTunerSeekDownButtonPress(self, e):
         self.seekLater(self.seekDown) if Smartphone.playing() else original(e)
 
+    def screenOut(self):
+        if self.later != None:
+            self.later.reset()
+        original()
+
     def seekLater(self, how):
         """The tuner forgets a search that begins while the source changes"""
         Smartphone.toRadio()
@@ -384,13 +395,12 @@ class _(change("screens.NA_EU.RES_640x480.FMHomeScreen")):
         self.seek(TunerSeek.sAUTO_DOWN)
 
     def seek(self, way):
-        if Peripheral.audioManager.isSourceRadio(Peripheral.audioManager.source):
+        source = Peripheral.audioManager.source
+        if source == Peripheral.audioManager.SOURCE_FM or source == Peripheral.audioManager.SOURCE_AM:
             Peripheral.tuner.setSeekPress(way)
             Peripheral.tuner.setSeekRelease()
 
     def onTune(self, e):
-        if Smartphone.playing():
-            self.mSourceChangeInProgress = True     # with that the radio waits a little
         Smartphone.toRadio()
         original(e)
 
@@ -434,6 +444,30 @@ class _(change("screens.NA_EU.RES_640x480.SatHomeScreen")):
         original(e)
 
     def onBrowse(self, e):
+        Smartphone.toRadio()
+        original(e)
+
+    def onReplay(self, e=None):
+        Smartphone.toRadio()
+        original(e)
+
+    def onPlayPause(self, e):
+        Smartphone.toRadio()
+        original(e)
+
+    def onLive(self, e):
+        Smartphone.toRadio()
+        original(e)
+
+    def onReplaySeekBackward(self, e):
+        Smartphone.toRadio()
+        original(e)
+
+    def onReplaySeekForward(self, e):
+        Smartphone.toRadio()
+        original(e)
+
+    def onTraffic(self, e):
         Smartphone.toRadio()
         original(e)
 

@@ -10,7 +10,7 @@
  *   screen taken    the radio needs the screen, e.g. for the reversing camera
  *   camera yes|no   is that a camera of the car?
  *   source          the user chose another source of sound
- *   ours            the source of sound is ours now
+ *   ours            the source of sound is ours now. A listener says one of the two at its beginning too
  *   busy yes|no     a call or the speech of the radio's own goes before all other sound
  *   key N           a button, by Android's key codes, was pressed
  *   page yes|no     the user has opened the phone's page in the radio's interface, or another one
@@ -38,7 +38,8 @@
  *   voice yes|no    the phone's assistant listens or speaks
  *   battery PERCENT of the phone
  *   title TITLE ARTIST ALBUM APP PLAYLIST SECONDS       what plays; all empty: nothing
- *   play playing|paused|stopped SECONDS                 and how far it is
+ *   play playing|paused|stopped|lent SECONDS            and how far it is. lent: a call or the assistant of an iPhone has the
+ *                   sound for a while
  * What it is told for the page itself: see show.c.
  * Words are parted by tabs; the texts are UTF-8 without tabs and other control characters. If lines come faster than the hook takes them, only
  * the latest of each kind is told; a hook that starts anew is told all of them.
