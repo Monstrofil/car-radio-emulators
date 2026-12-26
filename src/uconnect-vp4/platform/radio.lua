@@ -17,6 +17,10 @@ local OURS = "audioApp1"
 local PHONE = os.getenv("PHONE") or "android"
 local OTHER = STATE .. (PHONE == "apple" and "android" or "apple")
 STATE = STATE .. PHONE
+-- As what the radio's list of its sources knows it. The same for both kinds: it has room for one
+local APP = "smartphone"
+-- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
+local OFF = {standby = true, idle = true, partial_mode = true}
 
 local function get(name, property)
     local r = service.invoke(name, "getProperties", {props = {property}}, 3000)
@@ -25,9 +29,31 @@ end
 
 local function source() return (service.invoke(MANAGER, "getAudioSource", {}, 3000) or {}).source end
 
+local function line(name)
+    local f = io.open(name)
+    local l = f and f:read("*l")
+    if f then f:close() end
+    return l
+end
+
+-- An app with sound "runs": with that the radio has our source among its own, also for the button "mode" at the wheel, and comes
+-- back to it. Its list goes by this signal of the program for apps, whoever sends it. The radio changes to the source at once.
+-- "stopped" takes it away; while it plays that would be a change to the radio
+local function app(is)
+    os.execute("/fs/mmc0/app/bin/dbus-send --session --type=signal /com/harman/service/AppManager com.harman.ServiceIpc.Emit " ..
+               "string:operStatus 'string:" .. '{"appId":"' .. APP .. '","name":"' .. (PHONE == "apple" and "CarPlay" or "Android Auto") ..
+               '","state":"' .. is .. '","type":"audio","daemon":true,"hasGUI":false}' .. "'")
+end
+
+local function listed()
+    local all = service.invoke(MANAGER, "getAvailableAudioSources", {}, 3000)
+    local ours = type(all) == "table" and all[OURS]
+    return type(ours) == "table" and ours.appId == APP
+end
+
 -- The radio changes its source step by step. A call to its mixer meanwhile, and it stays in the middle for good
 local function change(to)
-    service.invoke(MANAGER, "setAudioSource", {source = to}, 3000)
+    if to == OURS and not listed() then app("running") else service.invoke(MANAGER, "setAudioSource", {source = to}, 3000) end
     for _ = 1, 20 do
         if source() == to then return true end
         os.execute("sleep 0.2")
@@ -69,10 +95,10 @@ local function sound(how)
         if now ~= OURS then remember(now) end
         done = now == OURS or change(OURS)
         if done then open_input() end
-    elseif how == "off" and now == OURS then    -- otherwise the user chose another source
-        local f = io.open(BEFORE)
-        local before = f and f:read("*l") or "fm"
-        if f then f:close() end
+    -- Otherwise the user chose another source. When the radio is switched off it is ours that comes back, as with a stick; and a
+    -- change now could end in a radio that plays without ignition
+    elseif how == "off" and now == OURS and not OFF[get(POWER, "powerModeState")] then
+        local before = line(BEFORE) or "fm"
         -- What it played before may be gone, like a Bluetooth phone: then it would stay with ours, silent
         done = change(before) or before ~= "fm" and change("fm")
     end
@@ -114,13 +140,10 @@ local function listen()
             write(shown.bar and "bar yes" or "bar no")
         end
         if d.hello then                         -- it has started
-            local f = io.open(STATE)
-            if f then tell {state = f:read("*l")}; f:close() end
-            f = io.open(OTHER)                  -- without the chip its receiver has ended, and cannot answer
-            if f then
-                if f:read("*l") == "nochip" then tell {phone = "apple", state = "nochip"} end
-                f:close()
-            end
+            local now = line(STATE)
+            if now then tell {state = now} end
+            -- Without the chip its receiver has ended, and cannot answer
+            if line(OTHER) == "nochip" then tell {phone = "apple", state = "nochip"} end
             write("again")
         end
         if not ours then return end
@@ -134,11 +157,13 @@ local function listen()
     -- The radio writes to the cluster when its source changes, and after a pause; a second later it is done
     local again = timer.new(function() write("again") end)
     local function soon() again:stop(); again:start(1000, 1) end
+    local plays = source()
     service.subscribe(MANAGER, "audioSource", function(_, d)
+        plays = d.source
         if d.source == OURS then write("ours"); soon() else remember(d.source); write("source") end
     end)
     -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
-    local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true}, {}
+    local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true, emergency_tts = true, traffic = true, tbm_mute = true}, {}
     service.subscribe(MIXER, "interruptSrc", function(_, d)
         if urgent[d.source] then
             sounds[d.source] = d.action == "added" or nil
@@ -162,9 +187,8 @@ local function listen()
     service.subscribe(BLUETOOTH, "serviceDisconnected", function(_, d) if d.service == "HFPGW" then bluetooth(true) end end)
     bluetooth(service.nameHasOwner(BLUETOOTH))
 
-    -- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
-    local OFF = {standby = true, idle = true, partial_mode = true}
-    local function power(state) write(OFF[state] and "power no" or "power yes") end
+    local on, alone, known = true, 0, true
+    local function power(state) on = not OFF[state]; alone = 0; write(on and "power yes" or "power no") end
     service.subscribe(POWER, "powerModeState", function(_, d) power(d.value) end)
     power(get(POWER, "powerModeState"))
 
@@ -190,9 +214,26 @@ local function listen()
     screen()
     camera()
     tell {ask = true}                           -- the interface says again what is shown
+    -- The radio starts with its last source. If that was the phone and it does not come, somebody has to give the sound back; and
+    -- without a phone the source does not stay in the radio's list. Both receivers may do this, the second time it changes nothing
+    local COMES = {found = true, connecting = true, running = true}
+    local function lonely()
+        local mine, other = line(STATE), line(OTHER)
+        if not on or COMES[mine] or COMES[other] then alone, known = 0, true; return end
+        alone = alone + 1
+        if plays ~= OURS then
+            if known and alone > 4 then
+                known = false
+                if listed() then app("stopped") end
+            end
+        elseif alone % 12 == (mine == "unplugged" and 3 or 0) then
+            service.asyncInvoke(MANAGER, "setAudioSource", {source = alone < 13 and line(BEFORE) or "fm"}, function() end)
+        end
+    end
     -- After a cold start that service comes later than we do, and tells only changes: a car that stands would count as driving
     timer.new(function()
         write("alive")
+        lonely()
         for _, name in ipairs(KNOWN) do
             if car[name] == nil then
                 service.asyncInvoke(CAR, "getProperties", {props = {name}}, function(r)
