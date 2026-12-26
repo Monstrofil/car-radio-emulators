@@ -104,8 +104,8 @@ class Player:
         found = isinstance(thing, Thing) and self.find(thing, name, METHOD, seen, above)
         if found:
             return self.run(*found, thing, list(args))
-        if isinstance(thing, list) and name == "push":
-            thing.extend(args)
+        if isinstance(thing, list) and name in ("push", "unshift"):
+            thing[len(thing) if name == "push" else 0:0] = args
             return len(thing)
         return self.get(thing, name)(*args)
 
@@ -735,71 +735,371 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(self.page, "Smartphone.swf")
 
 
+# Classes with the names and the order of the radio's own, in a few lines
 SOURCES = """
 package("com.nfuzion.moduleLink")
 class AudioManager:
-    source = "fm"
+    SOURCE_FM = "fm"
+    SOURCE_AM = "am"
+    SOURCE_SAT = "sat"
+    mSource = "fm"
+    mRadio = "fm"
+    mMedia = "btsa"
     heard = None
-    asked = None
+    there = None
+    @property
+    def source(self):
+        return self.mSource
+    @property
+    def lastRadioSource(self):
+        return self.mRadio
+    @property
+    def lastMediaSource(self):
+        return self.mMedia
     def onAudioManagerMessage(self, e):
-        self.heard = self.isSOURCE_HTTPSTREAMER(e.data.audioSource.source)
-        self.source = e.data.audioSource.source
+        if e.data.audioSource != None:
+            self.heard = self.isSOURCE_HTTPSTREAMER(e.data.audioSource.source)
+            self.cacheLastSourceDomain(e.data.audioSource.source)
+            self.mSource = e.data.audioSource.source
     def isSOURCE_HTTPSTREAMER(self, source=""):
-        return (source or self.source) == "audioApp1"
+        return (source or self.mSource) == "audioApp1"
+    def isSourceRadio(self, source=""):
+        return source == "fm" or source == "am" or source == "sat"
     def isSourceMedia(self, source=""):
-        return (source or self.source) == "usb1"
+        now = source or self.mSource
+        return now == "usb1" or now == "btsa"
     def isSourceAvailable(self, source):
-        return source == "usb1"
+        return source == self.there
     def setSource(self, source):
-        self.asked = source
+        self.cacheLastSourceDomain(source)
+        self.mSource = source
     def cacheLastSourceDomain(self, source):
-        self.asked = "last " + source
+        if self.isSourceRadio(source):
+            self.mRadio = source
+        if self.isSourceMedia(source):
+            self.mMedia = source
     @property
     def mediaSources(self):
         return ["usb1"]
+package("com.harman.moduleLink")
+class AppManager:
+    seen = 0
+    def appMgrMessageHandler(self, e):
+        self.seen += 1
 package("peripheral")
 class AppStateManager:
     def branchNameFromSource(self, source):
         return "page of " + source
+class HardControls:
+    mediaICSEnabled = False
+    listens = 0
+    tuned = 0
+    def enableICSMedia(self):
+        was = self.mediaICSEnabled
+        self.mediaICSEnabled = False
+        return was
+    def onTuneKnob(self, e):
+        self.tuned += e.data
+    def addEventListener(self, name, listener, capture, priority):
+        self.listens += 1
+package("apps")
+class AppRadio:
+    def press(self):
+        Peripheral.audioManager.setSource(Peripheral.audioManager.lastRadioSource)
+        Framework.structure.goto("FM.swf")
+class AppPhone:
+    def press(self):
+        Framework.structure.goto("Phone.swf")
+    def isEmergencyCall(self):
+        return False
+package("screens.NA_EU.RES_640x480")
+class FMHomeScreen:
+    drawn = None
+    marked = None
+    seeks = ""
+    assets = None
+    mSourceChangeInProgress = False
+    def initScreen(self):
+        self.onStationInfo(None)
+        self.highlightModeButton(Peripheral.audioManager.source)
+    def onStationInfo(self, e):
+        self.drawn = Peripheral.audioManager.source
+        if e != None:
+            self.drawn = "" + e.nothing
+    def onStationStereo(self, e):
+        pass
+    def updateHDIconStatus(self):
+        pass
+    def updateSPS(self, channel):
+        pass
+    def highlightModeButton(self, mode):
+        self.marked = mode
+    def onPresetButtonLongPress(self, e):
+        self.drawn = Peripheral.audioManager.source
+    def onSourceCLICK(self, e):
+        self.marked = "goes on"
+    def onPresetButtonClick(self, e):
+        self.seeks += "preset "
+    def onTunerSeekUpButtonPress(self, e):
+        self.seeks += "up "
+    def onTunerSeekDownButtonPress(self, e):
+        self.seeks += "down "
+    def onTune(self, e):
+        self.seeks += "tune "
+    def onBrowse(self, e):
+        self.seeks += "browse "
+class SatHomeScreen:
+    def initScreen(self):
+        Peripheral.audioManager.setSource("sat")
+    def onSourceCLICK(self, e):
+        pass
+    def onPresetButtonClick(self, e):
+        pass
+    def onSatSeekUpButtonPress(self, e):
+        pass
+    def onSatSeekDownButtonPress(self, e):
+        pass
+    def onTune(self, e):
+        pass
+    def onBrowse(self, e):
+        pass
 """
+USES = 'use("com.nfuzion.framework.global.Framework")\nuse("peripheral.Peripheral")\n'
 
 
 class Sources(unittest.TestCase):
-    def test_our_source(self):
-        """The radio's own apps with sound share the source with Android Auto. Theirs come with a name"""
-        abc = compiled(SOURCES)
+    """The phone as one of the radio's sources of sound: changes.py and smartphone.py on classes like the radio's"""
+
+    def setUp(self):
+        fakes = compiled(USES + SOURCES)
         with open(os.path.join(FLASH, "changes.py")) as f:
-            Module(f.read(), "changes.py", abc).run(["com.nfuzion.moduleLink.AudioManager", "peripheral.AppStateManager"])
-        player = Player(abc)
-        ours = mock.Mock(SOURCE="audioApp1", bare=False, pressed=[])
-        ours.here = lambda: ours.phone
-        ours.ours = lambda source: source == "audioApp1" and ours.bare
-        ours.press = ours.pressed.append
+            Module(f.read(), "changes.py", fakes).run([fakes.text(x["name"]) for x in fakes.instances])
+        film = Swf.new(640, 480, 24)
+        build.add(film, "smartphone.py")
+        self.sent, self.shown = [], []
+        self.player = player = Player(fakes, film.code()[0][1])
+        self.audio = player.new("com.nfuzion.moduleLink.AudioManager")
+        self.radio, self.peripheral = mock.MagicMock(), mock.MagicMock(audioManager=self.audio)
+        self.radio.structure.currentBranch = "Media.swf"
+        self.radio.structure.goto = self.goto
+        self.radio.mapping.getDomain = lambda page: "tuner" if page in ("FM.swf", "Sat.swf") else "other"
+        self.peripheral.bluetooth.currentHFPDevice = None
+        self.peripheral.appStateManager.isAssistAppRunningInBkgd = lambda: False
+        connection = mock.MagicMock()
+        connection.share().span.send = self.sent.append
+        screens = mock.Mock(MAIN_MEDIA="Media.swf", MAIN_FM="FM.swf", MAIN_SAT="Sat.swf", DOMAIN_TUNER="tuner", DISPLAY_OFF="Off.swf")
+        player.statics = collections.defaultdict(mock.MagicMock, {
+            **player.statics, "com.nfuzion.framework.global.Framework": self.radio, "peripheral.Peripheral": self.peripheral,
+            "com.nfuzion.moduleLink.Connection": connection, "ancillary.Screens": screens, "Global": mock.Mock(market="us"),
+            "com.nfuzion.moduleLinkAPI.TunerRegion": mock.Mock(NORTH_AMERICA="us")})
+        self.ours = player.statics["smartphone.Smartphone"]
+        self.aa = self.ours["shared"] = player.new("smartphone.Smartphone")
+        self.aa["dispatchEvent"] = mock.Mock()
+        self.sent.clear()
 
-        class Statics(dict):
-            __missing__ = {"smartphone.Smartphone": ours, "ancillary.Screens": mock.Mock(MAIN_MEDIA="Media.swf")}.get
-        player.statics = Statics(player.statics)
-        player.set = lambda thing, name, value, *a, old=player.set: (
-            setattr(thing, name, value) if thing is ours else old(thing, name, value, *a))
-        audio, pages = player.new("com.nfuzion.moduleLink.AudioManager"), player.new("peripheral.AppStateManager")
+    def goto(self, page, *options):
+        self.shown.append(page)
+        self.radio.structure.currentBranch = page
 
-        def comes(source, **app):
-            player.call(audio, "onAudioManagerMessage", {"data": {"audioSource": {"source": source, source: None, **app}}})
-            return (audio["heard"], player.call(audio, "isSourceMedia"), player.call(audio, "isSourceAvailable", source),
-                    player.call(pages, "branchNameFromSource", source))
+    def says(self, **what):
+        news = {k: None for k in ("state", "song", "leave", "turn", "ask", "play", "call", "voice", "phone")}
+        self.player.call(self.aa, "onRequest", {"data": {"smartphone": {**news, **what}}})
 
-        ours.phone = True
-        self.assertEqual(comes("audioApp1", audioApp1={"name": "Tunes"}), (True, False, False, "page of audioApp1"))
-        self.assertEqual(comes("audioApp1", audioApp1={"available": False}), (False, True, True, "Media.swf"))
-        ours.phone = False                                  # unplugged: the radio is still on its way to another source
-        self.assertEqual(comes("audioApp1"), (False, True, False, "Media.swf"))
-        self.assertEqual(comes("fm"), (False, False, False, "page of fm"))
-        for phone, asked, pressed in (False, "audioApp1", []), (True, None, [126]):
-            ours.phone, audio["asked"] = phone, None
-            player.call(audio, "setSource", "audioApp1")
-            self.assertEqual((audio["asked"], ours.pressed), (asked, pressed))
-        player.call(audio, "cacheLastSourceDomain", "audioApp1")
-        self.assertIsNone(audio["asked"])
+    def comes(self, source, **app):
+        """The radio says that it has changed its source"""
+        news = {"audioSource": {"source": source, source: None, **app}}
+        self.player.call(self.audio, "onAudioManagerMessage", {"data": {"availableAudioSources": None, "getAvailableAudioSources": None, **news}})
+
+    def phone(self, play="playing"):
+        """There is a session, and the phone has the sound"""
+        self.says(state="running")
+        self.comes("audioApp1", audioApp1={"name": "Android Auto", "appId": "smartphone"})
+        self.says(play={"state": play, "seconds": 1})
+        self.sent.clear()
+
+    def keys(self):
+        keys = [int(t.split('"key":')[1].split(",")[0]) for t in self.sent if '"key":' in t]
+        self.sent.clear()
+        return keys
+
+    def source(self):
+        return self.player.get(self.audio, "source")
+
+    def page(self, name):
+        page = self.player.new("screens.NA_EU.RES_640x480." + name)
+        page["assets"] = mock.MagicMock()
+        return page
+
+    def test_our_source(self):
+        """The radio's own apps with sound share the source with the phone. Theirs come with a name of their own"""
+        audio, call, pages = self.audio, self.player.call, self.player.new("peripheral.AppStateManager")
+
+        def state(source):
+            return (audio["heard"], call(audio, "isSourceMedia"), call(audio, "isSourceAvailable", source),
+                    call(pages, "branchNameFromSource", source))
+
+        self.says(state="running")
+        self.comes("audioApp1", audioApp1={"name": "Tunes", "appId": "tunes"})
+        self.assertEqual(state("audioApp1"), (True, False, False, "page of audioApp1"))
+        self.comes("audioApp1", audioApp1={"name": "Android Auto", "appId": "smartphone"})
+        self.assertEqual(state("audioApp1"), (False, True, True, "Media.swf"))
+        self.comes("audioApp1", audioApp1={"available": False})
+        self.assertEqual(state("audioApp1"), (False, True, True, "Media.swf"))
+        self.says(state="unplugged")                        # the radio is still on its way to another source
+        self.comes("audioApp1")
+        self.assertEqual(state("audioApp1"), (False, True, False, "Media.swf"))
+        self.comes("fm")
+        self.assertEqual(state("fm"), (False, False, False, "page of fm"))
+        for name, bare in ("tunes", False), ("smartphone", True):       # also from the list of all sources
+            call(audio, "onAudioManagerMessage", {"data": {"audioSource": None, "getAvailableAudioSources": None, "availableAudioSources": {
+                "audioApp1": {"name": "x", "appId": name}}}})
+            self.assertEqual(self.ours["bare"], bare)
+
+    def test_ask_for_it(self):
+        """Without a phone the radio asks for that source as ever. With one the phone is asked to play, and that brings the source"""
+        self.player.call(self.audio, "setSource", "audioApp1")
+        self.assertEqual((self.source(), self.keys()), ("audioApp1", []))
+        self.comes("fm")
+        self.says(state="running")
+        self.keys()
+        self.player.call(self.audio, "setSource", "audioApp1")
+        self.assertEqual((self.source(), self.keys()), ("fm", [126]))
+        self.assertEqual(self.player.get(self.audio, "mediaSources"), ["audioApp1", "usb1"])
+
+    def test_last_media(self):
+        """The page of the media goes back to the phone if that was the last one of them, or if the last one is not there"""
+        last = lambda: self.player.get(self.audio, "lastMediaSource")       # noqa: E731
+        self.assertEqual(last(), "btsa")
+        self.phone()
+        self.comes("fm")
+        self.assertEqual(last(), "audioApp1")
+        self.audio["there"] = "usb1"
+        self.comes("usb1")
+        self.comes("fm")
+        self.assertEqual(last(), "usb1")
+        self.audio["there"] = None
+        self.assertEqual(last(), "audioApp1")
+        self.comes("usb1")                                  # chosen, though it is empty
+        self.assertEqual(last(), "usb1")
+        self.phone()
+        self.says(state="unplugged")
+        self.comes("fm")
+        self.assertEqual(last(), "usb1")
+
+    def test_radio_button(self):
+        """While the phone plays the first touch opens the radio's page, the second one is for the sound"""
+        radio = self.player.new("apps.AppRadio")
+        self.phone()
+        self.player.call(radio, "press")
+        self.assertEqual((self.shown, self.source()), (["FM.swf"], "audioApp1"))
+        self.player.call(radio, "press")
+        self.assertEqual(self.source(), "fm")
+        for play, market in ("paused", "us"), ("playing", "elsewhere"):
+            self.goto("Media.swf")
+            self.phone(play)
+            self.player.statics["Global"].market = market
+            self.player.call(radio, "press")                # nothing to lose, or a page that is not known: as ever
+            self.assertEqual(self.source(), "fm")
+        self.player.statics["Global"].market = "us"
+        self.comes("sat")
+        self.goto("Media.swf")
+        self.phone()
+        self.player.call(radio, "press")
+        self.assertEqual((self.shown[-1], self.source()), ("Sat.swf", "audioApp1"))
+        self.player.call(self.page("SatHomeScreen"), "initScreen")
+        self.assertEqual((self.source(), self.ours["asRadio"]), ("audioApp1", False))
+        self.comes("fm")
+        self.player.call(self.page("SatHomeScreen"), "initScreen")
+        self.assertEqual(self.source(), "sat")              # without the phone it takes the sound by itself, as ever
+
+    def test_radio_page(self):
+        """It shows the radio's station while the phone plays, and whoever does something with a station hears the radio"""
+        call = self.player.call
+        self.phone()
+        page = self.page("FMHomeScreen")
+        call(page, "initScreen")
+        self.assertEqual((page["drawn"], self.source(), self.ours["asRadio"]), ("fm", "audioApp1", False))
+        page["assets"].group_sources.button_fm.setHighlight.assert_called_with(False)
+        call(page, "onStationInfo", {"nothing": None})             # an error in there: the rest of the interface sees the phone
+        self.assertEqual((self.source(), self.ours["asRadio"]), ("audioApp1", False))
+        for name in "onPresetButtonClick", "onTune", "onBrowse", "onTunerSeekUpButtonPress", "onTunerSeekDownButtonPress":
+            self.phone()
+            call(page, name, None)
+            self.assertEqual(self.source(), "fm", name)
+        self.assertEqual(page["seeks"], "preset tune browse ")      # the search waits for the source
+        self.peripheral.tuner.setSeekPress.assert_not_called()
+        call(page, "seekUp", None)
+        self.peripheral.tuner.setSeekPress.assert_called_once()
+        self.phone()
+        call(page, "seekUp", None)                          # the user went back to the phone meanwhile
+        self.peripheral.tuner.setSeekPress.assert_called_once()
+        call(page, "onSourceCLICK", {"data": {"name": "button_sxm"}})
+        self.assertEqual((self.source(), page["marked"]), ("sat", "goes on"))
+        call(page, "onTunerSeekUpButtonPress", None)        # the radio plays: as ever
+        self.assertEqual(page["seeks"], "preset tune browse up ")
+        page = self.page("SatHomeScreen")
+        for name in "onPresetButtonClick", "onSatSeekUpButtonPress", "onSatSeekDownButtonPress", "onTune", "onBrowse":
+            self.phone()
+            call(page, name, None)
+            self.assertEqual(self.source(), "sat", name)
+
+    def test_knob(self):
+        knob = self.player.new("peripheral.HardControls")
+        self.phone()
+        self.assertTrue(self.player.call(knob, "enableICSMedia"))
+        self.assertFalse(self.player.call(knob, "enableICSMedia"))
+        self.player.call(knob, "onTuneKnob", {"data": 2})
+        self.assertEqual((self.keys(), knob["listens"]), ([87, 87], 1))
+        self.player.call(knob, "onTuneKnob", {"data": -1})
+        self.assertEqual((self.keys(), knob["tuned"]), ([88], 0))
+        self.comes("usb1")
+        self.player.call(knob, "enableICSMedia")
+        self.player.call(knob, "onTuneKnob", {"data": 2})
+        self.assertEqual((self.keys(), knob["tuned"]), ([], 2))
+
+    def test_phone_button(self):
+        """Opens the page of the phone at the cable, unless the radio has one of its own"""
+        app = self.player.new("apps.AppPhone")
+        self.player.call(app, "press")
+        self.phone()
+        self.player.call(app, "press")
+        self.peripheral.bluetooth.currentHFPDevice = mock.Mock(HfpConnected=True)
+        self.player.call(app, "press")
+        self.assertEqual(self.shown, ["Phone.swf", "Smartphone.swf", "Phone.swf"])
+
+    def test_apps(self):
+        """What radio.lua says for the list of sources is not an app for the interface"""
+        apps = self.player.new("com.harman.moduleLink.AppManager")
+        for name in "smartphone", "tunes":
+            self.player.call(apps, "appMgrMessageHandler", {"data": {"operStatus": {"appId": name}}})
+        self.player.call(apps, "appMgrMessageHandler", {"data": {"operStatus": None}})
+        self.assertEqual(apps["seen"], 2)
+
+    def test_plays_on(self):
+        """After the ignition was off the phone plays again if it did before, and nothing else was chosen"""
+        def again():
+            self.says(play={"state": "stopped", "seconds": 0})
+            self.says(state="ended")
+            self.says(state="running")
+            self.keys()
+            self.player.call(self.aa, "onResume", None)
+            return self.keys()
+
+        self.phone()
+        starts = self.aa["resumes"].start
+        starts.reset_mock()
+        self.assertEqual(again(), [126])
+        starts.assert_called_once()
+        self.says(play={"state": "playing", "seconds": 1})
+        self.player.call(self.aa, "onResume", None)
+        self.assertEqual(self.keys(), [])                   # it does
+        self.comes("fm")
+        self.assertEqual(again(), [])
+        self.phone("paused")
+        self.player.call(self.aa, "onRest", None)
+        starts.reset_mock()
+        again()
+        starts.assert_not_called()                          # the user had paused it
 
 
 if __name__ == "__main__":

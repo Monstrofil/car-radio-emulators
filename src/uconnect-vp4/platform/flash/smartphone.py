@@ -37,7 +37,10 @@ class Smartphone(EventDispatcher):
     CHANGE = static("Smartphone.change")           # the phone's state or its song
     TIME = static("Smartphone.time")               # how far the song is
     EMERGENCY = static("mainbackground/menu/emergencycall")
-    bare = static(False)                            # SOURCE plays, and it is not one of the radio's own apps
+    APP = static("smartphone")                      # and under which name radio.lua has it in the radio's list
+    bare = static(True)                             # SOURCE is not one of the radio's own apps
+    last = static(False)                            # of all media sources it was the last one
+    asRadio = static(False)                         # a page of the radio is looked at while the phone plays, see looks()
 
     RANK = static({"none": 0, "nochip": 0, "unplugged": 1, "socket": 2, "refused": 3, "ended": 3, "found": 4, "connecting": 4, "running": 5})
 
@@ -51,6 +54,7 @@ class Smartphone(EventDispatcher):
     length = 0                                      # seconds; 0: not known
     seconds = 0
     plays = False
+    wanted = True                                   # it played when it was last heard of; not known after a start: then yes
     calling = "none"                                # a call that the phone has by itself: none, incoming, active, hold
     talks = False                                   # the phone's assistant listens or speaks
     called = False                                  # the page was opened for one of these
@@ -63,6 +67,8 @@ class Smartphone(EventDispatcher):
     waits = None
     leaves = None
     bars = None
+    rests = None
+    resumes = None
 
     def __init__(self):
         super().__init__()
@@ -71,10 +77,14 @@ class Smartphone(EventDispatcher):
         self.waits = Timer(15000, 1)
         self.leaves = Timer(5000, 1)
         self.bars = Timer(2500, 1)
+        self.rests = Timer(3000, 1)
+        self.resumes = Timer(1500, 8)
         self.looks.addEventListener(TimerEvent.TIMER, self.look)
         self.waits.addEventListener(TimerEvent.TIMER, self.onSlow)
         self.leaves.addEventListener(TimerEvent.TIMER, self.onLeave)
         self.bars.addEventListener(TimerEvent.TIMER, self.onBar)
+        self.rests.addEventListener(TimerEvent.TIMER, self.onRest)
+        self.resumes.addEventListener(TimerEvent.TIMER, self.onResume)
         Framework.messenger.addEventListener(StartupEvent.ACCEPT, self.onAccept)
         for name in [StructureEvent.GOTO, StructureEvent.AFTER_GOTO]:
             Framework.structure.addEventListener(name, self.look)
@@ -103,7 +113,26 @@ class Smartphone(EventDispatcher):
 
     @staticmethod
     def playing():
-        return Smartphone.here() and Smartphone.ours(Peripheral.audioManager.source)
+        """It has the radio's sound, also while it pauses"""
+        return Smartphone.here() and (Smartphone.asRadio or Smartphone.ours(Peripheral.audioManager.source))
+
+    @staticmethod
+    def sounds():
+        return Smartphone.playing() and Smartphone.shared.plays
+
+    @staticmethod
+    def looks():
+        """A page of the radio draws itself by the source that plays. While that is the phone it is told the radio's last one. To be
+        called before; afterwards asRadio gets back what this returns"""
+        was = Smartphone.asRadio
+        Smartphone.asRadio = Smartphone.playing()
+        return was
+
+    @staticmethod
+    def toRadio():
+        """The user does something with a station: now the radio is meant to be heard"""
+        if Smartphone.playing():
+            Peripheral.audioManager.setSource(Peripheral.audioManager.lastRadioSource)
 
     @staticmethod
     def song():
@@ -187,6 +216,11 @@ class Smartphone(EventDispatcher):
             self.dispatchEvent(Event(Smartphone.CHANGE))
         if what.play != None:
             self.plays = what.play.state == "playing"
+            if self.plays:
+                self.wanted = True
+            self.rests.reset()
+            if what.play.state == "paused":
+                self.rests.start()
             self.seconds = what.play.seconds or 0
             self.dispatchEvent(Event(Smartphone.TIME))
         if what.call != None:                       # over the radio's own Bluetooth the radio shows it by itself
@@ -228,6 +262,8 @@ class Smartphone(EventDispatcher):
         self.slow = False
         self.waits.reset()
         self.leaves.reset()
+        self.rests.reset()
+        self.resumes.reset()
         if self.busy():
             if came:                                # with any state: those that are over at once are not told
                 self.due = True
@@ -241,8 +277,8 @@ class Smartphone(EventDispatcher):
             self.calling = "none"
         if state == "unplugged" or state == "none" or was and Smartphone.RANK[state] < 3:
             self.leaves.start()
-        if state == "running" and Peripheral.audioManager.source == Smartphone.SOURCE:
-            Smartphone.bare = True                 # the interface has started anew while the phone played
+        if state == "running" and self.wanted:
+            self.resumes.start()
         # Not as an event of the radio's sources: with one of these it goes to the page of the present source
         self.dispatchEvent(Event(Smartphone.CHANGE))
 
@@ -270,6 +306,18 @@ class Smartphone(EventDispatcher):
             self.due = False                        # there was no room for it
         else:
             self.leave()
+
+    def onRest(self, e):
+        """It pauses, and not because its session ends"""
+        self.wanted = False
+
+    def onResume(self, e):
+        """The radio was off, or started anew, and its source is still the phone: it plays on, as a stick does. A phone that has just
+        come takes no keys yet, so more than once"""
+        if self.plays or not Smartphone.playing():
+            self.resumes.reset()
+        else:
+            Smartphone.press(126)
 
     def busy(self):
         return self.state == "found" or self.state == "connecting" or self.state == "running"
