@@ -549,9 +549,13 @@ class Radio(journey.Car):
         for name in "aa-receiver", "cp-receiver", "adl", "lua", "io-audio", "io-usb", "screen", "dbus-daemon", "enum-devices":
             use = uses(text, name)
             if use:
-                half = use[len(use) // 2]
+                # A receiver needs twice as much from its first session on. That is no growth, so half of the time counts from there.
+                # What it plays makes 1400 kB more or less
+                first = re.search(r"^%s (\S+) the phone: running" % {"aa-receiver": "aa", "cp-receiver": "cp"}.get(name, "-"), text, re.M)
+                since = [u for u in use if not first or u[0] > float(first[1])] or use
+                half = since[(len(since) - 1) // 2]
                 out.append("%-13s kB/threads/files %s, %s, %s" % (name, *("%d/%d/%d" % u[1:] for u in (use[0], half, use[-1]))))
-                if "receiver" in name and (use[-1][1] > half[1] + 1500 or use[-1][3] > half[3] + 3):
+                if "receiver" in name and (use[-1][1] > half[1] + 2000 or use[-1][3] > half[3] + 3):
                     grown.append(name)
         free = re.findall(r"^USE \S+ free=(\d+).* log=(\d+)", text, re.M)
         out.append("free memory %s kB at first, %s at last; both logs %s bytes" % (free[0][0], free[-1][0], free[-1][1]))
