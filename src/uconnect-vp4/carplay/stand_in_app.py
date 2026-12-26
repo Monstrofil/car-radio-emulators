@@ -202,6 +202,8 @@ class Session(iphone.Session):
             if not refused:
                 then = [lambda: self.change(SCREEN, PHONE, PHONE), lambda: self.user.video_focus(self, 1, False)]
         elif kind == "changeModes":
+            for r in p["params"]["resources"]:                      # before "line" is held: who has the telephone's lock may wait for it
+                self.user.event("transfer", what={SCREEN: "screen", SOUND: "sound"}.get(r["resourceID"], r["resourceID"]), how=r["transferType"])
             with self.line:
                 for r in p["params"]["resources"]:
                     then += self.transfer(r["resourceID"], r["transferType"])
@@ -222,7 +224,6 @@ class Session(iphone.Session):
     def transfer(self, thing, how):
         """The radio takes or borrows. What is to be done about it, when it has its answer"""
         now, good = self.who[thing]
-        self.user.event("transfer", what={SCREEN: "screen", SOUND: "sound"}.get(thing, thing), how=how)
         if how == TAKE:
             self.who[thing] = [RADIO, RADIO]
         elif how == BORROW:

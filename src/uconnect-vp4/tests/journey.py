@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VP4 = os.path.join(HERE, "..")
 BAR = 396                                               # rows above the radio's bar with the buttons to its pages
 RADIO, MEDIA, APPS = (51, 435), (140, 435), (319, 435)
-ENTRY = 382, 208                                        # the telephone's on the page of the apps
+ENTRY = 116, 108                                        # the telephone's on the page of the apps, which goes by the names
 MIDDLE, RIGHT = (320, 352), (445, 352)                  # below a song: pause or play, next
 AGAIN = 320, 350                                        # the button on the telephone's page after its end
 

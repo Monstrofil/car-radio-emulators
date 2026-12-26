@@ -206,6 +206,7 @@ Not tried: an iPhone at the other controller, which the emulator does not have; 
 
     python3 tests/test_carplay.py                # 40 s; needs gcc, OpenSSL's headers, Python's cryptography
     python3 tests/test_carplay_usb.py            # the same sessions and more by the USB cable, 35 s
+    python3 tests/test_carplay_side.py           # screen, sound, buttons and page as the radio's script tells of them, 40 s
 
 By hand, in a folder of its own:
 

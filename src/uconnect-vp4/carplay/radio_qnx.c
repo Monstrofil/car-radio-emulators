@@ -20,7 +20,9 @@
 #include <unistd.h>
 #include "cp.h"
 
+#ifndef WAITS                                       /* tests on a PC have another */
 #define WAITS "/tmp/cp-waits"                       /* for ../platform/later.c: we see each phone that comes */
+#endif
 enum { KEY_PLAY = 126, KEY_ASSISTANT = 84 };        /* Android's numbers, as all that come from radio.lua */
 enum { SILENCE_MS = 1000, PAGE_MS = 1500, SHOW_MS = 2000, LEAVE_MS = 10000, NO_CHIP = 3 };
 

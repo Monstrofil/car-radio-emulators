@@ -11,8 +11,9 @@ The journey (journey.py) uses one telephone, this one the time between them. Eac
   hostile   pictures of the iPhone that are damaged, or have another size; 6 minutes
   swaps     the telephones in turn, --swaps times, with a stick at either port in between
   drive     --minutes with both in turn: map, music, directions, calls, touches; what the receivers need of the radio
+  killed    each receiver is killed while its telephone plays, speaks or has a call: FM comes back by itself, and then a session; 10 minutes
   stock     only what the radio does with the iPhone as an iPod, for an image without our programs, to compare with (built with examples/debug-shell)
-swaps and drive need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
+swaps, drive and killed need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
 The pictures show the maker's interface: do not publish them.
 """
 import argparse
@@ -554,6 +555,47 @@ class Radio(journey.Car):
             raise Wrong("grown: %s\n              %s" % (" ".join(grown), out))
         return out
 
+    # ---- a receiver that dies ----
+
+    def killed(self, phone, what):
+        """A receiver is killed in the middle of something: the radio plays FM again, and is not kept from it"""
+        name = {"apple": "cp-receiver", "android": "aa-receiver"}[phone.kind]
+        self.touch(journey.RADIO)
+        time.sleep(3)
+        self.hears(30, "FM")
+        if not phone.app or not phone.runs():
+            phone.start()
+            self.wait(phone.runs, 40, "a session")
+        phone.to_page()
+        phone.tell({"music": "play", "a direction": "say " + "turn left at the next road " * 12, "the assistant": "talk", "a call": "call Ann"}[what])
+        if what == "a call":
+            phone.phone_button("answered", again="call Ann")
+        time.sleep(3)
+        number = re.findall(r"\d+", self.sh("pidin -p %s -F %%a" % name))[-1]
+        self.sh("kill -9 " + number)
+        start = time.time()
+        time.sleep(1)                                       # the last of its sound
+        phone.pull()
+        for act in "pause", "hangup":
+            try:
+                phone.tell(act)
+            except Wrong:
+                pass
+        while self.sound(1) < 30:
+            if time.time() > start + 25:
+                raise Wrong("no FM; the source is " + self.sh("cat /tmp/phone-source; echo; ls /tmp/phone*"))
+        text = "FM after %.0f s" % (time.time() - start)
+        self.touch(journey.RADIO)
+        time.sleep(2)
+        self.picture("%s-killed-%s" % (phone.kind, what.split()[-1]))
+        level = self.hears(30, "FM")
+        phone.start()
+        self.wait(phone.runs, 40, "a session again")
+        phone.to_page()
+        phone.pull()
+        time.sleep(3)
+        return "%s; then %s, and a session" % (text, level)
+
     def drive(self, steps):
         try:
             self.start()
@@ -601,7 +643,21 @@ def drive(args):
     return r.drive([r.start_with_both, r.in_turn, r.memory])
 
 
-PARTS = {f.__name__: f for f in (chip, none, hub, hostile, swaps, drive, stock)}
+def killed(args):
+    r = Radio(args, "killed")
+    r.env["CMC_AUDIO"] = "wav,path=" + r.file("sound.wav")
+    steps = [r.ready, lambda: r.vm("volume", 20) and None]
+    steps[1].__doc__, steps[1].__name__ = "The volume is turned up", "volume"
+    for phone in r.android, r.apple:
+        for what in "music", "a direction", "the assistant", "a call":
+            def act(phone=phone, what=what):
+                return r.killed(phone, what)
+            act.__doc__, act.__name__ = "%s: its receiver is killed during %s" % (phone.kind, what), "%s-%s" % (phone.kind, what.split()[-1])
+            steps.append(act)
+    return r.drive(steps)
+
+
+PARTS = {f.__name__: f for f in (chip, none, hub, hostile, swaps, drive, killed, stock)}
 
 
 def main():

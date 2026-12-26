@@ -21,6 +21,7 @@ while [ $n -lt 3 ]; do
         # processor for a while after a start, and pictures, sound and touches would wait for them
         nice -n-1 "$here/cp-receiver" --state $state "$@" --hook "$here/../android-auto/hook.sh" --turns /tmp > /tmp/cp.log 2>&1
         if [ $? = 3 ]; then n=$((n + 1)); else n=0; fi      # 3: no chip
+        "$here/../android-auto/hook.sh" after apple
     fi
     sleep 3
 done && : > /tmp/cp-none &                      # an iPhone is an iPod from now on, as without all this
