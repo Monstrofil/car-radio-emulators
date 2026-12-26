@@ -150,8 +150,14 @@ static off_t follow(const char *path, off_t at)
     }
     lseek(fd, at, SEEK_SET);
     while ((n = read(fd, part, sizeof(part))) > 0) {
-        fwrite(part, 1, n, stdout);
-        at += n;
+        char *hole = memchr(part, 0, n);            /* the radio's /tmp makes a file longer first, and then fills it */
+        int text = hole ? hole - part : n;
+
+        fwrite(part, 1, text, stdout);
+        at += text;
+        if (text < n) {
+            break;                                  /* the rest the next time */
+        }
     }
     close(fd);
     return at;

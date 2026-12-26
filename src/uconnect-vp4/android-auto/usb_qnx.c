@@ -566,6 +566,13 @@ static void begin_again(usbd_device_instance_t *i)
         return;
     }
     e = usbd_attach(u.bus, i, 0, &dev);
+    if (e == EBUSY) {                               /* it was an ordinary device since the last session: the radio reads its files */
+        end_driver(i);
+        for (int n = 0; e == EBUSY && n < BUSY_STEPS; n++) {
+            usleep(STEP_US);
+            e = usbd_attach(u.bus, i, 0, &dev);
+        }
+    }
     expect(i);
     if (!e) {
         e = usbd_reset_device(dev);
