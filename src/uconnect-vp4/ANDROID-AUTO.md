@@ -62,6 +62,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | `tests/test_stand_in_app.py` | the stand-in phone |
 | `tests/which_phone.py FOLDER` | an Android telephone and an iPhone at one radio, see CARPLAY.md |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
+| `tests/other_pages.py FOLDER` | does the music go on at the radio's other pages, and come back after FM, mute and ignition? By the recorded sound, about 6 minutes |
 | `tests/bench_android_auto.py FOLDER --parts camera,refused,...` | the long and hard ones: `freeze`, `camera`, `refused`, `odd`, `hostile`, `replug`, `long`; each from a cold start. `--minutes` and `--plugs` say how long. The image needs `--overlay` and `--watch`, `--help` says how |
 
 ## In the radio's interface
@@ -78,7 +79,32 @@ Seen in the emulator with the stand-in, from a cold start.
 | Start again | a button on the page after "refused" and "ended", while the phone is still plugged in. The picture was back 3 to 5 s later. A new session shows nothing of the one before it |
 | Popups, volume | a popup of the radio is seen instead of the picture, as long as it is open. While the volume is turned, the picture makes room for the radio's bar at the top, for 2.5 s; what is left of it does not move. The radio itself shows the volume only after five steps of the knob or more (`cmc-vm volume 5`), also on its own pages. At mute the radio's own window with the sign for it is seen for a moment, then the picture again. A line of text that the radio shows right above its bar with the apps, like the one that hands-free is still loading, is covered but for its lowest dots |
 | Source | on the media page "Android Auto" ("CarPlay" with an iPhone) is the first source, with its sign, the name, what plays and how far it is, and the buttons for play, next and previous, which go to the phone. The bar at the top names it like other sources. Pressed there, both lead to the picture. The radio's own apps with sound use the same source ("audioApp1"), but with a name of an app; they were not tried beside it |
+| Other pages | the music goes on. Radio opens the radio's page and the phone plays on; Radio once more, a preset, a search, the browse and tune buttons, AM, FM or SXM there take the sound. See "The phone and the radio's other sources" |
 | When the car drives | nothing changes here: the phone is told and limits itself. Our page has no lists and no keyboard |
+
+### The phone and the radio's other sources
+
+The radio's own treatment of music from a USB stick was the measure. Heard in the recorded sound of the emulated radio, before and after:
+
+| The user | before | now |
+|---|---|---|
+| opens Media, Settings, Climate, Apps, Travel Link, the camera, turns the screen off | the phone goes on | the same |
+| touches Radio | FM at once, as over a USB stick | the phone goes on and the page of FM is seen; a second touch, or using a station there, is for FM. If the phone is paused: FM at once |
+| goes back to Media after FM | silence, until play is pressed on the phone's page | the phone, after 0.8 s |
+| uses the radio's page while the phone plays | no frequency, the tuner moved unheard | the frequency is there, and using it takes the sound |
+| presses the wheel's button for the source | never comes to the phone | the phone is in the round |
+| mutes, and back | the phone | the same; `radio.lua` has to open the input again |
+| turns the ignition off and on | silent until play is pressed; FM played with the ignition off in 2 of 20 tries | the phone plays after 6 to 7 s; off is silent |
+| the same, and pulls the phone meanwhile | silent | FM |
+| touches Phone, without a telephone at the radio's Bluetooth | the radio's page for pairing | the phone's page. Pairing is in the settings |
+
+- `radio.lua` reports the phone to the radio as an app with sound that runs (signal `operStatus`, as the radio's own apps do). That puts it in the
+  list of sources. About 5 s after the phone is gone it leaves the list.
+- A radio's page draws itself by the source it is for. While it does so, `AudioManager` tells it the radio's, not the phone's.
+- Only seen for the pages of this radio (North America, 640x480); in other markets Radio is as it was.
+- Not changed: repeat and shuffle stay grey, as the phone does not say how they stand. With the setting for automatic playing on, a stick that comes takes
+  the sound, as in the stock radio.
+  How a genuine phone takes the key "play" after the ignition is not known. The tune knob was only tested on a PC.
 
 ### How the films are changed
 
@@ -90,7 +116,7 @@ Seen in the emulator with the stand-in, from a cold start.
 | `compiler.py` | a small compiler from a language that looks like Python to the code of the Flash player. It can replace a method of a class of the radio and call the old one from the new |
 | `smartphone.py` | the middle of it: decides what is seen. The entry among the apps |
 | `page.py` | the page with the texts, a film of its own |
-| `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources, which page belongs to a source), `MediaHomeScreen.swf` and `StatusBar.swf` |
+| `changes.py` | what is changed in the radio's classes, in `MainSupplement.swf` (apps, sources, which page belongs to a source, the tune knob), `MediaHomeScreen.swf`, `FMHomeScreen.swf`, `SatHomeScreen.swf` and `StatusBar.swf` |
 
 The interface, `radio.lua` and `car.lua` talk over the D-Bus service of the interface. It passes a call that it does not know on to the
 films, but never answers it. So the calls are asynchronous:
@@ -269,7 +295,7 @@ the phone unchanged.
 |---|---|
 | The user ends it | goodbye (reason 1) to the phone; it answers, the radio has its own source back. The word was given to the receiver by hand, as no button of the interface sends it. No new session until the phone is plugged in again, or "Start again" is pressed: then the phone's USB is reset, it comes as a telephone and is asked for accessory mode anew. How a genuine phone takes the reset is not known |
 | The phone ends it | its goodbye is answered, picture and sound stop, the reason is in the log, the page says so and has the button to start again |
-| Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s, the sound after about 14 s. The words `idle` and `partial_mode` are taken for off too: read, not seen |
+| Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s; the music goes on by itself if it did before. The words `idle` and `partial_mode` are taken for off too: read, not seen |
 | Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
 | Phone and radio do not agree on the version or the certificates | four tries, 25 to 30 s with the stand-in, then the page says "refused" and has the button for four more. Also with a phone that goes from the cable each time and comes back as a telephone: it is then left alone, and the page does not open again by itself. Seen with the stand-in that refuses the radio, and with an image that trusts nobody's phone (`--phone-ca`, so that check works in the radio too). What a genuine phone does is not known |
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
