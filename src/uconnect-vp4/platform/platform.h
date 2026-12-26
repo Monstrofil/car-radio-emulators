@@ -69,6 +69,7 @@ void video_end(void);                               /* the session is over */
 void sound_start(int ch);
 void sound_data(int ch, const uint8_t *data, int size);     /* also with session_ack(ch), and in this machine's order */
 void sound_stop(int ch);
+void sound_drop(int ch);                            /* it is not to be heard any more, also not what is still waiting */
 void mic_open(bool on);
 
 /* ---- control.c ---- */

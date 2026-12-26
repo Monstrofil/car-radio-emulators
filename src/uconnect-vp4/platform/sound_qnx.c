@@ -25,7 +25,7 @@ typedef struct Player {
     pthread_cond_t news;
     Part queue[QUEUE];
     int first, count, bytes;
-    bool running, stop;
+    bool running, stop, drop;
 } Player;
 
 static Player players[CHANNELS];
@@ -126,12 +126,33 @@ static void *play(void *player)
         until.tv_nsec += IDLE_MS * 1000000;
         until.tv_sec += until.tv_nsec / 1000000000;
         until.tv_nsec %= 1000000000;
-        while (!p->count && !p->stop) {
+        while (!p->count && !p->stop && !p->drop) {
             if (!pcm) {
                 pthread_cond_wait(&p->news, &p->lock);
             } else if (pthread_cond_timedwait(&p->news, &p->lock, &until)) {
                 break;
             }
+        }
+        if (p->drop) {                              /* what plays now has no time for our rest */
+            int parts = p->count;
+
+            for (; p->count; p->count--) {
+                free(p->queue[p->first].data);
+                p->first = (p->first + 1) % QUEUE;
+            }
+            p->bytes = 0;
+            p->drop = p->stop = false;
+            pthread_mutex_unlock(&p->lock);
+            if (pcm) {
+                snd_pcm_plugin_playback_drain(pcm);
+                snd_pcm_close(pcm);
+                pcm = NULL;
+            }
+            have = 0;
+            while (parts--) {
+                session_ack(p->ch);
+            }
+            continue;
         }
         if (p->count) {
             part = p->queue[p->first];
@@ -223,6 +244,18 @@ void sound_stop(int ch)
     if (p->running) {
         pthread_mutex_lock(&p->lock);
         p->stop = true;
+        pthread_cond_signal(&p->news);
+        pthread_mutex_unlock(&p->lock);
+    }
+}
+
+void sound_drop(int ch)
+{
+    Player *p = &players[ch];
+
+    if (p->running) {
+        pthread_mutex_lock(&p->lock);
+        p->drop = true;
         pthread_cond_signal(&p->news);
         pthread_mutex_unlock(&p->lock);
     }

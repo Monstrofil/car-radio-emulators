@@ -71,6 +71,7 @@ static struct {
     Sound how;
     int grant, paused;              /* a set of PAUSE_... */
     bool unasked, waits;            /* the grant is no answer; the phone wants to play for long after the pause */
+    volatile bool lost;             /* to another source: what the phone still sends of its music would be heard beside that */
 } sound;
 static pthread_mutex_t sounding = PTHREAD_MUTEX_INITIALIZER;
 
@@ -309,6 +310,7 @@ static void sound_get(Sound how, int grant, bool unasked)
     sound.how = how;
     sound.grant = grant;
     sound.unasked = unasked;
+    sound.lost = sound.lost && how == SOUND_OFF;
 }
 
 static void sound_request(int what)
@@ -344,6 +346,8 @@ void session_sound_lost(void)
     if (sound.how == SOUND_SOURCE) {
         sound_get(SOUND_OFF, 0, false);
         sound.waits = false;
+        sound.lost = true;
+        sound_drop(CH_MEDIA);
         sound_tell();
         sound_focus(HAS_NONE, true);
     }
@@ -371,7 +375,7 @@ static void sound_over(void)
 {
     pthread_mutex_lock(&sounding);
     sound_get(SOUND_OFF, 0, false);
-    sound.waits = false;
+    sound.waits = sound.lost = false;
     sound_tell();
     pthread_mutex_unlock(&sounding);
 }
@@ -726,6 +730,8 @@ static void av_message(int ch, int number, In in)
     case MEDIA:
         if (ch == CH_VIDEO) {
             video_data(in.at, in.end - in.at);
+        } else if (ch == CH_MEDIA && sound.lost) {
+            session_ack(ch);
         } else {
             sound_data(ch, in.at, in.end - in.at);
         }
@@ -918,6 +924,8 @@ static bool message(int ch, int flags, const uint8_t *data, int size)
         pairing_message(number);
     } else if (ch == CH_INPUT && number == BINDING_REQUEST) {
         send_status(ch, 0, BINDING_RESPONSE, 0);
+    } else if (s.goodbye || s.ending) {
+        return true;                                /* that the music pauses now is not the user's wish */
     } else if (!status_message(ch, number, in.at, in.end - in.at)) {
         say("channel %d, message %#x, %d bytes: ignored", ch, number, size - 2);
     }

@@ -29,6 +29,9 @@ static struct {
     bool screen, sound, lent;                       /* the phone has them */
     int paused;                                     /* why something of the radio goes before all sound; 0: nothing */
     bool kept;                                      /* our sound was the radio's source when that began */
+    bool chosen;                                    /* the user wants our sound as the radio's source, whatever the phone does */
+    bool starts;                                    /* the phone gets the key "play" when it is that */
+    bool lost;                                      /* to another source: what the phone still sends would be heard beside that */
     Sound how;
     int64_t plays, beside;                          /* the main and the second sound are heard until then, or 0 */
     int64_t leaves;                                 /* the page was asked to close, and that counts until then; or 0 */
@@ -39,35 +42,53 @@ static struct {
 
 static void sound_update(void)
 {
-    Sound how = r.paused ? r.kept ? SOUND_SOURCE : SOUND_OFF : r.sound ? r.lent ? SOUND_ALONE : SOUND_SOURCE :
-                r.beside ? SOUND_BESIDE : SOUND_OFF;
+    Sound how = r.paused ? r.kept ? SOUND_SOURCE : SOUND_OFF : r.sound && r.lent ? SOUND_ALONE :
+                r.sound || r.chosen ? SOUND_SOURCE : r.beside ? SOUND_BESIDE : SOUND_OFF;
 
     if (how != r.how) {
         r.how = how;
-        control_sound(how);
+        if (control_sound(how)) {
+            session_sound_ready();                  /* there is no radio */
+        }
     }
 }
 
 /* Title and time come by iAP2, in messages without a lawful source. So the interface only knows whether something is heard */
-static void tell_play(void) { control_tell(TELL_PLAY, "play\t%s\t0", r.plays ? "playing" : "paused"); }
+/* At the end of the session, or when the radio goes off, "paused" would count as the user's pause */
+static void tell_play(void)
+{
+    control_tell(TELL_PLAY, "play\t%s\t0", r.off || !session_runs() ? "stopped" : r.sound && r.lent ? "lent" : r.plays ? "playing" : "paused");
+}
 
 void radio_sound(bool on, bool lent)
 {
     say("sound is %s%s", on ? "the phone's" : "the radio's", lent ? " for a while" : "");
+    if ((r.sound && r.lent) != (on && lent)) {      /* for a call or the assistant, whose sound comes the same way as music */
+        r.plays = 0;
+    }
     r.sound = on;
     r.lent = lent;
+    tell_play();
+    if (!on) {                                      /* the phone gives it back, or has lost it */
+        r.chosen = r.starts = false;
+    } else if (!r.starts) {
+        r.lost = false;
+    }
     sound_update();
 }
 
-void radio_heard(int ch, const uint8_t *data, int size)
+bool radio_heard(int ch, const uint8_t *data, int size)
 {
     if (ch == CH_MAIN) {
         bool news = !r.plays;
+        if (r.lost) {
+            return false;
+        }
         r.plays = clock_ms() + SILENCE_MS;
         if (news) {
             tell_play();
         }
-        return;
+        return true;
     }
     /* The phone may keep this one open and send silence: the radio's source is not to be lowered for that */
     while (size && !*data) {
@@ -78,17 +99,22 @@ void radio_heard(int ch, const uint8_t *data, int size)
         r.beside = clock_ms() + SILENCE_MS;
         sound_update();
     }
+    return true;
 }
-
-void session_sound_ready(void) { }                  /* the phone does not wait for it */
 
 void session_sound_lost(void)
 {
     session_lock(true);
     if (r.how == SOUND_SOURCE) {
-        r.kept = false;
+        r.kept = r.chosen = r.starts = false;
+        r.lost = true;
+        sound_drop(CH_MAIN);
         session_transfer(false, TAKE, "source");
         sound_update();
+        if (r.plays) {                              /* no longer: otherwise the next "play" would be one too many for a second */
+            r.plays = 0;
+            tell_play();
+        }
     }
     session_lock(false);
 }
@@ -99,14 +125,39 @@ static void press(int code)
     session_key(code, false);
 }
 
+/* There is only one button for play and pause */
+static void play(void)
+{
+    if (!r.plays) {
+        press(KEY_PLAY_PAUSE);
+    }
+}
+
+/* The radio first: from a stick as its source to us it would be heard with the phone for a while. If the phone does not play then it is
+   the radio's source all the same, and pauses, as a stick would */
+static void choose(void)
+{
+    r.chosen = r.starts = true;
+    session_transfer(false, GIVE_BACK, "source");
+    sound_update();
+}
+
+/* The phone does not wait for it, only what choose() has begun */
+void session_sound_ready(void)
+{
+    session_lock(true);
+    if (r.starts && r.how == SOUND_SOURCE) {
+        r.starts = r.lost = false;
+        play();
+    }
+    session_lock(false);
+}
+
 void session_sound_chosen(void)
 {
     session_lock(true);
     if (session_runs() && r.how != SOUND_SOURCE && !r.paused) {
-        session_transfer(false, GIVE_BACK, "source");
-        if (!r.plays) {
-            press(KEY_PLAY_PAUSE);
-        }
+        choose();
     }
     session_lock(false);
 }
@@ -203,9 +254,11 @@ void session_press(int code)
         code = 0;
     }
     switch (code) {
-    case KEY_PLAY:                                  /* there is only one button for both */
-        if (!r.plays) {
-            press(KEY_PLAY_PAUSE);
+    case KEY_PLAY:
+        if (r.how != SOUND_SOURCE && !r.paused) {
+            choose();
+        } else if (!r.starts) {
+            play();
         }
         break;
     case KEY_PLAY_PAUSE:
@@ -269,7 +322,7 @@ void radio_session(bool on)
         r.show_due = clock_ms() + SHOW_MS;          /* it takes the screen by itself, or is asked to */
     } else {
         r.plays = r.beside = r.show_due = 0;
-        r.kept = false;
+        r.kept = r.chosen = r.starts = r.lost = false;
         sound_update();
         if (!strcmp(r.state, "running")) {
             radio_state("ended");

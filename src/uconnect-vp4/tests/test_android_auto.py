@@ -180,6 +180,14 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(self.sounds("sleep 1; echo busy yes; sleep 1; echo source; echo busy no", (.2, 1), (1.9, 4)),
                          (["1", "5 unasked", "3 unasked", "3"], ["on", "off"]))
 
+    def test_sound_after_another_source(self):
+        """What the phone sends before it has heard of that is not played beside the other source"""
+        parts = [(at, 4, "0000" + "00" * 8 + word * 100) for at, word in ((.7, "1111"), (2, "2222"), (3, "3333"))]
+        rx, _ = self.session("cert", *self.hook("sleep 1.5; echo source"), seconds=4, sound=None,
+                             say=[(.2, 0, "0012 0801"), *parts, (2.4, 0, "0012 0801")])
+        self.assertIn("the rest of sound 4 is dropped", rx)
+        self.assertEqual(self.read("sound4.raw", "rb"), b"\x11" * 200 + b"\x33" * 200)
+
     def test_chosen(self):
         """The button "mode" at the wheel comes to the phone: it gets the sound, and a player that was stopped starts"""
         playing, paused = ((9, "80 01 08 %02d" % n) for n in (2, 3))

@@ -119,6 +119,8 @@ void sound_stop(int ch)
     }
 }
 
+void sound_drop(int ch) { say("the rest of sound %d is dropped", ch); }
+
 void mic_open(bool on)
 {
     static int16_t ramp[320];

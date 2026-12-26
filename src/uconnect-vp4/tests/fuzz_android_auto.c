@@ -119,6 +119,7 @@ void video_end(void) { }
 void sound_start(int ch) { }
 void sound_data(int ch, const uint8_t *data, int size) { look(data, size); session_ack(ch); messages++; }
 void sound_stop(int ch) { }
+void sound_drop(int ch) { }
 void mic_open(bool on) { }
 bool control_sound(Sound how) { return how != SOUND_OFF; }
 void link_again(void) { }

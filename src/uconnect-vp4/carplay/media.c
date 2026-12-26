@@ -267,8 +267,9 @@ static void sound_packet(Conn *c, const uint8_t *data, int size)
         memcpy(b + i, &v, 2);
     }
     if (n) {
-        radio_heard(s->ch, b, n);
-        sound_data(s->ch, b, n);
+        if (radio_heard(s->ch, b, n)) {
+            sound_data(s->ch, b, n);
+        }
     }
 }
 
