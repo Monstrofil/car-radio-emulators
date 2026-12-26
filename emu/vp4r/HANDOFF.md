@@ -16,7 +16,7 @@ installed; the rest is fetched into `~/.cache/vp4r-vm` (`VP4R_VM_HOME`). KVM is 
 used. A container or policy that forbids user namespaces stops `bwrap`.
 
 ```sh
-git clone -b qemu-vm https://github.com/Monstrofil/car-radio-emulators.git
+git clone https://github.com/Monstrofil/car-radio-emulators.git
 cd car-radio-emulators/emu/vp4r
 export VP4R_DUMPS=<folder>     # holds USA-ASO-8.4-QR-40.1.0/raw/emmc_sd1.img
 ./vp4r-vm build                # downloads and compiles QEMU

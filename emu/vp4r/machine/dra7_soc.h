@@ -38,7 +38,8 @@ typedef struct Dra7SocConfig {
     /*
      * IPU2 with its two Cortex-M4 cores, and what it shares with the MPU: the
      * interrupt crossbar, mailboxes 5 to 8, timers 5 to 8 and 12 to 16, DSP1's
-     * memories (the DSP itself has no model). The machine needs
+     * memories (the DSP itself has no model), and the video accelerator IVA-HD,
+     * which IPU2 drives. The machine needs
      * dra7_soc_machine_init_ipu2() too.
      */
     bool ipu2;

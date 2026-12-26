@@ -277,6 +277,10 @@ static uint32_t kernel(const Capture *c, uint32_t va)
     return p->pte && va % PAGE <= PAGE - 4 ? get32(p->data + va % PAGE) : 0;
 }
 
+static const uint8_t yuv_place[SGX_YUV_WORDS] = {
+    0xb8, 0xbc, 0xc0, 0xc4, 0xd8, 0xe0,
+};
+
 /* The structures are those of machine/vp4r_sgx.c. */
 CaptureKind capture_command(Capture *c, SgxRender *r, SgxTransfer *t)
 {
@@ -302,6 +306,9 @@ CaptureKind capture_command(Capture *c, SgxRender *r, SgxTransfer *t)
                             kernel(c, cmd + 16) },
         };
         memcpy(&r->background_depth, &depth, 4);
+        for (int i = 0; i < SGX_YUV_WORDS; i++) {
+            r->yuv[i] = kernel(c, registers + yuv_place[i]);
+        }
         memcpy(r->code_base, bases, sizeof(bases));
         return CAPTURE_RENDER;
     }

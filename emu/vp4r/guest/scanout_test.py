@@ -73,7 +73,7 @@ def run(command):
         for i in range(64):
             writel(FRAME + 4 * i, RED)
         writel(PAT_LIST, FRAME)
-        writel(DMM + 0x504, 0)                  # area: slot (0,0)
+        writel(DMM + 0x504, 0x80008000)         # area: slot (0,128)
         writel(DMM + 0x50c, PAT_LIST)
         writel(DMM + 0x508, 1)                  # start the refill
 

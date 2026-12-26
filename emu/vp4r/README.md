@@ -18,6 +18,8 @@ starts its own services. No radio is needed.
 ./vp4r-vm knob volume 3                 # second terminal: turn a knob
 ./vp4r-vm run --display external-10     # another screen, with its own touch driver
 ./vp4r-vm run --android-auto stand-in   # an Android telephone in the car's USB socket
+./vp4r-vm car speed 50                  # second terminal: drive; also gear, light and the telephone's cable
+./vp4r-vm mic hello.wav                 # second terminal: say it into the microphone; also run --mic
 ./vp4r-vm check                         # what no guest may do to QEMU; needs no firmware
 ./vp4r-vm test                          # display check, then the unmodified firmware, stage by stage
 ./vp4r-vm run --resume                  # continue from a snapshot of a booted system, seconds
@@ -85,11 +87,13 @@ Checked with `USA-ASO-8.4-QR-40.1.0`:
 - the front panel under the screen: volume, tuning, mute, screen off, climate. Click
   it in the window of `--sdl`, or use `key` and `knob`:
   [docs/front-panel.md](docs/front-panel.md);
+- video: the firmware's codec decodes H.264 with a model of the chip's decoder, and the
+  start animation plays: [docs/video-decoder.md](docs/video-decoder.md);
 - the other screens that the firmware can drive, each with the touch driver that goes with
   it: 10 and 12 inch with USB touch; two of them behind a video cable, only in diagnostic
   starts: [docs/displays.md](docs/displays.md);
-- Android Auto by cable up to the check of the telephone's certificate, which only a
-  genuine one passes: [docs/android-auto.md](docs/android-auto.md).
+- Android Auto by cable with the genuine app: picture, touch, buttons, sound, microphone,
+  day and night, driving, unplugging: [docs/android-auto.md](docs/android-auto.md).
 
 ## Answers that do not come from the hardware
 
@@ -105,7 +109,7 @@ are there because a program wants them, and tell nothing about a real radio:
 | General purpose timers, with `--clock host` | up to 5000 overflows that a busy host delayed are delivered later, one by one; a real timer loses them |
 | GPU microkernel | not run: the entry points of this build are recognised, see [docs/graphics.md](docs/graphics.md) |
 | Secure world | a stand-in with keys of its own, see [docs/secure-storage.md](docs/secure-storage.md) |
-| Sound clock, only with `--audio` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
+| Sound clock, only with `--audio` or, for the microphone, `--mic` | waits up to 250 ms for a guest that is late; the number of waits is printed at the end, see [docs/sound.md](docs/sound.md) |
 | Climate unit, ESC and stop-start buttons | a stand-in that follows the buttons and the Climate page; there is no air and no engine, see [docs/front-panel.md](docs/front-panel.md) |
 | Reset request of an IPU2 core | starts that core again; how far it reaches in the chip is not known |
 
@@ -169,6 +173,8 @@ files that they change.
 - Flashloader mode (`--boot-mode 1`) starts, but cannot install an update package:
   its key is unwrapped inside the real chip ([docs/europe.md](docs/europe.md)).
 - The tiled (8/16/32-bit) TILER views are plain RAM; only page mode remaps.
+- The video decoder takes a shortcut inside, and knows only progressive H.264
+  ([docs/video-decoder.md](docs/video-decoder.md)).
 - Timing is not the radio's. Do not measure performance here.
 
 ## What is missing
@@ -180,16 +186,16 @@ pictures, nothing else of them.
 
 | part | works | missing |
 |---|---|---|
-| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera and video layers not seen |
+| HMI and touch | the disclaimer, home (Apps), Settings, Media, Climate, Controls, Phone and the navigation's loading page appear and react to taps; four images compared with their files are identical | camera layer not seen; video from the Media page not tried |
 | Secure storage | stand-in with keys of the VM; five of seven services replace their keys, and the new keys work after a cold boot | services 0x404, 0x40a, 0x40b, 0x40d and 0x40e fail on purpose, see [the findings](docs/secure-storage-interface.md#services-that-stay-unimplemented) |
 | Navigation | starts, reports ready to the HMI after about 100 s, and draws; no abort in 12 minutes, 8 of them with the page open. Without GPS the map opens in the centre of San Antonio: a preset of the software, which stays the same when the unit's navigation files are deleted | GPS |
 | Bluetooth pairing | controller and pairing path, with `--rh850=--no-startup` | stock software takes a new phone only after "add phone" and a confirmation on the screen. Both should be possible now, not tried |
 | Radio | FM and AM tuning, seek, RDS, from a file of made-up stations; American and European region, see [docs/tuner.md](docs/tuner.md) | sound of the stations, HD Radio, DAB, traffic messages |
 | European build | Europe 39.2.0 boots, `test` passes, see [docs/europe.md](docs/europe.md) | its navigation map; 39.5.0 |
-| Android Auto | by cable: the accessory mode, version, TLS handshake, see [docs/android-auto.md](docs/android-auto.md) | the genuine app was not tried; a picture needs the video decoder (IVA-HD) |
+| Android Auto | by cable, a session with the genuine app 18.1 on a virtual telephone, see [docs/android-auto.md](docs/android-auto.md) | slow with the counted clock, breaks off under load with `--clock host`; Google Maps, calls and everything that needs an account; without a cable |
 | RH850 | clock, doors, power, ignition, heartbeats | most other requests are logged as `UNKNOWN` |
-| Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation |
-| IPU2 | its two Cortex-M4 cores run the stock program, which offers `/dev/rpmsg-dce` | the video decoder it drives (IVA-HD; accesses are logged) |
+| Sound | `run --audio`: the firmware's own samples of each serial port as WAV files, and an approximation of the loudspeakers, with source and volume; media from a USB stick through the HMI; `run --mic`: a WAV file for the microphone, see [docs/sound.md](docs/sound.md) | the exact Dirana3 (its program is in no dump), navigation voice and phone in the approximation; `--mic` was not tried with the genuine Android Auto app |
+| IPU2 | its two Cortex-M4 cores run the stock program, which decodes H.264 with IVA-HD, see [docs/video-decoder.md](docs/video-decoder.md) | codecs other than H.264, the encoder |
 | Others | - | Wi-Fi, DSP1, NOR flash, dumps other than these two |
 
 Suggested order:
@@ -205,6 +211,7 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r.c` | the board: memory map, interrupts, IPL stand-in |
 | `machine/dra7_devices.c` | UART, GPIO, I2C, HSMMC, timer; a register file for the rest |
 | `machine/dra7_ipu.c`, `dra7_mailbox.c`, `dra7_xbar.c` | IPU2 and what joins it to the main CPU, see [below](#ipu2-and-dsp1) |
+| `machine/dra7_iva.c`, `dra7_iva_h264.c`, `h264_mb.c` | the video decoder IVA-HD: its two cores and what joins them, the accelerators as one block, the H.264 macroblock decoder: `docs/video-decoder.md` |
 | `machine/vp4r_secure.c` | secure world services of secure storage (keys in the VM's `secure.key`) |
 | `machine/bootrom.S` | secure setup and CPU1 parking; `gen-bootrom.sh` makes the header |
 | `machine/vp4r_dmm.c`, `vp4r_dss.c`, `vp4r_sgx*.c` | TILER, display controller, GPU |
@@ -212,10 +219,10 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_usb.c` | the two xHCI controllers, in the register layout the guest expects |
 | `machine/usb_asix.c` | QEMU device `usb-asix`: an ASIX AX88772 Ethernet adapter |
 | `machine/dirana3.c`, `radio_air.c` | the AM/FM tuner chip, and the stations it hears: `docs/tuner.md`; its approximated sound |
-| `machine/dra7_mcasp.c`, `wav_file.c` | the serial audio ports, and the files they write: `docs/sound.md` |
+| `machine/dra7_mcasp.c`, `wav_file.c`, `wav_sound.c` | the serial audio ports, the files they write, and the one that the microphone hears: `docs/sound.md` |
 | `guest/air-*.ini` | the stations, for `--air` |
 | `guest/scanout_test.py` | display check without firmware, part of `test` |
-| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, which only the Subaru unit uses; failed stores of the Cortex-A15; Cortex-M4 cores beside it (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`) |
+| `patches/` | changes to QEMU itself: SD/eMMC read-ahead and block transfers and `cps` without a hflags rebuild (speed); two xHCI behaviours the QNX driver needs; two faults of QEMU, see [below](#faults-found-in-qemu); short turns of the CPUs with `-icount`, the counted clock (`0008`); failed stores of the Cortex-A15; small cores beside it, Cortex-M4 and ARM9 (`0010` to `0012`); an SDL window for one console, and the right pointer in a resized one (`0013`); the order of interrupts and device accesses on a Cortex-M (`0014`); address translations and code lookups kept across process switches, and less work with the counted clock, at device accesses and at writes beside code (`0015` to `0019`, [speed](#what-keeps-cpu-0-busy)) |
 | `ifs-shell.py` | derives the `--shell` boot IFS |
 | `machine/dra7_edma.c` | the EDMA3 |
 | `machine/rh850_spi.c` | McSPI1 as SPI slave, the RH850 is the master |
@@ -225,9 +232,12 @@ How secure storage works: `docs/secure-storage.md`.
 | `machine/vp4r_panel.c`, `panel_draw.c` | the front panel: picture, buttons, knobs, lamps |
 | `guest/car.py` | stand-in for the climate unit and what else the panel's buttons reach |
 | `guest/tap.py`, `panel.py` | `vp4r-vm tap`, `key` and `knob` |
+| `guest/mic.py` | `vp4r-vm mic` |
+| `guest/drive.py` | `vp4r-vm car`: gear, speed, day or night, the telephone's cable |
 | `machine/fpdlink.c`, `dcsd_touch.c`, `usb_touch.c`, `touch_pointer.c` | the other screens: the chips at both ends of the video cable, and the touch panels: `docs/displays.md` |
 | `machine/usb_accessory_phone.c`, `phone_mtp.c`, `chr_queue.c` | an Android telephone on USB: `docs/android-auto.md` |
 | `guest/aa_phone.py`, `aa_relay.py` | a stand-in for its Android Auto app, and the way to a genuine one |
+| `phone/` | a virtual Android telephone in a machine of its own, for the genuine Android Auto app: `docs/android-phone.md` |
 | `guest/bt_*.py` | the virtual Bluetooth controller and phone |
 
 The boot ROM and the IPL are replaced, not emulated. The machine reads NVM word
@@ -502,9 +512,40 @@ load, 5300 to 9000 switches a second on both CPUs):
   been needed if QEMU kept the entries of 8 or more processes, and up to 63 % if the
   kernel's pages were kept across processes.
 
-A correct change would keep a TLB and a jump cache for each pair of context number and
-domain value, and obey the guest's invalidations in all of them. The estimate from these
-numbers, not a measurement: 15 to 20 % less CPU time. It is not built.
+So a CPU now keeps a TLB and a jump cache for each of the last 16 pairs of context number
+and domain value (`patches/0015`), and the guest's invalidations reach all of them;
+`check` has a test for each kind (`tlb_*`). Four smaller changes followed: the next timer
+is found without a lock (`0016`), a CPU's turn ends between two blocks and the next is
+longer by the rest (`0017`), an instruction that has accessed a device gets a block of
+its own at once (`0018`), and a write to data beside code no longer goes through all
+blocks of the page (`0019`).
+
+Measured 2026-12-25 with the counted clock, cold boots in turn, on the same 6 fast cores of
+a loaded host. The CPU seconds are those of all QEMU threads:
+
+| until | | before | with `0015` | with all |
+|---|---|---|---|---|
+| guest second 100 | CPU seconds | 364 301 336 | 309 293 308 | 250 277 245 |
+| | seconds | 355 293 327 | 302 285 301 | 242 269 229 |
+| | host instructions, 10^12 | 2.32 | 2.08 | 1.77 |
+| guest second 200 | CPU seconds | 602 614 | | 477 414 441 511 |
+| | seconds | 588 599 | | 465 401 429 496 |
+| | host instructions, 10^12 | 4.42 | | 3.44 |
+
+That is 9 % less CPU time with the first change, not the 15 to 20 % that the numbers above
+had suggested, and 23 to 24 % with all. The host's load moves the seconds by 20 %; the
+instructions differ by less than 1 % between runs of the same build. Two more boots of
+each to guest second 100, after corrections of `0015` and with more load on the host, took
+352 and 398 CPU seconds before and 346 and 295 with all; the instructions were as in the
+table. QEMU emptied 7.3 million TLB tables in the first 100 guest seconds, now 0.64
+million (one for each mmu index), most of them for a context that is not kept; 84 % of the
+2 million changes of the context find entries of before. Near guest second 55 there were
+about 135 refills for each process switch, now 68 (one sample of about a second each).
+The process needs about as much memory as before (2.3 GB resident at guest second 100).
+
+In a profile of these 100 s the CPU threads now spend 34 % in guest code, 26 % on finding
+blocks, 11 % on refills, 6 % on turns and the clock, 5 % on translation and 1 % on
+emptying. `--clock host` was tried for errors, but not measured against the state before.
 
 ## IPU2 and DSP1
 
@@ -516,7 +557,8 @@ Cortex-M4 cores) and the HD Radio and DAB decoder into DSP1 (C66x).
   Cortex-A15 by the mailboxes (`dra7_mailbox.c`) and the interrupt crossbar
   (`dra7_xbar.c`). `/dev/rpmsg-dce` exists because the program announces that
   channel. `cat /dev/ipc-trace1` in the VM shows its own log. The file names what
-  is guessed.
+  is guessed. For video it starts two more cores, in the decoder IVA-HD:
+  [docs/video-decoder.md](docs/video-decoder.md).
 - **DSP1 has no model**: QEMU has no C66x core. `ipc` loads it, starts it and never
   hears from it, as `devices.log` says. The mailbox to it fills up, and `sloginfo`
   gets about 70 `MessageQCopy_send` errors a second.
@@ -560,14 +602,14 @@ VM ends.
 
 ### CAN
 
-`--rh850=--can=FILE` follows a candump-style file, which `can-emu` writes without
-any adapter. `FILE` is a path in the sandbox; the log folder is `/work` there.
+`--rh850=--can=FILE` follows a candump-style file: lines with a time, a name, the id, the
+length and the bytes. `FILE` is a path in the sandbox; the log folder is `/work` there.
 
 ```sh
 ./vp4r-vm run --rh850=--can=/work/can.log
-# second terminal
-cd ../can-emu
-python3 -m vp4r_canemu run --iface log:<log folder>/can.log --seconds 0
+# second terminal: the driver's door is open, and closed again
+echo '(0) can0 2FA [8] 01 00 00 00 00 00 00 00' >> <log folder>/can.log
+echo '(0) can0 2FA [8] 00 00 00 00 00 00 00 00' >> <log folder>/can.log
 ```
 
 Only two things are translated (`CAN_SIGNALS`): ignition (0x122 `CmdIgnStat`),
@@ -577,9 +619,18 @@ number, length, value); `--rh850=--signal=3=01000000` sends number 3
 (`USMetricSts`, 1 = metric) every 10 s. The CAN frames behind the signal numbers
 are not mapped, so no CAN frame reaches `vs_can` yet.
 
+`vp4r-vm car` sends three signals to a running VM. Their numbers are from the
+firmware's tables:
+
+| command | signal | |
+|---|---|---|
+| `car gear P\|R\|N\|D` | 385 | 0, 1, 2, 4 |
+| `car speed KMH` | 55 | bytes 2 and 3 of a CAN frame, 1/128 km/h |
+| `car light day\|night` | 391 | 1 is day, 0 is night: seen in what the radio then tells Android Auto |
+
 ## Faults found in QEMU
 
-Both looked like faults of the guest and came and went from boot to boot.
+They looked like faults of the guest and came and went from boot to boot.
 
 - **The TLB of the other CPU was flushed from the wrong thread** (`patches/0005`).
   The DMM is a QEMU IOMMU; when the guest refills it, QEMU flushes the TLBs of all
@@ -598,6 +649,20 @@ Both looked like faults of the guest and came and went from boot to boot.
   about half of the boots (SIGSEGV, `ip=78011a6e`, `ref=4809b11c`: exactly what the
   old instruction computes from the new library's data). `minimum_page_bits` is
   now set as well.
+
+- **A Cortex-M took an interrupt after a device access instead of before it**
+  (`patches/0014`, only with `--clock host`). Each CPU has a thread, and waits for QEMU's
+  global lock at every access to a device. An interrupt that came meanwhile was taken
+  after the access. IPU2's second core stops its watchdog (GPTimer 4) and then sleeps, and an
+  interrupt starts the watchdog again. In the wrong order the core slept with the watchdog
+  running, and 5 s later the radio restarted IPU2 ("GPTimer 4 expired!"). In a test program with the
+  same steps (`check ipu2_interrupt_before_access`) 7 to 10 % of the interrupts came in
+  a gap of one instruction, now 0.3 %. The gap in the radio's program is longer and has two
+  accesses to the core's own registers in it, so it can still happen, and did once.
+  Instructions with more than one access (LDM, STM) are left out, because they would be
+  repeated from their first access; there an interrupt still comes after the last one.
+
+The effect of the first two:
 
 | cold boots, 2026-12-24 | before | after |
 |---|---|---|

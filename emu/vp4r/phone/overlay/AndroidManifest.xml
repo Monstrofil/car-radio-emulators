@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later
+     Names Android Auto as the system's app for projection to a car. Android gives the
+     role, and with it the permission to register a car, to no other. Google's own
+     system images do the same in their GoogleConfigOverlay. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="vp4r.phone.config" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="1" />
+    <application android:hasCode="false" />
+</manifest>

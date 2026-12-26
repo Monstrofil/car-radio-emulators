@@ -92,6 +92,8 @@ struct Vp4rMachineState {
     char *secure_key;      /* file with the VM's secure world keys */
     char *fuses;           /* the unit's DIE_ID and MAC fuse words */
     char *audio;           /* directory for what the McASPs send */
+    char *microphone;      /* WAV file for what the microphone hears */
+    DeviceState *microphone_port;
     Vp4rScreen screen;
     uint8_t *ifs;
     size_t ifs_size;
@@ -112,6 +114,12 @@ static const uint32_t vp4r_mcasp_rate[DRA7_MCASPS] = {
  * input when the player starts to send there
  */
 #define MEDIA_MCASP     6
+
+/*
+ * The programs that use the microphone (Android Auto, CarPlay, voice control) record
+ * from McASP3. The way there leads through the Dirana3, see docs/sound.md
+ */
+#define MICROPHONE_MCASP 2
 
 /*
  * GPIO1_2, GPIO1_3 and GPIO6_8 from the GPIO table of rs_radio, GPIO3_14 from
@@ -365,6 +373,10 @@ static void vp4r_init(MachineState *machine)
         if (i == MEDIA_MCASP) {
             dra7_mcasp_listen(mcasp, dirana3_tdm1, dirana3);
         }
+        if (i == MICROPHONE_MCASP) {
+            s->microphone_port = mcasp;
+            dra7_mcasp_hear(mcasp, s->microphone ?: "", &error_fatal);
+        }
     }
     rh850 = vp4r_chardev("rh850", s->rh850_spi);
     if (rh850) {
@@ -390,6 +402,29 @@ static char *vp4r_get_audio(Object *obj, Error **errp)
 static void vp4r_set_audio(Object *obj, const char *value, Error **errp)
 {
     VP4R_MACHINE(obj)->audio = g_strdup(value);
+}
+
+static char *vp4r_get_microphone(Object *obj, Error **errp)
+{
+    return g_strdup(VP4R_MACHINE(obj)->microphone);
+}
+
+/* Also while the machine runs: qom-set */
+static void vp4r_set_microphone(Object *obj, const char *value, Error **errp)
+{
+    Vp4rMachineState *s = VP4R_MACHINE(obj);
+
+    if (!s->microphone_port || dra7_mcasp_hear(s->microphone_port, value, errp)) {
+        g_free(s->microphone);
+        s->microphone = g_strdup(value);
+    }
+}
+
+static bool vp4r_get_listens(Object *obj, Error **errp)
+{
+    Vp4rMachineState *s = VP4R_MACHINE(obj);
+
+    return s->microphone_port && dra7_mcasp_listens(s->microphone_port);
 }
 
 static char *vp4r_get_screen(Object *obj, Error **errp)
@@ -519,6 +554,14 @@ static void vp4r_class_init(ObjectClass *oc, void *data)
     object_class_property_add_str(oc, "audio", vp4r_get_audio, vp4r_set_audio);
     object_class_property_set_description(oc, "audio",
         "directory for WAV files of what each serial audio port sends");
+    object_class_property_add_str(oc, "microphone", vp4r_get_microphone,
+                                  vp4r_set_microphone);
+    object_class_property_set_description(oc, "microphone",
+        "WAV file that the microphone hears each time the radio listens");
+    object_class_property_add_bool(oc, "microphone-listens", vp4r_get_listens,
+                                   NULL);
+    object_class_property_set_description(oc, "microphone-listens",
+        "whether the radio records from the microphone's port now");
     object_class_property_add_str(oc, "screen", vp4r_get_screen,
                                   vp4r_set_screen);
     object_class_property_set_description(oc, "screen",

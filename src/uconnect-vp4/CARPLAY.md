@@ -36,6 +36,10 @@ stand-in come from the same reading of the same sources. **That they agree does 
 order, repetition, keys, signatures and clean endings, not a right understanding. Only the rows with "recorded" or "RFC" were held
 against something independent.
 
+**Known fault, 25 December 2026:** when the stand-in sent pictures of other sizes and damaged ones, `cp-receiver` ended and was
+started anew in place of going on. The cause is not known yet, and the test
+for it is not in the repository yet.
+
 | Part | State | Held against |
 |---|---|---|
 | USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket and in the emulated radio with its own OTG controller | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
@@ -124,7 +128,7 @@ certain**, and a low bit rate matters. The decoder has its ARM and NEON assemble
 ## In the radio's interface
 
 Seen in the emulated radio with `carplay/stand_in_app.py`, from a cold start (`tests/journey.py --carplay`). The page, the entry among the apps
-and the source on the media page are the ones of [ANDROID-AUTO.md](ANDROID-AUTO.md), "In the radio's interface", under the name "Smartphone" with
+and the source on the media page are the ones of [ANDROID-AUTO.md](ANDROID-AUTO.md), "In the radio's interface", under the name "CarPlay" with
 the same neutral sign. The numbers are of a busy PC.
 
 | | |
@@ -132,7 +136,7 @@ the same neutral sign. The numbers are of a busy PC.
 | Plugged in | the page opens and says "connecting"; the picture was there after 6 to 8 s for a new phone, 5 s for one that is known. With the phone plugged in before the start too |
 | Picture | 800x480 is asked for and seen whole at 80 %, as with Android Auto. High Profile, full range of values. How fast: see "Measured in the emulated radio" |
 | Touch | at most 2 dots of the picture off, also while the volume is shown. One finger |
-| The main sound for good (music) | the radio's source "Smartphone". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "Smartphone" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
+| The main sound for good (music) | the radio's source "CarPlay". The phone takes it when it plays; choosing FM takes it back and tells the phone, choosing "CarPlay" on the media page gives it to the phone and presses "play". The phone is not made to wait until the radio has changed over: up to a second of the beginning may be lost |
 | The main sound for a while (a call, the assistant) | goes before the radio's source at the volume of the radio's own voice, FM comes back after it. The microphone is open meanwhile |
 | The second sound (directions) | beside FM on the left side, as the radio's own navigation. Only while it is not silent: the phone may keep it open |
 | Media page | play, next and previous go to the phone, and it shows whether something is heard. **No title**: it comes by iAP2, in messages without a lawful source |

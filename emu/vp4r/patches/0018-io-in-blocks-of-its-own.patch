@@ -1,0 +1,116 @@
+Remember which instructions access devices
+
+Such an access has to be at the end of a block. In the middle of one, QEMU went back to
+the block's start, looked up where the instruction was, and ran it in a block of its own,
+each time again. Now a bit map has the addresses of these instructions, new blocks end
+before them, and the block where it happened is made again. A wrong bit, by the hash or
+because another program is at that address, only makes blocks shorter.
+
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -40,6 +40,7 @@
+ 
+ #ifndef CONFIG_USER_ONLY
+ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
++bool translator_note_io(const TranslationBlock *tb, vaddr pc);
+ #endif /* CONFIG_USER_ONLY */
+ 
+ /**
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -625,6 +625,14 @@
+     cpu_restore_state_from_tb(cpu, tb, retaddr);
+ 
+     /*
++     * This is dear, and an instruction that has accessed a device will do it
++     * again. Make it a block of its own, and make this one again without it.
++     */
++    if (translator_note_io(tb, cpu->cc->get_pc(cpu))) {
++        tb_phys_invalidate(tb, -1);
++    }
++
++    /*
+      * Some guests must re-execute the branch when re-executing a delay
+      * slot instruction.  When this is the case, adjust icount and N
+      * to account for the re-execution of the branch.
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -10,6 +10,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
++#include "qemu/bitops.h"
+ #include "exec/exec-all.h"
+ #include "exec/translator.h"
+ #include "exec/cpu_ldst.h"
+@@ -29,6 +30,51 @@
+                     offsetof(ArchCPU, env));
+ }
+ 
++/*
++ * The instructions that were found to access a device in the middle of a block,
++ * by a hash of their address in RAM. One that is here by mistake, or later has
++ * another meaning, only makes blocks shorter.
++ */
++#define IO_INSN_BITS 18
++static unsigned long io_insns[BITS_TO_LONGS(1 << IO_INSN_BITS)];
++
++static unsigned io_insn_hash(tb_page_addr_t addr)
++{
++    return ((uint64_t)addr * 0x9e3779b97f4a7c15ull) >> (64 - IO_INSN_BITS);
++}
++
++/* The address in RAM of @pc, or -1 if it is not on the first page of the block. */
++static tb_page_addr_t tb_insn_addr(const TranslationBlock *tb, vaddr first,
++                                   vaddr pc)
++{
++    tb_page_addr_t addr = tb_page_addr0(tb);
++
++    if (addr == -1 || (first ^ pc) & TARGET_PAGE_MASK) {
++        return -1;
++    }
++    return addr + (pc - first);
++}
++
++static bool insn_does_io(const DisasContextBase *db, vaddr pc)
++{
++    tb_page_addr_t addr = tb_insn_addr(db->tb, db->pc_first, pc);
++
++    return addr != -1 && test_bit(io_insn_hash(addr), io_insns);
++}
++
++/* @pc is in @tb and accesses a device. Return whether a new block is better. */
++bool translator_note_io(const TranslationBlock *tb, vaddr pc)
++{
++    tb_page_addr_t addr = tb_page_addr0(tb);
++    tb_page_addr_t offset = pc & ~TARGET_PAGE_MASK;
++
++    if (addr == -1 || offset < (addr & ~TARGET_PAGE_MASK)) {
++        return false;                           /* on its second page */
++    }
++    set_bit_atomic(io_insn_hash((addr & TARGET_PAGE_MASK) | offset), io_insns);
++    return true;
++}
++
+ bool translator_io_start(DisasContextBase *db)
+ {
+     /*
+@@ -135,7 +181,7 @@
+     db->pc_next = pc;
+     db->is_jmp = DISAS_NEXT;
+     db->num_insns = 0;
+-    db->max_insns = *max_insns;
++    db->max_insns = insn_does_io(db, pc) ? 1 : *max_insns;
+     db->insn_start = NULL;
+     db->fake_insn = false;
+     db->host_addr[0] = host_pc;
+@@ -195,7 +241,8 @@
+ 
+         /* Stop translation if the output buffer is full,
+            or we have executed all of the allowed instructions.  */
+-        if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
++        if (tcg_op_buf_full() || db->num_insns >= db->max_insns ||
++            insn_does_io(db, db->pc_next)) {
+             db->is_jmp = DISAS_TOO_MANY;
+             break;
+         }

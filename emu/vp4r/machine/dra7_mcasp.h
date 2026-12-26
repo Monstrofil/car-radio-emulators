@@ -24,4 +24,12 @@ DeviceState *dra7_mcasp_create(int number, DeviceState *edma, DeviceState *xbar,
 typedef void McaspListener(void *opaque, unsigned word, uint32_t sample);
 void dra7_mcasp_listen(DeviceState *mcasp, McaspListener *listener, void *opaque);
 
+/*
+ * What the port receives from now on: the WAV file @name (see wav_sound.h), its first
+ * channel in slot 0 and so on, one that is mono in all slots; "" for silence.
+ */
+bool dra7_mcasp_hear(DeviceState *mcasp, const char *name, Error **errp);
+/* Whether software lets it receive */
+bool dra7_mcasp_listens(DeviceState *mcasp);
+
 #endif

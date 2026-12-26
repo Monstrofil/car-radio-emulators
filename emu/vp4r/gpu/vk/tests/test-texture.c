@@ -337,8 +337,49 @@ static void test_targets(void)
     }
 }
 
+/* Y and pairs of U and V, with the factors that the driver uses for BT.601 */
+static void test_yuv(void)
+{
+    static const uint32_t bt601[SGX_YUV_WORDS] = {
+        0x02540254, 0x00000254, 0x04090f37, 0x0e600331, 0x1e420000, 0x1dd6010f,
+    };
+    static const struct { uint8_t y, u, v; uint32_t rgb; } colours[] = {
+        { 16, 128, 128, 0xff000000 }, { 235, 128, 128, 0xffffffff },
+        { 81, 90, 240, 0xff0000fe }, { 145, 54, 34, 0xff00ff00 },
+        { 41, 240, 110, 0xffff0000 },
+    };
+    uint8_t memory[8 * 2 + 8];
+    uint32_t t0 = 0x80000000 | ONE_LEVEL, t1 = 0x70001001;      /* 2 x 2 */
+    Texture t;
+
+    CHECK(!front_texture(&front, (uint32_t[]) { t0, t1, 0x1000, 0x2000 }, &t),
+          "YUV without a conversion");
+    front.yuv = bt601;
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned order = 0; order < 2; order++) {
+            uint32_t v;
+
+            memset(memory, 0, sizeof(memory));
+            memory[0] = colours[i].y;
+            memory[16 + !order] = colours[i].u;
+            memory[16 + order] = colours[i].v;
+            v = sampled(t0, t1, 0x2000 | order << 28, memory);
+            for (int c = 0; c < 32; c += 8) {
+                int off = (int)(v >> c & 255) - (int)(colours[i].rgb >> c & 255);
+
+                CHECK(off >= -2 && off <= 2, "colour %u, order %u: %08x", i,
+                      order, v);
+            }
+        }
+    }
+    CHECK(!front_texture(&front, (uint32_t[]) { t0, 0x10001001, 0x1000, 0 }, &t),
+          "twiddled YUV");
+    front.yuv = NULL;
+}
+
 int main(void)
 {
+    test_yuv();
     test_channel_orders();
     test_small_formats();
     test_layouts();

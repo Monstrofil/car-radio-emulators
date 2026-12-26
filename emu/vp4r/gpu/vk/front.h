@@ -17,6 +17,7 @@
 typedef struct {
     const SgxHost *host;
     const uint32_t *code_base;      /* registers EUR_CR_USE_CODE_BASE_n */
+    const uint32_t *yuv;            /* SGX_YUV_WORDS; NULL: not known */
     uint64_t *said;                 /* hashes of messages given before */
     unsigned said_count;
 } Front;
@@ -57,9 +58,12 @@ typedef struct {
     uint32_t address;
     uint8_t wrap_s, wrap_t;     /* GXM's numbers */
     bool min_linear, mag_linear, mip_linear;
+    uint32_t yuv[SGX_YUV_WORDS];        /* for FORMAT_YUV420 */
 } Texture;
 
 #define FORMAT_EXTENDED     0x20
+/* A plane with Y, then one of half the size with a pair of U and V */
+#define FORMAT_YUV420       (FORMAT_EXTENDED | 16)
 
 /* False: not possible; says so. */
 bool front_texture(Front *f, const uint32_t word[4], Texture *t);

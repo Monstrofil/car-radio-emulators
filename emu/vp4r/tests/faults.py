@@ -7,7 +7,9 @@ Runs the machines without any firmware, and mostly without a CPU (-accel
 qtest): all data and programs here are made up.
 Usage: ./vp4r-vm check [NAME...]
 """
+import itertools
 import json
+import math
 import os
 import random
 import signal
@@ -37,8 +39,10 @@ class Machine:
     `patience` seconds counts as a hang."""
     patience = 10
 
-    def __init__(self, name, *options, program=None, kernel=True):
-        """With a program (for the vp4r's first Cortex-A15) the CPUs run."""
+    def __init__(self, name, *options, program=None, kernel=True, start=None,
+                 accel="tcg"):
+        """With a program (for the vp4r's first Cortex-A15) the CPUs run. For another
+        machine it is put at the address `start`."""
         self.directory = tempfile.TemporaryDirectory()
         path = self.directory.name
         listeners = {}
@@ -56,9 +60,14 @@ class Machine:
                 options += ("-kernel", path + "/ifs")
             options += ("-machine", "rh850=spi",
                         "-chardev", "socket,id=spi,path=%s/rh850" % path)
+        elif program:
+            with open(path + "/program", "wb") as f:
+                f.write(program)
+            options += ("-device", "loader,cpu-num=0,force-raw=on,addr=0x%x,"
+                        "file=%s/program" % (start, path))
         self.log = open(path + "/log", "w+")
         self.process = subprocess.Popen(
-            [QEMU, "-M", name, "-accel", "tcg" if program else "qtest",
+            [QEMU, "-M", name, "-accel", accel if program else "qtest",
              "-display", "none",
              "-nic", "none", "-qtest", "unix:%s/qtest" % path,
              "-qmp", "unix:%s/qmp" % path, *options],
@@ -75,7 +84,8 @@ class Machine:
         self.lines.readline()
         self.qmp("qmp_capabilities")
         self.raised = set()             # interrupt lines into the GIC
-        self.commands("irq_intercept_in /machine/mpcore")
+        if start is None:
+            self.commands("irq_intercept_in /machine/mpcore")
 
     def __enter__(self):
         return self
@@ -175,6 +185,7 @@ def equal(what, value, expected):
 # ---------------------------------------------------------------------- DMM
 
 DMM, VIEW = 0x4e000000, 0x78000000
+PAGES = 0x80008000      # an area of one slot: the page view starts in row 128
 
 
 def refill(m, area, data, descriptor=0):
@@ -188,14 +199,14 @@ def test_dmm_view_of_itself():
     """a page slot that leads back into the page view"""
     with Machine("subaru-gen3") as m:
         m.write(RAM + 0x1000, VIEW)
-        refill(m, 0, RAM + 0x1000)
+        refill(m, PAGES, RAM + 0x1000)
         equal("slot to itself", m.read(VIEW), 0)
 
 
 def test_dmm_view_of_registers():
     with Machine("subaru-gen3") as m:
         m.store(RAM + 0x1000, struct.pack("<2I", 0x48032000, RAM + 0x5000))
-        refill(m, 0x00010000, RAM + 0x1000)
+        refill(m, PAGES | 0x00010000, RAM + 0x1000)
         m.write(RAM + 0x5004, 0x12345678)
         equal("slot to RAM", m.read(VIEW + 0x1004), 0x12345678)
         m.write(VIEW + 0x40, 0x55)
@@ -205,16 +216,16 @@ def test_dmm_view_of_registers():
 def test_dmm_endless_chain():
     """a descriptor that is its own successor"""
     with Machine("subaru-gen3") as m:
-        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0x7fff0000, 0,
+        m.store(RAM + 0x1000, struct.pack("<4I", RAM + 0x1000, 0xffff8000, 0,
                                           RAM + 0x100000))
         start = time.monotonic()
-        refill(m, 0x7fff0000, RAM + 0x100000, RAM + 0x1000)
+        refill(m, 0xffff8000, RAM + 0x100000, RAM + 0x1000)
         took = time.monotonic() - start
         assert took < 0.2, "one register write took %.2f s" % took
         m.qmp("query-status")
         m.write(RAM + 0x2000, RAM + 0x5000)     # a new refill replaces it
         m.write(RAM + 0x5000, 0xcafe)
-        refill(m, 0, RAM + 0x2000)
+        refill(m, PAGES, RAM + 0x2000)
         time.sleep(0.2)
         equal("after a new refill", m.read(VIEW), 0xcafe)
 
@@ -222,13 +233,26 @@ def test_dmm_endless_chain():
 def test_dmm_chain():
     """two linked refills"""
     with Machine("subaru-gen3") as m:
-        m.store(RAM + 0x1000, struct.pack("<4I", 0, 0x00010001, 0,
+        m.store(RAM + 0x1000, struct.pack("<4I", 0, PAGES | 0x00010001, 0,
                                           RAM + 0x2004))
         m.store(RAM + 0x2000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
         m.write(RAM + 0x6000, 0xbeef)
-        refill(m, 0, RAM + 0x2000, RAM + 0x1000)
+        refill(m, PAGES, RAM + 0x2000, RAM + 0x1000)
         equal("status", m.read(DMM + 0x480), 3)
         equal("second area", m.read(VIEW + 0x1000), 0xbeef)
+
+
+def test_dmm_rows():
+    """rows 0 to 127 are the tiled views' and leave the page view alone"""
+    with Machine("vp4r") as m:
+        m.store(RAM + 0x1000, struct.pack("<2I", RAM + 0x5000, RAM + 0x6000))
+        m.write(RAM + 0x5000, 0x1111)
+        m.write(RAM + 0x6000, 0x2222)
+        refill(m, 0xffffffff, RAM + 0x1000)     # the last slot
+        refill(m, PAGES, RAM + 0x1004)
+        refill(m, 0, RAM + 0x1000)
+        equal("the first page", m.read(VIEW), 0x2222)
+        equal("the last page", m.read(VIEW + 0x7fff000), 0x1111)
 
 
 # ------------------------------------------------------------------ sandbox
@@ -1229,6 +1253,40 @@ def test_car():
     equal("saved and loaded", copy.save() == r.car.save(), True)
 
 
+def test_car_driving():
+    """What "vp4r-vm car" says reaches vs_can, at once and then again and again;
+    what it cannot mean is left out."""
+    from rh850 import SIGNAL_PERIOD
+    r = rh850()
+    r.drive(b"gear D")
+    equal("vs_can is not up yet", len(r.queue), 0)
+    r.message(6, 0x96, b"\0\0\0\1")
+    r.queue.clear()
+    for text, signal, value in ((b"gear R", 385, "01000000"),
+                                (b"light day", 391, "01000000"),
+                                (b"light night", 391, "00000000"),
+                                (b"speed 50", 55, "0000000000" "0000190000000000")):
+        r.drive(text)
+        data = bytes.fromhex(value)
+        equal(text, r.queue.pop(), (6, 0x97, struct.pack("<HB", signal, len(data))
+                                    + data))
+    r.signal_at = 0
+    r.periodic(time.monotonic())
+    equal("repeated", sum(message[1] == 0x97 for message in r.queue), 3)
+    r.queue.clear()
+    late = rh850()                              # nothing was said before vs_can was up
+    late.message(6, 0x96, b"\0\0\0\1")
+    late.drive(b"speed 50")
+    late.queue.clear()
+    late.periodic(time.monotonic() + SIGNAL_PERIOD)
+    equal("the first one repeated", [message[1] for message in late.queue
+                                     if message[1] == 0x97], [0x97])
+    for odd in (b"", b"gear", b"gear X", b"speed -1", b"speed nan", b"speed inf",
+                b"light 1", b"wing up", b"\xff\xfe up", b"gear D D"):
+        r.drive(odd)
+        equal(odd, len(r.queue), 0)
+
+
 # ------------------------------------------------------ Bluetooth
 
 def test_bluetooth_vendor_commands():
@@ -1449,6 +1507,330 @@ def test_mcasp_restart():
         assert odd, "no stop within a frame: nothing tested"
 
 
+def wav(data, channels=1, rate=48000, bits=16, form=1, frame=None, size=None,
+        before=b""):
+    """A WAV file, also one that is wrong"""
+    if frame is None:
+        frame = channels * bits // 8
+    header = struct.pack("<HHIIHH", form, channels, rate, rate * frame & 0xffffffff,
+                         frame, bits)
+    if size is None:
+        size = len(data)
+    return (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE" + before +
+            b"fmt " + struct.pack("<I", 16) + header +
+            b"data" + struct.pack("<I", size) + data)
+
+
+def pcm(values):
+    return struct.pack("<%dh" % len(values), *values)
+
+
+class Ear:
+    """McASP3 as the radio uses it for the microphone: I2S, 16 bits in two slots
+    of 32, in blocks of 256 frames"""
+
+    def __init__(self, m):
+        self.m, self.half = m, 0
+        ring(m, 59, 132, 1 << 2 | 1 << 20 | 59 << 12, RAM + 0x20000, False)
+        set_frame_steps(m, 59, 0, 64)
+        for offset, value in ((0x64, 0xffff), (0x68, 0x180f4), (0x6c, 0x111),
+                              (0x78, 3)):
+            m.write(MCASP3 + offset, value)
+        m.write(EDMA + 0x1064, 1 << 27)
+        m.write(EDMA + 0x1034, 1 << 27)
+
+    def open(self, on=True):
+        for offset, value in ((0x1008, 1 << 16 | 32 << 8 | 1), (0x184, 2),
+                              (0x60, 0xc)) if on else ((0x60, 0), (0x1008, 0)):
+            self.m.write(MCASP3 + offset, value)
+
+    def block(self):
+        """The next block, which has to come within the time of two"""
+        for _ in range(110):
+            if self.m.read(EDMA + 0x106c) & 1 << 27:
+                break
+            self.m.step(100000)
+        else:
+            raise AssertionError("no block in 11 ms")
+        self.m.write(EDMA + 0x1074, 1 << 27)
+        data = self.m.load(RAM + 0x20000 + self.half * 1024, 1024)
+        self.half ^= 1
+        return struct.unpack("<512h", data)
+
+    def hear(self, blocks):
+        """left and right"""
+        heard = sum((self.block() for _ in range(blocks)), ())
+        return heard[::2], heard[1::2]
+
+
+def say(m, name):
+    return m.qmp("qom-set", path="/machine", property="microphone", value=name)
+
+
+def test_microphone():
+    """the port receives the file's own samples, from the first one on, in time and
+    without a gap; then silence, and at the next opening the file again"""
+    sound = [n * 7 % 60001 - 30000 for n in range(2000)]
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm(sound)))
+        with open(path + "/b.wav", "wb") as f:
+            f.write(wav(pcm(sound), channels=2))
+        with Machine("vp4r", "-machine", "microphone=%s/a.wav" % path) as m:
+            ear = Ear(m)
+            m.step(100000000)
+            equal("listens", m.qmp("qom-get", path="/machine",
+                                   property="microphone-listens")["return"], False)
+            ear.open()
+            start = int(m.commands("clock_step 1"))
+            left, right = ear.hear(12)
+            took = int(m.commands("clock_step 1")) - start
+            assert abs(took - 3072 * 1e9 / 48000) < 2e6, "takes %d ns" % took
+            equal("listens", m.qmp("qom-get", path="/machine",
+                                   property="microphone-listens")["return"], True)
+            for name, heard in (("left", left), ("right", right)):
+                equal(name, list(heard), sound + [0] * 1072)
+            equal("no overrun", m.read(MCASP3 + 0x80) & 1, 0)
+
+            say(m, path + "/b.wav")             # now, and with two channels
+            left, right = ear.hear(6)
+            begin = left.index(sound[0])
+            assert begin <= 288, "begins after %d frames" % begin
+            equal("left", list(left[begin:begin + 1000]), sound[::2])
+            equal("right", list(right[begin:begin + 1000]), sound[1::2])
+            assert not any(left[:begin] + left[begin + 1000:]), "no silence"
+
+            for part in range(8):               # wherever in a frame it is given
+                say(m, "")
+                ear.hear(3)
+                m.step(1 + part * 2604)
+                say(m, path + "/a.wav")
+                left, right = ear.hear(4)
+                begin = left.index(sound[0])
+                for name, heard in (("left", left), ("right", right)):
+                    equal(name, list(heard[begin:begin + 700]), sound[:700])
+                    assert not any(heard[:begin]), "no silence before it"
+
+            for pause, first in ((100000, None), (1500000000, sound[0])):
+                say(m, path + "/a.wav")
+                ear.hear(3)
+                ear.open(False)                 # in a short break time goes on
+                m.step(pause)
+                ear = Ear(m)
+                ear.open()
+                left, _ = ear.hear(1)
+                equal("in one piece", list(left), sound[sound.index(left[0]):][:256])
+                if first is None:
+                    assert left[0] > sound[400], "begins again"
+                else:
+                    equal("begins again", left[0], first)
+            for part in range(8):               # given in a short break
+                m.step(1 + part * 2604)
+                ear.open(False)
+                say(m, path + "/a.wav")
+                m.step(100000000)
+                ear = Ear(m)
+                ear.open()
+                equal("begins with the first", list(ear.hear(1)[0]), sound[:256])
+            say(m, "")
+            ear.hear(2)
+            assert not any(ear.hear(4)[0]), "not silent"
+
+
+def test_microphone_rates():
+    """files with another rate and format: the right pitch and level, no gaps"""
+    def tone(rate, scale, offset=0):
+        return [offset + scale * math.sin(2 * math.pi * 1000 * n / rate)
+                for n in range(rate // 5)]
+
+    def packed(form, values):
+        return struct.pack("<%d%s" % (len(values), form), *values)
+
+    files = [
+        (1, 16, 44100, packed("h", [round(v) for v in tone(44100, 8192)])),
+        (1, 16, 8000, packed("h", [round(v) for v in tone(8000, 8192)])),
+        (1, 8, 16000, packed("B", [round(v) for v in tone(16000, 32, 128)])),
+        (1, 24, 96000, b"".join(packed("i", [round(v)])[:3]
+                                for v in tone(96000, 1 << 21))),
+        (1, 32, 192000, packed("i", [round(v) for v in tone(192000, 1 << 29)])),
+        (3, 32, 48000, packed("f", tone(48000, 0.25))),
+    ]
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        ear = Ear(m)
+        ear.open()
+        for form, bits, rate, data in files:
+            with open(path + "/a.wav", "wb") as f:
+                f.write(wav(data, rate=rate, bits=bits, form=form))
+            assert "return" in say(m, path + "/a.wav"), "refused"
+            heard = ear.hear(24)[0][1024:]      # past the start, 107 ms
+            real, imaginary = (2 / len(heard) * sum(
+                v * wave(2 * math.pi * n / 48) for n, v in enumerate(heard))
+                for wave in (math.cos, math.sin))
+            level = math.hypot(real, imaginary)
+            assert abs(level - 8192) < 200, "%d Hz: level %.0f" % (rate, level)
+            rest = max(abs(v - real * math.cos(2 * math.pi * n / 48) -
+                           imaginary * math.sin(2 * math.pi * n / 48))
+                       for n, v in enumerate(heard))
+            assert rest < (200 if bits == 8 else 20), "%d Hz: %.0f is no tone" % (
+                rate, rest)
+
+
+def test_microphone_bad_files():
+    """a wrong file is refused with a reason, and what plays goes on"""
+    good = pcm([1000] * 48000)
+    extensible = (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 40) +
+                  struct.pack("<HHIIHHHHIH14x", 0xfffe, 1, 48000, 96000, 2, 16,
+                              22, 16, 4, 1) + b"data" + struct.pack("<I", 4) +
+                  pcm([5, 6]))
+    refused = {
+        "empty": b"", "short": b"RIFF", "text": b"no sound at all, only text",
+        "no chunks": wav(good)[:12], "half a chunk header": wav(good)[:15],
+        "format cut off": wav(good)[:30], "no samples": wav(good)[:44],
+        "no data chunk": wav(good)[:36], "half a sample": wav(good)[:45],
+        "no channels": wav(good, channels=0),
+        "no channels, some bytes": wav(good, channels=0, frame=2),
+        "no bytes": wav(good, frame=0), "wrong bytes": wav(good, frame=4),
+        "many channels": wav(good, channels=65535, frame=65534),
+        "no bits": wav(good, bits=0), "12 bits": wav(good, bits=12),
+        "65535 bits": wav(good, bits=65535, frame=2),
+        "no rate": wav(good, rate=0), "rate": wav(good, rate=0xffffffff),
+        "compressed": wav(good, form=2), "float of 16 bits": wav(good, form=3),
+        "extensible, too short": wav(good, form=0xfffe),
+        "samples first": b"RIFF\0\0\0\0WAVEdata" + struct.pack("<I", 4) + good[:4],
+        "endless chunk": wav(good, before=b"LIST\xff\xff\xff\xff"),
+        "endless chunks": b"RIFF\0\0\0\0WAVE" + b"junk\0\0\0\0" * 100000,
+    }
+    taken = {
+        "cut off": wav(good)[:1044], "size unknown": wav(good, size=0xffffffff),
+        "size too small": wav(good, size=1001),
+        "a chunk before": wav(good, before=b"LIST\3\0\0\0abc\0"),
+        "extensible": extensible,
+        "not numbers": wav(b"\0\0\xc0\x7f\0\0\x80\xff\0\0\x80\x7f" * 500, bits=32,
+                           form=3),
+    }
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        ear = Ear(m)
+        ear.open()
+        name = path + "/sound.wav"
+
+        def write(data):
+            with open(name, "wb") as f:
+                f.write(data)
+            return say(m, name)
+
+        for what, data in taken.items():
+            assert "return" in write(data), what + " is refused"
+            ear.hear(6)
+        assert "return" in write(wav(good)), "refused"
+        for what, data in refused.items():
+            assert "error" in write(data), what + " is taken"
+        os.mkfifo(path + "/pipe")
+        with open(path + "/large", "wb") as f:
+            f.truncate(1 << 40)
+        for other in ("/pipe", "/large", "/nothing", ""):
+            assert "error" in say(m, path + other), other + " is taken"
+        ear.hear(2)
+        equal("the good one", set(ear.hear(2)[0]), {1000})
+        for seed in range(400):                 # and headers of any kind
+            random.seed(seed)
+            data = bytearray(random.choice(list(taken.values()))[:4096])
+            for _ in range(random.randint(1, 6)):
+                data[random.randrange(80 if len(data) > 80 else len(data))] = \
+                    random.choice((0, 1, 2, 0x7f, 0x80, 0xff, random.randrange(256)))
+            if "return" in write(data):
+                ear.hear(1)
+    with tempfile.TemporaryDirectory() as path:     # at the start: no VM
+        with open(path + "/a.wav", "wb") as f:
+            f.write(b"nothing")
+        with open(path + "/ifs", "wb") as f:
+            f.write(struct.pack("<3I", 0xea00003e, 0, 0x00ff7eeb).ljust(0x1000, b"\0"))
+        done = subprocess.run([QEMU, "-M", "vp4r,microphone=%s/a.wav" % path,
+                               "-kernel", path + "/ifs", "-display", "none",
+                               "-nic", "none"], timeout=20,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        equal("exit status", done.returncode, 1)
+        assert b"not a WAV file" in done.stdout, done.stdout
+
+
+def test_microphone_odd_settings():
+    """slots and serializers of any number, also ones that change at any time: never a
+    standstill"""
+    rng = random.Random(1)
+    with tempfile.TemporaryDirectory() as path, Machine("vp4r") as m:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(bytes(384000 * 2), rate=192000))
+        say(m, path + "/a.wav")
+        ear = Ear(m)
+        # without an interrupt, for which the port would wait
+        param(m, 59, 1 << 2, MCASP3_DATA, 4, 32, RAM + 0x20000, 0, 0,
+              0x4000 + 32 * 59, 0, c=0xffff)
+        ear.open()
+        for slots, size in itertools.product((0, 1, 2, 0x1ff), (0, 5, 15)):
+            for dma in (0x1034, 0x102c):        # with it, and without: overruns
+                m.write(EDMA + dma, 1 << 27)
+                for i in range(16):
+                    m.write(MCASP3 + 0x180 + 4 * i, 2)
+                m.write(MCASP3 + 0x68, size << 4)
+                m.write(MCASP3 + 0x6c, slots << 7)
+                m.write(MCASP3 + 0x78, 0xffffffff)
+                start = time.monotonic()
+                m.step(20000000)
+                m.qmp("query-status")
+                took = time.monotonic() - start
+                assert took < 3, "%d slots: 20 ms take %.1f s" % (slots, took)
+        for _ in range(3000):
+            offset = rng.choice((0x60, 0x68, 0x6c, 0x78, 0x180, 0x184, 0x1bc, 0x1008))
+            m.write(MCASP3 + offset, rng.choice((0, 0xc, 2, 0x111, 0x1000c, 0x12001,
+                                                 rng.getrandbits(32))))
+            m.step(rng.randrange(1, 60000))
+        m.write(MCASP3 + 0x1bc, 0)
+        for i in range(16):
+            m.write(MCASP3 + 0x180 + 4 * i, 0)
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm([1234] * 48000)))
+        ear = Ear(m)
+        ear.open(False)
+        ear = Ear(m)
+        say(m, path + "/a.wav")
+        ear.open()
+        ear.hear(2)
+        equal("works again", set(ear.hear(2)[0]), {1234})
+
+
+def test_microphone_snapshot():
+    """a snapshot in the middle of the sound: it goes on there. One without a sound:
+    what the next start brings begins at its beginning"""
+    sound = [n * 3 - 9000 for n in range(6000)]
+    with tempfile.TemporaryDirectory() as path:
+        with open(path + "/a.wav", "wb") as f:
+            f.write(wav(pcm(sound)))
+        last = []
+
+        def before(m):
+            ear = Ear(m)
+            ear.open()
+            last.append(ear.hear(4)[0][-1])
+            last.append(int(m.commands("clock_step 1")))
+
+        def resumed(m):
+            m.step(last[1] - int(m.commands("clock_step 1")))   # it starts at 0
+            ear = Ear.__new__(Ear)
+            ear.m, ear.half = m, 0
+            return ear
+
+        def after(m):
+            equal("goes on", list(resumed(m).hear(4)[0]),
+                  sound[sound.index(last[0]) + 1:][:1024])
+
+        def begins(m):
+            equal("begins", list(resumed(m).hear(4)[0]), sound[:1024])
+
+        file = "-machine", "microphone=%s/a.wav" % path
+        snapshot(file, before, after)
+        last.clear()
+        snapshot((), before, begins, file)
+
+
 def tuner_write(m, *data):
     m.write(I2C4 + 0xac, DIRANA3)
     m.write(I2C4 + 0x98, len(data))
@@ -1634,6 +2016,574 @@ def test_icount_turns():
         assert ahead <= 2000 + 20, "%d instructions ahead" % ahead
 
 
+# Each CPU does the steps of its list, at RAM + 0x10010 + 0x10000 * number: four words
+# for each, which are its number in "table", two values, and room for a result. The word
+# before the list starts it. A step that ends in an abort has 0xab000000 and the fault
+# status as its result.
+SPACES_PROGRAM = bytes.fromhex(
+    "b09f10ee039019e20900001a000801e3280844e310108fe2041080e52010a0e3001080e54ff07ff5"
+    "04f020e3b09f10ee039009e264008fe2100f0cee0241a0e3014884e2094884e0000094e5000050e3"
+    "fcffff0a105084e20e00b5e8000051e30800000a74608fe2016286e00210a0e10320a0e10000a0e3"
+    "00e08fe216ff2fe1040085e4f3ffffea4ff07ff5001084e5ecffffea00f020e300f020e300f020e3"
+    "feffffeafeffffeafeffffea050000ea020000eafeffffeafeffffeafeffffea100f15ee000000ea"
+    "300f15eeab0480e358e04fe20ef0b0e100f020e300f020e300f020e36ff07ff51eff2fe100f020e3"
+    "000091e56ff07ff51eff2fe100f020e3002081e56ff07ff51eff2fe100f020e311ff2fe100f020e3"
+    "00f020e300f020e3301f0dee6ff07ff51eff2fe100f020e3101f02ee6ff07ff51eff2fe100f020e3"
+    "101f03ee6ff07ff51eff2fe100f020e3101f01ee6ff07ff51eff2fe100f020e3171f08ee6ff07ff5"
+    "1eff2fe100f020e3571f08ee6ff07ff51eff2fe100f020e3371f08ee6ff07ff51eff2fe100f020e3"
+    "771f08ee6ff07ff51eff2fe100f020e3131f08ee6ff07ff51eff2fe100f020e3531f08ee6ff07ff5"
+    "1eff2fe100f020e3331f08ee6ff07ff51eff2fe100f020e3731f08ee6ff07ff51eff2fe100f020e3"
+    "100f11ee6ff07ff51eff2fe100f020e3700040e16ff07ff51eff2fe1")
+
+# For a Cortex-A15 with the virtualization extensions. From Hyp mode, CPU 0 first: a
+# second stage of translation, whose table is 4 KiB behind this program, and PSCI to
+# start CPU 1. What is 256 bytes behind it runs in SVC mode. An HVC from there does a
+# TLBIALL in Hyp mode, or TLBIALLIS if r1 is not 0.
+STAGE_2_PROGRAM = bytes.fromhex(
+    "78008fe2100f8cee10004fe2010a80e20010a0e3620f41ec400503e3000048e3510f82ee0100a0e3"
+    "110f81ee6ff07ff5b00f10ee030010e20500001a030000e3000448e30110a0e350204fe20030a0e3"
+    "700060e1a4008fe200f32ee1d30100e300f06fe16e0060e100f020e300f020e300f020e300f020e3"
+    "00f020e300f020e3feffffeafeffffeafeffffeafeffffeafeffffea010000eafeffffeafeffffea"
+    "000051e3171f080e131f081e4ff07ff56ff07ff56e0060e100f020e300f020e3")
+(LOAD, STORE, CALL, CONTEXTIDR, TTBR0, DACR, SCTLR, TLBIALL, TLBIASID, TLBIMVA,
+ TLBIMVAA, TLBIALLIS, TLBIASIDIS, TLBIMVAIS, TLBIMVAAIS, READ_SCTLR,
+ HYP_TLBIALL) = range(1, 18)
+MANAGER, CLIENT, NOBODY = 3, 1, 0
+
+
+def movw(value):
+    return 0xe3000000 | value >> 12 << 16 | value & 0xfff       # movw r0, #value
+
+
+class Spaces:
+    """A guest with address spaces, each with a number of its own. All see the RAM
+    at its address, and from 4 MiB on an area for each kind of page. SHARED ones are
+    the same in all spaces. Every 4 KiB of the memory behind has a function that
+    returns the number of its piece, and the number itself."""
+    SMALL, LARGE, SHARED, SHARED_LARGE, SECTION = range(4 * MIB, 9 * MIB, MIB)
+    TABLES, MEMORY = RAM + 0x100000, RAM + 0x4000000
+    SIZES = {SMALL: 0x1000, LARGE: 0x10000, SHARED: 0x1000, SHARED_LARGE: 0x10000,
+             SECTION: MIB}
+
+    def __init__(self, count, *options, accel="tcg"):
+        self.m = self.machine(*options, accel=accel)
+        self.count = count
+        ram = b"".join(struct.pack("<I", RAM + i * MIB | 3 << 10 | 1 << 5 | 2)
+                       for i in range(256))
+        for space in range(count):
+            table = self.table(space)
+            self.m.store(table + 4 * (RAM >> 20), ram)
+            for area in range(self.SMALL, self.SECTION, MIB):
+                self.m.write(table + (area >> 18), self.entries(space, area) | 1)
+        for cpu in range(2):
+            self.run(cpu, (DACR, 1 << 2 | CLIENT), (TTBR0, self.table(0)),
+                     (CONTEXTIDR, 0), (TLBIALL,), (READ_SCTLR,))
+            self.run(cpu, (SCTLR, self.results[-1] | 1))
+
+    def machine(self, *options, **more):
+        return Machine("vp4r", *options, program=SPACES_PROGRAM, **more)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.m.close()
+
+    def shared(self, address):
+        return self.SHARED <= address < self.SECTION
+
+    def table(self, space):
+        return self.TABLES + 0x8000 * space
+
+    def entries(self, space, area):
+        if self.shared(area):
+            space = 0
+        return self.table(space) + 0x4000 + (area - self.SMALL >> 10)
+
+    def piece(self, area, number):
+        """the memory behind: 16 pieces for each kind of page"""
+        return self.MEMORY + (area - self.SMALL << 4) + number * self.SIZES[area]
+
+    def fill(self, area, number, value):
+        for page in range(0, self.SIZES[area], 0x1000):
+            self.m.store(self.piece(area, number) + page, struct.pack(
+                "<4I", movw(value), 0xe12fff1e, 0, value))              # bx lr
+
+    def mapping(self, space, address, number, rights=3):
+        """the words of the page table that map a piece there: (address, value)s"""
+        area = address & -MIB
+        piece = self.piece(area, number)
+        if area == self.SECTION:
+            return [(self.table(space) + (address >> 18),
+                     piece | 1 << 17 | rights << 10 | 2)]
+        entry = self.entries(space, area) + (address - area >> 12) * 4
+        piece |= (not self.shared(area)) << 11 | rights << 4
+        if self.SIZES[area] == 0x10000:
+            return [(entry + 4 * i, piece | 1) for i in range(16)]
+        return [(entry, piece | 2)]
+
+    def map(self, *mapping):
+        for address, value in self.mapping(*mapping):
+            self.m.write(address, value)
+
+    def run(self, cpu, *steps):
+        """do the steps, return the last result"""
+        base = RAM + 0x10000 + 0x10000 * cpu
+        self.m.store(base + 0x10, b"".join(
+            struct.pack("<4I", *step, *[0] * (4 - len(step)))
+            for step in steps) + bytes(16))
+        self.m.write(base, 1)
+        wait_for("CPU %d's steps" % cpu, lambda: self.m.read(base) == 0)
+        self.results = [struct.unpack_from("<I", self.m.load(
+            base + 0x10, 16 * len(steps)), 16 * i + 12)[0]
+            for i in range(len(steps))]
+        return self.results[-1]
+
+    def counter(self, name):
+        """what the emulator has counted, for "info jit" in its monitor"""
+        text = self.m.qmp("human-monitor-command",
+                          **{"command-line": "info jit"})["return"]
+        return int(text.split(name)[1].split()[0])
+
+    def enter(self, space):
+        """as a kernel does it: never a number with another space's table"""
+        return ((CONTEXTIDR, 0xff), (TTBR0, self.table(space)),
+                (CONTEXTIDR, space + 1), (TLBIASID, 0xff))
+
+
+class SpacesInStage2(Spaces):
+    """The same as the guest of a hypervisor, on another machine: the vp4r's CPUs
+    have no Hyp mode in this emulator. All addresses are translated a second time, to
+    themselves until a test changes "stage_2" (each word: 2 MiB of the RAM)."""
+    TABLES = RAM + 0x2000000
+    PROGRAM = RAM + 0x1000
+    stage_2 = PROGRAM + 0x2000
+
+    def machine(self, *options, **more):
+        level_1 = [i << 30 | 0x7fd for i in range(4)]
+        level_1[RAM >> 30] = self.stage_2 | 3
+        level_2 = [self.block(RAM + i * 2 * MIB) for i in range(512)]
+        return Machine("virt,virtualization=on", "-cpu", "cortex-a15", "-smp", "2",
+                       "-m", "1536", *options, **more, start=self.PROGRAM, program=(
+                           (STAGE_2_PROGRAM.ljust(0x100, b"\0") + SPACES_PROGRAM)
+                           .ljust(0x1000, b"\0")
+                           + struct.pack("<4Q", *level_1).ljust(0x1000, b"\0")
+                           + struct.pack("<512Q", *level_2)))
+
+    def block(self, address):
+        return address | 0x7fd          # all rights, normal memory
+
+
+CLOCKS = (), ("-icount", "shift=1")
+
+
+def test_tlb_spaces():
+    """the same addresses in more spaces than the emulator keeps"""
+    for clock in CLOCKS:
+        with Spaces(40, *clock) as s:
+            for space in range(40):
+                s.fill(s.SMALL, space, 0x100 + space)
+                s.map(space, s.SMALL, space)
+            for turns in range(3):
+                for cpu in range(2):
+                    before = s.counter("TLB partial flushes")
+                    steps = [step for space in range(40) for step in (
+                        *s.enter(space), (LOAD, s.SMALL + 12), (CALL, s.SMALL))]
+                    s.run(cpu, *steps)
+                    for space in range(40):
+                        equal("space %d" % space, s.results[6 * space + 4:][:2],
+                              [0x100 + space] * 2)
+                    # they are not kept that long: tables are emptied for others
+                    count = s.counter("TLB partial flushes") - before
+                    assert turns == 0 or count >= 40, "%d flushes" % count
+
+
+def test_tlb_invalidation():
+    """Every invalidation reaches the entries of a space that is not in use. Without
+    one they are still there: else this would not test anything."""
+    invalidations(Spaces)
+
+
+def invalidations(guest):
+    names = dict(TLBIALL="", TLBIASID="n", TLBIMVA="n", TLBIMVAA="", TLBIALLIS="",
+                 TLBIASIDIS="n", TLBIMVAIS="n", TLBIMVAAIS="", nothing="")
+    for clock in CLOCKS:
+        with guest(3, *clock) as s:
+            for area in s.SIZES:
+                far = s.SIZES[area] - 0x1000    # another part of the same page
+                for number in range(2):
+                    s.fill(area, number, 0x100 + number)
+                for name in names:
+                    if s.shared(area) and "ASID" in name:
+                        continue                # does not concern it
+                    for user in range(2):
+                        for by in range(2) if name.endswith("IS") else (user,):
+                            what = "%s of %x by CPU %d for CPU %d" % (
+                                name, area, by, user)
+                            s.map(1, area, 0)
+                            s.run(user, *s.enter(1), (TLBIALL,), (LOAD, area + 12),
+                                  (CALL, area), *s.enter(2))
+                            equal(what + ", first", s.results[5:7], [0x100] * 2)
+                            s.map(1, area, 1)
+                            # a shared page goes with any space's number
+                            number = 3 if s.shared(area) else 2
+                            value = (number if "ASID" in name else
+                                     area + far + (number if names[name] else 0))
+                            if name != "nothing":
+                                s.run(by, (globals()[name], value))
+                            s.run(user, *s.enter(1), (LOAD, area + 12), (CALL, area))
+                            equal(what, s.results[4:],
+                                  [0x100 + (name != "nothing")] * 2)
+
+
+def test_tlb_stage_2():
+    """With a second stage of translation the invalidations do the same, and TLBIALL
+    in Hyp mode also reaches the second stage, of the page tables too."""
+    invalidations(SpacesInStage2)
+    for clock in CLOCKS:
+        with SpacesInStage2(3, *clock) as s:
+            page, copy = s.SMALL, s.TABLES + 2 * MIB
+            for number in range(2):
+                s.fill(page, number, 0x100 + number)
+            s.map(1, page, 0)               # in the copy it is the other piece
+            s.m.store(copy, s.m.load(s.TABLES, 0x8000 * 3))
+            (entry, value), = s.mapping(1, page, 1)
+            s.m.write(entry + 2 * MIB, value)
+            word = s.stage_2 + (s.TABLES - RAM) // (2 * MIB) * 8
+            for turn in range(12):
+                user, by, used = turn % 2, turn // 2 % 2, turn // 4 % 2
+                now = turn % 2
+                s.run(user, *s.enter(1), (LOAD, page + 12), *s.enter(1 + used))
+                s.m.write(word, s.block((s.TABLES, copy)[now]))
+                s.run(by, (HYP_TLBIALL, by != user))
+                s.run(user, *s.enter(1), (LOAD, page + 12))
+                equal("turn %d" % turn, s.results[-1], 0x100 + now)
+
+
+def test_tlb_many_invalidations():
+    """The first of many is not forgotten, also if none of the others matters."""
+    with Spaces(3) as s:
+        for number in range(2):
+            s.fill(s.SMALL, number, 0x100 + number)
+        for others in 0, 30, 31, 32, 33, 200:
+            s.map(1, s.SMALL, 0)
+            s.run(0, *s.enter(1), (TLBIALL,), (LOAD, s.SMALL + 12), *s.enter(2))
+            equal("before", s.results[5], 0x100)
+            s.map(1, s.SMALL, 1)
+            s.run(0, *[(TLBIMVAA, s.SMALL + 0x1000 * i) for i in range(1 + others)])
+            equal("with %d others" % others,
+                  s.run(0, *s.enter(1), (LOAD, s.SMALL + 12)), 0x101)
+
+
+def test_tlb_many_pages():
+    """A space with more pages than its table has entries: the table grows and takes
+    them along."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            for number in range(16):
+                s.fill(s.SMALL, number, 0x100 + number)
+            now, code = {}, [0x100 + number for number in range(16)]
+
+            def new_mapping(space, i):
+                now[space, i] = r.randrange(16)
+                return s.mapping(space, s.SMALL + 0x1000 * i, now[space, i])
+            for space in 1, 2:
+                for i in range(256):
+                    s.m.write(*new_mapping(space, i)[0])
+            s.run(0, (TLBIALL,))
+            for turn in range(12):
+                for space in 1, 2:
+                    steps, expected = [*s.enter(space)], {}
+                    if turn % 4 == 3:
+                        other = 3 - space
+                        for i in r.sample(range(256), 5):
+                            steps += ((STORE, *new_mapping(other, i)[0]),
+                                      (TLBIMVA, s.SMALL + 0x1000 * i | other + 1))
+                    # few: a space that misses many changes starts with no entries
+                    written = r.sample(range(256), 6)
+                    for i in r.sample(range(256), 256):
+                        page, number = s.SMALL + 0x1000 * i, now[space, i]
+                        if i in written:            # needs all of the entry
+                            code[number] = r.randrange(0x1000)
+                            steps.append((STORE, page, movw(code[number])))
+                        if r.random() < 0.5:
+                            expected[len(steps)] = 0x100 + number
+                            steps.append((LOAD, page + 12))
+                        else:
+                            expected[len(steps)] = code[number]
+                            steps.append((CALL, page))
+                    s.run(0, *steps)
+                    for i, value in expected.items():
+                        equal("seed %d, turn %d, step %d" % (seed, turn, i),
+                              s.results[i], value)
+
+
+def test_tlb_blocks_flushed():
+    """The emulator's memory for translated code is full and used again. Nothing of
+    what a space called before may still lead there."""
+    functions = RAM + 0x2000000             # movw r0, #i; bx lr
+    for clock in CLOCKS:
+        with Spaces(3, *clock, accel="tcg,tb-size=1") as s:
+            def call(numbers, base=functions):
+                s.run(0, *[(CALL, base + 8 * i) for i in numbers])
+                for i, value in zip(numbers, s.results):
+                    equal("function %d" % i, value, i)
+            s.m.store(functions, b"".join(
+                struct.pack("<2I", movw(i), 0xe12fff1e) for i in range(0x4000)))
+            for page in range(8):           # the first 4096 in space 1
+                s.m.write(s.entries(1, s.SMALL) + 4 * page,
+                          functions + 0x1000 * page | 1 << 11 | 3 << 4 | 2)
+            for turn in range(3):
+                s.run(0, *s.enter(1))
+                call(range(1000), s.SMALL)
+                s.run(0, *s.enter(2))
+                before, at = s.counter("TB flush count"), 0x1000
+                while s.counter("TB flush count") == before:
+                    assert at < 0x4000, "no flush"
+                    call(range(at, at + 0x400))
+                    at += 0x400
+                call(range(0x1000, 0x1800))
+                s.run(0, *s.enter(1))
+                call(range(1000), s.SMALL)
+
+
+def test_tlb_domains():
+    """An entry has the rights of the domain at that time."""
+    # what a load of 0x100 and a store give: 0xd permission, 0x9 domain (+ 2: of a
+    # page), 0x800 a write
+    results = ((CLIENT, 0x100, 0xab00080f), (MANAGER, 0x100, 0),
+               (NOBODY, 0xab00000b, 0xab00080b))
+    for clock in CLOCKS:
+        with Spaces(2, *clock) as s:
+            page = s.SMALL
+            for number in range(2):
+                s.fill(page, number, 0x100 + number)
+            s.map(1, page, 0, 1 | 1 << 5)       # privileged code may read
+            steps = *s.enter(1), (LOAD, page + 12), (STORE, page + 8, 1)
+            for turn in range(3):
+                for rights, *expected in results:
+                    s.run(0, (DACR, 1 << 2 | rights), *steps)
+                    equal("rights %d" % rights, s.results[-2:], expected)
+            # an invalidation concerns the entries of all rights
+            s.run(0, (DACR, 1 << 2 | CLIENT), (LOAD, page + 12),
+                  (DACR, 1 << 2 | MANAGER))
+            s.map(1, page, 1)
+            s.run(0, (TLBIMVA, page | 2), (DACR, 1 << 2 | CLIENT), (LOAD, page + 12))
+            equal("the new page", s.results[-1], 0x101)
+
+
+def test_tlb_code_written():
+    """Writes to code reach the blocks made of it, whatever space has them."""
+    new = movw(0x222)
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            page = s.SMALL
+            for writer in range(2):
+                # the code of a space that is not in use is changed
+                s.fill(page, 0, 0x100)
+                s.map(1, page, 0)
+                s.map(2, page, 0)
+                s.run(0, (TLBIALL,), *s.enter(1), (CALL, page), *s.enter(2))
+                equal("before", s.results[5], 0x100)
+                s.run(writer, *s.enter(2), (STORE, page, new))
+                equal("after a write by CPU %d" % writer,
+                      s.run(0, *s.enter(1), (CALL, page)), 0x222)
+                # a space that is not in use has written to the page before it
+                # became code of the other
+                s.fill(page, 1, 0x100)
+                s.map(1, page, 1)
+                s.map(2, page, 1)
+                s.run(0, (TLBIALL,), *s.enter(1), (STORE, page + 8, 1),
+                      (STORE, page + 8, 2), *s.enter(2))
+                s.run(writer, (TLBIALL,), *s.enter(2), (CALL, page), (CALL, page))
+                equal("the code", s.results[-1], 0x100)
+                s.run(0, *s.enter(1), (STORE, page, new))
+                equal("after a write with an old entry, by CPU %d" % writer,
+                      s.run(writer, *s.enter(2), (CALL, page)), 0x222)
+
+
+def test_code_beside_data():
+    """Data and code in the same pages: each write to code changes what runs."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    base = Spaces.MEMORY + 0x1000 - 0x400       # the middle is a page's start
+    for clock in CLOCKS:
+        with Spaces(1, *clock) as s:
+            words, functions = [], []
+            while len(words) < 512:
+                start = len(words)
+                words += [r.randrange(256) for _ in range(r.randrange(1, 60))]
+                functions.append((start, len(words)))
+                words += [None] * r.randrange(1, 40)        # bx lr, data
+            ends = {end for _, end in functions}
+            s.m.store(base, struct.pack("<%dI" % len(words), *(
+                0xe12fff1e if i in ends else 0xe2800000 | (value or 0)
+                for i, value in enumerate(words))))         # add r0, r0, #value
+            for turn in range(60):
+                steps, expected = [], {}
+                for _ in range(100):
+                    if r.random() < 0.5:
+                        start, end = r.choice(functions)
+                        if r.random() < 0.3:
+                            start = r.randrange(start, end)
+                        expected[len(steps)] = sum(words[start:end])
+                        steps.append((CALL, base + 4 * start))
+                    else:
+                        i, value = r.randrange(len(words)), r.randrange(256)
+                        if i in ends:
+                            continue
+                        if words[i] is not None:
+                            words[i] = value
+                        steps.append((STORE, base + 4 * i, 0xe2800000 | value))
+                s.run(turn % 2, *steps)
+                for i, value in expected.items():
+                    equal("seed %d, turn %d, step %d" % (seed, turn, i),
+                          s.results[i], value)
+            # Thumb: only the second half of a branch is in this part of a page
+            page = Spaces.MEMORY + 0x10000
+            s.m.store(page - 4, struct.pack("<2H", 0xbf00, 0xf000))     # nop, b.w
+            for value in 1, 2:                  # movs r0, #value; bx lr
+                s.m.store(page + 0x100 * value,
+                          struct.pack("<2H", 0x2000 | value, 0x4770))
+            for turn in range(8):
+                value = 1 + turn % 2
+                s.run(turn // 2 % 2, (STORE, page, 0xb800 | (0x100 * value - 2) // 2))
+                equal("branch %d" % turn, s.run(0, (CALL, page - 4 | 1)), value)
+
+
+# Thumb: reads two registers of timer 2, one of them twice: in an IT block, and with
+# a new value for the base register. Returns their sum.
+IO_PROGRAM = bytes.fromhex(
+    "42f20003c4f6030300220bbf196c01304018023053f8401f0844d96808447047")
+
+
+def test_io_in_a_block():
+    """An access to a device in the middle of a block is done once, and so is what is
+    before it; the first time, when QEMU does not expect it, and later."""
+    timer = 0x48032000
+    for clock in CLOCKS:
+        with Spaces(1, *clock) as s:
+            s.m.write(s.table(0) + (timer >> 20) * 4,
+                      timer & -MIB | 3 << 10 | 1 << 5 | 2)
+            s.run(0, (TLBIALLIS,))
+            # at a page's end, each instruction once as the first of the next page
+            for n in range(20):
+                code = s.MEMORY + 0x2000 * (n + 1) - 2 * n
+                s.m.store(code, IO_PROGRAM)
+                for value in range(3):
+                    s.m.write(timer + 0x40, 0x1000 * value + n)
+                    s.m.write(timer + 0x4c, 0x100000 + value)
+                    s.run(n % 2, *[(CALL, code | 1)] * 4)
+                    equal("from %x" % code, s.results,
+                          [2 * (0x1000 * value + n) + 0x100000 + value] * 4)
+
+
+def test_tlb_other_devices():
+    """The DMM's page view changes under a space that is not in use."""
+    for clock in CLOCKS:
+        with Spaces(3, *clock) as s:
+            m = s.m
+            m.store(RAM + 0x1000, struct.pack("<2I", s.piece(s.SMALL, 1),
+                                              s.piece(s.SMALL, 2)))
+            for number in range(3):
+                s.fill(s.SMALL, number, 0x100 + number)
+            refill(m, PAGES, RAM + 0x1000)
+            (entry, value), = s.mapping(1, s.SMALL, 0)
+            m.write(entry, VIEW | value & 0xfff)
+            s.run(0, *s.enter(1), (LOAD, s.SMALL + 12), *s.enter(2))
+            equal("before", s.results[4], 0x101)
+            refill(m, PAGES, RAM + 0x1004)
+            equal("after a refill", s.run(0, *s.enter(1), (LOAD, s.SMALL + 12)),
+                  0x102)
+
+
+def test_tlb_random():
+    """Random steps on both CPUs. What a page shows must be what the page table says
+    now, or has said since the last invalidation that concerns it."""
+    seed = random.randrange(1 << 32)
+    r = random.Random(seed)
+    spaces, places = 20, 4
+    for clock in CLOCKS:
+        with Spaces(spaces, *clock) as s:
+            values = {(area, n): 0x1000 + 16 * i + n
+                      for i, area in enumerate(s.SIZES) for n in range(16)}
+            for (area, n), value in values.items():
+                s.fill(area, n, value)
+            pages = [(area, area + i * s.SIZES[area]) for area in s.SIZES
+                     for i in range(1 if area == s.SECTION else places)]
+            now, old = {}, {}       # page table; what else a CPU may still have
+
+            def key(space, area, address):
+                return (0 if s.shared(area) else space), address
+
+            def new_mapping(space, area, address):
+                n = r.randrange(16)
+                where = key(space, area, address)
+                for cpu in range(2):
+                    if where in now:
+                        old.setdefault((cpu, *where), set()).add(now[where])
+                now[where] = n
+                return s.mapping(space, address, n)
+            for space in range(spaces):
+                for area, address in pages:
+                    for word in new_mapping(space, area, address):
+                        s.m.write(*word)
+            old.clear()
+            current = [None, None]
+            for turn in range(120):
+                cpu = r.randrange(2)
+                steps, expected = [], {}
+                for _ in range(150):
+                    kind = r.random()
+                    space = r.randrange(spaces)
+                    area, address = r.choice(pages)
+                    if kind < 0.3 or current[cpu] is None:
+                        steps += s.enter(space)
+                        current[cpu] = space
+                    elif kind < 0.8:
+                        where = key(current[cpu], area, address)
+                        allowed = {now[where]} | old.get((cpu, *where), set())
+                        expected[len(steps)] = {values[area, n] for n in allowed}
+                        inside = r.choice((0, s.SIZES[area] - 0x1000))
+                        steps.append(r.choice(((LOAD, address + inside + 12),
+                                               (CALL, address + inside))))
+                    elif kind < 0.9:
+                        steps += [(STORE, *word) for word in
+                                  new_mapping(space, area, address)]
+                    elif kind < 0.92:           # new code, through the RAM's address
+                        n = r.randrange(16)
+                        value = values[area, n] = r.randrange(0x1000, 0x10000)
+                        for page in {0, s.SIZES[area] - 0x1000}:
+                            start = s.piece(area, n) + page
+                            steps += (STORE, start, movw(value)), (
+                                STORE, start + 12, value)
+                    else:
+                        shared = r.random() < 0.5
+                        what = r.choice((TLBIALL, TLBIASID, TLBIMVA, TLBIMVAA))
+                        value = (space + 1 if what in (TLBIASID, TLBIMVA) else 0) | (
+                            address if what in (TLBIMVA, TLBIMVAA) else 0)
+                        steps.append((what + (TLBIALLIS - TLBIALL) * shared, value))
+                        for one in (0, 1) if shared else (cpu,):
+                            for name in list(old):
+                                _, its_space, its_address = name
+                                common = s.shared(its_address)
+                                if name[0] == one and {
+                                        TLBIALL: True,
+                                        TLBIASID: its_space == space and not common,
+                                        TLBIMVA: its_address == address and (
+                                            its_space == space or common),
+                                        TLBIMVAA: its_address == address}[what]:
+                                    del old[name]
+                s.run(cpu, *steps)
+                for i, allowed in expected.items():
+                    assert s.results[i] in allowed, (
+                        "seed %d, turn %d, step %d %s: 0x%x, allowed %s" % (
+                            seed, turn, i, steps[i], s.results[i],
+                            ", ".join("0x%x" % value for value in allowed)))
+
+
 def test_masters_and_gic():
     """DMA into the interrupt controller, from the main loop: an error"""
     gic, dispc = 0x48212000, 0x58001000
@@ -1769,6 +2719,75 @@ def test_ipu2_signal_before_release():
         wait_for("core 1's handler", lambda: m.read(memory + 0x1014) == 0x77, 5)
 
 
+# Core 0 signals core 1 without a pause; the handler, at 0x40, starts a timer. Core 1
+# stops the timer, forbids interrupts with the next instruction and looks: at 0x1010
+# it counts its rounds, at 0x1014 the signals, at 0x1018 how often the timer ran.
+M4_STOP_PROGRAM = bytes.fromhex(
+    "0548006820bb054901224a8000224a802823013bfdd1f7e7e0ff0fe000100040000000000000"
+    "00000000000000000000000000000000000000000000000000008a6b42f001028a6362680132"
+    "626070470a4941f210040a4a0823136062b6886b20f00100886372b6886b10f00100a3680344"
+    "a360236801332360efe70060034800e100e0")
+
+
+def test_ipu2_interrupt_before_access():
+    """A core that waited for its turn at a device takes an interrupt first.
+    The radio's program stops its watchdog like this before it sleeps."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_STOP_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(table + 0x480 * 4, 0x48000000 | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("10000 signals", lambda: m.read(memory + 0x1014) > 10000, 30)
+        signals, late = m.read(memory + 0x1014), m.read(memory + 0x1018)
+        # some do come in between; without patches/0014 it was one in 14
+        assert late < signals / 50, "%d of %d too late" % (late, signals)
+
+
+# Core 0 signals core 1 without a pause; the handler, at 0x40, counts at 0x1014. Core 1
+# stores two registers to mailbox 6 with one STM, one for queue 0 and one for queue 1,
+# and adds up at 0x1018 how many too many are in queue 0. Then it puts two messages into
+# queue 0, loads from both queues with one LDM, and adds up at 0x101c how many too many
+# were taken. At 0x1010 it counts its rounds.
+M4_MULTIPLE_PROGRAM = bytes.fromhex(
+    "0548006800bb054901224a8000224a802823013bfdd1f7e7e0ff0fe00010004000000000"
+    "000000000000000000000000000000000000000000000000000000006368013363607047"
+    "41f21004124901f18007124a0823136081e8600038680138a2680244a26000f010f80d60"
+    "0d6091e80c003868c0f10100e2680244e26000f004f8226801322260e6e7086848683868"
+    "0028fad1704700004020844800e100e0")
+
+
+def test_ipu2_interrupt_in_multiple():
+    """An interrupt does not repeat the first accesses of an LDM or STM: a real core
+    goes on with the next register."""
+    reset, mmu = 0x4ae06910, 0x55082000
+    memory, table = RAM + 0x200000, RAM + 0x4000
+    vectors = [0x8000, 0x201] + [0] * 78
+    vectors[19] = 0x241
+    with Machine("vp4r", program=struct.pack("<I", 0xeafffffe)) as m:   # b .
+        m.store(memory, struct.pack("<80I", *vectors).ljust(0x200, b"\0")
+                + M4_MULTIPLE_PROGRAM)
+        m.write(reset, 7)
+        m.write(reset, 3)
+        m.write(table, memory | 2)
+        m.write(table + 0x488 * 4, 0x48800000 | 2)
+        m.write(mmu + 0x4c, table)
+        m.write(mmu + 0x44, 6)
+        m.write(reset, 0)
+        wait_for("20000 rounds", lambda: m.read(memory + 0x1010) > 20000, 60)
+        assert m.read(memory + 0x1014) > 1000, "hardly any interrupt"
+        equal("messages stored twice", m.read(memory + 0x1018), 0)
+        equal("messages loaded twice", m.read(memory + 0x101c), 0)
+
+
 def test_ipu2_fast_reset():
     """The reset of a core goes on and off again within a few instructions."""
     reset, mmu = 0x4ae06910, 0x55082000
@@ -1816,22 +2835,431 @@ def test_slow_picture():
              (0x14c, 0x158, 0x15c, 0x168, 0x16c, 0x174),
              (0x308, 0x3a8, 0x370, 0x3a4, 0x398, 0x394))
     with Machine("vp4r") as m:
-        for source in (RAM + 0x100000, 0x4a002000):
+        for source, scale in ((RAM + 0x100000, 0), (0x4a002000, 0),
+                              (RAM + 0x100000, 3 << 5)):
             m.write(dispc + 0x834, 2047 << 16 | 2047)
             m.write(dispc + 0x848, 1)
             for base, size, attributes, row, pixel, picture in pipes:
                 m.write(dispc + base, source)
                 m.write(dispc + size, 2047 << 16 | 2047)
                 if picture:
-                    m.write(dispc + picture, 2047 << 16 | 2047)
+                    m.write(dispc + picture, 2047 << 16 | 2047 if not scale
+                            else 1000 << 16 | 1000)
                 m.write(dispc + row, 1)
                 m.write(dispc + pixel, 5)
-                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1)
+                m.write(dispc + attributes, 2 << 30 | 12 << 1 | 1 |
+                        (scale if picture else 0))
             start = time.monotonic()
             for _ in range(10):
                 m.qmp("screendump", filename=m.directory.name + "/screen")
             taken = time.monotonic() - start
             assert taken < 4, "%.1f s for ten pictures" % taken
+
+
+# ------------------------------------------------------- video accelerator
+
+IVA_RESET, SL2, SL2_SIZE = 0x4ae06f10, 0x5b000000, 0x40000
+ECD3, ECD3_BOX = 0x5a059800, 0x5a063800
+ICONT1_IRQ, ICONT1_TASKS = 0x5a070424, 0x5a070c50
+IVA_ERROR, IVA_SLICE, IVA_HALF = 1 << 12, 1 << 14, 1 << 15
+SIDE, LINE = 3, 128             # a small picture, in macroblocks; bytes to a line
+
+
+def pcm_picture(seed):
+    """Macroblocks as raw samples (luma, Cb, Cr), and the picture that they make"""
+    rng = random.Random(seed)
+    blocks = [bytes(rng.randrange(4, 256) for _ in range(384))
+              for _ in range(SIDE * SIDE)]
+    luma, chroma = b"", b""
+    for y in range(SIDE * 16):
+        for block in blocks[y // 16 * SIDE:][:SIDE]:
+            luma += block[y % 16 * 16:][:16]
+    for y in range(SIDE * 8):
+        for block in blocks[y // 8 * SIDE:][:SIDE]:
+            cb, cr = block[256 + y % 8 * 8:][:8], block[320 + y % 8 * 8:][:8]
+            chroma += bytes(value for pair in zip(cb, cr) for value in pair)
+    return blocks, luma, chroma
+
+
+def pcm_slice(blocks):
+    """Slice data without a header: mb_type I_PCM, then the samples"""
+    return b"".join(b"\x0d\x00" + block for block in blocks) + b"\x80"
+
+
+class Decoder:
+    """Does what the firmware's programs do to have a slice decoded."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def picture(self, luma, chroma, motion):
+        self.m.write(IVA_RESET, 3)
+        self.m.write(ECD3_BOX + 0x110, 0xfff0)  # one source: ICONT1's task 0
+        self.m.store(SL2 + 0x366c0, struct.pack("<2I", LINE, luma))
+        self.m.store(SL2 + 0x366e0, struct.pack("<2I", LINE, chroma))
+        self.m.write(SL2 + 0xe34 + 0x1f4, motion)
+
+    def reference(self, luma, chroma, motion):
+        self.m.store(SL2 + 0xe34 + 0xae0, struct.pack("<2I", luma, chroma))
+        self.m.write(SL2 + 0xe34 + 0xae0 + 0x3c, motion)
+
+    def slice(self, data, first=0, kind=0, place=0, size=SIDE << 16 | SIDE,
+              buffer=0, refs=1):
+        m, self.buffer, self.place = self.m, buffer, place
+        self.data = data + b"\0\0\1\x1f"
+        for _ in range(2):
+            self.fill()
+        # no deblocking; the type; CAVLC
+        m.store(SL2 + 0xe4b0 + first % 20 * 0x30,
+                struct.pack("<2I", 1 << 22 | refs - 1, kind << 28 | 26 << 8))
+        m.write(ECD3 + 0x18, buffer)
+        m.write(ECD3 + 0x40, size)
+        m.write(ECD3 + 0x58, first)
+        m.write(ECD3 + 0x5c, 0)
+        m.write(ECD3 + 0x54, first % SIDE | first // SIDE << 16)
+        m.write(ECD3 + 0x1c, place << 8)
+
+    def fill(self):
+        """The next part of the data, up to the end of a half of the buffer"""
+        count = 1024 - self.place % 1024
+        part, self.data = self.data[:count], self.data[count:]
+        part = part.ljust(count, b"\xff")
+        start = (self.buffer + self.place) % SL2_SIZE
+        self.m.store(SL2 + start, part[:SL2_SIZE - start])
+        if len(part) > SL2_SIZE - start:
+            self.m.store(SL2, part[SL2_SIZE - start:])
+        self.place = (self.place + count) % 2048
+
+    def go(self, macroblocks):
+        self.m.commands(*["writel 0x%x 0" % (ECD3_BOX + 0x40)] * macroblocks)
+
+    def run(self, steps=200):
+        """Until the slice has ended; returns the interrupts at the end"""
+        m = self.m
+        for _ in range(steps):
+            m.step(10000)
+            status = m.read(ICONT1_IRQ)
+            m.write(ICONT1_IRQ + 4, status)
+            if status & IVA_HALF:
+                self.fill()
+                m.write(ECD3 + 0x40c, 6)
+            if status & (IVA_SLICE | IVA_ERROR):
+                m.write(ECD3 + 0x40c, 5 if status & IVA_SLICE else 4)
+                return status & (IVA_SLICE | IVA_ERROR)
+        return 0
+
+
+def equal_picture(what, m, luma, chroma, expected_luma, expected_chroma):
+    width = SIDE * 16
+    for name, base, data, above in (("luma", luma, expected_luma, 24),
+                                    ("chroma", chroma, expected_chroma, 12)):
+        for y in range(len(data) // width):
+            line = m.load(base + (above + y) * LINE + 32, width)
+            assert line == data[y * width:][:width], (
+                "%s: %s, line %d" % (what, name, y))
+        unit = 24 // above
+        top = m.load(base, width + 64)          # the corner of the border
+        equal("%s: %s, border" % (what, name), top,
+              data[:unit] * (32 // unit) + data[:width]
+              + data[width - unit:width] * (32 // unit))
+        last = data[-width:]
+        equal("%s: %s, border below" % (what, name),
+              m.load(base + (2 * above + len(data) // width - 1) * LINE + 32,
+                     width + 32), last + last[-unit:] * (32 // unit))
+
+
+A_LUMA, A_CHROMA, A_MOTION = RAM + 0x100000, RAM + 0x110000, RAM + 0x120000
+B_LUMA, B_CHROMA, B_MOTION = RAM + 0x130000, RAM + 0x140000, RAM + 0x150000
+SKIP_ALL = b"\x15"                      # mb_skip_run 9, and the end
+
+
+def test_iva_pictures():
+    """raw macroblocks in two slices, then a picture that repeats the first"""
+    blocks, luma, chroma = pcm_picture(1)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(pcm_slice(blocks[:5]), 0, place=1000)
+        decoder.go(len(blocks))
+        equal("first slice", decoder.run(), IVA_SLICE)
+        equal("macroblocks", m.read(ECD3 + 0x58), 5)
+        decoder.slice(pcm_slice(blocks[5:]), 5, place=2046)
+        equal("second slice", decoder.run(), IVA_SLICE)
+        equal("macroblocks at the end", m.read(ECD3 + 0x58), 0)
+        equal_picture("first", m, A_LUMA, A_CHROMA, luma, chroma)
+        decoder.picture(B_LUMA, B_CHROMA, B_MOTION)
+        decoder.reference(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(SKIP_ALL, kind=1)
+        decoder.go(len(blocks))
+        equal("skipped slice", decoder.run(), IVA_SLICE)
+        equal_picture("second", m, B_LUMA, B_CHROMA, luma, chroma)
+
+
+def test_iva_damaged():
+    """a slice that breaks off, one of nonsense, a wrong size; then a good one"""
+    blocks, luma, chroma = pcm_picture(2)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        for what, data, size in (
+                ("broken off", pcm_slice(blocks)[:700], SIDE << 16 | SIDE),
+                ("nonsense", bytes(1) + b"\x01" * 50, SIDE << 16 | SIDE),
+                ("no size", pcm_slice(blocks), 0),
+                ("too large", pcm_slice(blocks), 0x3fff3fff)):
+            decoder.slice(data, size=size)
+            decoder.go(len(blocks))
+            equal(what, decoder.run(), IVA_ERROR)
+            m.write(ECD3_BOX + 0x10, 6)         # resets of SyncBox and ECD3
+            m.write(ECD3 + 0x408, 1)
+        decoder.slice(pcm_slice(blocks))
+        decoder.go(len(blocks))
+        equal("good slice", decoder.run(), IVA_SLICE)
+        equal_picture("after the errors", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
+def long_code(before, value, after):
+    """Slice data with a code of 31 zeros, a one and 31 bits between other bits"""
+    bits = before + "0" * 31 + "1" + format(value, "031b") + after + "1"
+    data = bytes(int(bits[i:i + 8].ljust(8, "0"), 2)
+                 for i in range(0, len(bits), 8))
+    escaped = b""
+    for byte in data:                       # no three bytes like a start code
+        if escaped.endswith(b"\0\0") and byte < 4:
+            escaped += b"\3"
+        escaped += bytes((byte,))
+    return escaped
+
+
+def test_iva_long_codes():
+    """numbers over 2^31 as reference of a P macroblock, and as sub_mb_type of a B
+    one: damaged, not an index"""
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for what, kind, before, values in (
+                ("ref_idx", 1, "11", (1, 2, 0x47, 0x7fffffff)),
+                ("sub_mb_type", 2, "1000010111", (1, 0x40000000, 0x7fffffff))):
+            for value in values:
+                decoder.picture(B_LUMA, B_CHROMA, B_MOTION)
+                decoder.reference(A_LUMA, A_CHROMA, A_MOTION)
+                # mb_skip_run 0, the type, the code; two vectors of 0, no residual
+                decoder.slice(long_code(before, value, "111"), kind=kind, refs=3)
+                decoder.go(1)
+                equal("%s, 0x%x" % (what, value), decoder.run(), IVA_ERROR)
+                m.write(ECD3_BOX + 0x10, 6)     # resets of SyncBox and ECD3
+                m.write(ECD3 + 0x408, 1)
+
+
+def test_iva_buffer_end():
+    """a bitstream buffer that reaches over the end of the shared memory"""
+    blocks, luma, chroma = pcm_picture(6)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for buffer in (SL2_SIZE - 1024, SL2_SIZE - 16):
+            decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+            decoder.slice(pcm_slice(blocks), buffer=buffer)
+            decoder.go(len(blocks))
+            equal("slice at 0x%x" % buffer, decoder.run(), IVA_SLICE)
+            equal_picture("picture", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
+def test_iva_random():
+    """streams, tables and registers at random: nothing ends or hangs QEMU"""
+    rng = random.Random(3)
+    addresses = (0, 0x5a000000, 0x4e000000, 0xfffffff0, RAM + 0x1000, 0x40000000)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for turn in range(150):
+            m.store(SL2, rng.randbytes(0x8000))
+            m.store(SL2 + 0xe34, rng.randbytes(0x1400))
+            m.store(SL2 + 0x2b900, rng.randbytes(0x100))
+            decoder.picture(*rng.choices(addresses, k=3))
+            m.write(SL2 + 0x366c0, rng.getrandbits(32))
+            for i in range(16):
+                m.store(SL2 + 0x1914 + i * 0x80,
+                        struct.pack("<2I", *rng.choices(addresses, k=2)))
+            size = rng.choice((0x00030003, 0x00800080, 0x00010080, 0x001e0032))
+            decoder.slice(rng.randbytes(3000), 0, size=size,
+                          place=rng.randrange(2048),
+                          buffer=rng.choice((0, SL2_SIZE - 16)))
+            m.store(SL2 + 0xe4b0, rng.randbytes(0x30))
+            m.write(SL2 + 0xe4b0, rng.getrandbits(32) & ~(1 << 20))
+            m.write(SL2 + 0xe4b4, rng.getrandbits(32) & ~(3 << 26))
+            decoder.go(30)
+            decoder.run(8)
+            for _ in range(60):                 # then any register
+                m.write(0x5a040000 + rng.choice((
+                    rng.randrange(0x10000), rng.randrange(0x11000, 0x12000),
+                    rng.randrange(0x19800, 0x19c10), rng.randrange(0x20000, 0x24000),
+                    rng.randrange(0x30000, 0x32000))) // 4 * 4,
+                    rng.choice((rng.getrandbits(32), 1 << rng.randrange(32),
+                                rng.choice(addresses))))
+            m.step(100000)
+        m.qmp("query-status")
+
+
+def test_iva_circle():
+    """two tasks that start each other, each with the largest vDMA transfers"""
+    icont2 = 0x5a060800
+    with Machine("vp4r") as m:
+        for i in range(128):
+            m.store(0x5a051000 + i * 0x20, struct.pack(
+                "<8I", 0, 0, 0, 0, 0, 0x00800000, RAM,
+                1 << 31 | 2 << 29 | (i == 127) << 22 | 0xffff))
+        for box, other in ((0x5a060000, 1), (icont2, 0)):
+            m.write(box + 0x300, 0x140 | other)
+            m.write(box + 0x310, 0x0004fff0 | other)
+        for tasks in (ICONT1_TASKS, ICONT1_TASKS + 0x1000):
+            m.write(tasks + 4 * 4, 1 << 13 | 2)
+        start = time.monotonic()
+        m.write(icont2 + 0x40, 0x440)
+        for _ in range(20):
+            m.step(10000)
+        took = time.monotonic() - start
+        equal("nobody asks the programs", m.read(ICONT1_IRQ), 0)
+        assert took < 3, "%.1f s for 0.2 ms" % took
+        m.write(IVA_RESET, 3)
+        m.write(IVA_RESET, 7)
+        m.step(10000)
+        equal("progress after a reset", m.read(icont2 + 0x314), 0)
+
+
+def test_iva_waiting_messages():
+    """Messages that came while the program was at work: when it ends the task they
+    start it again, as often as it needs no program, and then once with it"""
+    box, task = 0x5a060000, 4
+    count, end, asked = 0x5a070c90, 0x5a070c0c, 0x10000 << task
+    with Machine("vp4r") as m:
+        m.write(box + 0x310, 0xfff7)            # one source: ECD3's task 0
+        m.write(ICONT1_TASKS + task * 4, 1 << 22 | 1)
+        for _ in range(6):
+            m.write(box + 0x40, task << 8 | 7)
+        for waiting, irq in ((5, asked), (2, asked), (0, 0)):
+            equal("counter, then %d wait" % waiting, m.read(count), 0)
+            equal("the program is asked, then %d wait" % waiting,
+                  m.read(ICONT1_IRQ), irq)
+            m.write(ICONT1_IRQ + 4, irq)
+            m.write(count, 2)
+            m.write(end, 1 << task)
+            m.step(100000)
+        equal("counter without messages", m.read(count), 2)
+
+
+def test_iva_reset():
+    """a reset in the middle of a slice, by the reset line and of the machine"""
+    blocks, luma, chroma = pcm_picture(4)
+    with Machine("vp4r") as m:
+        decoder = Decoder(m)
+        for reset in (lambda: m.write(IVA_RESET, 7), m.reset, lambda: None):
+            decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+            decoder.slice(pcm_slice(blocks))
+            decoder.go(2)
+            equal("end of a slice after two macroblocks", decoder.run(5), 0)
+            equal("macroblocks", m.read(ECD3 + 0x58), 2)
+            reset()
+            if m.read(ECD3 + 0x40):
+                break
+            equal("interrupts after the reset", m.read(ICONT1_IRQ), 0)
+        decoder.go(len(blocks) - 2)
+        equal("the rest", decoder.run(), IVA_SLICE)
+        equal_picture("last", m, A_LUMA, A_CHROMA, luma, chroma)
+
+
+def test_iva_snapshot():
+    """in the middle of a slice"""
+    blocks, luma, chroma = pcm_picture(5)
+    decoder = Decoder(None)
+
+    def before(m):
+        decoder.m = m
+        decoder.picture(A_LUMA, A_CHROMA, A_MOTION)
+        decoder.slice(pcm_slice(blocks), place=1500)
+        decoder.go(4)
+        equal("end of a slice after four macroblocks", decoder.run(5), 0)
+
+    def after(m):
+        decoder.m = m
+        equal("macroblocks", m.read(ECD3 + 0x58), 4)
+        decoder.go(len(blocks) - 4)
+        equal("the rest", decoder.run(), IVA_SLICE)
+        equal_picture("after the snapshot", m, A_LUMA, A_CHROMA, luma, chroma)
+
+    snapshot((), before, after)
+
+
+# Allows the interrupt of task 0, then writes 0x77 to SL2 + 0x100 and waits. The
+# FIQ handler, at 0x60, copies the interrupts to SL2 + 0x104 and clears them.
+ICONT_PROGRAM = struct.pack(
+    "<8I", 0xea000006, *[0xeafffffe] * 6, 0xea00000f) + struct.pack(
+    "<16I", 0xe3a00502, 0xe280480f, 0xe3a03801, 0xe584342c, 0xe10f2000,
+    0xe3c22040, 0xe121f002, 0xe3a01077, 0xe5801100, *[0xeafffffe] * 7
+    ) + struct.pack(
+    "<6I", 0xe3a08502, 0xe288980f, 0xe599a424, 0xe588a104, 0xe589a428, 0xe25ef004)
+
+
+def test_iva_core():
+    """a program on ICONT1, started twice, with a task that the SyncBox starts"""
+    idle = struct.pack("<I", 0xeafffffe)        # b .
+    with Machine("vp4r", program=idle) as m:
+        for life in range(2):
+            m.write(IVA_RESET, 7)
+            m.store(SL2 + 0x100, bytes(8))
+            m.write(IVA_RESET, 3)
+            m.store(0x5a008000, ICONT_PROGRAM)
+            time.sleep(0.1)
+            equal("in reset", m.read(SL2 + 0x100), 0)
+            m.write(ICONT1_TASKS, 1)            # ask the program
+            m.write(0x5a060110, 0xfff7)         # one source: ECD3's task 0
+            m.write(IVA_RESET, 2)
+            wait_for("the program", lambda: m.read(SL2 + 0x100) == 0x77)
+            m.write(0x5a060040, 7)
+            wait_for("its interrupt", lambda: m.read(SL2 + 0x104) == 0x10000)
+
+
+# ---------------------------------------------------------- video pipelines
+
+def screen_line(m, y):
+    """A line of the screen as (red, green, blue)"""
+    name = m.directory.name + "/screen"
+    m.qmp("screendump", filename=name)
+    with open(name, "rb") as f:
+        kind, size, _ = f.readline(), f.readline(), f.readline()
+        assert kind == b"P6\n", kind
+        width = int(size.split()[0])
+        f.seek(y * width * 3, 1)
+        data = f.read(width * 3)
+    return [tuple(data[x:x + 3]) for x in range(0, len(data), 3)]
+
+
+def test_video_pipeline():
+    """NV12 with the driver's conversion factors, and twice as large"""
+    dispc = 0x58001000
+    with Machine("vp4r") as m:
+        m.store(RAM + 0x1000, bytes((16, 16, 235, 235)) * 2)
+        m.store(RAM + 0x2000, bytes((128, 128, 128, 128)))
+        m.write(dispc + 0x834, 63 << 16 | 63)
+        # BT.601: RCR RY, GY RCB, GCB GCR, BCR BY, BCB
+        for i, value in enumerate((409 << 16 | 298, 298 << 16, 0x79c0730, 298,
+                                   516)):
+            m.write(dispc + 0x130 + i * 4, value)
+        m.write(dispc + 0x0bc, RAM + 0x1000)
+        m.write(dispc + 0x600, RAM + 0x2000)
+        m.write(dispc + 0x0c8, 1 << 16 | 3)
+        m.write(dispc + 0x0e4, 1 << 16 | 3)
+        m.write(dispc + 0x0d8, 1)
+        m.write(dispc + 0x0dc, 1)
+        m.write(dispc + 0x0cc, 2 << 30 | 1)
+        m.write(dispc + 0x848, 1)
+        black, white = (0, 0, 0), (255, 255, 255)
+        equal("grey", screen_line(m, 0)[:4], [black, black, white, white])
+        m.store(RAM + 0x2000, bytes((128, 240, 128, 240)))
+        equal("red", screen_line(m, 0)[0], (179, 0, 0))
+        m.store(RAM + 0x2000, bytes((128, 128, 128, 128)))
+        m.write(dispc + 0x0c8, 3 << 16 | 7)
+        m.write(dispc + 0x0cc, 2 << 30 | 3 << 5 | 1)
+        line = [pixel[0] for pixel in screen_line(m, 1)[:8]]
+        equal("scaled", line, sorted(line))
+        equal("ends", (line[0], line[7]), (0, 255))
+        assert 40 < line[3] < 90 and 160 < line[4] < 215, line
 
 
 # ----------------------------------------------------------- other screens
@@ -1921,7 +3349,7 @@ def line_fell(m):
     return fell
 
 
-def snapshot(options, before, after):
+def snapshot(options, before, after, later=()):
     """before(m) in one machine, after(m) in another that goes on from there"""
     with tempfile.TemporaryDirectory() as directory:
         state = "file:%s/state" % directory
@@ -1930,7 +3358,7 @@ def snapshot(options, before, after):
             m.qmp("migrate", uri=state)
             wait_for("the snapshot", lambda: m.qmp("query-migrate")["return"]
                      .get("status") == "completed", 60)
-        with Machine("vp4r", *options, "-incoming", state) as m:
+        with Machine("vp4r", *options, *later, "-incoming", state) as m:
             wait_for("the start", lambda: m.qmp("query-status")["return"]
                      ["status"] not in ("inmigrate", "prelaunch"), 60)
             after(m)
@@ -2473,6 +3901,45 @@ def test_phone_unplugged():
             car.forget()
             car.start()
         assert phone.m.memory() < 1000
+
+
+def test_phone_cable():
+    """The cable is pulled out in a session, and as long as it is out nothing
+    brings the telephone back."""
+    with Phone() as phone:
+        path = phone.m.qmp("qom-list",
+                           path="/machine/peripheral-anon")["return"]
+        path = "/machine/peripheral-anon/" + next(
+            entry["name"] for entry in path
+            if entry["type"] == "child<accessory-phone>")
+
+        def cable(out):
+            phone.m.qmp("qom-set", path=path, property="unplugged", value=out)
+
+        def stays_out():
+            for _ in range(100):
+                phone.m.step(100000000)
+                assert not phone.car.plugged(), "it came back by itself"
+
+        for _ in range(3):
+            phone.connect()
+            phone.begin()
+            equal("sending", phone.car.send(b"version?"), Xhci.SUCCESS)
+            phone.car.submit(Xhci.IN, Xhci.BUFFER, 16384)
+            cable(out=True)
+            phone.car.wait_plugged(False)
+            phone.app_is_gone()
+            phone.app.close()
+            stays_out()
+            app = socket.socket(socket.AF_UNIX)
+            app.connect(phone.path)             # a relay that tries again
+            stays_out()
+            cable(out=False)
+            phone.car.wait_plugged(True)
+            app.close()
+            phone.car.wait_plugged(False)
+            phone.car.forget()
+            phone.car.start()
 
 
 def test_phone_bad_requests():

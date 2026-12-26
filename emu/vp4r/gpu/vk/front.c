@@ -157,7 +157,31 @@ bool front_texture(Front *f, const uint32_t word[4], Texture *t)
                   "supported", t0, t1, t->layout);
         return false;
     }
-    if (t->format & FORMAT_EXTENDED) {
+    if (t->format == FORMAT_YUV420) {
+        if (t->layout != LAYOUT_LINEAR && t->layout != LAYOUT_STRIDED) {
+            front_say(f, SGX_UNKNOWN, "texture %08x %08x: YUV, but not in rows",
+                      t0, t1);
+            return false;
+        }
+        if (t->swizzle > 1 || t->levels > 1) {  /* 2, 3: another conversion */
+            front_say(f, SGX_UNKNOWN, "texture %08x %08x: YUV of order %u, %u "
+                      "levels", t0, t1, t->swizzle, t->levels);
+            return false;
+        }
+        if (!f->yuv || !f->yuv[0]) {
+            front_say(f, SGX_UNKNOWN, "texture %08x %08x: YUV without a "
+                      "conversion", t0, t1);
+            return false;
+        }
+        memcpy(t->yuv, f->yuv, sizeof(t->yuv));
+        if (t->layout == LAYOUT_LINEAR) {
+            t->stride = (t->width + 7) & ~7u;
+        } else if (t->stride < ((t->width + 1) & ~1u)) {
+            front_say(f, SGX_GUEST, "texture %08x %08x: %u texels in rows of %u "
+                      "bytes", t0, t1, t->width, t->stride);
+            return false;
+        }
+    } else if (t->format & FORMAT_EXTENDED) {
         if ((t->format & 31) > 4) {
             front_say(f, SGX_UNKNOWN, "texture %08x %08x: extended format %u "
                       "is not supported", t0, t1, t->format & 31);

@@ -23,5 +23,14 @@ void dra7_regfile_preset(DeviceState *dev, hwaddr addr, uint32_t value);
 /* Its GPIO outputs of this name: IPU2's bits in RM_IPU2_RSTCTRL */
 #define DRA7_REGFILE_IPU2_RESET "ipu2-reset"
 #define DRA7_REGFILE_IPU2_RESETS 3
+/* The same for IVA, in RM_IVA_RSTCTRL */
+#define DRA7_REGFILE_IVA_RESET "iva-reset"
+#define DRA7_REGFILE_IVA_RESETS 3
+/*
+ * With an IVA the regfile's CM_IVA_x_CLKCTRL tell its state; "standby" says
+ * whether it does nothing now.
+ */
+void dra7_regfile_set_iva(DeviceState *dev, bool (*standby)(DeviceState *iva),
+                          DeviceState *iva);
 
 #endif

@@ -30,8 +30,8 @@ package("smartphone")
 
 class Smartphone(EventDispatcher):
     shared = static(None)
-    NAME = static("Smartphone")
-    ENTRY = static("Smart Phone")             # of the apps: in two lines, one is too narrow for it
+    NAME = static("Android Auto")
+    ENTRY = static("Android Auto")            # of the apps: in two lines, one is too narrow for it
     PAGE = static("Smartphone.swf")                # beside the radio's screens
     SOURCE = static("audioApp1")                    # what the radio calls the source of sound, see radio.lua
     CHANGE = static("Smartphone.change")           # the phone's state or its song
@@ -107,7 +107,11 @@ class Smartphone(EventDispatcher):
 
     @staticmethod
     def song():
-        return Smartphone.shared.title or Smartphone.NAME
+        return Smartphone.shared.title or Smartphone.name()
+
+    @staticmethod
+    def name():
+        return "CarPlay" if Smartphone.shared.phone == "apple" else Smartphone.NAME
 
     @staticmethod
     def open():

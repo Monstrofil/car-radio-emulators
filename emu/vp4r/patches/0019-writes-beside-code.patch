@@ -1,0 +1,133 @@
+Writes to data in a page with code
+
+Each write to such a page locked the page and those of all its blocks and compared the
+address with each block. Now a page has a map of 64 parts with those that blocks were
+made of, and a write beside them needs only this. The map may have too much, never too
+little: it grows with each block and is made anew when a write had to look at all of them.
+
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -187,8 +187,37 @@
+     QemuSpin lock;
+     /* list of TBs intersecting this ram page */
+     uintptr_t first_tb;
++    /*
++     * The parts of the page that TBs were made of, 64 of them. A bit stays set
++     * until the page has no TB left, or until a write finds nothing there.
++     */
++    uint64_t code_map;
+ };
+ 
++static uint64_t code_map_bits(tb_page_addr_t start, tb_page_addr_t last)
++{
++    unsigned shift = TARGET_PAGE_BITS - 6;
++    unsigned from = (start & ~TARGET_PAGE_MASK) >> shift;
++    unsigned to = (last & ~TARGET_PAGE_MASK) >> shift;
++
++    return MAKE_64BIT_MASK(from, to - from + 1);
++}
++
++/* The part of the @n-th page of @tb that it was made of, both ends included. */
++static void tb_page_range(const TranslationBlock *tb, int n,
++                          tb_page_addr_t *start, tb_page_addr_t *last)
++{
++    /* NOTE: this is subtle as a TB may span two physical pages */
++    *start = tb_page_addr0(tb);
++    *last = *start + tb->size - 1;
++    if (n == 0) {
++        *last = MIN(*last, *start | ~TARGET_PAGE_MASK);
++    } else {
++        *start = tb_page_addr1(tb);
++        *last = *start + (*last & ~TARGET_PAGE_MASK);
++    }
++}
++
+ void page_table_config_init(void)
+ {
+     uint32_t v_l1_bits;
+@@ -668,6 +697,7 @@
+         for (i = 0; i < V_L2_SIZE; ++i) {
+             page_lock(&pd[i]);
+             pd[i].first_tb = (uintptr_t)NULL;
++            pd[i].code_map = 0;
+             page_unlock(&pd[i]);
+         }
+     } else {
+@@ -695,6 +725,7 @@
+ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
+ {
+     bool page_already_protected;
++    tb_page_addr_t start, last;
+ 
+     assert_page_locked(p);
+ 
+@@ -708,8 +739,11 @@
+      * allocated in a physical page.
+      */
+     if (!page_already_protected) {
++        p->code_map = 0;
+         tlb_protect_code(tb->page_addr[n] & TARGET_PAGE_MASK);
+     }
++    tb_page_range(tb, n, &start, &last);
++    p->code_map |= code_map_bits(start, last);
+ }
+ 
+ static void tb_record(TranslationBlock *tb)
+@@ -1109,6 +1143,7 @@
+ {
+     TranslationBlock *tb;
+     PageForEachNext n;
++    uint64_t code_map = 0;
+ #ifdef TARGET_HAS_PRECISE_SMC
+     bool current_tb_modified = false;
+     TranslationBlock *current_tb = retaddr ? tcg_tb_lookup(retaddr) : NULL;
+@@ -1124,15 +1159,7 @@
+     PAGE_FOR_EACH_TB(start, last, p, tb, n) {
+         tb_page_addr_t tb_start, tb_last;
+ 
+-        /* NOTE: this is subtle as a TB may span two physical pages */
+-        tb_start = tb_page_addr0(tb);
+-        tb_last = tb_start + tb->size - 1;
+-        if (n == 0) {
+-            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+-        } else {
+-            tb_start = tb_page_addr1(tb);
+-            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+-        }
++        tb_page_range(tb, n, &tb_start, &tb_last);
+         if (!(tb_last < start || tb_start > last)) {
+ #ifdef TARGET_HAS_PRECISE_SMC
+             if (current_tb == tb &&
+@@ -1149,8 +1176,11 @@
+             }
+ #endif /* TARGET_HAS_PRECISE_SMC */
+             do_tb_phys_invalidate(tb, true);
++        } else {
++            code_map |= code_map_bits(tb_start, tb_last);
+         }
+     }
++    p->code_map = code_map;
+ 
+     /* if no code remaining, no need to continue to use slow writes */
+     if (!p->first_tb) {
+@@ -1228,6 +1258,20 @@
+                                    uintptr_t retaddr)
+ {
+     struct page_collection *pages;
++    PageDesc *p = page_find(ram_addr >> TARGET_PAGE_BITS);
++    bool hit;
++
++    if (!p) {
++        return;
++    }
++    /* Mostly this is data beside the code. */
++    page_lock(p);
++    hit = !p->first_tb || (p->code_map &
++                           code_map_bits(ram_addr, ram_addr + size - 1));
++    page_unlock(p);
++    if (!hit) {
++        return;
++    }
+ 
+     pages = page_collection_lock(ram_addr, ram_addr + size - 1);
+     tb_invalidate_phys_page_fast__locked(pages, ram_addr, size, retaddr);

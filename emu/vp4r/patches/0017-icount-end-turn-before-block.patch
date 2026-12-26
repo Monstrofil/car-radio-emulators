@@ -1,0 +1,134 @@
+icount: a CPU's turn ends before a block that is too long for it
+
+The turns of 2000 instructions (0008) ended exactly, with a block made for the rest
+only. The next turn then began in the middle of a block, with one more block that
+nothing else uses. Now what is left is added to the CPU's next turn, so that all CPUs
+still do the same number of instructions. For a timer the count is still exact.
+
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -451,6 +451,10 @@
+  * @crash_occurred: Indicates the OS reported a crash (panic) for this CPU
+  * @singlestep_enabled: Flags for single-stepping.
+  * @icount_extra: Instructions until next timer event.
++ * @icount_turn: The budget is only a turn among other CPUs, not the time of an
++ * event. It ends before a block that is too long for the rest, and this is false.
++ * @icount_turn_rest: What was left of its last turn then. The next is longer by
++ * this, or a CPU with long blocks would fall behind the others.
+  * @cpu_ases: Pointer to array of CPUAddressSpaces (which define the
+  *            AddressSpaces this CPU has)
+  * @num_ases: number of CPUAddressSpaces in @cpu_ases
+@@ -519,6 +523,8 @@
+     int singlestep_enabled;
+     int64_t icount_budget;
+     int64_t icount_extra;
++    bool icount_turn;
++    int icount_turn_rest;
+     uint64_t random_seed;
+     sigjmp_buf jmp_env;
+ 
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -945,7 +945,12 @@
+      * execute we need to ensure we find/generate a TB with exactly
+      * insns_left instructions in it.
+      */
+-    if (insns_left > 0 && insns_left < tb->icount)  {
++    if (insns_left > 0 && insns_left < tb->icount && cpu->icount_turn) {
++        /* Do not make another block for this: the turn ends here. */
++        cpu->neg.icount_decr.u16.low = 0;
++        cpu->icount_budget = 0;
++        cpu->icount_turn = false;
++    } else if (insns_left > 0 && insns_left < tb->icount)  {
+         assert(insns_left <= CF_COUNT_MASK);
+         assert(cpu->icount_extra == 0);
+         cpu->cflags_next_tb = (tb->cflags & ~CF_COUNT_MASK) | insns_left;
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -116,7 +116,11 @@
+ 
+     replay_mutex_lock();
+ 
+-    cpu->icount_budget = MIN(icount_get_limit(), cpu_budget);
++    cpu->icount_budget = icount_get_limit();
++    cpu->icount_turn = CPU_NEXT(first_cpu) && cpu_budget < cpu->icount_budget;
++    if (cpu->icount_turn) {
++        cpu->icount_budget = cpu_budget;
++    }
+     insns_left = MIN(0xffff, cpu->icount_budget);
+     cpu->neg.icount_decr.u16.low = insns_left;
+     cpu->icount_extra = cpu->icount_budget - insns_left;
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -188,6 +188,18 @@
+  */
+ #define RR_MAX_TURN 2000
+ 
++/* What @cpu has done of its turn when it starts: less than nothing with a rest. */
++static int64_t rr_start_turn(CPUState *cpu)
++{
++    int64_t turn = 0;
++
++    if (cpu) {
++        turn = -cpu->icount_turn_rest;
++        cpu->icount_turn_rest = 0;
++    }
++    return turn;
++}
++
+ static void *rr_cpu_thread_fn(void *arg)
+ {
+     int64_t turn = 0;           /* instructions that 'cpu' did in its turn */
+@@ -252,6 +264,7 @@
+ 
+         if (!cpu) {
+             cpu = first_cpu;
++            turn = rr_start_turn(cpu);
+         }
+ 
+         while (cpu && cpu_work_list_empty(cpu) && !cpu->exit_request) {
+@@ -269,13 +282,19 @@
+                 bql_unlock();
+                 if (icount_enabled()) {
+                     int64_t before = icount_get_raw();
++                    bool is_turn;
+ 
+                     /* less if a timer is due before */
+                     icount_prepare_for_run(cpu, CPU_NEXT(first_cpu) ?
+                                            RR_MAX_TURN - turn : cpu_budget);
++                    is_turn = cpu->icount_turn;
+                     r = tcg_cpu_exec(cpu);
+                     icount_process_data(cpu);
+                     turn += icount_get_raw() - before;
++                    if (is_turn && !cpu->icount_turn) {
++                        cpu->icount_turn_rest = RR_MAX_TURN - turn;
++                        turn = RR_MAX_TURN;
++                    }
+                 } else {
+                     r = tcg_cpu_exec(cpu);
+                 }
+@@ -296,13 +315,13 @@
+             } else if (cpu->stop) {
+                 if (cpu->unplug) {
+                     cpu = CPU_NEXT(cpu);
+-                    turn = 0;
++                    turn = rr_start_turn(cpu);
+                 }
+                 break;
+             }
+ 
+             cpu = CPU_NEXT(cpu);
+-            turn = 0;
++            turn = rr_start_turn(cpu);
+         } /* while (cpu && !cpu->exit_request).. */
+ 
+         /* Does not need a memory barrier because a spurious wakeup is okay.  */
+@@ -314,7 +333,7 @@
+ 
+         if (cpu && turn >= RR_MAX_TURN) {
+             cpu = CPU_NEXT(cpu);
+-            turn = 0;
++            turn = rr_start_turn(cpu);
+         }
+ 
+         if (icount_enabled() && all_cpu_threads_idle()) {
