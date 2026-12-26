@@ -21,8 +21,9 @@ STATE = STATE .. PHONE
 local APP = "smartphone"
 -- Off is what the radio's own screen and sound go by, not the ignition: it may play on for a while without that
 local OFF = {standby = true, idle = true, partial_mode = true}
--- Whose sound it was when the radio was switched off; stays over a complete stop
+-- Whose sound it was when the radio was switched off, and the radio's last station: "android fm"; stays over a complete stop
 local KEPT = "/fs/etfs/usr/var/phone-source"
+local STATIONS = {fm = true, am = true, sat = true, dab = true, mw = true, lw = true}
 
 local function get(name, property)
     local r = service.invoke(name, "getProperties", {props = {property}}, 3000)
@@ -172,11 +173,13 @@ local function listen()
     -- After a complete stop the radio begins with its last source, if that is there: a stick is, but a phone comes later. So choose
     -- it when it has come, unless the user was faster. Not if he had stopped its music: then the radio's station is what he wants to hear
     local plays, last                           -- the source, and what it was before the radio went off
-    local wanted, kept = true, line(KEPT) == PHONE and 90 or 0
+    local function written() return (line(KEPT) or ""):match("^(%S*) ?(%S*)") end
+    local whom, station = written()
+    local wanted, kept = true, whom == PHONE and 90 or 0
     local function keep(yes)
-        if yes == (line(KEPT) == PHONE) then return end
+        if yes == (written() == PHONE) then return end
         local f = yes and io.open(KEPT, "w")
-        if f then f:write(PHONE); f:close() elseif not yes then os.remove(KEPT) end
+        if f then f:write(PHONE, " ", station); f:close() elseif not yes then os.remove(KEPT) end
     end
     local function chosen()
         if kept > 0 then kept = 0; keep(false) end
@@ -221,6 +224,7 @@ local function listen()
     local function now(name)
         plays = name
         if name ~= "poweroff" then last = name end
+        if STATIONS[name] then station = name end
         if name == OURS then write("ours") else remember(name); write("source") end
     end
     service.subscribe(MANAGER, "audioSource", function(_, d)
@@ -238,7 +242,10 @@ local function listen()
         if plays == OURS then soon() end
     end)
     service.subscribe(WHEEL, "modeAdvance", chosen)     -- also a choice, but the news of the source does not say so
+    -- We begin some seconds later than the radio does, and it may have begun to play another source by its user's choice
     local first = source()
+    if first and first ~= OURS and first ~= "poweroff" and station ~= "" and first ~= station then chosen() end
+    if station == "" then station = (get(MANAGER, "lastTunerMode") or {}).sourceType or "" end
     if first then now(named(first, sources())) end      -- a change that nobody has heard would be lost for good
     -- What the radio itself puts before all other sound. In a call without hands-free car.lua asks for "phone", see there
     local urgent, sounds = {phone = true, ecall = true, speech = true, phone_vr = true, emergency_tts = true, traffic = true, tbm_mute = true}, {}

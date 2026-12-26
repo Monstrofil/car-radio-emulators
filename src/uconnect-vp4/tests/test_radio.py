@@ -126,8 +126,15 @@ class Radio(unittest.TestCase):
         for choice, after in (("", "audioApp1"), ("change('sat', 'hmi')", "sat"), ("signal(WHEEL, 'modeAdvance', {number = 1}); change 'sat'", "sat"),
                               ("change 'sat'", "audioApp1")):
             with self.subTest(choice):
-                self.steps(self.OFF + "assert(files[KEPT] == 'android')" + self.COLD % choice +
+                self.steps(self.OFF + "assert(files[KEPT] == 'android fm')" + self.COLD % choice +
                            "assert(radio.source == '%s' and not files[KEPT], radio.source)" % after)
+
+    def test_chosen_before_we_listen(self):
+        """With the wheel's button, or at the screen, in the first half minute: the radio begins with its last station otherwise"""
+        for last, now, after in ("fm", "am", "am"), ("am", "am", "audioApp1"), ("am", "usb1", "usb1"):
+            with self.subTest(last=last, now=now):
+                self.steps("change '%s'" % last + self.OFF + self.COLD.replace('change "fm"', "change '%s'" % now) % "" +
+                           "assert(radio.source == '%s', radio.source)" % after)
 
     def test_new_listener(self):
         """What the radio's power was before nobody knows: the first look at it is no change"""

@@ -107,7 +107,8 @@ The radio's own treatment of music from a USB stick was the measure. Heard in th
   list of sources. About 5 s after the phone is gone it leaves the list. The radio's own apps with sound have the same source `audioApp1`; the
   name of the app in the radio's news says whose it is, and `radio.lua` leaves them alone.
 - `radio.lua` keeps in `/fs/etfs/usr/var/phone-source` that the phone's music was on when the radio went off. A phone that comes within some 90 s
-  after a complete start is chosen again, unless the user has chosen something else before, on the screen or with the wheel's button.
+  after a complete start is chosen again, unless the user has chosen something else before, on the screen or with the wheel's button. The
+  file also names the last station: a radio that plays another source when `radio.lua` begins to listen, some 30 s after the start, was told so.
 - A pause is the user's if the phone has the radio's sound then, and no call, assistant or urgent sound of the radio is the reason
   (`Smartphone.rest()`). Only such a pause lasts over the ignition.
 - A radio's page draws itself by the source it is for. While it does so, `AudioManager` tells it the radio's, not the phone's.

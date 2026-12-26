@@ -74,6 +74,7 @@ local calls = {
     end,
     getProperties = function(what)
         local name = what.props[1]
+        if name == "lastTunerMode" then return {[name] = {sourceType = radio.tuner}} end
         if name == "activeVideoLayers" then return radio.layers == false and {} or {[name] = {}} end
         return {[name] = name == "powerModeState" and radio.power or nil}
     end,
@@ -142,7 +143,7 @@ end
 io.open = function(name, how)
     if how == "w" then
         local text = ""
-        return {write = function(_, more) text = text .. more end, close = function() files[name] = text end}
+        return {write = function(_, ...) text = text .. table.concat {...} end, close = function() files[name] = text end}
     end
     return files[name] and {read = function() return files[name]:match("[^\n]*") end, close = function() end}
 end
