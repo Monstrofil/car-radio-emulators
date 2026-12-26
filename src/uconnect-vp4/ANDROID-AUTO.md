@@ -49,7 +49,7 @@ Tested against a **stand-in** for the phone's app (`android-auto/stand_in_app.py
     android-auto/stand_in_app.py SOCKET                          # a stand-in phone to use: android-auto/STAND-IN-PHONE.md
 
 `overlay.sh ... --insecure --carplay CP_RECEIVER OVERLAY` adds CarPlay, see CARPLAY.md; without it nothing of it is in the image.
-`overlay.sh ... --insecure --cropped OVERLAY` makes the radio show the middle of the picture instead of all of it, see "The picture".
+`overlay.sh ... --insecure --cropped OVERLAY` makes the radio show the middle of Android Auto's picture instead of all of it, see "The picture".
 
 It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream with access unit delimiters and 48 kHz stereo with
 16 bits. OVERLAY and the new image contain the maker's files and your key: do not pass them on. The receiver writes to
@@ -229,7 +229,7 @@ speakers, with a 700 Hz tone on FM and the phone's tones at 1000 Hz and 440 Hz:
 - Choosing FM tells the phone "lost", choosing `audioApp1` again "yours again", both unasked, and the music goes on.
 - `audioApp1` is the media player's input of the mixer. The media player mutes it when USB is chosen and has nothing to play, and does not
   open it for others: after USB as the source Android Auto was silent, also with FM in between, until the radio's next start. So `radio.lua` opens it, with
-  the media player's number among those who may mute (`getDebugInfo`, `setEntertainmentSrcMute`). Not seen: a stick that plays.
+  the media player's number among those who may mute (`getDebugInfo`, `setEntertainmentSrcMute`).
 - At the end the radio gets back the source from before, if its list says that it is there. Otherwise our app "stops" in the radio's list, and
   the radio goes to its last station by itself, as after a stick. That way it also stays mute if it was.
 - A call or the speech of the radio's own (`interruptSrc` of the mixer) tells the phone to pause its music, and to go on after it; seen in
@@ -319,7 +319,7 @@ the phone unchanged.
 | Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |
 | Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture stays over a page or popup that the radio opens; not over the camera |
 | `hook.sh sound` hangs or fails | ended after 20 s (not tested). If it could not give the radio its own sound back, it is started again, three times in all (only tested on a PC); a line for `hook.sh car` has 8 s |
-| `aa-receiver` is killed while the phone has the radio's sound | `start.sh` gives the radio its own source back, FM is heard after 3 s. Before, the radio stayed silent (`tests/which_phone.py --parts killed`) |
+| `aa-receiver` is killed while the phone has the radio's sound | `start.sh` has `hook.sh after` give the radio back what it played before, in 2 to 3 s; the same with `cp-receiver`. See CARPLAY.md, "Which phone" |
 | Broken and hostile messages | `tests/fuzz_android_auto.c` makes frames and messages that are nearly right and gives them to the code behind TLS, with gcc's address and undefined-behaviour sanitizers. The first run found a `memcpy` of nothing to a null pointer, which does no harm in practice; it is gone. After that 28 million frames in two runs, no finding. `FUZZ_SECONDS` and `FUZZ_SEED` for the test make it longer, or do it again. ffmpeg's decoder and OpenSSL are not part of this |
 
 **The camera.** In the radio's own order of windows the interface has 5, Android Auto 6, the reversing camera 7 and its lines 8. That
