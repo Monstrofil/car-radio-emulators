@@ -5,7 +5,7 @@ An Android Auto receiver for this radio, by cable: its state, how to build it, a
 
 The stock firmware image stays as it is. Android Auto goes on a copy, as added files and changes to three films (Flash files) of the
 radio's interface, which are made on the user's own copy. The same image can have [CarPlay](CARPLAY.md) too; the window, sound, buttons,
-camera and the interface's part are the same for both, in `platform/`, so what stands here about them holds there.
+camera, log and the interface's part are the same for both, in `platform/`, so what stands here about them holds there.
 
 ## State
 
@@ -60,7 +60,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | `tests/test_android_auto.py` | the protocol, on a PC |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
-| `tests/which_phone.py FOLDER` | an Android telephone and an iPhone at one radio, see CARPLAY.md |
+| `tests/which_phone.py FOLDER --parts chip,none,hub,hostile,swaps,drive` | an Android telephone and an iPhone at one radio, see CARPLAY.md, "Which phone". `--help` says what each part is |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
 | `tests/bench_android_auto.py FOLDER --parts camera,refused,...` | the long and hard ones: `freeze`, `camera`, `refused`, `odd`, `hostile`, `replug`, `long`; each from a cold start. `--minutes` and `--plugs` say how long. The image needs `--overlay` and `--watch`, `--help` says how |
 
@@ -134,6 +134,8 @@ Android Auto's smallest picture is 800x480, the radio's screen has 640x480, and 
 - The compositor scales, on the GPU. In the emulator that costs nothing that could be measured, but the emulated GPU is our own replacement:
   how fast the real one is, is not known.
 - The black rows belong to the window, 15 rows of its buffer. A touch that begins there does not go to the phone.
+- An iPhone's picture is always scaled: `--cropped` lives on the margins, and how to tell an iPhone of such is not known. Tried without them: its buttons at
+  the edges were out of sight.
 - For the volume the window loses 44 rows at the top (42 if cropped). 44 are 55 whole rows of the buffer, so the rest is drawn as before.
 
 ## What the radio has
@@ -271,7 +273,7 @@ the phone unchanged.
 | The phone ends it | its goodbye is answered, picture and sound stop, the reason is in the log, the page says so and has the button to start again |
 | Ignition off (`cmc-vm key-off`) | the session goes by the radio's own state `powerModeState`: `standby` ends it with a goodbye. Back at `full_operation` it begins anew: the picture was back after 9 s, the sound after about 14 s. The words `idle` and `partial_mode` are taken for off too: read, not seen |
 | Phone says nothing | the radio asks every 5 s. After 15 s without any message the session is over, and is tried again by a USB reset, three times at most |
-| Phone and radio do not agree on the version or the certificates | four tries, 25 to 30 s with the stand-in, then the page says "refused" and has the button for four more. Also with a phone that goes from the cable each time and comes back as a telephone: it is then left alone, and the page does not open again by itself. Seen with the stand-in that refuses the radio, and with an image that trusts nobody's phone (`--phone-ca`, so that check works in the radio too). What a genuine phone does is not known |
+| Phone and radio do not agree on the version or the certificates | four tries, 25 to 30 s with the stand-in, then the page says "refused" and has the button for four more. The radio may have begun to read the phone's files by then: that driver is ended first. Also with a phone that goes from the cable each time and comes back as a telephone: it is then left alone, and the page does not open again by itself. Seen with the stand-in that refuses the radio, and with an image that trusts nobody's phone (`--phone-ca`, so that check works in the radio too). What a genuine phone does is not known |
 | Phone does not answer the goodbye | it is over after a second (only tested on a PC) |
 | Phone stays plugged in, but takes nothing | a message to it waits up to 10 s, and then the session is over. The camera does not wait for that: with 4000 presses of a button before it (made by hand, as the word for the camera), the picture was gone about half a second after the listener's "screen taken", 5 s before the time-out. A thread of its own does what the listener says about the screen |
 | Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |

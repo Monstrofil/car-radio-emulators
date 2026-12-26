@@ -11,7 +11,7 @@ The journey (journey.py) uses one telephone, this one the time between them. Eac
   hostile   pictures of the iPhone that are damaged, or have another size; 6 minutes
   swaps     the telephones in turn, --swaps times, with a stick at either port in between
   drive     --minutes with both in turn: map, music, directions, calls, touches; what the receivers need of the radio
-  stock     only what the radio does with the iPhone as an iPod, for an image without our programs, to compare with
+  stock     only what the radio does with the iPhone as an iPod, for an image without our programs, to compare with (built with examples/debug-shell)
 swaps and drive need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
 The pictures show the maker's interface: do not publish them.
 """
