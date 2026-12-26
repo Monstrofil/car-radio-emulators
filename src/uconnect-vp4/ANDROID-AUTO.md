@@ -60,7 +60,7 @@ It can also play files: `--video FILE.h264 --sound FILE.raw`, a raw H.264 stream
 | `tests/test_android_auto.py` | the protocol, on a PC |
 | `tests/test_flash.py` | the changes to the interface; it needs no file of the radio |
 | `tests/test_stand_in_app.py` | the stand-in phone |
-| `tests/which_phone.py FOLDER --parts chip,none,hub,hostile,swaps,drive,killed` | an Android telephone and an iPhone at one radio, see CARPLAY.md, "Which phone". `--help` says what each part is |
+| `tests/which_phone.py FOLDER --parts chip,none,hub,hostile,swaps,drive,killed,camera` | an Android telephone and an iPhone at one radio, see CARPLAY.md, "Which phone". `--help` says what each part is |
 | `tests/journey.py FOLDER` | a drive of about 6 minutes in the emulated radio, from a cold start on: plug in, music, FM, volume, a route, calls, the assistant, night and driving, the camera, unplug, goodbye, ignition. It checks each step and leaves pictures to look at. `--early`: the phone is there from the start on. `--cropped`, `--camera`: for images made so, `--help` says how |
 | `tests/bench_android_auto.py FOLDER --parts camera,refused,...` | the long and hard ones: `freeze`, `camera`, `refused`, `odd`, `hostile`, `replug`, `long`; each from a cold start. `--minutes` and `--plugs` say how long. The image needs `--overlay` and `--watch`, `--help` says how |
 
@@ -279,6 +279,7 @@ the phone unchanged.
 | Off and on again within 2 s, or end and start at once | the next session begins when the last one has ended |
 | Listener hangs (stopped with SIGSTOP) | noticed after 6 s, the next one said "screen free" 2.3 s later. Until then the picture stays over a page or popup that the radio opens; not over the camera |
 | `hook.sh sound` hangs or fails | ended after 20 s (not tested). If it could not give the radio its own sound back, it is started again, three times in all (only tested on a PC); a line for `hook.sh car` has 8 s |
+| `aa-receiver` is killed while the phone has the radio's sound | `start.sh` gives the radio its own source back, FM is heard after 3 s. Before, the radio stayed silent (`tests/which_phone.py --parts killed`) |
 | Broken and hostile messages | `tests/fuzz_android_auto.c` makes frames and messages that are nearly right and gives them to the code behind TLS, with gcc's address and undefined-behaviour sanitizers. The first run found a `memcpy` of nothing to a null pointer, which does no harm in practice; it is gone. After that 28 million frames in two runs, no finding. `FUZZ_SECONDS` and `FUZZ_SEED` for the test make it longer, or do it again. ffmpeg's decoder and OpenSSL are not part of this |
 
 **The camera.** In the radio's own order of windows the interface has 5, Android Auto 6, the reversing camera 7 and its lines 8. That

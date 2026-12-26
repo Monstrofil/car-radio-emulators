@@ -12,8 +12,9 @@ The journey (journey.py) uses one telephone, this one the time between them. Eac
   swaps     the telephones in turn, --swaps times, with a stick at either port in between
   drive     --minutes with both in turn: map, music, directions, calls, touches; what the receivers need of the radio
   killed    each receiver is killed while its telephone plays, speaks or has a call: FM comes back by itself, and then a session; 10 minutes
+  camera    into R while the iPhone's session begins, during its call, its assistant, a swap, and while its receiver hangs or dies; 5 minutes
   stock     only what the radio does with the iPhone as an iPod, for an image without our programs, to compare with (built with examples/debug-shell)
-swaps, drive and killed need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
+swaps, drive, killed and camera need the helpers of "bench_android_auto.py --overlay DIR --watch aa_watch" in the image, for the numbers.
 The pictures show the maker's interface: do not publish them.
 """
 import argparse
@@ -571,8 +572,7 @@ class Radio(journey.Car):
         if what == "a call":
             phone.phone_button("answered", again="call Ann")
         time.sleep(3)
-        number = re.findall(r"\d+", self.sh("pidin -p %s -F %%a" % name))[-1]
-        self.sh("kill -9 " + number)
+        self.receiver("KILL", name)
         start = time.time()
         time.sleep(1)                                       # the last of its sound
         phone.pull()
@@ -595,6 +595,73 @@ class Radio(journey.Car):
         phone.pull()
         time.sleep(3)
         return "%s; then %s, and a session" % (text, level)
+
+    # ---- the reversing camera ----
+
+    def into_r(self, act=None, before=None, seconds=6):
+        """The car goes into R, and @act happens then, @before just before. From 1 s after the radio was asked on nothing of ours is seen"""
+        if before:
+            before()
+        at = os.path.getsize(self.file("console.log"))
+        self.vm("car", "gear", "R")
+        try:
+            self.wait(lambda: "test camera: gear R" in self.log(at), 60, "the radio knows nothing of R")
+            time.sleep(1)
+            if act:
+                act()
+            end, looks = time.time() + seconds, 0
+            while time.time() < end or not looks:
+                looks += 1
+                light = self.screen()[:journey.BAR].mean()
+                if light > 40:                              # there is no camera: black
+                    raise Wrong("something covers the camera (%.0f)" % light)
+        finally:
+            self.vm("car", "gear", "P")
+        return "free in %d pictures of %d s" % (looks, seconds)
+
+    def receiver(self, signal, name="cp-receiver"):
+        number = re.findall(r"\d+", self.sh("pidin -p %s -F %%a" % name))[-1]
+        self.sh("kill -%s %s" % (signal, number))
+
+    def camera_while(self, what):
+        """The reversing camera with an iPhone"""
+        phone = self.apple
+        if what == "its session begins":
+            phone.start()
+            text = self.into_r(lambda: self.wait(phone.runs, 40, "a session"), seconds=4)
+        elif what == "it rings":
+            text = self.into_r(lambda: phone.tell("call Ann"))
+            phone.tell("hangup")
+            time.sleep(1)
+            phone.to_page()
+        elif what == "its assistant comes":
+            text = self.into_r(lambda: phone.tell("talk"))
+            self.wait(lambda: not phone.state()["assistant"], 30, "the end of the assistant")
+            phone.to_page()
+        elif what == "it rang before":
+            text = self.into_r(before=lambda: (phone.tell("call Ann"), time.sleep(1)))
+            phone.tell("hangup")
+            time.sleep(1)
+            phone.to_page()
+        elif what == "an Android telephone takes its place":
+            text = self.into_r(lambda: (phone.pull(), self.android.start(), self.wait(self.android.runs, 40, "a session")))
+            self.android.seen(seconds=20)
+            text += "; and back: " + self.into_r(lambda: (self.android.pull(), phone.start(), self.wait(phone.runs, 40, "a session")))
+        elif what == "its receiver hangs":
+            text = self.into_r(before=lambda: self.receiver("STOP"))
+            self.receiver("KILL")
+            phone.pull()
+            time.sleep(4)
+            phone.start()
+            self.wait(phone.runs, 40, "a session")
+        else:
+            text = self.into_r(lambda: self.receiver("KILL"), seconds=12)
+            phone.pull()
+            time.sleep(3)
+            phone.start()
+            self.wait(phone.runs, 40, "a session")
+        phone.seen(seconds=20)
+        return text + "; the picture is back"
 
     def drive(self, steps):
         try:
@@ -657,7 +724,19 @@ def killed(args):
     return r.drive(steps)
 
 
-PARTS = {f.__name__: f for f in (chip, none, hub, hostile, swaps, drive, killed, stock)}
+def camera(args):
+    r = Radio(args, "camera")
+    steps = [r.ready]
+    for what in ("its session begins", "it rings", "its assistant comes", "it rang before", "an Android telephone takes its place", "its receiver hangs",
+                 "its receiver dies"):
+        def act(what=what):
+            return r.camera_while(what)
+        act.__doc__, act.__name__ = "The reversing camera, while " + what, what.replace(" ", "-")
+        steps.append(act)
+    return r.drive(steps)
+
+
+PARTS = {f.__name__: f for f in (chip, none, hub, hostile, swaps, drive, killed, camera, stock)}
 
 
 def main():

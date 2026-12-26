@@ -36,10 +36,6 @@ stand-in come from the same reading of the same sources. **That they agree does 
 order, repetition, keys, signatures and clean endings, not a right understanding. Only the rows with "recorded" or "RFC" were held
 against something independent.
 
-**Known fault, 25 December 2026:** when the stand-in sent pictures of other sizes and damaged ones, `cp-receiver` ended and was
-started anew in place of going on. The cause is not known yet, and the test
-for it is not in the repository yet.
-
 | Part | State | Held against |
 |---|---|---|
 | USB | the change of roles, the radio as a USB device, iAP2's pipe and the NCM network card work on a PC over a socket and in the emulated radio with its own OTG controller | requests and interfaces: measured on a real car [7]; USB, CDC and NCM documents |
@@ -172,6 +168,8 @@ the same neutral sign. The numbers are of a busy PC.
 | In turn, 26 times, each pulled out in the middle of something (music, a route, a call, another page, goodbye), and a stick read in between at one port or the other | a session each time: 5.5 to 6 s after the plug with the iPhone, 2.5 to 3 s with the other. The stick was read after 3.5 to 4.4 s. The receivers were the same programs at the end |
 | In turn for 30 minutes, 30 sessions, each with a tone, touches on the moving map, a direction, a call, FM and back | 22 pictures a second with either one. 967 touches, one of them or of the button's presses had to be repeated. A session 6.5 s after the plug at most. From the sixth to the last minute 162 to 166 MB of memory are free, and neither receiver grows |
 | The tone in those 30 minutes, 750 s of it | 50 gaps, the longest 158 ms, and 109 pieces lost. In 61 seconds the log says that the sound came too late, in 49 of those the whole emulator had stood still for 0.1 s or more: the PC had other work. For the other 12 no cause was found |
+| A receiver is killed while its phone plays music, gives a direction, has a call or its assistant, with either phone | FM is heard again 2 to 3 s later, and the phone gets a new session when it is plugged in again. Before `start.sh` called `hook.sh after`, the radio stayed silent after music, and once after a call, until the user chose something else |
+| The car goes into R while the iPhone's session begins, it rings, its assistant comes, an Android phone takes its place, or `cp-receiver` hangs or is killed | from 1 s after the radio was asked for the camera on nothing of ours covers it: 886 pictures of the screen, all free. The phone's picture comes back after R |
 | An iPhone while the ignition is off | gets the stock programs; ignition on: it leaves them for CarPlay |
 | No chip | the same two stock programs with the same options as in the stock image, 2 s after the plug (there: 1 s); an Android telephone works beside it |
 
