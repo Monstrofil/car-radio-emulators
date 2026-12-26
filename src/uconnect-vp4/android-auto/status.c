@@ -23,6 +23,8 @@ static struct {
     bool told;                  /* the car knows something of it */
 } play;
 
+bool status_plays(void) { return play.state == PLAYING; }
+
 /* Android Auto has two forms for the way, and which one comes is not known before. The latest counts, and its parts are not
    mixed with those of the other */
 static struct {

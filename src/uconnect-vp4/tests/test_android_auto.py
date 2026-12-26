@@ -180,6 +180,15 @@ class AndroidAuto(unittest.TestCase):
         self.assertEqual(self.sounds("sleep 1; echo busy yes; sleep 1; echo source; echo busy no", (.2, 1), (1.9, 4)),
                          (["1", "5 unasked", "3 unasked", "3"], ["on", "off"]))
 
+    def test_chosen(self):
+        """The button "mode" at the wheel comes to the phone: it gets the sound, and a player that was stopped starts"""
+        playing, paused = ((9, "80 01 08 %02d" % n) for n in (2, 3))
+        for state, keys in ((), 1), ((.5, *paused), 1), ((.5, *playing), 0):
+            with self.subTest(state):
+                _, app = self.session("cert", *self.hook("sleep 1.5; echo ours"), say=[state] if state else (), seconds=4, sound=None)
+                self.assertIn("sound focus: 1 unasked", app)
+                self.assertEqual(app.count("key 126 down"), keys)
+
     def test_source_race(self):
         """The radio tells of the source that we took ourselves only after the phone has given it back"""
         with open(self.path("slow"), "w") as f:

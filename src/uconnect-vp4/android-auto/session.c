@@ -31,7 +31,7 @@ enum {
     SENSOR_REQUEST = 0x8001, SENSOR_RESPONSE, SENSOR_EVENT,
     WAY_START = 0x8001, PAIRING_REQUEST = 0x8001, PAIRING_RESPONSE,
 };
-enum { KEY_CALL = 5, KEY_END_CALL, KEY_NEXT = 87, KEY_PREVIOUS = 88 };       /* Android's codes */
+enum { KEY_CALL = 5, KEY_END_CALL, KEY_NEXT = 87, KEY_PREVIOUS, KEY_PLAY = 126 };       /* Android's codes */
 enum { SENSOR_NIGHT = 10, SENSOR_DRIVING = 13, NO_SUCH_SENSOR = -9 };
 /* What a driver may not have. Voice stays: 4 would forbid it */
 enum { NO_VIDEO = 1, NO_KEYBOARD = 2, NO_SETTINGS = 8, SHORT_MESSAGES = 16 };
@@ -352,12 +352,18 @@ void session_sound_lost(void)
 
 void session_sound_chosen(void)
 {
+    bool new;
+
     pthread_mutex_lock(&sounding);
-    if (s.state == SECURED && sound.how != SOUND_SOURCE) {
+    if ((new = s.state == SECURED && sound.how != SOUND_SOURCE)) {
         sound_get(SOUND_SOURCE, HAS_ALL, true);
         sound_tell();
     }
     pthread_mutex_unlock(&sounding);
+    if (new && !status_plays()) {                                 /* the sound alone does not start a player that was stopped */
+        session_key(KEY_PLAY, true);
+        session_key(KEY_PLAY, false);
+    }
 }
 
 /* The session is over: the radio gets its own sound back, and nothing waits any more */

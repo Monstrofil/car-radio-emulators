@@ -43,6 +43,7 @@ void status_close(int ch);                          /* the phone tells no more o
 /* A call of the phone, the more urgent the higher */
 typedef enum { NO_CALL, HELD_CALL, ACTIVE_CALL, INCOMING_CALL } Call;
 Call status_call(void);
+bool status_plays(void);                            /* the music */
 Handsfree status_handsfree_now(void);              /* see platform.h */
 
 #endif
