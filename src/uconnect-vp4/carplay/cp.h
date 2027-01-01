@@ -23,6 +23,7 @@ typedef struct Config {
     const char *components;     /* file with more parameters of the identification, see accessory.c; may be NULL */
     const char *state;          /* folder for this radio's own key and the phones it knows */
     const char *i2c;            /* bus of the Apple chip */
+    const char *mfi_dir;        /* folder with certificate.p7b and identity.pk8 for software MFi */
     const char *test_chip;      /* folder with test.key and test.pem: only in a program built with CP_TEST_CHIP */
     int width, height;
     int port;                   /* where the phone connects to; 0: as the platform likes it */
@@ -108,6 +109,7 @@ bool chip_ask(Chip *c, const uint8_t *challenge, int size, ChipDone *done, void 
 int chip_waiting(void);                             /* so many questions have no answer yet */
 void chip_forget(void *user);                       /* it is not there any more: no @done for it */
 Bus *bus_open(void);                                /* chip_qnx.c, or chip_test.c; NULL if there is none */
+Bus *mfi_bus_open(const char *folder);              /* chip_mfi.c: software MFi from certificate.p7b + identity.pk8 */
 
 /* ---- accessory.c: who the radio is, and that it is genuine ---- */
 bool accessory_init(void);

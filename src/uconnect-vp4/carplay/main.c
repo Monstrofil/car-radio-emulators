@@ -50,8 +50,8 @@ int64_t clock_ms(void)
 static int usage(void)
 {
     fputs("usage: cp-receiver [--name TEXT] [--model TEXT] [--maker TEXT] [--serial TEXT] [--firmware TEXT] [--hardware TEXT]\n"
-          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--size WxH] [--port NUMBER] [--only-device]\n"
-          "    [--hook PROGRAM] [--turns FOLDER] [--verbose]\n"
+          "    [--language CODE] [--components FILE] [--state FOLDER] [--i2c BUS] [--mfi-dir FOLDER] [--size WxH] [--port NUMBER]\n"
+          "    [--only-device] [--hook PROGRAM] [--turns FOLDER] [--verbose]\n"
 #ifdef CP_TEST_CHIP
           "    --test-chip FOLDER [WHERE]\n"
           "  --test-chip   key and certificate of make-test-chip.sh. No iPhone accepts them, only stand_in_iphone.py\n"
@@ -60,6 +60,7 @@ static int usage(void)
 #endif
           "  --components  more parameters of the identification: see accessory.c\n"
           "  --state       folder for this radio's key and the phones it knows\n"
+          "  --mfi-dir     folder with certificate.p7b and identity.pk8 (software MFi instead of /dev/i2c2)\n"
           "  --size        the picture that the phone is asked for\n"
           "  --port        where the phone connects to; else 7000 by cable\n"
           "  --hook        the program between this one and the radio: ../platform/hook.sh. Without it only the picture is shown\n"
@@ -74,7 +75,7 @@ int main(int argc, char **argv)
         { "--name", &config.name }, { "--model", &config.model }, { "--maker", &config.maker }, { "--serial", &config.serial },
         { "--firmware", &config.firmware }, { "--hardware", &config.hardware }, { "--language", &config.language },
         { "--components", &config.components }, { "--state", &config.state }, { "--i2c", &config.i2c },
-        { "--hook", &platform.hook }, { "--turns", &platform.turns },
+        { "--mfi-dir", &config.mfi_dir }, { "--hook", &platform.hook }, { "--turns", &platform.turns },
 #ifdef CP_TEST_CHIP
         { "--test-chip", &config.test_chip },
 #endif
