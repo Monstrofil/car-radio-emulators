@@ -45,7 +45,7 @@
 #define IFS_LOAD  0x80100000
 
 static DeviceState *intc;
-static bool tuners_eu;
+static bool tuners_eu, hd_chip;
 static char *otg_id, *test_chip;
 
 static qemu_irq irqn(int n)
@@ -370,7 +370,7 @@ static void cmc_init(MachineState *m)
     qdev_connect_gpio_out_named(gpmc, "dma", 0, qdev_get_gpio_in(sdma, 4));
 
     /* Tuners on I2C1. dev-tuner is told which to expect by main.lua, from the product id in the FRAM. All
-     * share the reset line, GPIO 91. The HD Radio processor of a US unit (0x17) has no model. */
+     * share the reset line, GPIO 91. The HD Radio processor of a US unit (0x17) only with hd-chip=on, see below. */
     for (i = 0; i < 3; i++) {
         static const struct { uint8_t addr, us, eu; } chips[] = {
             { 0x62, 61, 66 }, { 0x60, 0, 66 }, { 0x63, 69, 69 },
@@ -409,6 +409,12 @@ static void cmc_init(MachineState *m)
         qdev_prop_set_string(d, "key", key);
         qdev_prop_set_string(d, "certificate", pem);
         i2c_slave_realize_and_unref(I2C_SLAVE(d), I2C_BUS(qdev_get_child_bus(i2c[1], "i2c")), &error_fatal);
+    }
+
+    /* HD Radio processor of a US unit, for the step HD_FIRMWARE of an update (omap3_io.c). Off by default: dev-tuner
+     * asks for it now and then, and what it makes of the answer was not tried */
+    if (hd_chip) {
+        i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(i2c[0], "i2c")), TYPE_CMC_HD_CHIP, 0x17);
     }
 
     /* power management chip: the IPL writes and reads back core voltage settings */
@@ -524,6 +530,9 @@ static void set_test_chip(Object *obj, const char *v, Error **errp)
     test_chip = *v ? g_strdup(v) : NULL;
 }
 
+static bool get_hd_chip(Object *obj, Error **errp) { return hd_chip; }
+static void set_hd_chip(Object *obj, bool v, Error **errp) { hd_chip = v; }
+
 static void cmc_machine_init(MachineClass *mc)
 {
     static const char * const cpus[] = { ARM_CPU_TYPE_NAME("cortex-a8"), NULL };
@@ -541,6 +550,7 @@ static void cmc_machine_init(MachineClass *mc)
     object_class_property_add_str(OBJECT_CLASS(mc), "tuners", get_tuners, set_tuners);
     object_class_property_add_str(OBJECT_CLASS(mc), "otg-id", get_otg_id, set_otg_id);
     object_class_property_add_str(OBJECT_CLASS(mc), "test-chip", get_test_chip, set_test_chip);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "hd-chip", get_hd_chip, set_hd_chip);
 }
 
 DEFINE_MACHINE("harman-cmc", cmc_machine_init)

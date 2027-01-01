@@ -110,7 +110,10 @@ The full list, with what was tested, is in [HARDWARE.md](HARDWARE.md). In short:
 telephones and for Apple's chip; no genuine phone has had a session. [ANDROID-AUTO.md](ANDROID-AUTO.md) has what both share (building an image, the radio's interface,
 the picture, the sound), [CARPLAY.md](CARPLAY.md) what is different with an iPhone, and what happens with both kinds of phone at one radio.
 
-Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions.
+Not tested: the SD slot, installing an update from USB, the `hmi_ru` HMI, other firmware versions. An update of a US unit
+needs `CMC_HD=yes`: its step HD_FIRMWARE asks the HD Radio processor for its version and fails without an answer. With that
+stand-in the 18.45.01 update ran to "Software Update successfully completed" on an older, simpler form of this machine
+(no tuners, no sandbox); on this one it was not tried ([HARDWARE.md](HARDWARE.md)).
 
 ## Speed
 
