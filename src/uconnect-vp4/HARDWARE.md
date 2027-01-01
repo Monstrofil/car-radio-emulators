@@ -182,7 +182,8 @@ Only the OTG controller and the chip for tests describe their state for QEMU. `s
 | Microphone (McBSP2 receiver) | in part | the audio DSP copies serial input 0 to McBSP2's receiver; `hw/cmc_mic.c` feeds that input from a WAV file or the PC's microphone, so the speech software and Android Auto hear it. The level of a real microphone is not known. Bluetooth voice (McBSP4/5) still records silence |
 | Amplifier, and the DSP's analogue side | Missing | what the DSP sends out is what you hear |
 | C64x+ DSP inside the OMAP (IVA2) | Stub | no code runs on it |
-| HD Radio processor (I2C1, 0x17) / second DAB receiver | Missing | `dev-tuner` asks for it now and then; HD stays off |
+| HD Radio processor (I2C1, 0x17) | Stand-in, with `CMC_HD=yes` | only what an update asks: the step HD_FIRMWARE (`hdupdate`) asks for the chip's firmware version, and the stand-in gives the one in the name of the `hdcurrent.bin` of 18.45.01 (`STA680-51001569-0D000003-C0004.101`, not read from a chip), so nothing is written and the update completes. Without it the step fails and the update never ends. Programming is not modelled. Off by default: `dev-tuner` asks for the chip now and then, and what it does with an answer was not tried; HD stays off |
+| Second DAB receiver | Missing | |
 | SiriusXM / DAB receiver | Missing | the menus open, no channels |
 | Bluetooth and Wi-Fi (Marvell 8688) | Missing | the phone page says for ever that hands-free is still loading |
 | Cellular modem | Missing | no online services |

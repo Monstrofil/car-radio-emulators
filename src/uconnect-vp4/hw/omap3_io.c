@@ -1072,6 +1072,101 @@ static void regs_class_init(ObjectClass *oc, void *data)
     DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
 }
 
+/* ------------------------------------------------ HD Radio processor (I2C1, 0x17) */
+/* Enough of the iBiquity HD Radio baseband of a US unit for the update: its step HD_FIRMWARE runs hdupdate, which
+ * asks the chip for its firmware version (an "LM" message, opcode 0x80). Without a chip the question is refused, the
+ * script of the step fails and the update never completes. This one answers with the version in the name of the
+ * hdcurrent.bin of 18.45.01, so hdupdate finds it installed, prints "100" and "DONE" and writes nothing. The version
+ * is taken from that name; no real chip was asked. Programming (opcode 0x84) has no model: if an update brings
+ * another version, or hdupdate is given -f, it waits for an answer that does not come.
+ *
+ * A message, both ways: A5 A5, count, instance, length (16 bits, little-endian, the whole message), opcode, status,
+ * number of segments and current segment (16 bits each), data, and the sum of all bytes before it (mod 256).
+ * hdupdate writes one and then reads 65 bytes: the length of the answer, the answer and zeros.
+ * With CMC_LOG=unimp each exchange is in qemu.log. */
+
+#define HD_VERSION "STA680-51001569-0D000003-C0004.101"
+
+OBJECT_DECLARE_SIMPLE_TYPE(CmcHdChip, CMC_HD_CHIP)
+struct CmcHdChip {
+    I2CSlave parent_obj;
+    uint8_t req[128];           /* the message written */
+    unsigned req_len;
+    uint8_t reply[65];          /* what is read: length, message, zeros */
+    unsigned reply_len, reply_pos;
+    bool sending;
+};
+
+static void hd_build_reply(CmcHdChip *s)
+{
+    const uint8_t *q = s->req;
+    uint8_t *r = s->reply + 1;
+    unsigned p = 12, n, i;
+    uint8_t sum = 0;
+
+    memset(s->reply, 0, sizeof s->reply);
+    r[0] = r[1] = 0xA5;
+    for (i = 2; i < 12; i++) {          /* count, instance, opcode and segments as asked */
+        if (i != 4 && i != 5 && i != 7 && i < s->req_len) {
+            r[i] = q[i];
+        }
+    }
+    r[7] = 0x01;                        /* status: received */
+    if (s->req_len > 6 && q[6] == 0x80) {
+        r[p++] = 0x01;                  /* a byte hdupdate skips */
+        memcpy(r + p, HD_VERSION, strlen(HD_VERSION) + 1);
+        p += strlen(HD_VERSION) + 2;
+    }
+    n = p + 1;
+    r[4] = n;
+    r[5] = n >> 8;
+    for (i = 0; i < n - 1; i++) {
+        sum += r[i];
+    }
+    r[n - 1] = sum;
+    s->reply[0] = n;
+    s->reply_len = n + 1;
+    s->reply_pos = 0;
+    qemu_log_mask(LOG_UNIMP, "cmc-hd-chip: opcode %02x, answer of %u bytes\n", s->req_len > 6 ? q[6] : 0, n);
+}
+
+static int hd_event(I2CSlave *i, enum i2c_event ev)
+{
+    CmcHdChip *s = CMC_HD_CHIP(i);
+    if (ev == I2C_START_SEND) {
+        s->req_len = 0;
+        s->sending = true;
+    } else if (ev == I2C_START_RECV) {
+        s->sending = false;
+        hd_build_reply(s);
+    }
+    return 0;
+}
+
+static int hd_send(I2CSlave *i, uint8_t v)
+{
+    CmcHdChip *s = CMC_HD_CHIP(i);
+    if (s->req_len < sizeof s->req) {
+        s->req[s->req_len++] = v;
+    }
+    return 0;
+}
+
+static uint8_t hd_recv(I2CSlave *i)
+{
+    CmcHdChip *s = CMC_HD_CHIP(i);
+    return s->reply_pos < s->reply_len ? s->reply[s->reply_pos++] : 0;
+}
+
+static void hd_class_init(ObjectClass *oc, void *data)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+    k->event = hd_event;
+    k->send = hd_send;
+    k->recv = hd_recv;
+    DEVICE_CLASS(oc)->vmsd = &cmc_no_vmstate;
+}
+
 /* ----------------------------------------------------------------- McSPI */
 
 typedef struct SpiChan {
@@ -1298,6 +1393,8 @@ static void spi_class_init(ObjectClass *oc, void *data)
 static const TypeInfo omap3_io_types[] = {
     { .name = TYPE_CMC_I2C_REGS, .parent = TYPE_I2C_SLAVE,
       .instance_size = sizeof(CmcI2cRegs), .class_init = regs_class_init },
+    { .name = TYPE_CMC_HD_CHIP, .parent = TYPE_I2C_SLAVE,
+      .instance_size = sizeof(CmcHdChip), .class_init = hd_class_init },
     { .name = TYPE_OMAP3_SDMA, .parent = TYPE_SYS_BUS_DEVICE,
       .instance_size = sizeof(Omap3Sdma), .instance_init = sdma_init,
       .class_init = sdma_class_init },
