@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# overlay.sh UPDATE_DIR AA_RECEIVER CERT KEY PHONE_CA|--insecure [--cropped] [--carplay CP_RECEIVER [--components FILE]] OUT:
+# overlay.sh UPDATE_DIR AA_RECEIVER CERT KEY PHONE_CA|--insecure [--cropped] [--carplay CP_RECEIVER [--components FILE] [--mfi-dir DIR]] OUT:
 # a folder for "cmc-vm create UPDATE_DIR --overlay OUT", which makes an eMMC image with Android Auto. OUT holds files of the
 # maker's and your key: do not pass it on.
 # --cropped: the picture of Android Auto dot by dot, only its middle; otherwise all of it, scaled, as an iPhone's always is.
@@ -8,7 +8,7 @@
 # an iPod for this radio, as ever.
 usage() { sed -n '3,8s/^# //p' "$0" >&2; exit 2; }
 set -e
-cropped= carplay= components=
+cropped= carplay= components= mfi_dir=
 [ $# -ge 6 ] || usage
 update=$1 receiver=$2 cert=$3 key=$4 ca=$5; shift 5
 while [ $# -gt 1 ]; do
@@ -16,10 +16,11 @@ while [ $# -gt 1 ]; do
     --cropped) cropped=1; shift ;;
     --carplay) carplay=$2; shift 2 ;;
     --components) components=$2; shift 2 ;;
+    --mfi-dir) mfi_dir=$2; shift 2 ;;
     *) usage ;;
     esac
 done
-[ $# = 1 ] && [ -z "$components" -o -n "$carplay" ] || usage
+[ $# = 1 ] && [ -z "$components" -o -n "$carplay" ] && [ -z "$mfi_dir" -o -n "$carplay" ] || usage
 here=$(cd "$(dirname "$0")" && pwd)
 script=$update/primary/usr/share/MMC_IFS_EXTENSION/bin/enum_devices.lua to=$1/mmc0/app
 [ -f "$script" ] || { echo "no $script" >&2; exit 1; }
@@ -54,6 +55,11 @@ if [ -n "$carplay" ]; then
     install -m 755 "$here/../carplay/start.sh" "$to/carplay"
     for name in io-fs-media io-audio; do install -m 755 "$later" "$to/carplay/$name"; done
     [ -z "$components" ] || install -m 644 "$components" "$to/carplay/components"
+    if [ -n "$mfi_dir" ]; then
+        install -d -m 700 "$to/carplay/mfi"
+        install -m 600 "$mfi_dir/certificate.p7b" "$to/carplay/mfi/certificate.p7b"
+        install -m 600 "$mfi_dir/identity.pk8" "$to/carplay/mfi/identity.pk8"
+    fi
 fi
 rm -f "$to/android-auto/cropped"
 [ -z "$cropped" ] || : > "$to/android-auto/cropped"

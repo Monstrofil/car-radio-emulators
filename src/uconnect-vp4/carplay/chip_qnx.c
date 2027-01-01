@@ -57,6 +57,9 @@ Bus *bus_open(void)
     i2c_addr_t address = { ADDRESS, I2C_ADDRFMT_7BIT };
     _Uint32t speed = SPEED;
 
+    if (config.mfi_dir) {
+        return mfi_bus_open(config.mfi_dir);
+    }
     if ((bus = open(config.i2c, O_RDWR)) < 0) {
         say("%s: %s", config.i2c, strerror(errno));
         return NULL;

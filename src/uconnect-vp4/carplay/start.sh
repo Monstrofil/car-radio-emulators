@@ -12,10 +12,15 @@ while IFS= read -r line; do
     print -r -- "$line"
 done < $rules > /tmp/cp-ipod && ln -sP /tmp/cp-ipod $rules
 [ ! -f "$here/components" ] || set -- --components "$here/components"
+mfi_ready=/dev/i2c2
+if [ -f "$here/mfi/certificate.p7b" ] && [ -f "$here/mfi/identity.pk8" ]; then
+    set -- "$@" --mfi-dir "$here/mfi"
+    mfi_ready="$here/mfi/identity.pk8"
+fi
 n=0
 while [ $n -lt 3 ]; do
-    # needs the compositor, the sound, USB and the bus of the chip, which start at about the same time
-    if [ -e /dev/screen ] && [ -e /dev/snd/pcmPreferredp ] && [ -e /dev/io-usb/io-usb ] && [ -e /dev/i2c2 ] && [ -e /fs/etfs ]; then
+    # needs the compositor, the sound, USB and the chip (or software MFi dir), which start at about the same time
+    if [ -e /dev/screen ] && [ -e /dev/snd/pcmPreferredp ] && [ -e /dev/io-usb/io-usb ] && [ -e "$mfi_ready" ] && [ -e /fs/etfs ]; then
         [ -d $state ] || mkdir -m 700 $state
         # One step before the usual priority, as boot.sh starts the radio's own interface: its last services need all of the
         # processor for a while after a start, and pictures, sound and touches would wait for them

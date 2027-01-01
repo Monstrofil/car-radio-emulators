@@ -202,6 +202,10 @@ Not tried: an iPhone at the other controller, which the emulator does not have; 
 
 `--components FILE` after `--carplay` puts the file for the missing members into the image, see "Where the sources end". The log is `/tmp/cp.log`.
 
+`--mfi-dir DIR` after `--carplay` signs in software instead of with the chip on I2C2: `DIR` holds `certificate.p7b` (the
+chip's certificate, DER PKCS#7) and `identity.pk8` (its private key, DER PKCS#8) of your own. The image gets them readable
+only by root, and the receiver then starts without waiting for `/dev/i2c2` (`cp-receiver --mfi-dir`). None are in this repository.
+
 ## Build and test on a PC
 
     python3 tests/test_carplay.py                # 40 s; needs gcc, OpenSSL's headers, Python's cryptography
